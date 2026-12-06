@@ -496,20 +496,23 @@ class GatewayCoordinator:
                     )
 
         exited = False
-        try:
-            proc = psutil.Process(target_pid)
-            if discovery is not None and discovery.create_time > 0.0:
-                if abs(float(proc.create_time()) - float(discovery.create_time)) > _CREATE_TIME_TOLERANCE_SEC:
-                    return False
+        if discovery is None:
+            exited = self._terminate_process_tree(target_pid, timeout_s=min(1.5, max(0.3, float(timeout_s))))
+        else:
             try:
-                proc.wait(timeout=max(0.5, float(timeout_s)))
+                proc = psutil.Process(target_pid)
+                if discovery.create_time > 0.0:
+                    if abs(float(proc.create_time()) - float(discovery.create_time)) > _CREATE_TIME_TOLERANCE_SEC:
+                        return False
+                try:
+                    proc.wait(timeout=max(0.5, float(timeout_s)))
+                    exited = True
+                except psutil.TimeoutExpired:
+                    exited = self._terminate_process_tree(target_pid, timeout_s=1.5)
+            except psutil.NoSuchProcess:
                 exited = True
-            except psutil.TimeoutExpired:
-                exited = self._terminate_process_tree(target_pid, timeout_s=1.5)
-        except psutil.NoSuchProcess:
-            exited = True
-        except psutil.Error:
-            exited = False
+            except psutil.Error:
+                exited = False
 
         # Wait for the venv trampoline stub (if distinct from target_pid) to exit cleanly too
         # so `$INSTDIR/app/.venv/Scripts/pythonw.exe` is immediately write-unlocked for updates.

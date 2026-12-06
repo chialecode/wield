@@ -28,7 +28,7 @@ import sys
 import time
 from typing import Any
 
-from wield.core.paths import Channel, WieldPaths, atomic_write_text
+from wield.core.paths import Channel, WieldPaths, atomic_write_text, resolve_paths
 from wield.version import __version__
 
 EXIT_OK = 0
@@ -552,12 +552,16 @@ def send_control_frames(
 def request_quit_for_update(
     channel: Channel,
     *,
+    paths: WieldPaths | None = None,
     pipe_name: str | None = None,
     mutex_exists_fn: Callable[[str], bool] | None = None,
     send_fn: Callable[[str, list[Mapping[str, Any]]], list[dict[str, Any]] | None] | None = None,
     max_connect_attempts: int = 8,
 ) -> int:
     """Ask the running primary instance on `channel` to save and quit gracefully.
+
+    When no L0 instance is active (pipe absent and mutex unheld), also gracefully stops any
+    lingering channel L1 Gateway daemon so installers can write-unlock `pythonw.exe` cleanly.
 
     Returns:
         `0` if the instance acknowledged graceful quit or no instance is running;
@@ -567,6 +571,7 @@ def request_quit_for_update(
     target_pipe = pipe_name if pipe_name is not None else control_pipe_name(channel)
     target_mutex = mutex_name_for_channel(channel)
     check_mutex = mutex_exists_fn if mutex_exists_fn is not None else win32_mutex_exists
+    is_mocked = mutex_exists_fn is not None or send_fn is not None
     sender = (
         send_fn
         if send_fn is not None
@@ -580,7 +585,26 @@ def request_quit_for_update(
     }
     replies = sender(target_pipe, [payload])
     if replies is None:
-        return EXIT_PIPE_UNREACHABLE if check_mutex(target_mutex) else EXIT_OK
+        if check_mutex(target_mutex):
+            return EXIT_PIPE_UNREACHABLE
+        effective_paths = paths
+        if effective_paths is None and not is_mocked and not is_quiet_test_mode():
+            launcher = resolve_launcher_exe()
+            app_root = launcher.parent if launcher is not None else None
+            try:
+                effective_paths = resolve_paths(channel=channel, app_root=app_root)
+            except ValueError:
+                effective_paths = None
+        if effective_paths is not None:
+            from wield.core.gateway_boot import GatewayCoordinator
+
+            try:
+                GatewayCoordinator(effective_paths, launcher_exe=resolve_launcher_exe()).shutdown_discovered(
+                    timeout_s=3.0
+                )
+            except Exception:
+                pass
+        return EXIT_OK
 
     reply = replies[0] if replies else {}
     if reply.get("ok") is True and reply.get("status") == "quitting":
@@ -1037,7 +1061,10 @@ def run_gui_app(
             tray_obj.hide()
         shell_obj = shell_holder.get("shell")
         if shell_obj is not None:
-            shell_obj.close_all(shutdown_gateway=for_update)
+            shell_obj.close_all(
+                shutdown_gateway=for_update,
+                shutdown_owned_gateway=not for_update,
+            )
         elif for_update:
             from wield.core.gateway_boot import GatewayCoordinator
 

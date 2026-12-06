@@ -358,7 +358,7 @@ def create_gateway_app(
     async def request_shutdown(body: ShutdownRequest | None = None) -> dict[str, object]:
         cfg: GatewayConfig = app.state.config
         req_instance = body.instance_id.strip() if body is not None else ""
-        if req_instance and req_instance != cfg.instance_id:
+        if cfg.instance_id and req_instance != cfg.instance_id:
             raise HTTPException(
                 status_code=409,
                 detail=f"instance_id mismatch ({req_instance!r} != {cfg.instance_id!r})",

@@ -27,12 +27,14 @@ import pytest
 
 from wield.core.config import WieldConfig, config_path_for, load_config, save_config
 from wield.core.gateway_boot import (
+    GATEWAY_SHUTDOWN_PATH,
     GatewayCoordinator,
     probe_gateway_health,
     read_gateway_discovery,
     resolve_gateway_python,
     verify_discovery_process,
 )
+from wield.core.lifecycle import request_quit_for_update
 from wield.core.paths import WieldPaths, resolve_paths
 from wield.gateway import (
     ComponentEnvManager,
@@ -341,6 +343,12 @@ def test_detached_loopback_gateway_bootstrap_sse_and_zero_orphan_shutdown(tmp_pa
             resp_panic = client.post(GATEWAY_VRAM_PANIC_FREE_PATH)
             assert resp_panic.status_code == 200
 
+            # Fail-closed POST /internal/shutdown: missing, empty, or wrong instance_id -> 409 Conflict!
+            assert client.post(GATEWAY_SHUTDOWN_PATH).status_code == 409
+            assert client.post(GATEWAY_SHUTDOWN_PATH, json={"instance_id": ""}).status_code == 409
+            assert client.post(GATEWAY_SHUTDOWN_PATH, json={"instance_id": "wrong-id"}).status_code == 409
+            assert client.get(GATEWAY_HEALTH_PATH).status_code == 200
+
         # Gateway log file created cleanly (pythonw-safe logging).
         assert (paths.logs / "gateway.log").is_file()
     finally:
@@ -350,6 +358,39 @@ def test_detached_loopback_gateway_bootstrap_sse_and_zero_orphan_shutdown(tmp_pa
             assert stopped is True
             assert not psutil.pid_exists(disc.pid), f"Orphan gateway PID {disc.pid} still alive!"
             assert not (paths.run / "gateway.json").exists()
+
+
+def test_request_quit_for_update_stops_lingering_gateway_when_l0_absent(tmp_path: Path) -> None:
+    """Verify `--quit-for-update` shuts down a live channel L1 Gateway even when L0 is not running."""
+    paths = _make_paths(tmp_path)
+    cfg_path = config_path_for(paths)
+    save_config(WieldConfig(), cfg_path)
+
+    coordinator = GatewayCoordinator(
+        paths,
+        config_path=cfg_path,
+        preferred_port=0,
+        launched_by="core",
+    )
+    disc: GatewayDiscovery | None = None
+    try:
+        disc = coordinator.ensure_running(privacy_lock=False, timeout_s=10.0)
+        assert (paths.run / "gateway.json").is_file()
+        assert psutil.pid_exists(disc.pid)
+
+        rc = request_quit_for_update(
+            "wield-dev-test",
+            paths=paths,
+            pipe_name="wield-unit-absent-pipe",
+            mutex_exists_fn=lambda _m: False,
+            send_fn=lambda _p, _reqs: None,
+        )
+        assert rc == 0
+        assert not psutil.pid_exists(disc.pid), f"Lingering gateway PID {disc.pid} survived quit-for-update"
+        assert not (paths.run / "gateway.json").exists()
+    finally:
+        if disc is not None and psutil.pid_exists(disc.pid):
+            coordinator.shutdown_owned(timeout_s=5.0)
 
 
 # =============================================================================
@@ -573,13 +614,15 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
         dock.set_bottom_bar_visible(False, module_id="subtitle_studio")
         QCoreApplication.processEvents()
 
-        # Hide-to-tray on close reports windowOpen=False without destroying shell.
+        # Hide-to-tray on close reports windowOpen=False while keeping detached L1 Gateway warm.
         dock.close()
         QCoreApplication.processEvents()
         assert shell.is_window_open() is False
         assert win_states[-1] is False
+        assert psutil.pid_exists(gw_pid), "Hide-to-tray must keep detached L1 Gateway alive"
     finally:
-        shell.close_all(shutdown_gateway=True)
+        # Simulate explicit Tray Quit: shuts down L0-owned gateway cleanly with 0 orphans & unlinks gateway.json.
+        shell.close_all(shutdown_gateway=False, shutdown_owned_gateway=True)
         QCoreApplication.processEvents()
 
     assert shell.is_closed is True

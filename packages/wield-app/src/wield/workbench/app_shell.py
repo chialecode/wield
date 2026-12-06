@@ -740,8 +740,20 @@ class WieldDesktopShell(QObject):
     # Clean Teardown
     # ------------------------------------------------------------------
 
-    def close_all(self, *, shutdown_gateway: bool = False) -> None:
-        """Persist pane visibility, stop `mpv`/SSE/downloads, checkpoint SQLite WAL, and close window."""
+    def close_all(
+        self,
+        *,
+        shutdown_gateway: bool = False,
+        shutdown_owned_gateway: bool = False,
+    ) -> None:
+        """Persist pane visibility, stop `mpv`/SSE/downloads, checkpoint SQLite WAL, and close window.
+
+        - `shutdown_gateway=True` (`--quit-for-update`): gracefully stops any live channel L1 Gateway
+          so NSIS installers/uninstallers can write-unlock `pythonw.exe`.
+        - `shutdown_owned_gateway=True` (explicit Tray Quit): gracefully stops only the L1 Gateway
+          spawned by this L0 session, preventing post-quit `pythonw.exe` lockouts while preserving
+          any externally started gateway daemon.
+        """
         if self._closed:
             return
         self._closed = True
@@ -776,6 +788,9 @@ class WieldDesktopShell(QObject):
         if shutdown_gateway:
             with contextlib.suppress(Exception):
                 self._gateway_coordinator.shutdown_discovered(timeout_s=3.0)
+        elif shutdown_owned_gateway:
+            with contextlib.suppress(Exception):
+                self._gateway_coordinator.shutdown_owned(timeout_s=3.0)
 
 
 __all__ = [
