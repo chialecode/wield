@@ -45,25 +45,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cache pinned uv binary
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .tools/uv-0.13.7-linux-x64
-          key: uv-bin-0.13.7-linux-x64
-
-      - name: Cache uv packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .uv-cache
-          key: uv-cache-linux-${{ hashFiles('uv.lock') }}
-          restore-keys: uv-cache-linux-
-
-      - name: Fetch and verify pinned uv
-        run: python -B scripts/fetch_uv.py --github-path
-
-      - name: Sync locked uv workspace
-        run: uv sync --locked --no-progress
-
       - name: Verify DCO Signed-off-by trailers
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -101,5 +82,107 @@ jobs:
           print(f"DCO Signed-off-by verified for {len(revs)} commit(s).")
           PY
 
+      - name: Detect docs-only PR scope
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python -B - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+
+          ROOT_DOC_FILES = {
+              "README.md",
+              "AGENTS.md",
+              "CLAUDE.md",
+              "CONTRIBUTING.md",
+              "LESSONS.md",
+              "REVIEW.md",
+              "SECURITY.md",
+              "CHANGELOG.md",
+          }
+
+          def is_docs_only_path(path: str) -> bool:
+              norm = path.strip().replace("\\", "/")
+              if norm in ROOT_DOC_FILES:
+                  return True
+              if norm.startswith("docs/") and norm.endswith(".md"):
+                  return True
+              if norm == ".github/PULL_REQUEST_TEMPLATE.md":
+                  return True
+              if norm.startswith(".github/ISSUE_TEMPLATE/") and norm.endswith((".yml", ".yaml", ".md")):
+                  return True
+              return False
+
+          def emit(docs_only: bool, reason: str) -> None:
+              out = os.environ.get("GITHUB_OUTPUT", "").strip()
+              val = "true" if docs_only else "false"
+              if out:
+                  with Path(out).open("a", encoding="utf-8", newline="\n") as fh:
+                      fh.write(f"docs_only={val}\n")
+              print(f"CI scope: docs_only={val} ({reason})")
+
+          event = os.environ.get("EVENT_NAME", "")
+          base = os.environ.get("BASE_SHA", "").strip()
+          head = os.environ.get("HEAD_SHA", "").strip()
+          if event != "pull_request" or not base or not head:
+              emit(False, f"event={event or 'unknown'} always runs full quality gate")
+              raise SystemExit(0)
+
+          try:
+              changed = [
+                  line.strip()
+                  for line in subprocess.check_output(
+                      ["git", "diff", "--name-only", f"{base}...{head}"],
+                      encoding="utf-8",
+                  ).splitlines()
+                  if line.strip()
+              ]
+          except (OSError, subprocess.SubprocessError) as exc:
+              emit(False, f"fail-open on git diff error: {exc}")
+              raise SystemExit(0)
+
+          if not changed:
+              emit(False, "no changed files detected; fail-open to full quality gate")
+              raise SystemExit(0)
+
+          non_docs = [p for p in changed if not is_docs_only_path(p)]
+          if non_docs:
+              emit(False, f"{len(non_docs)} non-doc file(s) changed (first: {non_docs[0]})")
+          else:
+              emit(True, f"all {len(changed)} changed file(s) are pure documentation")
+          PY
+
+      - name: Cache pinned uv binary
+        if: steps.scope.outputs.docs_only != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/uv-0.13.7-linux-x64
+          key: uv-bin-0.13.7-linux-x64
+
+      - name: Cache uv packages
+        if: steps.scope.outputs.docs_only != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .uv-cache
+          key: uv-cache-linux-${{ hashFiles('uv.lock') }}
+          restore-keys: uv-cache-linux-
+
+      - name: Fetch and verify pinned uv
+        if: steps.scope.outputs.docs_only != 'true'
+        run: python -B scripts/fetch_uv.py --github-path
+
+      - name: Sync locked uv workspace
+        if: steps.scope.outputs.docs_only != 'true'
+        run: uv sync --locked --no-progress
+
+      - name: Run repository quality gate (docs-only fast path)
+        if: steps.scope.outputs.docs_only == 'true'
+        run: python -B scripts/check.py --ci --docs-only
+
       - name: Run repository quality gate
+        if: steps.scope.outputs.docs_only != 'true'
         run: python -B scripts/check.py --ci

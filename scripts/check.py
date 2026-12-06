@@ -1,9 +1,11 @@
 """Two-tier quality gate for Wield (zero third-party dependencies).
 
 Usage:
-    python -B scripts/check.py --quick   # Local quick gate (pre-push & daily dev)
-    python -B scripts/check.py --ci      # CI required check (`repository-quality`)
-    python -B scripts/check.py           # Full gate (adds online deps audit & rehearsal)
+    python -B scripts/check.py --quick             # Local quick gate (pre-push & daily dev)
+    python -B scripts/check.py --ci                # CI required check (`repository-quality`)
+    python -B scripts/check.py --ci --docs-only    # CI docs-only fast path (skips Python workspace checks)
+    python -B scripts/check.py --ci --include-slow # CI/weekly full pytest (-m "not hardware") without online audit
+    python -B scripts/check.py                     # Full gate (adds online deps audit & rehearsal)
 
 Uses Python 3.12 standard library only. Runs quietly with zero popups (`WIELD_QUIET=1`,
 `QT_QPA_PLATFORM=offscreen`, `CREATE_NO_WINDOW`). Automatically enables `uv` Ruff /
@@ -371,19 +373,34 @@ def _m1_not_run_workspace_steps(include_integration: bool) -> list[StepResult]:
     return skipped
 
 
+def _docs_only_not_run_workspace_steps() -> list[StepResult]:
+    return [
+        StepResult("ruff-check", "not-run", 0.0, "docs-only fast path"),
+        StepResult("ruff-format", "not-run", 0.0, "docs-only fast path"),
+        StepResult("pyright", "not-run", 0.0, "docs-only fast path"),
+        StepResult("pytest", "not-run", 0.0, "docs-only fast path"),
+    ]
+
+
 def _build_python_workspace_tasks(
     root: Path,
     runner: RunnerFn,
     tool_finder: ToolFinderFn,
     *,
     mode: str,
+    include_slow: bool = False,
+    docs_only: bool = False,
 ) -> list[Callable[[], list[StepResult]]]:
     """Build workspace check tasks (ruff pair sequential to avoid cache lock contention)."""
+    if docs_only:
+        not_run = _docs_only_not_run_workspace_steps()
+        return [lambda items=not_run: items]
     if not (root / "pyproject.toml").is_file():
-        not_run = _m1_not_run_workspace_steps(include_integration=(mode == "full"))
+        not_run = _m1_not_run_workspace_steps(include_integration=(mode == "full" or include_slow))
         return [lambda items=not_run: items]
 
     prefix = _uv_run_prefix(root)
+    pytest_mode = "full" if include_slow else mode
 
     def _run_ruff_pair() -> list[StepResult]:
         return [
@@ -394,7 +411,7 @@ def _build_python_workspace_tasks(
     return [
         _run_ruff_pair,
         lambda: [_run_pyright_step(root, runner, tool_finder)],
-        _build_pytest_tasks(root, runner, tool_finder, mode=mode),
+        _build_pytest_tasks(root, runner, tool_finder, mode=pytest_mode),
     ]
 
 
@@ -418,6 +435,8 @@ def run_gate(
     root: Path,
     *,
     mode: str = "full",
+    docs_only: bool = False,
+    include_slow: bool = False,
     platform: str | None = None,
     runner: RunnerFn | None = None,
     tool_finder: ToolFinderFn | None = None,
@@ -445,9 +464,18 @@ def run_gate(
             )
         ],
     ]
-    parallel_tasks.extend(_build_python_workspace_tasks(root, exec_cmd, locate, mode=mode))
+    parallel_tasks.extend(
+        _build_python_workspace_tasks(
+            root,
+            exec_cmd,
+            locate,
+            mode=mode,
+            include_slow=include_slow,
+            docs_only=docs_only,
+        )
+    )
 
-    if mode == "full":
+    if mode == "full" and not docs_only:
         parallel_tasks.append(
             lambda: [
                 _run_python_script_step(
@@ -466,7 +494,7 @@ def run_gate(
         for fut in futures:
             results.extend(fut.result())
 
-    if mode == "full":
+    if mode == "full" and not docs_only:
         package_script = root / "scripts" / "package.py"
         if not package_script.is_file():
             results.append(
@@ -516,6 +544,16 @@ def main(argv: list[str] | None = None) -> int:
     mode_group.add_argument("--quick", action="store_true", help="Run fast local gate (pre-push).")
     mode_group.add_argument("--ci", action="store_true", help="Run CI repository-quality gate.")
     parser.add_argument(
+        "--docs-only",
+        action="store_true",
+        help="Skip Python workspace checks (ruff/pyright/pytest); still run docs, diff, scripts, and offline deps.",
+    )
+    parser.add_argument(
+        "--include-slow",
+        action="store_true",
+        help="Include slow and integration pytest markers (-m 'not hardware') without online deps audit.",
+    )
+    parser.add_argument(
         "--root",
         type=Path,
         default=Path(__file__).resolve().parents[1],
@@ -524,9 +562,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     mode = "quick" if args.quick else ("ci" if args.ci else "full")
+    label = f"{mode}+docs-only" if args.docs_only else (f"{mode}+slow" if args.include_slow else mode)
     t0 = time.monotonic()
-    exit_code, results = run_gate(args.root, mode=mode)
-    print_results(mode, results, wall_seconds=time.monotonic() - t0)
+    exit_code, results = run_gate(
+        args.root,
+        mode=mode,
+        docs_only=args.docs_only,
+        include_slow=args.include_slow,
+    )
+    print_results(label, results, wall_seconds=time.monotonic() - t0)
     return exit_code
 
 

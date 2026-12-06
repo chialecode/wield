@@ -36,7 +36,7 @@
 2. **实现**：严守绝对零 WebView、MIT 零 GPL/AGPL、三包单向 DAG、零 CUDA 控制面与纯离线隐私锁红线，完整实现正常流程与关键失败恢复路径，并同步更新受影响的文档正本。
 3. **验证**：日常跑[快速门禁](engineering.md#gates) `python -B scripts/check.py --quick`；发布前以及改动打包、安装、更新、签名、依赖或发布链路时跑完整门禁 `python -B scripts/check.py`。
 4. **提交**：采用 Conventional Commits（如 `feat(gateway): …`、`fix(capture): …`、`docs: …`），每个提交必须带 DCO 签名（`git commit -s`，启用 `.githooks/prepare-commit-msg` 后自动补签）；显式路径暂存，不把 `.local/`、生成物或密钥带入提交。一个 PR 只做一件事，分支内可按需多次小提交，合并时统一 Squash。
-5. **创建 PR**：push 后建 PR（push 与建 PR 长期授权），严格按 [PR 模板](../../.github/PULL_REQUEST_TEMPLATE.md)填写 `Closes #<号>`、做了什么、验证证据（命令 / 结果 / 未运行项；`- [ ]` 仅用于真正待办项，`not-run` 与说明项用普通 `- `）与风险等级（删掉另一项二选一）。触及高风险清单必加 `risk:high` 标签。
+5. **创建 PR**：push 后建 PR（push 与建 PR 长期授权），严格按 [PR 模板](../../.github/PULL_REQUEST_TEMPLATE.md)填写 `Closes #<号>`、做了什么、验证证据（命令 / 结果 / `not-run` 项统一使用普通列表 `- `，**不要在 PR 正文中使用 `- [ ]` 任务复选框**——CI 由 GitHub Checks 原生跟踪，避免 Agent 提交 PR 时残留未完成任务提示；若既有 PR 含显式任务清单项，获权提交或合并的 Agent 须在收尾前经 `gh pr edit` 同步核销）与风险等级（删掉另一项二选一）。触及高风险清单必加 `risk:high` 标签。
 6. **独立审查**：CI `repository-quality` 全绿后，由干净上下文的独立审查者（新开子代理或另一 Agent）按 [REVIEW](../../REVIEW.md) 审查完整改动；**作者不得自审**，审查者只审不改。P0/P1 阻塞项修完再复审，P2 尽量修复或建 issue 跟踪。
 7. **审核前预装与分流合并**：
    - **低风险且无需用户预先实测的 PR**：CI 与独立审查通过后，由 Agent 直接执行 `gh pr merge <号> --squash --match-head-commit <头提交SHA>` 合并（不轮询 `gh pr checks --watch` 等长挂命令）；
@@ -111,5 +111,5 @@ PR 只要触及以下任一项即判定为高风险，必须加 `risk:high` 标�
 每周（或开始一批较大功能迭代前）集中执行一次，结果记录在维护 PR 中：
 
 1. **Dependabot 更新处理**：[.github/dependabot.yml](../../.github/dependabot.yml) 为 `uv`（每周）与 `github-actions`（每月）均配置 **7 天冷却期**并禁用自动 rebase。`uv` 更新 PR 仅含兼容小版本/补丁且 CI 全绿时按低风险合并；含任一主版本升级，或全部 `github-actions` 更新 PR（改 `.github/workflows/`），一律按[高风险](#high-risk)加 `risk:high` 等用户合并。**安全修复随时尽快处理**，不等每周，但风险分级不变。
-2. **7 天冷却盘点与 OSV 审计**：运行 `python -B scripts/deps.py --audit` 核查锁定依赖的 7 天冷却期、OSV 已知漏洞以及 `.github/workflows/*.yml` 的 40 位 Action SHA 白名单一致性；业务可达漏洞必须修复，上游暂无补丁且确证不可达的须在 [scripts/deps-exceptions.json](../../scripts/deps-exceptions.json) 登记理由与复查日期 `reviewBy`。断网记 `not-run`。
+2. **7 天冷却盘点与 OSV 审计**：[`.github/workflows/release.yml`](../../.github/workflows/release.yml) 每周一自动在 Linux 执行 `python -B scripts/deps.py --audit`（即使 `main` 无新增提交的空闲周也会运行，并上传 7 天报告）；本地亦可随时手动运行核查锁定依赖的 7 天冷却期、OSV 已知漏洞以及 `.github/workflows/*.yml` 的 40 位 Action SHA 白名单一致性；业务可达漏洞必须修复，上游暂无补丁且确证不可达的须在 [scripts/deps-exceptions.json](../../scripts/deps-exceptions.json) 登记理由与复查日期 `reviewBy`。断网记 `not-run`。
 3. **生成物单份留新**：`dist/<通道>/` 与 `artifacts/<类别>/` 每类仅原子保留最新一份；**严禁执行 `git clean -fdx`** 或跨目录通配删除，严禁触碰 `.local/`、真实用户数据目录或模型目录。

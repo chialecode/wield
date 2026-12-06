@@ -217,6 +217,51 @@ class GateOrchestrationTests(unittest.TestCase):
         self.assertEqual(step_fb.status, "passed")
         self.assertEqual(calls_no_node, [["/mock/bin/uv", "run", "--frozen", "--no-sync", "pyright"]])
 
+    def test_docs_only_and_include_slow_flags(self) -> None:
+        (self.root / "pyproject.toml").write_text('[project]\nname = "wield"\n', encoding="utf-8", newline="\n")
+        (self.root / "tests" / "unit").mkdir(parents=True)
+        (self.root / "tests" / "compliance").mkdir(parents=True)
+        (self.root / "tests" / "integration").mkdir(parents=True)
+
+        calls_docs, _, runner_docs = self._make_fake_runner()
+        rc_docs, res_docs = check.run_gate(
+            self.root,
+            mode="ci",
+            docs_only=True,
+            runner=runner_docs,
+            tool_finder=lambda name: "/mock/bin/git" if name == "git" else None,
+            python_version_info=(3, 12),
+        )
+        self.assertEqual(rc_docs, 0)
+        docs_map = {r.name: r for r in res_docs}
+        for passed_step in ("python-version", "docs", "git-diff", "scripts-tests", "deps-offline"):
+            self.assertEqual(docs_map[passed_step].status, "passed")
+        for skipped_step in ("ruff-check", "ruff-format", "pyright", "pytest"):
+            self.assertEqual(docs_map[skipped_step].status, "not-run")
+        self.assertFalse(
+            any(
+                Path(c[0]).stem.lower() == "uv" or any(tool in c for tool in ("ruff", "pyright", "pytest"))
+                for c in calls_docs
+            )
+        )
+
+        calls_slow, _, runner_slow = self._make_fake_runner()
+        rc_slow, res_slow = check.run_gate(
+            self.root,
+            mode="ci",
+            include_slow=True,
+            runner=runner_slow,
+            tool_finder=lambda name: f"/mock/bin/{name}",
+            python_version_info=(3, 12),
+        )
+        self.assertEqual(rc_slow, 0)
+        slow_map = {r.name: r for r in res_slow}
+        self.assertEqual(slow_map["pytest"].status, "passed")
+        self.assertNotIn("deps-audit", slow_map)
+        pytest_call = next(" ".join(c) for c in calls_slow if "pytest" in c)
+        self.assertIn("-m not hardware", pytest_call)
+        self.assertIn("tests/integration", pytest_call)
+
     def test_print_results_formats_summary(self) -> None:
         out = io.StringIO()
         err = io.StringIO()
