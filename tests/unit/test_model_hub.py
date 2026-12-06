@@ -55,10 +55,13 @@ from wield.tools.model_hub.controller import (
     status_label_zh,
 )
 from wield.tools.settings_center import (
+    SETTINGS_CATEGORIES,
     apply_settings_update,
     default_model_id_for_engine,
     engine_matches_model_id,
+    get_follow_system_accent,
     load_legal_documents,
+    parse_settings_category,
     resolve_documents_dir,
 )
 
@@ -778,6 +781,18 @@ def test_controller_config_persistence_manual_tool_custom_url_models_dir_and_rea
 
 
 def test_settings_pure_python_legal_documents_and_config_update(tmp_path: Path) -> None:
+    assert [cid for cid, _label, _sub in SETTINGS_CATEGORIES] == [
+        "appearance",
+        "storage",
+        "sources",
+        "asr",
+        "about",
+    ]
+    assert parse_settings_category("appearance") == "appearance"
+    assert parse_settings_category("about") == "about"
+    with pytest.raises(KeyError):
+        parse_settings_category("nonexistent")
+
     docs = load_legal_documents(repo_root=REPO_ROOT)
     assert docs.license_path is not None and docs.license_path.name == "LICENSE"
     assert docs.notices_path is not None and docs.notices_path.name == "THIRD-PARTY-NOTICES.txt"
@@ -791,10 +806,12 @@ def test_settings_pure_python_legal_documents_and_config_update(tmp_path: Path) 
     assert resolve_documents_dir(paths) == getattr(paths, "documents", paths.workspace)
 
     mgr = ConfigManager(config_path_for(paths))
+    assert get_follow_system_accent(mgr.load()) is False
     alt_models = tmp_path / "alt_models"
     updated = apply_settings_update(
         mgr,
         theme="light",
+        follow_system_accent=False,
         models_dir=str(alt_models),
         custom_hf_endpoint="https://hf.example.test/",
         ffmpeg_path="/usr/local/bin/ffmpeg",
@@ -871,16 +888,17 @@ def _gui_case_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: P
     assert win.is_right_sidebar_visible() is True
     assert win.is_bottom_bar_visible() is False
 
-    # All 6 managed assets rendered with badges & pills
+    # All 6 managed assets rendered with clean single status label & inline metadata line
     assert len(hub.main_panel.visible_asset_ids()) == len(MANAGED_ASSETS)
     sv_card = hub.main_panel.card_for("sensevoice-small-int8")
     vad_card = hub.main_panel.card_for("silero-vad-v5")
     ff_card = hub.main_panel.card_for("ffmpeg-essentials")
     assert sv_card is not None and vad_card is not None and ff_card is not None
-    assert sv_card._recommended_pill.isVisibleTo(sv_card) is True
-    assert vad_card._recommended_pill.isVisibleTo(vad_card) is True
+    assert "推荐" in sv_card.meta_label.text()
+    assert "推荐" in vad_card.meta_label.text()
     assert "未安装" in sv_card.status_pill.text()
-    assert "独立进程隔离" in ff_card._license_pill.text()
+    assert "独立进程隔离" in ff_card.meta_label.text()
+    assert sv_card.progress_bar.maximumHeight() == 4
 
     # Category filter buttons filter cards cleanly
     hub.left_sidebar.category_button("asr_model").click()
@@ -1046,6 +1064,7 @@ def _gui_case_loopback_download_default_asr_manual_path_custom_url_and_readonly(
         assert cfg.asr.default_model_id == "paraformer-zh-int8"
         assert cfg.asr.default_engine == "paraformer"
         assert para_card.set_default_button.isEnabled() is False
+        assert "当前默认" in para_card.meta_label.text()
 
         # 3. Click "打开目录" -> invokes injected directory_opener cleanly (no OS popup)
         para_card.open_dir_button.click()
@@ -1079,7 +1098,7 @@ def _gui_case_loopback_download_default_asr_manual_path_custom_url_and_readonly(
         assert load_config(config_path_for(paths)).models_dir == str(picked_models_dir.resolve())
         assert hub.right_sidebar.models_dir_field.text() == str(picked_models_dir.resolve())
 
-        # 7. Read-only mount disables Delete button on card
+        # 7. Read-only mount disables Delete button on card; deletable managed asset deletes cleanly
         controller.add_readonly_mount(picked_models_dir)
         (picked_models_dir / "vad").mkdir(parents=True, exist_ok=True)
         (picked_models_dir / "vad" / "silero_vad_v5.onnx").write_bytes(vad_bytes)
@@ -1090,10 +1109,24 @@ def _gui_case_loopback_download_default_asr_manual_path_custom_url_and_readonly(
         assert "已就绪" in vad_card.status_pill.text()
         assert vad_card.delete_button.isEnabled() is False
 
+        # Restore default models dir so managed paraformer asset can be deleted via UI button
+        hub.right_sidebar.reset_models_dir_button.click()
+        qapp.processEvents()
+        para_card_managed = hub.main_panel.card_for("paraformer-zh-int8")
+        assert para_card_managed is not None
+        assert para_card_managed.delete_button.isEnabled() is True
+        para_card_managed.delete_button.click()
+        qapp.processEvents()
+        assert controller.get_state("paraformer-zh-int8").progress.status == AssetInstallStatus.NOT_INSTALLED
+
         hub.shutdown()
 
 
 def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp_path: Path) -> None:
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QAbstractButton, QApplication
+
     from wield.tools.settings_center import SettingsCenterModule, load_legal_documents
     from wield.ui_kit.theme import WieldTheme
     from wield.workbench import MainDockWindow
@@ -1106,6 +1139,7 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
 
     theme_callbacks: list[str] = []
     config_events: list[WieldConfig] = []
+    opened_dirs: list[Path] = []
 
     win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
     settings = SettingsCenterModule(
@@ -1114,17 +1148,56 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
         version="0.1.0.dev0",
         legal_documents=load_legal_documents(repo_root=REPO_ROOT),
         on_theme_changed=theme_callbacks.append,
+        directory_opener=opened_dirs.append,
     )
     settings.config_changed.connect(config_events.append)
-    settings.register_on(win)
+    reg = settings.register_on(win)
     win.activate_module("settings_center")
     win.show()
     qapp.processEvents()
 
     assert win.active_module_id == "settings_center"
     assert win.standalone_actions_visible is False
+    # Categorized left_sidebar must be registered and visible; no right_sidebar or bottom_bar
+    assert reg.left_sidebar is settings.left_sidebar
+    assert win.is_left_sidebar_visible() is True
+    assert win.is_right_sidebar_visible() is False
+    assert win.is_bottom_bar_visible() is False
 
-    # 1. Live theme switching ("浅色" / "深色") updates WieldTheme & persists WieldConfig.theme
+    # Verify all 5 categorized pages switch cleanly via left sidebar clicks
+    seen_stack_indices: list[int] = []
+    for cat_id in ("appearance", "storage", "sources", "asr", "about"):
+        settings.left_sidebar.category_button(cat_id).click()
+        qapp.processEvents()
+        assert settings.left_sidebar.active_category == cat_id
+        assert settings.panel.current_category == cat_id
+        seen_stack_indices.append(settings.panel.category_stack.currentIndex())
+    assert seen_stack_indices == [0, 1, 2, 3, 4]
+
+    # Keyboard Up/Down/Home/End navigation across category rows
+    about_btn = settings.left_sidebar.category_button("about")
+    about_btn.setFocus()
+    home_evt = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Home, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(about_btn, home_evt)
+    qapp.processEvents()
+    assert settings.panel.current_category == "appearance"
+    app_btn = settings.left_sidebar.category_button("appearance")
+    down_evt = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Down, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(app_btn, down_evt)
+    qapp.processEvents()
+    assert settings.panel.current_category == "storage"
+
+    # 1. Appearance: live theme switching & optional follow_system_accent toggle (default OFF)
+    settings.left_sidebar.category_button("appearance").click()
+    qapp.processEvents()
+    assert settings.panel.follow_system_accent_checkbox.isChecked() is False
+    settings.panel.follow_system_accent_checkbox.setChecked(True)
+    qapp.processEvents()
+    assert theme.use_system_accent is True
+    settings.panel.follow_system_accent_checkbox.setChecked(False)
+    qapp.processEvents()
+    assert theme.use_system_accent is False
+
     light_idx = settings.panel.theme_combo.findData("light")
     assert light_idx >= 0
     settings.panel.theme_combo.setCurrentIndex(light_idx)
@@ -1139,13 +1212,25 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
     assert theme.resolved_theme == "dark"
     assert load_config(config_path_for(paths)).theme == "dark"
 
-    # 2. Resolved paths & editable fields save cleanly
+    # 2. Storage, Sources & ASR categorized fields save cleanly
+    settings.left_sidebar.category_button("storage").click()
+    qapp.processEvents()
     assert settings.panel.documents_field.text() == str(getattr(paths, "documents", paths.workspace))
+    settings.panel._open_documents_btn.click()
+    qapp.processEvents()
+    assert opened_dirs and opened_dirs[-1] == getattr(paths, "documents", paths.workspace)
+
     custom_models = tmp_path / "settings_models"
     settings.panel.models_dir_input.setText(str(custom_models))
+
+    settings.left_sidebar.category_button("sources").click()
+    qapp.processEvents()
     settings.panel.hf_endpoint_input.setText("https://hf-custom.example.test")
     settings.panel.ffmpeg_input.setText(str(tmp_path / "bin_ffmpeg"))
     settings.panel.mpv_input.setText(str(tmp_path / "bin_mpv"))
+
+    settings.left_sidebar.category_button("asr").click()
+    qapp.processEvents()
     para_idx = settings.panel.asr_engine_combo.findData("paraformer")
     settings.panel.asr_engine_combo.setCurrentIndex(para_idx)
     settings.panel.asr_language_combo.setCurrentText("zh")
@@ -1165,6 +1250,7 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
     assert saved.asr.language == "zh"
     assert saved.asr.vad_enabled is True
     assert saved.asr.num_threads == 6
+    assert "已保存" in settings.panel.feedback_label.text()
     assert config_events
 
     # Switching to whisper in UI also clears incompatible default_model_id
@@ -1178,6 +1264,8 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
     assert saved_whisper.asr.default_model_id == ""
 
     # 3. About & Open Source Licenses viewer (DEC-003)
+    settings.left_sidebar.category_button("about").click()
+    qapp.processEvents()
     assert "0.1.0.dev0" in settings.panel.about_meta_label.text()
     assert paths.channel in settings.panel.about_meta_label.text()
     assert settings.panel.license_viewer.isReadOnly() is True
@@ -1187,11 +1275,24 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
     assert "LGPL-3.0" in settings.panel.notices_viewer.toPlainText()
     assert "download.qt.io/official_releases/qt" in settings.panel.notices_viewer.toPlainText()
 
-    # Switching viewer tabs via buttons works cleanly
+    # Switching viewer tabs via pill buttons works cleanly
     settings.panel._view_notices_btn.click()
     assert settings.panel.legal_tabs.currentIndex() == 1
     settings.panel._view_license_btn.click()
     assert settings.panel.legal_tabs.currentIndex() == 0
+
+    # Accessibility & >=32x32 hit-target audit across settings sidebar & every category page
+    for cat_id in ("appearance", "storage", "sources", "asr", "about"):
+        settings.left_sidebar.category_button(cat_id).click()
+        qapp.processEvents()
+        for pane in (settings.left_sidebar, settings.panel):
+            for btn in pane.findChildren(QAbstractButton):
+                if not btn.isVisibleTo(pane):
+                    continue
+                assert btn.accessibleName().strip(), f"Missing accessibleName on {btn.text()!r}"
+                assert btn.toolTip().strip(), f"Missing toolTip on {btn.text()!r}"
+                assert max(btn.width(), btn.minimumWidth()) >= 32, f"Narrow button {btn.text()!r}"
+                assert max(btn.height(), btn.minimumHeight()) >= 32, f"Short button {btn.text()!r}"
 
     win.close()
     win.deleteLater()

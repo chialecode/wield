@@ -1,17 +1,17 @@
 """Left sidebar for Wield's Model & Component Download Center (`model_hub`).
 
 Provides:
-- Category filter navigation (`全部资产`, `ASR 语音模型`, `VAD 语音活动检测`,
-  `独立工具 (FFmpeg / mpv)`, `隔离运行环境 (envs/asr-*)`)
-- Compact summary cards (ready count `X / Y 已就绪` and local disk usage in `<WIELD_MODELS_DIR>` & `bin/`)
-- Primary quick action button: `一键安装字幕工坊必备套件`
+- Borderless flat category navigation rows with soft neutral tonal pills
+- Clean flat readiness & disk usage summary block
+- One calm primary CTA button: `一键安装字幕工坊必备套件`
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtGui import QColor, QKeyEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -32,12 +32,55 @@ from wield.tools.model_hub.controller import (
 )
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
-from wield.ui_kit.widgets import WieldCard, WieldIconButton, WieldPaneHeader, repolish_widget
+from wield.ui_kit.widgets import WieldIconButton, repolish_widget
+
+
+def _alpha_tint(color_str: str, alpha: float) -> str:
+    color = QColor(color_str)
+    if not color.isValid():
+        return color_str
+    return f"rgba({color.red()}, {color.green()}, {color.blue()}, {alpha:.3f})"
+
+
+def _surface_hover(theme: WieldTheme) -> str:
+    raw: object = getattr(theme.tokens, "surface_hover", None)
+    if isinstance(raw, str) and raw:
+        return raw
+    return _alpha_tint(theme.tokens.text_primary, 0.06 if theme.is_dark else 0.045)
+
+
+def _surface_selected(theme: WieldTheme) -> str:
+    raw: object = getattr(theme.tokens, "surface_selected", None)
+    if isinstance(raw, str) and raw:
+        return raw
+    return _alpha_tint(theme.tokens.text_primary, 0.10 if theme.is_dark else 0.075)
+
+
+def _danger_text(theme: WieldTheme) -> str:
+    raw: object = getattr(theme.tokens, "status_err_muted", None)
+    if isinstance(raw, str) and raw:
+        return raw
+    return theme.tokens.status_err
+
+
+def _danger_hover_bg(theme: WieldTheme) -> str:
+    raw: object = getattr(theme.tokens, "status_err_hover_bg", None)
+    if isinstance(raw, str) and raw:
+        return raw
+    return _alpha_tint(theme.tokens.status_err, 0.12 if theme.is_dark else 0.10)
 
 
 def _compile_left_sidebar_qss(theme: WieldTheme) -> str:
     t = theme.tokens
+    hover_bg = _surface_hover(theme)
+    selected_bg = _surface_selected(theme)
+    danger_fg = _danger_text(theme)
+    danger_bg = _danger_hover_bg(theme)
+    checked_border = f"1px solid {t.border_hairline}" if theme.high_contrast else "none"
     return f"""
+QWidget#ModelHubLeftSidebar {{
+    background: transparent;
+}}
 QScrollArea#ModelHubLeftScroll {{
     background: transparent;
     border: none;
@@ -45,40 +88,57 @@ QScrollArea#ModelHubLeftScroll {{
 QWidget#ModelHubLeftScrollBody {{
     background: transparent;
 }}
+QLabel#ModelHubSidebarTitle {{
+    font-size: 16px;
+    font-weight: 600;
+    color: {t.text_primary};
+    background: transparent;
+}}
 QLabel#ModelHubGroupLabel {{
     font-size: 11px;
     font-weight: 600;
     color: {t.text_muted};
     background: transparent;
-    padding: 2px 4px;
+    padding: 2px 6px;
 }}
 QPushButton#ModelHubCategoryBtn {{
     background: transparent;
     color: {t.text_secondary};
-    border: 1px solid transparent;
-    border-radius: 6px;
-    padding: 6px 10px;
+    border: none;
+    border-radius: 8px;
+    padding: 7px 12px;
     text-align: left;
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 500;
 }}
 QPushButton#ModelHubCategoryBtn:hover {{
-    background-color: {t.surface_subtle};
+    background-color: {hover_bg};
     color: {t.text_primary};
 }}
 QPushButton#ModelHubCategoryBtn:checked {{
-    background-color: {t.accent_subtle};
-    color: {t.accent_primary};
-    border: 1px solid {t.border_hairline};
+    background-color: {selected_bg};
+    color: {t.text_primary};
+    border: {checked_border};
     font-weight: 600;
 }}
 QPushButton#ModelHubCategoryBtn:focus {{
     border: 2px solid {t.accent_primary};
+    padding: 5px 10px;
     outline: none;
+}}
+QFrame#ModelHubSectionDivider {{
+    background-color: {t.border_hairline};
+    min-height: 1px;
+    max-height: 1px;
+}}
+QLabel#ModelHubStatLabel {{
+    font-size: 12px;
+    color: {t.text_muted};
+    background: transparent;
 }}
 QLabel#ModelHubStatValue {{
     font-family: {MONO_FONT_FAMILY};
-    font-size: 15px;
+    font-size: 13px;
     font-weight: 600;
     color: {t.text_primary};
     background: transparent;
@@ -86,17 +146,17 @@ QLabel#ModelHubStatValue {{
 QLabel#ModelHubStatValue[allReady="true"] {{
     color: {t.status_ok};
 }}
-QFrame#ModelHubCardDivider {{
-    background-color: {t.border_hairline};
-    min-height: 1px;
-    max-height: 1px;
+QLabel#ModelHubStatHint {{
+    font-size: 11px;
+    color: {t.text_muted};
+    background: transparent;
 }}
 QPushButton#ModelHubBundleBtn {{
     background-color: {t.accent_primary};
     color: {t.accent_text};
-    border: 1px solid transparent;
-    border-radius: 6px;
-    padding: 7px 10px;
+    border: none;
+    border-radius: 8px;
+    padding: 8px 12px;
     font-size: 12px;
     font-weight: 600;
 }}
@@ -109,22 +169,26 @@ QPushButton#ModelHubBundleBtn:pressed {{
 QPushButton#ModelHubBundleBtn:disabled {{
     background-color: {t.surface_subtle};
     color: {t.text_muted};
-    border: 1px solid {t.border_hairline};
+    border: none;
+}}
+QPushButton#ModelHubBundleBtn[running="true"] {{
+    background-color: {t.surface_subtle};
+    color: {t.text_primary};
+    border: none;
+}}
+QPushButton#ModelHubBundleBtn[running="true"]:hover {{
+    background-color: {danger_bg};
+    color: {danger_fg};
 }}
 QPushButton#ModelHubBundleBtn:focus {{
     border: 2px solid {t.accent_primary};
     outline: none;
 }}
-QPushButton#ModelHubBundleBtn[running="true"] {{
-    background-color: {t.surface_subtle};
-    color: {t.status_err};
-    border: 1px solid {t.status_err};
-}}
 """
 
 
 class ModelHubLeftSidebar(QWidget):
-    """Category navigation, disk/readiness summary cards, and essential bundle CTA."""
+    """Borderless category navigation, flat summary block, and calm essential bundle CTA."""
 
     category_changed = Signal(str)
     install_essential_bundle_requested = Signal()
@@ -136,6 +200,7 @@ class ModelHubLeftSidebar(QWidget):
         self._theme = theme
         self._active_category: AssetCategory = "all"
         self._bundle_running = False
+        self._category_order: list[AssetCategory] = []
         self._category_buttons: dict[AssetCategory, QPushButton] = {}
         self._category_labels: dict[AssetCategory, str] = {}
 
@@ -151,7 +216,16 @@ class ModelHubLeftSidebar(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        header = WieldPaneHeader("模型与组件", parent=self)
+        # Calm borderless top header
+        header = QWidget(self)
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(16, 16, 10, 8)
+        header_layout.setSpacing(6)
+
+        title = QLabel("模型与组件", header)
+        title.setObjectName("ModelHubSidebarTitle")
+        header_layout.addWidget(title, 1)
+
         self._refresh_btn = WieldIconButton(
             "refresh",
             theme=self._theme,
@@ -162,7 +236,7 @@ class ModelHubLeftSidebar(QWidget):
             parent=header,
         )
         self._refresh_btn.clicked.connect(self.refresh_requested.emit)
-        header.add_action_widget(self._refresh_btn)
+        header_layout.addWidget(self._refresh_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addWidget(header)
 
         scroll = QScrollArea(self)
@@ -175,54 +249,53 @@ class ModelHubLeftSidebar(QWidget):
         body.setObjectName("ModelHubLeftScrollBody")
         body.setMinimumWidth(0)
         body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(8, 10, 8, 12)
-        body_layout.setSpacing(10)
+        body_layout.setContentsMargins(10, 6, 10, 14)
+        body_layout.setSpacing(12)
 
-        cat_heading = QLabel("资产分类", body)
-        cat_heading.setObjectName("ModelHubGroupLabel")
-        body_layout.addWidget(cat_heading)
-
+        # Borderless category list
         self._cat_group = QButtonGroup(self)
         self._cat_group.setExclusive(True)
 
         cat_container = QVBoxLayout()
         cat_container.setContentsMargins(0, 0, 0, 0)
-        cat_container.setSpacing(4)
+        cat_container.setSpacing(3)
 
         for cat_key, label in CATEGORY_ENTRIES:
             btn = QPushButton(label, body)
             btn.setObjectName("ModelHubCategoryBtn")
             btn.setCheckable(True)
-            btn.setMinimumSize(0, 34)
+            btn.setMinimumSize(32, 36)
             btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             btn.setAccessibleName(f"筛选分类：{label}")
             btn.setToolTip(f"仅显示「{label}」")
             btn.clicked.connect(self._make_category_handler(cat_key))
+            btn.installEventFilter(self)
             self._cat_group.addButton(btn)
             self._category_buttons[cat_key] = btn
             self._category_labels[cat_key] = label
+            self._category_order.append(cat_key)
             cat_container.addWidget(btn)
 
         self._category_buttons["all"].setChecked(True)
         body_layout.addLayout(cat_container)
 
-        # Compact Summary Card
-        summary_heading = QLabel("本地资产概览", body)
-        summary_heading.setObjectName("ModelHubGroupLabel")
-        body_layout.addWidget(summary_heading)
+        divider_top = QFrame(body)
+        divider_top.setObjectName("ModelHubSectionDivider")
+        body_layout.addWidget(divider_top)
 
-        summary_card = WieldCard(parent=body)
-        summary_layout = QVBoxLayout(summary_card)
-        summary_layout.setContentsMargins(12, 10, 12, 10)
-        summary_layout.setSpacing(8)
+        # Clean flat summary block (quiet typography, zero nested box borders)
+        summary_block = QWidget(body)
+        summary_layout = QVBoxLayout(summary_block)
+        summary_layout.setContentsMargins(6, 2, 6, 2)
+        summary_layout.setSpacing(6)
 
         ready_row = QHBoxLayout()
         ready_row.setContentsMargins(0, 0, 0, 0)
-        ready_title = QLabel("就绪状态", summary_card)
-        ready_title.setObjectName("WieldSecondaryText")
-        self._ready_value_label = QLabel("0 / 0 已就绪", summary_card)
+        ready_title = QLabel("就绪状态", summary_block)
+        ready_title.setObjectName("ModelHubStatLabel")
+        self._ready_value_label = QLabel("0 / 0 已就绪", summary_block)
         self._ready_value_label.setObjectName("ModelHubStatValue")
         self._ready_value_label.setProperty("allReady", False)
         self._ready_value_label.setAccessibleName("已就绪资产数量")
@@ -231,15 +304,11 @@ class ModelHubLeftSidebar(QWidget):
         ready_row.addWidget(self._ready_value_label)
         summary_layout.addLayout(ready_row)
 
-        divider = QFrame(summary_card)
-        divider.setObjectName("ModelHubCardDivider")
-        summary_layout.addWidget(divider)
-
         disk_row = QHBoxLayout()
         disk_row.setContentsMargins(0, 0, 0, 0)
-        disk_title = QLabel("磁盘占用", summary_card)
-        disk_title.setObjectName("WieldSecondaryText")
-        self._disk_value_label = QLabel("0 B", summary_card)
+        disk_title = QLabel("磁盘占用", summary_block)
+        disk_title.setObjectName("ModelHubStatLabel")
+        self._disk_value_label = QLabel("0 B", summary_block)
         self._disk_value_label.setObjectName("ModelHubStatValue")
         self._disk_value_label.setAccessibleName("模型与工具目录本地磁盘占用")
         disk_row.addWidget(disk_title)
@@ -247,48 +316,74 @@ class ModelHubLeftSidebar(QWidget):
         disk_row.addWidget(self._disk_value_label)
         summary_layout.addLayout(disk_row)
 
-        self._disk_hint_label = QLabel("模型目录与 bin/ 合计", summary_card)
-        self._disk_hint_label.setObjectName("WieldMutedText")
+        self._disk_hint_label = QLabel("模型 0 B · 工具 0 B", summary_block)
+        self._disk_hint_label.setObjectName("ModelHubStatHint")
         self._disk_hint_label.setWordWrap(True)
         summary_layout.addWidget(self._disk_hint_label)
 
-        body_layout.addWidget(summary_card)
+        body_layout.addWidget(summary_block)
 
-        # Quick Action Bundle Card
-        bundle_card = WieldCard(parent=body)
-        bundle_layout = QVBoxLayout(bundle_card)
-        bundle_layout.setContentsMargins(12, 10, 12, 10)
-        bundle_layout.setSpacing(8)
+        divider_bottom = QFrame(body)
+        divider_bottom.setObjectName("ModelHubSectionDivider")
+        body_layout.addWidget(divider_bottom)
 
-        bundle_title = QLabel("字幕工坊快速就绪", bundle_card)
-        bundle_title.setObjectName("WieldPaneHeaderTitle")
-        bundle_layout.addWidget(bundle_title)
+        # Single calm primary CTA (flat layout, no redundant outer box)
+        cta_block = QWidget(body)
+        cta_layout = QVBoxLayout(cta_block)
+        cta_layout.setContentsMargins(4, 2, 4, 2)
+        cta_layout.setSpacing(8)
 
         self._bundle_desc_label = QLabel(
             "按序安装 FFmpeg、mpv、Silero VAD、SenseVoice 与隔离 ASR 环境。",
-            bundle_card,
+            cta_block,
         )
-        self._bundle_desc_label.setObjectName("WieldMutedText")
+        self._bundle_desc_label.setObjectName("ModelHubStatHint")
         self._bundle_desc_label.setWordWrap(True)
-        bundle_layout.addWidget(self._bundle_desc_label)
+        cta_layout.addWidget(self._bundle_desc_label)
 
-        self._bundle_btn = QPushButton("一键安装字幕工坊必备套件", bundle_card)
+        self._bundle_btn = QPushButton("一键安装字幕工坊必备套件", cta_block)
         self._bundle_btn.setObjectName("ModelHubBundleBtn")
         self._bundle_btn.setProperty("running", False)
-        self._bundle_btn.setMinimumSize(0, 36)
+        self._bundle_btn.setMinimumSize(32, 36)
         self._bundle_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._bundle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._bundle_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._bundle_btn.setAccessibleName("一键安装字幕工坊必备套件")
         self._bundle_btn.setToolTip("按序下载并校验字幕工坊所需的 5 项必备组件")
         self._bundle_btn.clicked.connect(self._on_bundle_clicked)
-        bundle_layout.addWidget(self._bundle_btn)
+        cta_layout.addWidget(self._bundle_btn)
 
-        body_layout.addWidget(bundle_card)
+        body_layout.addWidget(cta_block)
         body_layout.addStretch(1)
 
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent) and isinstance(watched, QPushButton):
+            key = event.key()
+            if key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End):
+                idx = self._index_for_button(watched)
+                if idx is not None:
+                    if key == Qt.Key.Key_Up:
+                        target_idx = (idx - 1) % len(self._category_order)
+                    elif key == Qt.Key.Key_Down:
+                        target_idx = (idx + 1) % len(self._category_order)
+                    elif key == Qt.Key.Key_Home:
+                        target_idx = 0
+                    else:
+                        target_idx = len(self._category_order) - 1
+                    target_cat = self._category_order[target_idx]
+                    self._category_buttons[target_cat].setFocus(Qt.FocusReason.ShortcutFocusReason)
+                    self._select_category(target_cat)
+                    return True
+        return super().eventFilter(watched, event)
+
+    def _index_for_button(self, button: QPushButton) -> int | None:
+        for idx, cat_key in enumerate(self._category_order):
+            if self._category_buttons[cat_key] is button:
+                return idx
+        return None
 
     @property
     def active_category(self) -> AssetCategory:

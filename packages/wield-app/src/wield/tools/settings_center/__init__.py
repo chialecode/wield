@@ -1,15 +1,15 @@
 """Native Settings & About Center (`settings_center`, `dock_only`).
 
-Pure-Python configuration helpers and `LICENSE` / `THIRD-PARTY-NOTICES.txt` loaders live here
-with zero `PySide6` imports so headless Linux CI runs them without Qt GUI dependencies.
-Qt widgets are loaded lazily via PEP 562 `__getattr__`.
+Pure-Python configuration helpers, category metadata, and `LICENSE` / `THIRD-PARTY-NOTICES.txt`
+loaders live here with zero `PySide6` imports so headless Linux CI runs them without Qt GUI
+dependencies. Qt widgets are loaded lazily via PEP 562 `__getattr__`.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from wield.core.config import AsrEngineName, ConfigManager, ThemeMode, WieldConfig
 from wield.core.lifecycle import resolve_launcher_exe, resolve_runtime_version
@@ -18,8 +18,21 @@ from wield.media.asset_catalog import MANAGED_ASSETS, validate_http_url
 from wield.sdk.model_types import AssetKind
 
 if TYPE_CHECKING:
+    from wield.tools.settings_center.left_sidebar import (
+        SettingsCenterLeftSidebar as SettingsCenterLeftSidebar,
+    )
     from wield.tools.settings_center.module import SettingsCenterModule as SettingsCenterModule
     from wield.tools.settings_center.panel import SettingsCenterPanel as SettingsCenterPanel
+
+SettingsCategoryId = Literal["appearance", "storage", "sources", "asr", "about"]
+
+SETTINGS_CATEGORIES: tuple[tuple[SettingsCategoryId, str, str], ...] = (
+    ("appearance", "外观与界面", "切换浅色、深色或跟随系统外观，并按需控制强调色风格"),
+    ("storage", "存储与路径", "查看通道数据与用户导出目录，或将模型权重迁移至非系统盘"),
+    ("sources", "下载源与工具", "官方源直连策略、自定义端点覆写与本机外部工具路径"),
+    ("asr", "语音识别（ASR）", "配置字幕工坊离线语音识别的默认引擎、语言、静音检测与线程数"),
+    ("about", "关于与许可", "查看版本通道摘要、MIT 许可证与第三方开源软件声明"),
+)
 
 QT_LGPL_SOURCE_URL = "https://download.qt.io/official_releases/qt/"
 PYSIDE6_REPO_URL = "https://code.qt.io/cgit/pyside/pyside-setup.git/"
@@ -60,6 +73,37 @@ class LegalDocuments:
     license_path: Path | None
     notices_text: str
     notices_path: Path | None
+
+
+def parse_settings_category(category_id: str) -> SettingsCategoryId:
+    """Validate and narrow a settings category identifier string to `SettingsCategoryId`."""
+    if category_id == "appearance":
+        return "appearance"
+    if category_id == "storage":
+        return "storage"
+    if category_id == "sources":
+        return "sources"
+    if category_id == "asr":
+        return "asr"
+    if category_id == "about":
+        return "about"
+    raise KeyError(f"Unknown settings category: {category_id!r}")
+
+
+_FOLLOW_SYSTEM_ACCENT_FIELD = "follow_system_accent"
+
+
+def config_supports_follow_system_accent(config: WieldConfig | None = None) -> bool:
+    """Return True when `WieldConfig` exposes the optional `follow_system_accent` field."""
+    model_fields: object = getattr(WieldConfig, "model_fields", None)
+    if isinstance(model_fields, dict) and _FOLLOW_SYSTEM_ACCENT_FIELD in model_fields:
+        return True
+    return config is not None and hasattr(config, _FOLLOW_SYSTEM_ACCENT_FIELD)
+
+
+def get_follow_system_accent(config: WieldConfig) -> bool:
+    """Read optional `follow_system_accent` from `config`, defaulting to `False`."""
+    return bool(getattr(config, _FOLLOW_SYSTEM_ACCENT_FIELD, False))
 
 
 def resolve_documents_dir(paths: WieldPaths) -> Path:
@@ -174,6 +218,7 @@ def apply_settings_update(
     config_manager: ConfigManager,
     *,
     theme: ThemeMode | None = None,
+    follow_system_accent: bool | None = None,
     models_dir: str | None = None,
     custom_hf_endpoint: str | None = None,
     ffmpeg_path: str | None = None,
@@ -197,6 +242,8 @@ def apply_settings_update(
     def _apply(cfg: WieldConfig) -> WieldConfig:
         if theme is not None:
             cfg.theme = theme
+        if follow_system_accent is not None and config_supports_follow_system_accent(cfg):
+            setattr(cfg, _FOLLOW_SYSTEM_ACCENT_FIELD, bool(follow_system_accent))
         if normalized_models is not None:
             cfg.models_dir = normalized_models
         if validated_hf is not None:
@@ -232,6 +279,10 @@ def apply_settings_update(
 
 
 def __getattr__(name: str) -> object:
+    if name == "SettingsCenterLeftSidebar":
+        from wield.tools.settings_center.left_sidebar import SettingsCenterLeftSidebar
+
+        return SettingsCenterLeftSidebar
     if name == "SettingsCenterPanel":
         from wield.tools.settings_center.panel import SettingsCenterPanel
 
@@ -249,14 +300,20 @@ __all__ = [
     "LegalDocuments",
     "PYSIDE6_REPO_URL",
     "QT_LGPL_SOURCE_URL",
+    "SETTINGS_CATEGORIES",
+    "SettingsCategoryId",
+    "SettingsCenterLeftSidebar",
     "SettingsCenterModule",
     "SettingsCenterPanel",
     "THEME_MODE_OPTIONS",
     "apply_settings_update",
+    "config_supports_follow_system_accent",
     "default_model_id_for_engine",
     "engine_matches_model_id",
+    "get_follow_system_accent",
     "load_legal_documents",
     "locate_legal_file",
+    "parse_settings_category",
     "resolve_documents_dir",
     "resolve_effective_models_dir",
     "resolve_runtime_version",
