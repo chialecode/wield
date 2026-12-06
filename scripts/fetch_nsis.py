@@ -50,8 +50,7 @@ def unpack(data: bytes, target: Path) -> None:
     digest = hashlib.sha256(data).hexdigest().lower()
     if digest != NSIS_ZIP_SHA256:
         raise FetchError(
-            f"NSIS {NSIS_VERSION} archive SHA-256 mismatch: expected {NSIS_ZIP_SHA256}, "
-            f"got {digest}; refusing archive"
+            f"NSIS {NSIS_VERSION} archive SHA-256 mismatch: expected {NSIS_ZIP_SHA256}, got {digest}; refusing archive"
         )
 
     root_prefix = f"nsis-{NSIS_VERSION}/"
@@ -79,9 +78,7 @@ def unpack(data: bytes, target: Path) -> None:
                 relative = PurePosixPath(norm_name[len(root_prefix) :])
                 if not relative.parts:
                     continue
-                if relative.is_absolute() or any(
-                    part in ("", "..") or ":" in part for part in relative.parts
-                ):
+                if relative.is_absolute() or any(part in ("", "..") or ":" in part for part in relative.parts):
                     raise FetchError(f"unsafe path in NSIS archive: {raw_name!r}")
 
                 destination = staging.joinpath(*relative.parts).resolve()

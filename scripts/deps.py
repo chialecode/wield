@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 import fnmatch
 import glob
 import json
@@ -155,12 +155,12 @@ def parse_iso_utc(raw: str) -> datetime:
         text = text[:-1] + "+00:00"
     dt = datetime.fromisoformat(text)
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def format_iso_utc(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return dt.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def parse_pyproject_dependencies(root: Path) -> tuple[list[DirectDependency], set[str], list[str]]:
@@ -437,9 +437,7 @@ class UrllibHttpClient:
         self.timeout = timeout
         self._gh_token_checked = False
         self._gh_token: str | None = (
-            os.environ.get("GITHUB_TOKEN", "").strip()
-            or os.environ.get("GH_TOKEN", "").strip()
-            or None
+            os.environ.get("GITHUB_TOKEN", "").strip() or os.environ.get("GH_TOKEN", "").strip() or None
         )
 
     def _github_headers(self, extra: dict[str, str] | None = None, *, token: str | None = None) -> dict[str, str]:
@@ -513,9 +511,7 @@ class UrllibHttpClient:
                 token = _probe_gh_auth_token()
                 if token:
                     self._gh_token = token
-                    return self._request_json(
-                        url, method="GET", headers=self._github_headers(headers, token=token)
-                    )
+                    return self._request_json(url, method="GET", headers=self._github_headers(headers, token=token))
             raise
 
     def post_json(
@@ -650,10 +646,7 @@ def audit_osv(
     for start in range(0, len(registry_pkgs), OSV_BATCH_SIZE):
         batch = registry_pkgs[start : start + OSV_BATCH_SIZE]
         payload = {
-            "queries": [
-                {"package": {"name": pkg.name, "ecosystem": "PyPI"}, "version": pkg.version}
-                for pkg in batch
-            ]
+            "queries": [{"package": {"name": pkg.name, "ecosystem": "PyPI"}, "version": pkg.version} for pkg in batch]
         }
         resp = client.post_json(OSV_BATCH_URL, payload)
         if not isinstance(resp, dict) or not isinstance(resp.get("results"), list):
@@ -661,12 +654,10 @@ def audit_osv(
             break
         batch_results = resp["results"]
         if len(batch_results) != len(batch):
-            errors.append(
-                f"OSV querybatch result count mismatch: sent {len(batch)}, received {len(batch_results)}"
-            )
+            errors.append(f"OSV querybatch result count mismatch: sent {len(batch)}, received {len(batch_results)}")
             break
 
-        for pkg, result in zip(batch, batch_results):
+        for pkg, result in zip(batch, batch_results, strict=True):
             vulns = result.get("vulns") if isinstance(result, dict) else None
             if not isinstance(vulns, list):
                 continue
@@ -772,9 +763,7 @@ def audit_github_actions(
         return results, ["missing .github/workflows/ci.yml"], warnings
 
     allowed_patterns, sha_required = load_actions_policy(root / ".github" / "actions-policy.json")
-    workflow_files = sorted(
-        p for p in workflows_dir.iterdir() if p.is_file() and p.suffix.lower() in (".yml", ".yaml")
-    )
+    workflow_files = sorted(p for p in workflows_dir.iterdir() if p.is_file() and p.suffix.lower() in (".yml", ".yaml"))
     action_refs: list[ActionRef] = []
     for wf_path in workflow_files:
         rel_wf = wf_path.relative_to(root).as_posix()
@@ -900,7 +889,7 @@ def run_audit(
     cooldown_days: int = DEFAULT_COOLDOWN_DAYS,
 ) -> tuple[int, dict[str, object]]:
     root = root.resolve()
-    now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    now = (now_utc or datetime.now(UTC)).astimezone(UTC)
     http_client = None if offline else (client if client is not None else UrllibHttpClient())
     artifact_path = output_path if output_path is not None else (root / "artifacts" / "audit" / "deps.json")
     should_write = (not offline) if write_artifact is None else write_artifact

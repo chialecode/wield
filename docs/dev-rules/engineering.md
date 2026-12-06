@@ -9,9 +9,9 @@
 
 | 层级 | 组件与锁定基线 | 工程约束 | 当前状态 |
 | :--- | :--- | :--- | :--- |
-| **仓库治理与门禁脚本** | CPython `3.12` 标准库（根目录 `.python-version` 锁定 `3.12`；`scripts/{check_docs,check,deps,fetch_nsis}.py` 与 `scripts/test_*.py`） | **严格零第三方依赖**，无需激活项目 `.venv` 即可在任何标准 Python 3.12 环境与 CI 直接运行 | **已实现（M1）** |
+| **仓库治理与门禁脚本** | CPython `3.12` 标准库（根目录 `.python-version` 锁定 `3.12`；`scripts/{check_docs,check,deps,fetch_nsis,fetch_uv}.py` 与 `scripts/test_*.py`） | **严格零第三方依赖**，无需激活项目 `.venv` 即可在任何标准 Python 3.12 环境与 CI 直接运行 | **已实现（M1 / MVP-1）** |
 | **Windows 安装器编译器** | **NSIS `3.13`**（`makensis.exe`，`zlib/libpng` 许可），经 `scripts/fetch_nsis.py` 按固定 SHA-256 下载解压至 Git 忽略的 `.tools/nsis-3.13/` | `makensis -WX` 警告即错误；脚本层以 `!if "${NSIS_VERSION}" != "v3.13"` 拒绝非锁定版本；仅构建期使用 | **下载校验脚本已实现（M1）；`wield.nsi` 打包待实现（MVP-2）** |
-| **三包 `uv` Monorepo 工作区** | 顶层 `pyproject.toml`（`[tool.uv] package = false`）+ 唯一 `uv.lock` + `packages/{wield-sdk,wield-gateway,wield-app}`；静态工具 `ruff` + `pyright` + `pytest` | 默认直连官方 PyPI 源（[DEC-019](../decisions.md#dec-019)）；所有依赖须通过 MIT 兼容与包名黑名单检查 | **待初始化（MVP-1）** |
+| **三包 `uv` Monorepo 工作区** | 顶层 `pyproject.toml`（`[tool.uv] package = false`）+ 唯一 `uv.lock` + `packages/{wield-sdk,wield-gateway,wield-app}`；静态工具 `ruff` + `pyright` + `pytest` | 默认直连官方 PyPI 源（[DEC-019](../decisions.md#dec-019)）；所有依赖须通过 MIT 兼容与包名黑名单检查 | **已实现（MVP-1 骨架）** |
 | **零 WebView 原生 GUI 与瘦核心打包** | `python-build-standalone`（CPython 3.12 `install_only_stripped`）+ 随包 `uv.exe` + `PySide6-Essentials >= 6.8.3`（推荐 `6.12.x`）+ 隔离 Component Venvs | 物理禁用 `QtWebEngine`/`WebView2`/`PyQt6`/`PySide6-Fluent-Widgets`；按需独立 `ffmpeg` 与 `llama-server` | **待实现（MVP-1 / MVP-2 / V1）** |
 
 ### 1.1 零 WebView 与三包单向依赖 DAG（CI 硬守卫）
@@ -41,6 +41,7 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
 | `python -B scripts/check.py` | 完整阶段门禁：在 `--quick` 基础上追加 `scripts/deps.py --audit`、集成测试及（Windows MVP-2 起）NSIS 打包与 `wield-dev-test` 升级演练 | **已实现（打包演练段待 MVP-2 接入）** |
 | `python -B scripts/deps.py [--audit]` | 核对 7 天依赖冷却期、OSV 漏洞（例外表 [scripts/deps-exceptions.json](../../scripts/deps-exceptions.json)）与 `.github/workflows/*.yml` 40 位 Action SHA 白名单一致性（无 `uv.lock` 时跳过锁文件但仍严格校验 workflow SHA） | **已实现** |
 | `python -B scripts/fetch_nsis.py` | 从官方源按固定 SHA-256 下载并校验 NSIS `3.13` 便携包，安全解压至 `.tools/nsis-3.13/` | **已实现** |
+| `python -B scripts/fetch_uv.py [--github-path]` | 从官方 GitHub Releases 按固定 SHA-256 下载并校验锁定版本 `uv`（`0.13.7`），安全解压至 `.tools/uv-0.13.7-<platform>/` 并支持写入 `GITHUB_PATH`（零第三方 CI Action） | **已实现** |
 | `python -B scripts/package.py [--channel wield-dev\|wield] [--version <ver>] [--install] [--rehearsal]` | Windows 瘦核心组装与 NSIS `3.13` 打包、`wield-dev` 自动安装与 `wield-dev-test` 隔离安装/升级/卸载演练 | **待实现（MVP-2）** |
 
 <a id="channels"></a>
