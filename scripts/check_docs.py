@@ -589,7 +589,12 @@ def check(
 
                 if forbidden_terms:
                     stripped_urls_text = EXTERNAL_URL_STRIP_RE.sub(" ", text)
+                    stripped_urls_lower = stripped_urls_text.lower()
+                    text_lower = text.lower()
                     for term, term_re, strip_urls in forbidden_terms:
+                        haystack_lower = stripped_urls_lower if strip_urls else text_lower
+                        if term.isascii() and term.lower() not in haystack_lower:
+                            continue
                         haystack = stripped_urls_text if strip_urls else text
                         if term_re.search(haystack):
                             errors.append(f"{rel}: contains forbidden reference or sibling repository name ({term})")

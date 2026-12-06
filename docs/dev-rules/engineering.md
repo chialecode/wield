@@ -36,9 +36,9 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
 | `python -B scripts/check_docs.py` | 零依赖检查必需文档布局、文件名 `kebab-case`、`CLAUDE.md` 单行引用、无 YAML 头、内联相对链接与显式/标题锚点可达、禁止引用式链接、UTF-8 无 BOM + LF 行尾，以及公开卫生拦截（本机绝对路径、凭据、参考项目名与同级仓库名） | **已实现** |
 | `python -B -m unittest discover -s scripts -p "test_*.py" -v` | 运行全部治理脚本离线单元测试（`test_check_docs.py`、`test_check.py`、`test_workflows.py` 等），全部在隔离临时目录执行、零写工作区 | **已实现** |
 | `git diff --check HEAD` | 检查受跟踪文件的尾随空白、行尾符与冲突标记 | **已实现** |
-| `python -B scripts/check.py --quick` | 日常快速门禁（预算 `<= 5–10` 分钟）：跑 `check_docs.py`、`git diff --check`、`scripts/test_*.py`；当 `pyproject.toml` 落盘后自动接管 `uv run ruff check`、`ruff format --check`、`pyright`、`pytest tests/unit tests/compliance` | **已实现** |
-| `python -B scripts/check.py --ci` | Linux CI 作业 `repository-quality` 执行的确定性门禁子集 | **已实现** |
-| `python -B scripts/check.py` | 完整阶段门禁：在 `--quick` 基础上追加 `scripts/deps.py --audit`、集成测试及（Windows MVP-2 起）NSIS 打包与 `wield-dev-test` 升级演练 | **已实现（打包演练段待 MVP-2 接入）** |
+| `python -B scripts/check.py --quick` | 日常快速门禁（预算 `<= 5–10` 分钟）：并行跑 `check_docs.py`、`git diff --check`、单进程 `unittest discover`（跳过重复活仓扫描）、`deps.py --offline`、`uv run --frozen --no-sync ruff check`/`format --check`、`pyright`（优先直调 `.venv` 内置 `node` 入口）、合并单次 `pytest -m "not slow and not integration and not hardware" tests/unit tests/compliance` | **已实现** |
+| `python -B scripts/check.py --ci [--docs-only\|--include-slow]` | CI 作业 `repository-quality`（`--ci` 跑 `-m "not slow and not hardware"`；纯文档 PR 走 `--ci --docs-only` 跳过 Python 工作区工具链）与每周 Windows 演练（`--ci --include-slow` 跑全量 `-m "not hardware"`）的确定性门禁入口 | **已实现** |
+| `python -B scripts/check.py` | 完整阶段门禁：在并行基础上执行全量 `pytest -m "not hardware"`、`scripts/deps.py --audit`（并行网络审计），以及（Windows MVP-2 起）NSIS 打包与 `wield-dev-test` 升级演练 | **已实现（打包演练段待 MVP-2 接入）** |
 | `python -B scripts/deps.py [--audit]` | 核对 7 天依赖冷却期、OSV 漏洞（例外表 [scripts/deps-exceptions.json](../../scripts/deps-exceptions.json)）与 `.github/workflows/*.yml` 40 位 Action SHA 白名单一致性（无 `uv.lock` 时跳过锁文件但仍严格校验 workflow SHA） | **已实现** |
 | `python -B scripts/fetch_nsis.py` | 从官方源按固定 SHA-256 下载并校验 NSIS `3.13` 便携包，安全解压至 `.tools/nsis-3.13/` | **已实现** |
 | `python -B scripts/fetch_uv.py [--github-path]` | 从官方 GitHub Releases 按固定 SHA-256 下载并校验锁定版本 `uv`（`0.13.7`），安全解压至 `.tools/uv-0.13.7-<platform>/` 并支持写入 `GITHUB_PATH`（零第三方 CI Action） | **已实现** |
@@ -91,14 +91,17 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
 <a id="gates"></a>
 ## 5. 两级质量门禁与安静回环测试铁律
 
-### 5.1 两级门禁（Two-Tier Gate）
+### 5.1 三层质量门禁与 Pytest 标记约定
 
-1. **快速门禁（`python -B scripts/check.py --quick`，单轮预算 `<= 5–10` 分钟）**：
-   - M1 现行项：`scripts/check_docs.py` → `git diff --check HEAD` → `scripts/test_*.py` 离线回归（含 workflow 与 Ruleset 一致性校验）；
-   - 自 MVP-1 存在 `pyproject.toml` 起自动追加：`uv run ruff check`、`uv run ruff format --check`、`uv run pyright`、`uv run pytest tests/unit tests/compliance`（含 `test_import_dag.py` 零 WebView 与三包 DAG 校验、`test_licenses.py` MIT 许可与包名黑名单校验）。
-2. **完整门禁（`python -B scripts/check.py`，发布前及高风险打包/更新/依赖改动必跑）**：
-   - 在 `--quick` 之上追加 `python -B scripts/deps.py --audit`、回环集成测试，以及（Windows MVP-2 起）`wield-dev` / `wield` 双通道 NSIS 打包与 `wield-dev-test` 升级演练。
-3. **诚实状态记录**：结果严格区分 `passed`、`failed`、`blocked`、`not-run`；缺少平台工具或真机硬件时如实记 `not-run`，严禁靠删测、跳过或弱化断言凑绿。
+`pyproject.toml` 启用 `--strict-markers` 并注册 5 个标准标记：`slow`（耗时 `>2s` 压测/打包）、`integration`（多进程/回环/SQLite WAL/子进程集成）、`gui`（`PySide6-Essentials` 离屏控件）、`windows`（Windows 专属 OS/Job Object/NSIS）与 `hardware`（真机 NVIDIA GPU/混合 HiDPI/声卡，仅人工探针执行，永不入 CI）。
+
+1. **Tier 1 本地快速门禁（`python -B scripts/check.py --quick`，`.githooks/pre-push` 自动触发，单轮预算 `<= 5–10` 分钟）**：
+   - 并行执行 `scripts/check_docs.py`（必留本地以拦截本机参考索引与同级仓库名）、`git diff --check HEAD`、单进程 `unittest discover`（跳过与主门禁重复的活仓自检，单独执行测试文件时仍完整运行）、`scripts/deps.py --offline`、`ruff check`/`ruff format --check`、`pyright`（优先直调 `.venv` 内置 `node` 入口），以及合并单次 `pytest -m "not slow and not integration and not hardware" tests/unit tests/compliance`（含 `test_import_dag.py` 零 WebView 与三包 DAG 校验、`test_licenses.py` MIT 许可与包名黑名单校验）。
+2. **Tier 2 PR / Push CI 门禁（`python -B scripts/check.py --ci`，`.github/workflows/ci.yml`）**：
+   - 代码与依赖变更运行全部离线与合规门禁加 `pytest -m "not slow and not hardware"`（包含快速回环 `tests/integration`）；纯文档 PR 在作业内经 `git diff --name-only` 识别后走 `--ci --docs-only` 跳过 `uv sync` 与 Python 工具链，同时稳定产出 `repository-quality` 检查。
+3. **Tier 3 完整门禁与每周只读演练（`python -B scripts/check.py` / `.github/workflows/release.yml`）**：
+   - 本地发布前及高风险打包/更新/依赖改动跑 `python -B scripts/check.py`（全量 `pytest -m "not hardware"` + 并行 `scripts/deps.py --audit` + Windows MVP-2 起 NSIS 打包与 `wield-dev-test` 升级演练）；每周一 `release.yml` 自动执行在线 CVE/依赖审计，且在 `main` 有新提交或手动 `workflow_dispatch` 时执行完整 Linux + Windows（`--ci --include-slow`）验证与构建演练。
+4. **诚实状态记录**：结果严格区分 `passed`、`failed`、`blocked`、`not-run`；缺少平台工具或真机硬件时如实记 `not-run`，严禁靠删测、跳过或弱化断言凑绿。
 
 <a id="quiet-tests"></a>
 ### 5.2 安静回环测试铁律
@@ -123,8 +126,8 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
   - 远端开启 Issues（`collaborators_only`）与 Discussions、关闭 Wiki 与 Projects、PR 仅限协作者、网页提交强制 DCO；
   - 远端策略镜像保存在 [`.github/repository-settings.json`](../../.github/repository-settings.json)、[`.github/rulesets/main.json`](../../.github/rulesets/main.json) 与 [`.github/actions-policy.json`](../../.github/actions-policy.json)，修改远端设置时须同步回读并更新镜像。
 - **CI（`ci.yml`）、只读每周构建演练（`release.yml`）与零第三方 Action 白名单**：
-  - [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)：唯一必需 job 名严格为 **`repository-quality`**，**绝不设 `paths` 过滤**（确保纯文档 PR 也稳定产出检查）；运行于 `ubuntu-24.04`（超时 15 分钟），顶层 `permissions: { contents: read }`，`actions/checkout` 必设 `persist-credentials: false`；内嵌 PR 提交 DCO `Signed-off-by:` 校验步 + `python -B scripts/check.py --ci`。
-  - [`.github/workflows/release.yml`](../../.github/workflows/release.yml)（`Release Build Check`，[DEC-005](../decisions.md#dec-005)）：仅由每周一 `00:00 UTC` 定时与无参数 `workflow_dispatch` 触发，顶层 `permissions: {}`，全部作业仅 `permissions: { contents: read }` 且守卫 `github.ref == 'refs/heads/main'`，在 `windows-2025` 执行验证（MVP-2 起执行 NSIS 3.13 正式通道打包与隔离演练）并经 `actions/upload-artifact` 保留 7 天产物，**绝不自动打 Tag 或发布 GitHub Release**。
+  - [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)：唯一必需 job 名严格为 **`repository-quality`**，**绝不在 `on:` 设 `paths` 过滤**（确保纯文档 PR 也稳定产出检查）；运行于 `ubuntu-24.04`（超时 15 分钟），顶层 `permissions: { contents: read }`，`actions/checkout` 必设 `persist-credentials: false` 与 `fetch-depth: 0`；先执行 PR 提交 DCO `Signed-off-by:` 校验与作业内 `git diff --name-only` 纯文档范围识别（纯文档 PR 跳过 `uv` 缓存/同步并运行 `python -B scripts/check.py --ci --docs-only`，其余事件与含代码/合规/配置改动一律完整运行 `python -B scripts/check.py --ci`）。
+  - [`.github/workflows/release.yml`](../../.github/workflows/release.yml)（`Release Build Check`，[DEC-005](../decisions.md#dec-005)、[DEC-021](../decisions.md#dec-021)）：仅由每周一 `00:00 UTC` 定时与无参数 `workflow_dispatch` 触发，顶层 `permissions: {}`，全部作业仅持只读权限（`plan` 为 `contents: read` + `actions: read`，`check`/`build` 为 `contents: read`）且守卫 `github.ref == 'refs/heads/main'`；定时触发由 `plan` 对比 `main` `HEAD` 与最近一次成功运行的 `head_sha`（异常时 fail-open 为 `run_heavy=true`，手动 `workflow_dispatch` 恒为 `run_heavy=true`）：空闲周跳过重型 Windows `build`，仅在 Linux 运行文档校验与在线 `scripts/deps.py --audit`（OSV/7 天冷却/Action SHA，上传 7 天报告，断网退码 `2` 记告警不误炸、真实漏洞退码 `1` 硬拦截）；活跃周额外在 `windows-2025`（缓存 `.tools/uv-*` 与 `.uv-cache`）执行 `python -B scripts/check.py --ci --include-slow`（MVP-2 起叠加 NSIS 3.13 正式通道打包与隔离演练）并经 `actions/upload-artifact` 保留 7 天产物，**绝不自动打 Tag 或发布 GitHub Release**。
   - **零第三方 GitHub Action**：远端开启 `allowed_actions=selected`、`sha_pinning_required=true`、`github_owned_allowed=false`、`verified_allowed=false`，仅放行 40 位完整提交 SHA 锁定的 4 个官方动作（`actions/checkout`、`actions/setup-python`、`actions/cache`、`actions/upload-artifact`），由 `scripts/test_workflows.py` 离线强制校验；外部 Fork PR 须维护者批准后方可执行工作流。
 
 <a id="outputs"></a>

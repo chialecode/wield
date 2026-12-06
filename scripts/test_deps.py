@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -189,9 +190,59 @@ class DepsTests(DepsFixtureCase):
         self.assertEqual(report["status"], "not-run")
 
     def test_live_repo_passes_offline_deps_audit(self) -> None:
+        if os.environ.get("WIELD_CHECK_SKIP_LIVE_SELF") == "1":
+            self.skipTest("already verified by scripts/check.py deps-offline step")
         rc, report = deps.run_audit(REPO_ROOT, offline=True, now_utc=NOW)
         self.assertEqual(rc, 0, f"unexpected errors: {report['errors']}")
         self.assertEqual(report["errors"], [])
+
+    def test_parallel_online_audit_preserves_deterministic_order(self) -> None:
+        self.write(
+            "pyproject.toml",
+            '[project]\nname = "wield"\nversion = "0.1.0"\ndependencies = ["uvicorn>=0.32", "httpx>=0.27"]\n',
+        )
+        self.write(
+            "uv.lock",
+            "\n".join(
+                [
+                    "version = 1",
+                    "",
+                    "[[package]]",
+                    'name = "httpx"',
+                    'version = "0.27.0"',
+                    'source = { registry = "https://pypi.org/simple" }',
+                    "",
+                    "[[package]]",
+                    'name = "uvicorn"',
+                    'version = "0.32.0"',
+                    'source = { registry = "https://pypi.org/simple" }',
+                    "",
+                ]
+            ),
+        )
+        client = FakeHttpClient(
+            responses={
+                "https://pypi.org/pypi/httpx/json": {
+                    "releases": {"0.27.0": [{"upload_time_iso_8601": "2026-10-01T00:00:00Z"}]}
+                },
+                "https://pypi.org/pypi/uvicorn/json": {
+                    "releases": {"0.32.0": [{"upload_time_iso_8601": "2026-10-01T00:00:00Z"}]}
+                },
+                "https://api.github.com/repos/actions/checkout/git/ref/tags/v7.0.1": {
+                    "object": {"type": "commit", "sha": VALID_SHA}
+                },
+                "https://api.github.com/repos/actions/checkout/releases/latest": {
+                    "tag_name": "v7.0.1",
+                    "published_at": "2026-11-01T00:00:00Z",
+                },
+            },
+            post_responses={deps.OSV_BATCH_URL: {"results": [{}, {}]}},
+        )
+        out_path = self.root / "artifacts" / "audit" / "deps.json"
+        rc, report = deps.run_audit(self.root, client=client, now_utc=NOW, output_path=out_path)
+        self.assertEqual(rc, 0, f"unexpected errors: {report['errors']}")
+        dep_names = [d["name"] for d in report["directDependencies"]]
+        self.assertEqual(dep_names, ["httpx", "uvicorn"])
 
 
 if __name__ == "__main__":
