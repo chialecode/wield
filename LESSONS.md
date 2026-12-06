@@ -4,16 +4,28 @@
 
 ## 本机环境与工具链
 
-- 尚无记录；出现真实踩坑后按上述四要素格式追加。
+- **规则**：Windows 下使用 `python.exe` / `pythonw.exe -I` 隔离模式启动 L0/L1/L2 或子进程 Worker 时，必须显式附加 `-X utf8`（同时继续设置 `PYTHONUTF8=1` 与 `PYTHONNOUSERSITE=1` 惠及未带 `-I` 的子进程）。
+  - **原因**：CPython `-I` 隐含 `-E` 会忽略包括 `PYTHONUTF8=1` 在内的全部 `PYTHON*` 环境变量，在简体中文 Windows 下静默回落至默认 `cp936`（GBK）编码，导致中文路径、配置文件或子进程输出触发编码错误。
+  - **证据**：PR #13（[POC-4 报告](docs/research/2026-12-06-poc-4-portable-ocr-ffmpeg-nvenc.md#verification-a)）
+  - **出现次数**：1
 
 ## CI 与质量门禁
 
-- 尚无记录；出现真实踩坑后按上述四要素格式追加。
+- **规则**：多 worktree 并行开发时，必须将每个 linked worktree 放入独立父目录（`<slot>/wield`），禁止将多个 worktree 直接平铺在同一父目录下。
+  - **原因**：[check_docs.py](scripts/check_docs.py) 的公开内容卫生检查会动态扫描仓库父目录中的同级 `.git` 目录名作为禁提同级仓列表；若多个并行 worktree 位于同一父目录，各 worktree 目录名会被误判为同级仓并引发门禁误报。
+  - **证据**：2026-12-06
+  - **出现次数**：1
 
 ## 打包、安装与桌面平台
 
-- 尚无记录；出现真实踩坑后按上述四要素格式追加。
+- **规则**：`ziamath` 输出 SVG 供 Qt 6.12 `QSvgRenderer` 渲染前，必须在初始化时强制锁定 `ziamath.config.svg2 = False`。
+  - **原因**：默认 `ziamath.config.svg2 = True` 会生成 SVG 2 `<symbol>` 与无命名空间 `<use href>` 复用字形；Qt 6.12 `QtSvg` 对此返回 `isValid() == True` 却实际渲染 `0` 个可见像素，导致公式完全隐形无任何报错；设为 `False` 后改输出 SVG 1.1 `<path>` 即可正常锐利渲染。
+  - **证据**：PR #14（[POC-2 报告](docs/research/2026-12-06-poc-2-streaming-markdown-ziamath.md#verification-b)）
+  - **出现次数**：1
 
 ## 网关、显存与多进程
 
-- 尚无记录；出现真实踩坑后按上述四要素格式追加。
+- **规则**：隔离 `envs/ocr-cuda` Worker 在 CUDA 12 下必须锁定 `onnxruntime-gpu[cuda,cudnn]==1.26.0`（配 `nvidia-cublas-cu12~=12.0`），且启动首行须先将 `site-packages/nvidia/*/bin` 同时加入 `os.add_dll_directory()` 与子进程 `PATH` 后再调用 `onnxruntime.preload_dlls()`。
+  - **原因**：PyPI `onnxruntime-gpu >= 1.27` 的 `[cuda,cudnn]` extra 已切至 CUDA 13，与 CUDA 12 轮子混装易触发 `LoadLibrary Error 126`；此外 `nvidia-cudnn-cu12 9.29.0` 新增延迟加载子库 `cudnn_engines_tensor_ir64_9.dll` 未被 `preload_dlls()` 覆盖，未先注册 `nvidia/*/bin` 会在首个卷积节点静默回退 `CPUExecutionProvider`，导致推理降速 `6.8×`（`128.09 ms` → `873.42 ms`）。
+  - **证据**：PR #13（[POC-4 报告](docs/research/2026-12-06-poc-4-portable-ocr-ffmpeg-nvenc.md#verification-b)）
+  - **出现次数**：1
