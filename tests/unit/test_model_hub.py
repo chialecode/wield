@@ -56,6 +56,8 @@ from wield.tools.model_hub.controller import (
 )
 from wield.tools.settings_center import (
     apply_settings_update,
+    default_model_id_for_engine,
+    engine_matches_model_id,
     load_legal_documents,
     resolve_documents_dir,
 )
@@ -552,6 +554,97 @@ def test_controller_privacy_lock_blocks_external_downloads_and_ingests_sse_event
     # Essential bundle refuses to queue external downloads while Privacy Lock is active.
     assert controller.start_essential_bundle() == []
 
+    # Toggling Privacy Lock ON mid-flight immediately cancels active non-loopback transfers &
+    # aborts any running bundle queue with non-loopback items, while allowing loopback transfers.
+    controller.set_privacy_lock(False)
+    vad_bytes = b"LOOPBACK-SAFE-" * 1024
+    with _serve_loopback({"/vad.onnx": vad_bytes}, chunk_step=4096) as srv:
+        mixed_catalog = (
+            ManagedAssetSpec(
+                asset_id="silero-vad-v5",
+                kind=AssetKind.VAD_MODEL,
+                display_name="Silero VAD Loopback",
+                engine="silero-vad",
+                version="v5",
+                license_spdx="MIT",
+                size_bytes=len(vad_bytes),
+                official_url=f"{srv.base_url}/vad.onnx",
+                sha256=_sha256(vad_bytes),
+                relative_target="models/vad/silero_vad_v5.onnx",
+                default_recommended=True,
+            ),
+            ManagedAssetSpec(
+                asset_id="sensevoice-small-int8",
+                kind=AssetKind.ASR_MODEL,
+                display_name="SenseVoice External",
+                engine="sensevoice",
+                version="2025-09-09",
+                license_spdx="FunASR Model License",
+                size_bytes=1024,
+                official_url="https://example.invalid/sensevoice.tar.bz2",
+                sha256="0" * 64,
+                relative_target="models/asr/sensevoice-small-int8",
+                default_recommended=True,
+            ),
+        )
+        mixed_ctrl = ModelHubController(_make_paths(tmp_path / "mixed"), catalog=mixed_catalog, chunk_size=2048)
+
+        # Simulate active external cancel token alongside a live loopback download + queued external item.
+        ext_cancel = threading.Event()
+        srv.release_gate = threading.Event()
+        chunk_seen = threading.Event()
+        mixed_ctrl.add_listener(
+            ModelHubListener(
+                on_progress=lambda p: (
+                    chunk_seen.set() if p.asset_id == "silero-vad-v5" and p.downloaded_bytes > 0 else None
+                )
+            )
+        )
+        assert mixed_ctrl.start_download("silero-vad-v5") is True
+        assert chunk_seen.wait(timeout=3.0)
+
+        # Bundle queue skips already-active silero-vad-v5 (no concurrent .wield.part write!).
+        with mixed_ctrl._lock:
+            mixed_ctrl._cancel_events["sensevoice-small-int8"] = ext_cancel
+            bundle_cancel = threading.Event()
+            mixed_ctrl._bundle_cancel = bundle_cancel
+            mixed_ctrl._queued_ids = ["sensevoice-small-int8"]
+
+        mixed_ctrl.set_privacy_lock(True)
+        assert ext_cancel.is_set() is True
+        assert bundle_cancel.is_set() is True
+        assert mixed_ctrl._queued_ids == []
+        # Loopback download cancel token remains unset and finishes INSTALLED.
+        srv.release_gate.set()
+        assert mixed_ctrl.wait_for_idle(timeout=5.0)
+        assert mixed_ctrl.get_state("silero-vad-v5").progress.status == AssetInstallStatus.INSTALLED
+
+    # Bundle guard: start_essential_bundle skips an asset already downloading in _worker_threads.
+    with _serve_loopback({"/vad.onnx": vad_bytes}, chunk_step=4096) as srv2:
+        pair_catalog = (
+            ManagedAssetSpec(
+                asset_id="silero-vad-v5",
+                kind=AssetKind.VAD_MODEL,
+                display_name="Silero VAD",
+                engine="silero-vad",
+                version="v5",
+                license_spdx="MIT",
+                size_bytes=len(vad_bytes),
+                official_url=f"{srv2.base_url}/vad.onnx",
+                sha256=_sha256(vad_bytes),
+                relative_target="models/vad/silero_vad_v5.onnx",
+                default_recommended=True,
+            ),
+        )
+        guard_ctrl = ModelHubController(_make_paths(tmp_path / "guard"), catalog=pair_catalog, chunk_size=2048)
+        srv2.release_gate = threading.Event()
+        assert guard_ctrl.start_download("silero-vad-v5") is True
+        assert srv2.first_chunk_sent.wait(timeout=3.0)
+        assert guard_ctrl.start_essential_bundle() == []
+        srv2.release_gate.set()
+        assert guard_ctrl.wait_for_idle(timeout=5.0)
+        assert guard_ctrl.get_state("silero-vad-v5").progress.status == AssetInstallStatus.INSTALLED
+
     # L1 Gateway SSE event sync
     controller.apply_gateway_event(
         GatewayEvent(
@@ -717,9 +810,23 @@ def test_settings_pure_python_legal_documents_and_config_update(tmp_path: Path) 
     assert updated.tool_paths["ffmpeg"] == "/usr/local/bin/ffmpeg"
     assert updated.tool_paths["mpv"] == "/usr/local/bin/mpv"
     assert updated.asr.default_engine == "paraformer"
+    assert updated.asr.default_model_id == "paraformer-zh-int8"
     assert updated.asr.language == "zh"
     assert updated.asr.vad_enabled is False
     assert updated.asr.num_threads == 8
+    assert default_model_id_for_engine("sensevoice") == "sensevoice-small-int8"
+    assert default_model_id_for_engine("paraformer") == "paraformer-zh-int8"
+    assert default_model_id_for_engine("whisper") == ""
+    assert engine_matches_model_id("paraformer", "paraformer-zh-int8") is True
+    assert engine_matches_model_id("paraformer", "sensevoice-small-int8") is False
+
+    # Switching to whisper clears incompatible model_id; switching back to sensevoice restores default.
+    whisper_cfg = apply_settings_update(mgr, asr_engine="whisper")
+    assert whisper_cfg.asr.default_engine == "whisper"
+    assert whisper_cfg.asr.default_model_id == ""
+    sv_cfg = apply_settings_update(mgr, asr_engine="sensevoice")
+    assert sv_cfg.asr.default_engine == "sensevoice"
+    assert sv_cfg.asr.default_model_id == "sensevoice-small-int8"
 
     with pytest.raises(ValueError):
         apply_settings_update(mgr, custom_hf_endpoint="not-a-valid-url")
@@ -817,6 +924,25 @@ def _gui_case_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: P
     hub.shutdown()
     win.close()
     win.deleteLater()
+
+    # Fail-closed Privacy Lock initial sync (Hard Redline #5):
+    # persisted privacy_lock=True MUST lock a fresh MainDockWindow (default False), never downgrade.
+    locked_paths = _make_paths(tmp_path / "fail_closed")
+    locked_mgr = ConfigManager(config_path_for(locked_paths))
+    locked_mgr.save(WieldConfig(privacy_lock=True))
+    win_locked = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+    assert win_locked.is_privacy_lock_enabled() is False
+    hub_locked = ModelHubModule(paths=locked_paths, theme=theme, config_manager=locked_mgr)
+    hub_locked.register_on(win_locked)
+    win_locked.activate_module("model_hub")
+    win_locked.show()
+    qapp.processEvents()
+    assert hub_locked.controller.privacy_lock is True
+    assert win_locked.is_privacy_lock_enabled() is True
+    assert hub_locked.main_panel.is_privacy_banner_visible() is True
+    hub_locked.shutdown()
+    win_locked.close()
+    win_locked.deleteLater()
 
 
 def _gui_case_loopback_download_default_asr_manual_path_custom_url_and_readonly(tmp_path: Path) -> None:
@@ -1035,10 +1161,21 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
     assert saved.tool_paths["ffmpeg"] == str(tmp_path / "bin_ffmpeg")
     assert saved.tool_paths["mpv"] == str(tmp_path / "bin_mpv")
     assert saved.asr.default_engine == "paraformer"
+    assert saved.asr.default_model_id == "paraformer-zh-int8"
     assert saved.asr.language == "zh"
     assert saved.asr.vad_enabled is True
     assert saved.asr.num_threads == 6
     assert config_events
+
+    # Switching to whisper in UI also clears incompatible default_model_id
+    whisper_idx = settings.panel.asr_engine_combo.findData("whisper")
+    assert whisper_idx >= 0
+    settings.panel.asr_engine_combo.setCurrentIndex(whisper_idx)
+    settings.panel.save_button.click()
+    qapp.processEvents()
+    saved_whisper = load_config(config_path_for(paths))
+    assert saved_whisper.asr.default_engine == "whisper"
+    assert saved_whisper.asr.default_model_id == ""
 
     # 3. About & Open Source Licenses viewer (DEC-003)
     assert "0.1.0.dev0" in settings.panel.about_meta_label.text()

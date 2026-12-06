@@ -175,9 +175,11 @@ class ModelHubModule(QObject):
             position="top",
         )
         main_dock.privacy_lock_toggled.connect(self.set_privacy_lock)
-        # Synchronize initial privacy lock state with shell if already enabled.
-        if main_dock.is_privacy_lock_enabled() != self._controller.privacy_lock:
-            self.set_privacy_lock(main_dock.is_privacy_lock_enabled())
+        # Fail-closed initial Privacy Lock sync (Hard Redline #5): never downgrade persisted lock=True.
+        if self._controller.privacy_lock and not main_dock.is_privacy_lock_enabled():
+            main_dock.set_privacy_lock(True, emit_signal=False)
+        elif main_dock.is_privacy_lock_enabled() and not self._controller.privacy_lock:
+            self.set_privacy_lock(True)
         return reg
 
     def set_privacy_lock(self, enabled: bool) -> None:
@@ -326,8 +328,9 @@ class ModelHubModule(QObject):
         state = self._controller.get_state(asset_id)
         if not state.is_deletable:
             return
+        managed_path = self._controller.downloader.target_path_for(asset_id)
         title = "确认删除本地资产"
-        body = f"确定要删除「{state.spec.display_name}」的本地文件吗？\n\n路径：{state.local_path}"
+        body = f"确定要删除「{state.spec.display_name}」的本地文件吗？\n\n路径：{managed_path}"
         if self._delete_confirmer is not None:
             confirmed = self._delete_confirmer(title, body)
         else:

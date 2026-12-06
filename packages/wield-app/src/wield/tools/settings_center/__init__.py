@@ -14,7 +14,8 @@ from typing import TYPE_CHECKING
 from wield.core.config import AsrEngineName, ConfigManager, ThemeMode, WieldConfig
 from wield.core.lifecycle import resolve_launcher_exe, resolve_runtime_version
 from wield.core.paths import WieldPaths
-from wield.media.asset_catalog import validate_http_url
+from wield.media.asset_catalog import MANAGED_ASSETS, validate_http_url
+from wield.sdk.model_types import AssetKind
 
 if TYPE_CHECKING:
     from wield.tools.settings_center.module import SettingsCenterModule as SettingsCenterModule
@@ -143,6 +144,32 @@ def load_legal_documents(
     )
 
 
+def default_model_id_for_engine(engine: AsrEngineName) -> str:
+    """Return the canonical curated ASR `asset_id` matching `engine`, or `""` if none exists."""
+    engine_lower = engine.strip().lower()
+    matching = [
+        spec
+        for spec in MANAGED_ASSETS
+        if spec.kind == AssetKind.ASR_MODEL and spec.engine.strip().lower() == engine_lower
+    ]
+    for spec in matching:
+        if spec.default_recommended:
+            return spec.asset_id
+    return matching[0].asset_id if matching else ""
+
+
+def engine_matches_model_id(engine: AsrEngineName, model_id: str) -> bool:
+    """Return True iff `model_id` is a curated ASR asset whose engine matches `engine`."""
+    cleaned = model_id.strip()
+    if not cleaned:
+        return False
+    engine_lower = engine.strip().lower()
+    for spec in MANAGED_ASSETS:
+        if spec.asset_id == cleaned and spec.kind == AssetKind.ASR_MODEL:
+            return spec.engine.strip().lower() == engine_lower
+    return False
+
+
 def apply_settings_update(
     config_manager: ConfigManager,
     *,
@@ -191,6 +218,8 @@ def apply_settings_update(
             cfg.tool_paths = next_tools
         if asr_engine is not None:
             cfg.asr.default_engine = asr_engine
+            if not engine_matches_model_id(asr_engine, cfg.asr.default_model_id):
+                cfg.asr.default_model_id = default_model_id_for_engine(asr_engine)
         if asr_language is not None:
             cfg.asr.language = asr_language.strip() or "zh"
         if asr_vad_enabled is not None:
@@ -224,6 +253,8 @@ __all__ = [
     "SettingsCenterPanel",
     "THEME_MODE_OPTIONS",
     "apply_settings_update",
+    "default_model_id_for_engine",
+    "engine_matches_model_id",
     "load_legal_documents",
     "locate_legal_file",
     "resolve_documents_dir",

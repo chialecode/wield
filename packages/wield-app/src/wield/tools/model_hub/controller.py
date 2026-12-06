@@ -312,6 +312,7 @@ class ModelHubController:
         self._progress_by_id: dict[str, AssetDownloadProgress] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._worker_threads: dict[str, threading.Thread] = {}
+        self._active_downloads: set[str] = set()
         self._queued_ids: list[str] = []
         self._bundle_cancel: threading.Event | None = None
         self._bundle_thread: threading.Thread | None = None
@@ -681,7 +682,7 @@ class ModelHubController:
                 allow_unverified=allow_unverified,
                 progress_callback=_on_progress,
                 cancel_event=cancel_event,
-                privacy_lock=privacy_lock,
+                privacy_lock=None,
                 chunk_size=self._chunk_size,
                 tar_executable=self._tar_executable,
                 uv_executable=self._uv_executable,
@@ -689,13 +690,21 @@ class ModelHubController:
         except AssetDownloadCancelledError:
             part_path = downloader.part_path_for(spec)
             part_size = part_path.stat().st_size if part_path.is_file() else 0
+            with self._lock:
+                blocked_now = self._is_url_blocked_locked(url)
+            if blocked_now:
+                cancel_msg = "纯离线隐私锁已开启，已中止外部下载"
+            elif part_size > 0:
+                cancel_msg = "已取消下载（已保留 .wield.part 断点）"
+            else:
+                cancel_msg = "已取消下载"
             cancelled = AssetDownloadProgress(
                 asset_id=asset_id,
                 status=AssetInstallStatus.CANCELLED,
                 downloaded_bytes=part_size,
                 total_bytes=spec.size_bytes,
                 speed_bps=0.0,
-                message="已取消下载（已保留 .wield.part 断点）" if part_size > 0 else "已取消下载",
+                message=cancel_msg,
                 local_path=str(downloader.target_path_for(spec)),
             )
             with self._lock:
@@ -753,6 +762,7 @@ class ModelHubController:
         """Synchronously download, verify, and install `asset_id` (primarily for tests & bundle worker)."""
         token = cancel_event if cancel_event is not None else threading.Event()
         with self._lock:
+            self._active_downloads.add(asset_id)
             self._cancel_events[asset_id] = token
         try:
             return self._run_single_download(
@@ -763,6 +773,7 @@ class ModelHubController:
             )
         finally:
             with self._lock:
+                self._active_downloads.discard(asset_id)
                 if self._cancel_events.get(asset_id) is token:
                     self._cancel_events.pop(asset_id, None)
 
@@ -778,7 +789,7 @@ class ModelHubController:
         with self._lock:
             spec = self._specs_by_id[asset_id]
             existing = self._worker_threads.get(asset_id)
-            if existing is not None and existing.is_alive():
+            if asset_id in self._active_downloads or (existing is not None and existing.is_alive()):
                 return False
 
             url = self._resolve_url_locked(spec)
@@ -824,6 +835,7 @@ class ModelHubController:
                 pass
             finally:
                 with self._lock:
+                    self._active_downloads.discard(asset_id)
                     if self._cancel_events.get(asset_id) is cancel_event:
                         self._cancel_events.pop(asset_id, None)
                     if self._worker_threads.get(asset_id) is thread:
@@ -835,6 +847,7 @@ class ModelHubController:
             daemon=True,
         )
         with self._lock:
+            self._active_downloads.add(asset_id)
             self._cancel_events[asset_id] = cancel_event
             self._worker_threads[asset_id] = thread
             self._progress_by_id[asset_id] = starting
@@ -872,6 +885,9 @@ class ModelHubController:
             for aid in ESSENTIAL_SUBTITLE_BUNDLE_IDS:
                 if aid not in self._specs_by_id:
                     continue
+                existing_worker = self._worker_threads.get(aid)
+                if aid in self._active_downloads or (existing_worker is not None and existing_worker.is_alive()):
+                    continue
                 st = self._build_item_state_locked(self._specs_by_id[aid])
                 if st.progress.status != AssetInstallStatus.INSTALLED:
                     missing.append(aid)
@@ -902,6 +918,19 @@ class ModelHubController:
                     with self._lock:
                         if bundle_cancel.is_set():
                             break
+                        existing_worker = self._worker_threads.get(aid)
+                        if aid in self._active_downloads or (
+                            existing_worker is not None and existing_worker.is_alive()
+                        ):
+                            if aid in self._queued_ids:
+                                self._queued_ids.remove(aid)
+                            continue
+                        cur_state = self._build_item_state_locked(self._specs_by_id[aid])
+                        if cur_state.progress.status == AssetInstallStatus.INSTALLED:
+                            if aid in self._queued_ids:
+                                self._queued_ids.remove(aid)
+                            continue
+                        self._active_downloads.add(aid)
                         self._cancel_events[aid] = item_cancel
                     try:
                         self._run_single_download(
@@ -915,6 +944,7 @@ class ModelHubController:
                         continue
                     finally:
                         with self._lock:
+                            self._active_downloads.discard(aid)
                             if self._cancel_events.get(aid) is item_cancel:
                                 self._cancel_events.pop(aid, None)
                             if aid in self._queued_ids:
@@ -992,6 +1022,24 @@ class ModelHubController:
             else:
                 self._config = self._config.model_copy(update={"privacy_lock": flag})
             self._downloader.set_privacy_lock(flag)
+
+            if flag:
+                # Immediately cancel any active non-loopback transfers (Hard Redline #5),
+                # while keeping strictly loopback transfers unaffected.
+                for aid, ev in list(self._cancel_events.items()):
+                    spec = self._specs_by_id.get(aid)
+                    if spec is None:
+                        continue
+                    if self._is_url_blocked_locked(self._resolve_url_locked(spec)):
+                        ev.set()
+                # Abort any running bundle queue containing non-loopback items.
+                if self._bundle_cancel is not None and any(
+                    aid in self._specs_by_id
+                    and self._is_url_blocked_locked(self._resolve_url_locked(self._specs_by_id[aid]))
+                    for aid in self._queued_ids
+                ):
+                    self._bundle_cancel.set()
+                    self._queued_ids.clear()
         self._notify_privacy_lock_changed(flag)
         self._notify_state_changed()
 
