@@ -30,6 +30,7 @@ from wield.core.gateway_boot import (
     GatewayCoordinator,
     probe_gateway_health,
     read_gateway_discovery,
+    resolve_gateway_python,
     verify_discovery_process,
 )
 from wield.core.paths import WieldPaths, resolve_paths
@@ -231,6 +232,23 @@ def test_bind_loopback_socket_falls_back_on_occupied_port_and_file_logging(tmp_p
     finally:
         for h in handlers:
             h.close()
+
+
+def test_resolve_gateway_python_preserves_venv_symlink(tmp_path: Path) -> None:
+    """Verify `resolve_gateway_python` does not dereference POSIX venv symlinks away from `.venv`."""
+    base_py = tmp_path / "base" / "python3"
+    base_py.parent.mkdir(parents=True)
+    base_py.write_bytes(b"")
+    venv_py = tmp_path / ".venv" / "bin" / "python"
+    venv_py.parent.mkdir(parents=True)
+    try:
+        venv_py.symlink_to(base_py)
+    except (OSError, NotImplementedError):
+        # Windows without developer-mode symlink privilege: verify explicit path normalization still preserves path.
+        venv_py.write_bytes(b"")
+    resolved = resolve_gateway_python(venv_py, prefer_windowless=False)
+    assert resolved == Path(os.path.abspath(str(venv_py)))
+    assert resolved.parent.name == "bin"
 
 
 def test_detached_loopback_gateway_bootstrap_sse_and_zero_orphan_shutdown(tmp_path: Path) -> None:

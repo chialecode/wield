@@ -118,7 +118,7 @@ def bind_loopback_socket(host: str, preferred_port: int) -> tuple[socket.socket,
 
 def _detect_bundled_runtime_dirs() -> tuple[Path | None, Path | None]:
     """Infer `$INSTDIR/runtime/python` and `$INSTDIR/runtime/uv.exe` when running in an installed venv."""
-    exe_path = Path(sys.executable).resolve()
+    exe_path = Path(os.path.abspath(sys.executable))
     parents = exe_path.parents
     if len(parents) < 4:
         return None, None

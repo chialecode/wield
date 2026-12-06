@@ -54,10 +54,15 @@ def resolve_gateway_python(
     *,
     prefer_windowless: bool = True,
 ) -> Path:
-    """Resolve the Python interpreter for launching L1 Gateway (`pythonw.exe` on Windows when available)."""
+    """Resolve the Python interpreter for L1 Gateway without dereferencing venv symlinks.
+
+    Note: On Linux/macOS, `.venv/bin/python` is a symlink to the base interpreter; CPython
+    PEP 405 venv discovery depends on preserving the symlink path (`os.path.abspath`, never
+    `Path.resolve()`) so `../pyvenv.cfg` and `site-packages` remain active under `-I`.
+    """
     if python_executable is not None:
-        return Path(python_executable).expanduser().resolve()
-    current = Path(sys.executable).resolve()
+        return Path(os.path.abspath(os.path.expanduser(str(python_executable))))
+    current = Path(os.path.abspath(sys.executable))
     if prefer_windowless and sys.platform == "win32" and current.name.lower() == "python.exe":
         sibling_pythonw = current.with_name("pythonw.exe")
         if sibling_pythonw.is_file():
@@ -178,7 +183,7 @@ def _infer_runtime_dirs(
     roots: list[Path] = []
     if launcher_exe is not None:
         roots.append(launcher_exe.expanduser().resolve().parent)
-    parents = python_exe.resolve().parents
+    parents = Path(os.path.abspath(str(python_exe))).parents
     if len(parents) >= 4:
         roots.append(parents[3])
 

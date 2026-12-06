@@ -11,6 +11,7 @@ Implements three pure-Qt-Widgets Fluent sections styled strictly via `WieldTheme
 from __future__ import annotations
 
 from collections.abc import Callable
+import os
 from pathlib import Path
 import sys
 
@@ -258,7 +259,7 @@ class SettingsCenterPanel(QWidget):
             launcher = resolve_launcher_exe()
             inferred_app_root: Path | None = launcher.parent.resolve() if launcher is not None else None
             if inferred_app_root is None:
-                exe_parents = Path(sys.executable).resolve().parents
+                exe_parents = Path(os.path.abspath(sys.executable)).parents
                 if len(exe_parents) >= 4:
                     cand_root = exe_parents[3]
                     if (cand_root / "LICENSE").is_file() or (cand_root / "THIRD-PARTY-NOTICES.txt").is_file():

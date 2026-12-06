@@ -20,6 +20,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import contextlib
 from dataclasses import replace
+import os
 from pathlib import Path
 import sys
 import threading
@@ -80,7 +81,7 @@ def resolve_install_app_root(launcher_exe: Path | None = None) -> Path | None:
     effective_launcher = launcher_exe if launcher_exe is not None else resolve_launcher_exe()
     if effective_launcher is not None:
         return effective_launcher.expanduser().resolve().parent
-    exe = Path(sys.executable).resolve()
+    exe = Path(os.path.abspath(sys.executable))
     if len(exe.parents) >= 4:
         candidate = exe.parents[3]
         if (candidate / "LICENSE").is_file() or (candidate / "THIRD-PARTY-NOTICES.txt").is_file():
