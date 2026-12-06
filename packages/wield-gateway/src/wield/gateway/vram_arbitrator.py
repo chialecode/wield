@@ -83,6 +83,20 @@ _RESIDENCY_EVICTION_RANK: Mapping[SlotResidency, int] = {
     SlotResidency.PINNED: 2,
 }
 
+_MAX_STDERR_BYTES = 64 * 1024
+
+
+def _append_bounded_bytes(buf: bytearray, data: bytes, limit: int = _MAX_STDERR_BYTES) -> None:
+    if not data:
+        return
+    if len(data) >= limit:
+        buf[:] = data[-limit:]
+        return
+    buf.extend(data)
+    overflow = len(buf) - limit
+    if overflow > 0:
+        del buf[:overflow]
+
 
 def _to_sdk_slot_state(state: ArbitratorSlotState) -> SdkSlotState:
     if state == ArbitratorSlotState.STARTING:
@@ -316,6 +330,7 @@ if sys.platform == "win32":
             self.h_stderr_read: int | None = None
             self._pid: int = 0
             self._stdout_buf = bytearray()
+            self._stderr_buf = bytearray()
             self._eof = False
             self._terminated = False
             self._spawn(list(argv), env=env, cwd=cwd)
@@ -451,13 +466,36 @@ if sys.platform == "win32":
             finally:
                 k32.CloseHandle(h_thread)
 
+        def _drain_stderr_locked(self) -> int:
+            """Non-blockingly drain available stderr bytes into the bounded tail buffer."""
+            h_err = self.h_stderr_read
+            if h_err is None:
+                return 0
+            avail = wintypes.DWORD(0)
+            total_drained = 0
+            while True:
+                ok = self._k32.PeekNamedPipe(h_err, None, 0, None, ctypes.byref(avail), None)
+                if not ok or avail.value == 0:
+                    break
+                to_read = min(4096, int(avail.value))
+                buf = ctypes.create_string_buffer(to_read)
+                got = wintypes.DWORD(0)
+                if not self._k32.ReadFile(h_err, buf, to_read, ctypes.byref(got), None) or got.value == 0:
+                    break
+                _append_bounded_bytes(self._stderr_buf, buf.raw[: got.value])
+                total_drained += int(got.value)
+            return total_drained
+
         def read_stdout_line(self, timeout_sec: float = 15.0) -> str | None:
-            """Read one UTF-8 line from child stdout, returning `None` on clean EOF."""
+            """Read one UTF-8 line from child stdout while continuously draining stderr."""
             deadline = time.monotonic() + max(0.0, timeout_sec)
             avail = wintypes.DWORD(0)
             read_bytes = wintypes.DWORD(0)
 
             while True:
+                with self._lock:
+                    drained_err = self._drain_stderr_locked()
+
                 nl_idx = self._stdout_buf.find(b"\n")
                 if nl_idx != -1:
                     raw = bytes(self._stdout_buf[:nl_idx])
@@ -472,6 +510,7 @@ if sys.platform == "win32":
                     return None
 
                 with self._lock:
+                    drained_err += self._drain_stderr_locked()
                     h_out = self.h_stdout_read
                     h_proc = self.h_process
                     if h_out is None:
@@ -493,33 +532,22 @@ if sys.platform == "win32":
                     exited = h_proc is None or self._k32.WaitForSingleObject(h_proc, 0) == _WAIT_OBJECT_0
                     if exited:
                         # Re-peek once after exit to ensure no remaining buffered bytes.
+                        self._drain_stderr_locked()
                         ok2 = self._k32.PeekNamedPipe(h_out, None, 0, None, ctypes.byref(avail), None)
                         if not ok2 or avail.value == 0:
                             self._eof = True
                             continue
 
+                if drained_err > 0:
+                    continue
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"Timed out waiting for stdout line from slot PID {self._pid}")
                 time.sleep(0.005)
 
         def drain_stderr(self) -> str:
             with self._lock:
-                h_err = self.h_stderr_read
-                if h_err is None:
-                    return ""
-                avail = wintypes.DWORD(0)
-                out = bytearray()
-                while True:
-                    ok = self._k32.PeekNamedPipe(h_err, None, 0, None, ctypes.byref(avail), None)
-                    if not ok or avail.value == 0:
-                        break
-                    to_read = min(4096, int(avail.value))
-                    buf = ctypes.create_string_buffer(to_read)
-                    got = wintypes.DWORD(0)
-                    if not self._k32.ReadFile(h_err, buf, to_read, ctypes.byref(got), None) or got.value == 0:
-                        break
-                    out.extend(buf.raw[: got.value])
-                return out.decode("utf-8", errors="replace").strip()
+                self._drain_stderr_locked()
+                return self._stderr_buf.decode("utf-8", errors="replace").strip()
 
         def terminate_job(self, exit_code: int = 1) -> None:
             with self._lock:
@@ -579,15 +607,50 @@ class PosixSlotProcess:
             start_new_session=True,
         )
         self._stdout_buf = bytearray()
+        self._stderr_buf = bytearray()
         self._eof = False
+        self._stderr_eof = False
 
     @property
     def pid(self) -> int:
         return int(self._proc.pid)
 
+    def _drain_stderr_nonblocking_locked(self) -> int:
+        stderr = self._proc.stderr
+        if stderr is None or self._stderr_eof or stderr.closed:
+            return 0
+        total = 0
+        try:
+            fd = stderr.fileno()
+        except (ValueError, OSError):
+            self._stderr_eof = True
+            return 0
+        while True:
+            try:
+                ready, _, _ = select.select([fd], [], [], 0.0)
+            except (ValueError, OSError):
+                self._stderr_eof = True
+                break
+            if not ready:
+                break
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                self._stderr_eof = True
+                break
+            if not data:
+                self._stderr_eof = True
+                break
+            _append_bounded_bytes(self._stderr_buf, data)
+            total += len(data)
+        return total
+
     def read_stdout_line(self, timeout_sec: float = 15.0) -> str | None:
         deadline = time.monotonic() + max(0.0, timeout_sec)
         while True:
+            with self._lock:
+                self._drain_stderr_nonblocking_locked()
+
             nl_idx = self._stdout_buf.find(b"\n")
             if nl_idx != -1:
                 raw = bytes(self._stdout_buf[:nl_idx])
@@ -601,45 +664,87 @@ class PosixSlotProcess:
                     return raw.decode("utf-8", errors="replace").rstrip("\r")
                 return None
 
-            stdout = self._proc.stdout
-            if stdout is None:
-                self._eof = True
-                continue
-            remaining = max(0.0, deadline - time.monotonic())
-            ready, _, _ = select.select([stdout.fileno()], [], [], min(0.05, remaining))
-            if ready:
-                data = os.read(stdout.fileno(), 4096)
-                if not data:
+            with self._lock:
+                stdout = self._proc.stdout
+                stderr = self._proc.stderr
+                if stdout is None or stdout.closed:
                     self._eof = True
                     continue
-                self._stdout_buf.extend(data)
+                try:
+                    stdout_fd = stdout.fileno()
+                except (ValueError, OSError):
+                    self._eof = True
+                    continue
+                watch_fds = [stdout_fd]
+                stderr_fd: int | None = None
+                if stderr is not None and not self._stderr_eof and not stderr.closed:
+                    try:
+                        stderr_fd = stderr.fileno()
+                        watch_fds.append(stderr_fd)
+                    except (ValueError, OSError):
+                        self._stderr_eof = True
+
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                ready, _, _ = select.select(watch_fds, [], [], min(0.05, remaining))
+            except (ValueError, OSError):
+                self._eof = True
                 continue
+
+            if ready:
+                with self._lock:
+                    if stderr_fd is not None and stderr_fd in ready and not self._stderr_eof:
+                        stderr_stream = self._proc.stderr
+                        if stderr_stream is not None and not stderr_stream.closed:
+                            try:
+                                err_data = os.read(stderr_fd, 4096)
+                            except OSError:
+                                self._stderr_eof = True
+                            else:
+                                if not err_data:
+                                    self._stderr_eof = True
+                                else:
+                                    _append_bounded_bytes(self._stderr_buf, err_data)
+                    if stdout_fd in ready:
+                        stdout_stream = self._proc.stdout
+                        if stdout_stream is None or stdout_stream.closed:
+                            self._eof = True
+                        else:
+                            try:
+                                data = os.read(stdout_fd, 4096)
+                            except OSError:
+                                self._eof = True
+                            else:
+                                if not data:
+                                    self._eof = True
+                                else:
+                                    self._stdout_buf.extend(data)
+                continue
+
             if self._proc.poll() is not None:
-                ready_after, _, _ = select.select([stdout.fileno()], [], [], 0.0)
-                if ready_after:
-                    data = os.read(stdout.fileno(), 4096)
-                    if data:
-                        self._stdout_buf.extend(data)
-                        continue
+                with self._lock:
+                    self._drain_stderr_nonblocking_locked()
+                    stdout_stream = self._proc.stdout
+                    if stdout_stream is not None and not stdout_stream.closed:
+                        try:
+                            fd_after = stdout_stream.fileno()
+                            ready_after, _, _ = select.select([fd_after], [], [], 0.0)
+                            if ready_after:
+                                data = os.read(fd_after, 4096)
+                                if data:
+                                    self._stdout_buf.extend(data)
+                                    continue
+                        except (ValueError, OSError):
+                            pass
                 self._eof = True
                 continue
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Timed out waiting for stdout line from slot PID {self.pid}")
 
     def drain_stderr(self) -> str:
-        stderr = self._proc.stderr
-        if stderr is None:
-            return ""
-        chunks: list[bytes] = []
-        while True:
-            ready, _, _ = select.select([stderr.fileno()], [], [], 0.0)
-            if not ready:
-                break
-            data = os.read(stderr.fileno(), 4096)
-            if not data:
-                break
-            chunks.append(data)
-        return b"".join(chunks).decode("utf-8", errors="replace").strip()
+        with self._lock:
+            self._drain_stderr_nonblocking_locked()
+            return self._stderr_buf.decode("utf-8", errors="replace").strip()
 
     def terminate_job(self, exit_code: int = 1) -> None:
         del exit_code

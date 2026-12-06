@@ -1031,3 +1031,92 @@ async def test_subprocess_asr_worker_runner_real_ndjson_over_per_slot_job(tmp_pa
         assert arb.status_snapshot().active_slot_ids == ()
 
     await app.state.asr_service.shutdown()
+
+
+def test_per_slot_job_process_drains_large_stderr_without_deadlock(tmp_path: Path) -> None:
+    """Regression test: child emitting >70 KiB stderr + NDJSON stdout never deadlocks 4 KiB Win32 pipe."""
+    noisy_worker = tmp_path / "noisy_stderr_worker.py"
+    noisy_worker.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "# Exceed Windows 4 KiB pipe buffer AND 64 KiB cap before/between stdout NDJSON writes.",
+                "sys.stderr.write(('W' * 1023 + '\\n') * 40)",
+                "sys.stderr.flush()",
+                (
+                    "sys.stdout.write(json.dumps({'type': 'segment', 'index': 0, 'text': '首段无死锁。'}, "
+                    "ensure_ascii=False) + '\\n')"
+                ),
+                "sys.stdout.flush()",
+                "sys.stderr.write(('E' * 1023 + '\\n') * 32 + 'STDERR_TAIL_MARKER\\n')",
+                "sys.stderr.flush()",
+                "sys.stdout.write(json.dumps({'type': 'done', 'segment_count': 1}) + '\\n')",
+                "sys.stdout.flush()",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    job_mgr = PerSlotJobManager()
+    proc = job_mgr.spawn_process_in_slot(
+        "slot-noisy",
+        [sys.executable, "-I", "-X", "utf8", str(noisy_worker)],
+    )
+    try:
+        lines: list[dict[str, object]] = []
+        while True:
+            line = proc.read_stdout_line(timeout_sec=5.0)
+            if line is None:
+                break
+            lines.append(json.loads(line))
+        assert proc.wait(timeout_sec=5.0) == 0
+        assert len(lines) == 2
+        assert lines[0]["text"] == "首段无死锁。"
+        assert lines[1]["type"] == "done"
+
+        stderr_tail = proc.drain_stderr()
+        assert "STDERR_TAIL_MARKER" in stderr_tail
+        assert len(stderr_tail.encode("utf-8")) <= 64 * 1024
+    finally:
+        job_mgr.terminate_slot("slot-noisy")
+
+
+def test_iter_ffmpeg_f32le_chunks_drains_large_stderr_without_deadlock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test: ffmpeg emitting >32 KiB stderr alongside f32le PCM never deadlocks."""
+    fake_ffmpeg = tmp_path / "fake_ffmpeg_noisy.py"
+    fake_ffmpeg.write_text(
+        "\n".join(
+            [
+                "import struct, sys",
+                "mode = sys.argv[1]",
+                "sys.stderr.write(('corrupt ts packet warning ' * 40 + '\\n') * 24)",
+                "sys.stderr.flush()",
+                "pcm = struct.pack('<1024f', *([0.25] * 1024))",
+                "sys.stdout.buffer.write(pcm)",
+                "sys.stdout.buffer.flush()",
+                "sys.stderr.write(('more decode warning ' * 40 + '\\n') * 20 + 'FFMPEG_TAIL_MARKER\\n')",
+                "sys.stderr.flush()",
+                "raise SystemExit(0 if mode == 'ok' else 1)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    monkeypatch.setattr(
+        asr_worker,
+        "build_ffmpeg_pcm_command",
+        lambda _ff, media: [sys.executable, "-I", "-X", "utf8", str(fake_ffmpeg), str(media)],
+    )
+
+    chunks = list(asr_worker.iter_ffmpeg_f32le_chunks("ffmpeg", "ok", chunk_samples=512))
+    assert len(chunks) == 2
+    assert sum(len(c) for c in chunks) == 1024
+
+    with pytest.raises(RuntimeError, match="FFMPEG_TAIL_MARKER"):
+        list(asr_worker.iter_ffmpeg_f32le_chunks("ffmpeg", "fail", chunk_samples=512))

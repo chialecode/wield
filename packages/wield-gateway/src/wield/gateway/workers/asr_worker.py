@@ -27,11 +27,13 @@ import re
 import struct
 import subprocess
 import sys
+import threading
 from typing import Any, Protocol
 
 SAMPLE_RATE = 16000
 VAD_WINDOW_SAMPLES = 512
 BYTES_PER_FLOAT32 = 4
+MAX_STDERR_BYTES = 64 * 1024
 DEFAULT_VAD_THRESHOLD = 0.5
 DEFAULT_MIN_SILENCE_SEC = 0.5
 DEFAULT_MIN_SPEECH_SEC = 0.25
@@ -200,13 +202,29 @@ def decode_f32le_bytes(raw_bytes: bytes, *, use_numpy: bool = True) -> Any:
     return struct.unpack(f"<{sample_count}f", view)
 
 
+def _append_bounded_stderr(buf: bytearray, data: bytes, limit: int = MAX_STDERR_BYTES) -> None:
+    if not data:
+        return
+    if len(data) >= limit:
+        buf[:] = data[-limit:]
+        return
+    buf.extend(data)
+    overflow = len(buf) - limit
+    if overflow > 0:
+        del buf[:overflow]
+
+
 def iter_ffmpeg_f32le_chunks(
     ffmpeg_path: Path | str,
     media_path: Path | str,
     *,
     chunk_samples: int = VAD_WINDOW_SAMPLES,
 ) -> Iterator[Any]:
-    """Stream 16kHz mono float32 PCM chunks directly from `ffmpeg` stdout with zero temp files."""
+    """Stream 16kHz mono float32 PCM chunks directly from `ffmpeg` stdout with zero temp files.
+
+    Concurrently drains `ffmpeg` stderr into a bounded 64 KiB tail buffer on a daemon thread
+    so noisy/corrupt `.ts`/`.flv` livestreams never deadlock the 4 KiB Windows pipe buffer.
+    """
     cmd = build_ffmpeg_pcm_command(ffmpeg_path, media_path)
     chunk_bytes = chunk_samples * BYTES_PER_FLOAT32
     creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
@@ -219,6 +237,22 @@ def iter_ffmpeg_f32le_chunks(
     )
     assert proc.stdout is not None
     assert proc.stderr is not None
+
+    stderr_buf = bytearray()
+    stderr_stream = proc.stderr
+
+    def _drain_stderr() -> None:
+        try:
+            while True:
+                err_chunk = stderr_stream.read(4096)
+                if not err_chunk:
+                    break
+                _append_bounded_stderr(stderr_buf, err_chunk)
+        except OSError:
+            pass
+
+    stderr_thread = threading.Thread(target=_drain_stderr, name="wield-ffmpeg-stderr", daemon=True)
+    stderr_thread.start()
 
     buf = bytearray()
     try:
@@ -238,15 +272,16 @@ def iter_ffmpeg_f32le_chunks(
             buf.clear()
             yield decode_f32le_bytes(raw_rem)
 
-        stderr_bytes = proc.stderr.read()
         retcode = proc.wait()
+        stderr_thread.join(timeout=2.0)
         if retcode != 0:
-            err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+            err_msg = stderr_buf.decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"ffmpeg PCM extraction failed (exit {retcode}): {err_msg}")
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        stderr_thread.join(timeout=1.0)
         if proc.stdout is not None:
             proc.stdout.close()
         if proc.stderr is not None:
