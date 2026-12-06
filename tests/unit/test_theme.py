@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 from typing import cast
 
 import pytest
@@ -61,7 +62,13 @@ class _StubChromeBackend(NullWindowChromeBackend):
 def qapp():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("WIELD_QUIET", "1")
-    from PySide6.QtWidgets import QApplication
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError as exc:
+        msg = str(exc)
+        if sys.platform.startswith("linux") and ("libEGL.so.1" in msg or "libGL.so.1" in msg):
+            pytest.skip(f"headless Linux runner lacks OpenGL/EGL shared library required by PySide6: {msg}")
+        raise
 
     app = QApplication.instance()
     if app is None:
@@ -70,7 +77,7 @@ def qapp():
 
 
 def test_color_tokens_cover_every_required_doc_token_in_light_and_dark() -> None:
-    from wield.ui_kit.theme import REQUIRED_SEMANTIC_TOKEN_KEYS, build_color_tokens
+    from wield.ui_kit.tokens import REQUIRED_SEMANTIC_TOKEN_KEYS, build_color_tokens
 
     light_solid = build_color_tokens("light", backdrop_enabled=False)
     light_mica = build_color_tokens("light", backdrop_enabled=True)
@@ -113,7 +120,7 @@ def test_color_tokens_cover_every_required_doc_token_in_light_and_dark() -> None
 
 
 def test_text_and_calibrated_accent_meet_wcag_aa_and_aaa_targets() -> None:
-    from wield.ui_kit.theme import (
+    from wield.ui_kit.tokens import (
         DEFAULT_ACCENT_DARK,
         DEFAULT_ACCENT_LIGHT,
         build_color_tokens,
@@ -144,7 +151,7 @@ def test_text_and_calibrated_accent_meet_wcag_aa_and_aaa_targets() -> None:
 
 
 def test_compiled_qss_contains_semantic_tokens_and_privacy_lock_rules() -> None:
-    from wield.ui_kit.theme import build_color_tokens, compile_wield_qss
+    from wield.ui_kit.tokens import build_color_tokens, compile_wield_qss
 
     for mode in ("light", "dark"):
         tokens = build_color_tokens(mode)
@@ -161,15 +168,28 @@ def test_compiled_qss_contains_semantic_tokens_and_privacy_lock_rules() -> None:
 
 def test_widgets_and_workbench_contain_zero_hardcoded_hex_and_zero_direct_ctypes() -> None:
     app_src = REPO_ROOT / "packages" / "wield-app" / "src" / "wield"
+    # Palette hex definitions live exclusively in ui_kit/tokens.py; widget/workbench files must have zero hexes.
+    hex_allowlist = {app_src / "ui_kit" / "tokens.py"}
     no_hex_files = (
+        app_src / "ui_kit" / "theme.py",
         app_src / "ui_kit" / "widgets.py",
         app_src / "ui_kit" / "frameless.py",
         app_src / "workbench" / "main_dock.py",
         app_src / "workbench" / "status_bar.py",
     )
     for py_file in no_hex_files:
+        assert py_file not in hex_allowlist
         text = py_file.read_text(encoding="utf-8")
         assert HEX_COLOR_RE.findall(text) == [], f"Hardcoded hex color found in {py_file.name}"
+
+    # Pure-Python tokens.py must never import PySide6 so Linux CI runs token/QSS tests without libEGL.so.1.
+    tokens_tree = ast.parse((app_src / "ui_kit" / "tokens.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tokens_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0].lower() != "pyside6"
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0].lower() != "pyside6"
 
     # REVIEW.md rule: ui_kit and workbench must never bypass wield.platform with direct ctypes/winreg
     for subdir in (app_src / "ui_kit", app_src / "workbench"):

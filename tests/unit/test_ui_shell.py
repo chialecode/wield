@@ -7,6 +7,7 @@ test functions so pytest collection never pulls `PySide6` into pure-Python tests
 from __future__ import annotations
 
 import os
+import sys
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -71,7 +72,13 @@ class _FakeHitTestBackend(NullWindowChromeBackend):
 def qapp():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("WIELD_QUIET", "1")
-    from PySide6.QtWidgets import QApplication
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError as exc:
+        msg = str(exc)
+        if sys.platform.startswith("linux") and ("libEGL.so.1" in msg or "libGL.so.1" in msg):
+            pytest.skip(f"headless Linux runner lacks OpenGL/EGL shared library required by PySide6: {msg}")
+        raise
 
     app = QApplication.instance()
     if app is None:
@@ -415,6 +422,23 @@ def test_status_bar_privacy_lock_vram_guardrail_and_sse_events(qapp) -> None:
         )
     )
     assert "SenseVoice" in win.status_bar.model_label.text()
+
+    # Empty active_slots telemetry clears any stale cached slot entries cleanly
+    win.apply_gateway_event(
+        GatewayEvent(
+            event_type=GatewayEventKind.VRAM_UPDATED,
+            timestamp_utc="2026-12-06T12:00:02.5Z",
+            sequence=3,
+            payload=VramTelemetryEvent(
+                timestamp_utc="2026-12-06T12:00:02.5Z",
+                dedicated_used_mb=0,
+                dedicated_total_mb=12288,
+                active_slots=(),
+            ),
+        )
+    )
+    assert win.status_bar._active_slots == {}
+    assert "空闲" in win.status_bar.model_label.text()
 
     win.apply_gateway_event(
         GatewayEvent(

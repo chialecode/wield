@@ -1,24 +1,16 @@
-"""Wield native zero-WebView UI kit (`WieldTheme`, `TintedSvgIconEngine`, `WieldFramelessChrome`)."""
+"""Wield native zero-WebView UI kit (`WieldTheme`, `TintedSvgIconEngine`, `WieldFramelessChrome`).
+
+Pure-Python token exports are available immediately without importing `PySide6`; Qt-backed
+exports load lazily via PEP 562 `__getattr__` so headless environments without `libEGL.so.1`
+can still import `wield.ui_kit.tokens` cleanly.
+"""
 
 from __future__ import annotations
 
-from wield.ui_kit.frameless import WieldFramelessChrome
-from wield.ui_kit.icons import (
-    BUILTIN_ICON_PATHS,
-    REQUIRED_ICON_NAMES,
-    ColorResolver,
-    IconCacheKey,
-    IconCacheStats,
-    TintedSvgIconEngine,
-    build_svg_document,
-    clear_icon_cache,
-    icon_cache_keys,
-    icon_cache_stats,
-    make_tinted_icon,
-    normalize_dpr,
-    render_svg_pixmap,
-)
-from wield.ui_kit.theme import (
+import importlib
+from typing import TYPE_CHECKING, Any
+
+from wield.ui_kit.tokens import (
     DEFAULT_ACCENT_DARK,
     DEFAULT_ACCENT_LIGHT,
     MONO_FONT_FAMILY,
@@ -27,22 +19,76 @@ from wield.ui_kit.theme import (
     ResolvedTheme,
     ThemeMode,
     WieldColorTokens,
-    WieldTheme,
     build_color_tokens,
     calibrate_accent_for_wcag_aa,
     compile_wield_qss,
     contrast_ratio,
     relative_luminance,
 )
-from wield.ui_kit.widgets import (
-    WieldActivityRailButton,
-    WieldCard,
-    WieldEmptyState,
-    WieldIconButton,
-    WieldPaneHeader,
-    make_theme_icon_resolver,
-    repolish_widget,
-)
+
+if TYPE_CHECKING:
+    from wield.ui_kit.frameless import WieldFramelessChrome
+    from wield.ui_kit.icons import (
+        BUILTIN_ICON_PATHS,
+        REQUIRED_ICON_NAMES,
+        ColorResolver,
+        IconCacheKey,
+        IconCacheStats,
+        TintedSvgIconEngine,
+        build_svg_document,
+        clear_icon_cache,
+        icon_cache_keys,
+        icon_cache_stats,
+        make_tinted_icon,
+        normalize_dpr,
+        render_svg_pixmap,
+    )
+    from wield.ui_kit.theme import WieldTheme
+    from wield.ui_kit.widgets import (
+        WieldActivityRailButton,
+        WieldCard,
+        WieldEmptyState,
+        WieldIconButton,
+        WieldPaneHeader,
+        make_theme_icon_resolver,
+        repolish_widget,
+    )
+
+_LAZY_EXPORTS: dict[str, str] = {
+    "WieldFramelessChrome": "wield.ui_kit.frameless",
+    "BUILTIN_ICON_PATHS": "wield.ui_kit.icons",
+    "REQUIRED_ICON_NAMES": "wield.ui_kit.icons",
+    "ColorResolver": "wield.ui_kit.icons",
+    "IconCacheKey": "wield.ui_kit.icons",
+    "IconCacheStats": "wield.ui_kit.icons",
+    "TintedSvgIconEngine": "wield.ui_kit.icons",
+    "build_svg_document": "wield.ui_kit.icons",
+    "clear_icon_cache": "wield.ui_kit.icons",
+    "icon_cache_keys": "wield.ui_kit.icons",
+    "icon_cache_stats": "wield.ui_kit.icons",
+    "make_tinted_icon": "wield.ui_kit.icons",
+    "normalize_dpr": "wield.ui_kit.icons",
+    "render_svg_pixmap": "wield.ui_kit.icons",
+    "WieldTheme": "wield.ui_kit.theme",
+    "WieldActivityRailButton": "wield.ui_kit.widgets",
+    "WieldCard": "wield.ui_kit.widgets",
+    "WieldEmptyState": "wield.ui_kit.widgets",
+    "WieldIconButton": "wield.ui_kit.widgets",
+    "WieldPaneHeader": "wield.ui_kit.widgets",
+    "make_theme_icon_resolver": "wield.ui_kit.widgets",
+    "repolish_widget": "wield.ui_kit.widgets",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(module_name)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
+
 
 __all__ = [
     "BUILTIN_ICON_PATHS",

@@ -431,6 +431,7 @@ class GlobalStatusBar(QFrame):
                 active_slots=payload.active_slots,
             )
             if not payload.active_slots:
+                self._active_slots.clear()
                 self.set_active_model("空闲")
         elif isinstance(payload, PrivacyLockChangedEvent):
             self.set_privacy_lock(payload.enabled, emit_signal=False)
