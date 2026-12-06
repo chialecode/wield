@@ -24,38 +24,43 @@ Maintenance & generation policy:
 1. MIT, BSD, ISC, PSF-2.0, AND UNLICENSE PERMISSIVE COMPONENTS
 ===============================================================================
 
-Locked runtime dependencies in `uv.lock` (MVP-1 skeleton):
+Locked runtime dependencies in `uv.lock` (MVP-1 thin-core workspace):
 
 - `annotated-doc` 0.0.7 — MIT
 - `annotated-types` 0.8.0 — MIT
 - `anyio` 4.16.0 — MIT
 - `click` 8.5.1 — BSD-3-Clause
+- `comtypes` 1.5.0 — MIT (`sys_platform == "win32"`, https://github.com/enthought/comtypes)
 - `fastapi` 0.165.2 — MIT
+- `filelock` 4.3.3 — MIT (https://github.com/tox-dev/filelock)
 - `h11` 0.16.0 — MIT
 - `httpcore` 1.0.9 — BSD-3-Clause
 - `httpx` 0.29.0 — BSD-3-Clause
+- `httpx-sse` 0.4.3 — MIT (https://github.com/florimondmanca/httpx-sse)
 - `idna` 3.21 — BSD-3-Clause
+- `nvidia-ml-py` 13.615.71 — BSD (`sys_platform == "win32"`, https://forums.developer.nvidia.com)
 - `platformdirs` 4.14.9 — MIT
+- `psutil` 7.2.2 — BSD-3-Clause (https://github.com/giampaolo/psutil)
 - `pydantic` 2.14.4 — MIT
 - `pydantic-core` 2.50.5 — MIT
 - `starlette` 1.10.0 — BSD-3-Clause
+- `tomlkit` 0.15.3 — MIT (https://github.com/python-poetry/tomlkit)
 - `typing-extensions` 4.16.0 — PSF-2.0
 - `typing-inspection` 0.4.5 — MIT
 - `uvicorn` 0.55.0 — BSD-3-Clause
+- `watchfiles` 1.3.0 — MIT (https://github.com/samuelcolvin/watchfiles)
 
 Planned permissive runtime and core libraries in later MVP-1 / MVP-2 / V1
 stages (exact locked versions will be added here as they enter `uv.lock`):
 
 - CPython 3.12 (`python-build-standalone`, `install_only_stripped`) — PSF-2.0
   Upstream: https://github.com/astral-sh/python-build-standalone
-- `httpx-sse` / `tomlkit` / `keyring` / `filelock` / `watchfiles` / `psutil`
-  / `aiosqlite` — MIT / BSD-3-Clause / Unlicense
+- `keyring` / `aiosqlite` — MIT / BSD-3-Clause
 - `markdown-it-py` / `mdit-py-plugins` / `Pygments` / `ziamath` / `latex2mathml`
   / `Lucide Icons` — MIT / BSD-2-Clause / ISC
-- `mss` / `comtypes` / `windows-capture` / `nvidia-ml-py` / `pysubs2` /
-  `fontTools` / `ctranslate2` / `tokenizers` / `silero-vad` / `PyAudioWPatch` /
-  `ahocorasick_rs` / `rjieba` / `genanki` / `pypdf` / `reportlab` —
-  MIT / BSD / Apache-2.0
+- `mss` / `windows-capture` / `pysubs2` / `fontTools` / `ctranslate2` /
+  `tokenizers` / `silero-vad` / `PyAudioWPatch` / `ahocorasick_rs` / `rjieba` /
+  `genanki` / `pypdf` / `reportlab` — MIT / BSD / Apache-2.0
 
 ===============================================================================
 2. APACHE-2.0 LICENSED COMPONENTS
@@ -66,6 +71,8 @@ License 2.0 text is reproduced in Section 7 below):
 
 - `opentelemetry-api` 1.46.1 — Apache-2.0 (transitive runtime dependency of
   `fastapi` / `starlette` / `uvicorn`)
+- `python-multipart` 0.0.34 — Apache-2.0
+  Upstream: https://github.com/Kludex/python-multipart
 - `uv` 0.13.7 (Astral package & environment manager, pinned in
   `scripts/fetch_uv.py`) — Apache-2.0 OR MIT
   Upstream: https://github.com/astral-sh/uv
@@ -84,9 +91,18 @@ Planned Apache-2.0 components in later MVP-1 / MVP-2 / V1 stages:
 Wield strictly complies with LGPL dynamic-linking and user-relinking
 obligations (LGPLv3 Sections 4(d) and 4(e); LGPLv2.1 Section 6):
 
-- `PySide6-Essentials` and `shiboken6` (Qt for Python, LGPL-3.0-only)
-  Upstream: https://code.qt.io/cgit/pyside/pyside-setup.git
-  Qt Source: https://download.qt.io/official_releases/qt/
+Locked runtime LGPL-3.0 dynamically linked components in `uv.lock`:
+
+- `PySide6-Essentials` 6.12.1 and `shiboken6` 6.12.1 (Qt for Python)
+  Upstream SPDX: `LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only`
+  Elected License by Wield: GNU Lesser General Public License v3.0 (`LGPL-3.0-only`,
+  incorporated with GNU General Public License v3.0 permissions/conditions per
+  LGPL-3.0 Section 0)
+  PySide6 Repository: https://code.qt.io/cgit/pyside/pyside-setup.git/
+  Qt 6.12.1 Source Archive: https://download.qt.io/official_releases/qt/6.12/6.12.1/
+  Qt All Releases Source: https://download.qt.io/official_releases/qt/
+  LGPL-3.0 License Text: https://www.gnu.org/licenses/lgpl-3.0.txt
+  GPL-3.0 License Text: https://www.gnu.org/licenses/gpl-3.0.txt
   Compliance rules enforced by Wield:
   1. Installed as standard dynamically loaded shared libraries under
      `app/.venv/Lib/site-packages/` (never single-file frozen, statically
@@ -166,6 +182,9 @@ invoked strictly across an out-of-process boundary:
 
 - `ffmpeg` / `ffprobe` (GPLv2+/v3 builds such as BtbN or gyan.dev): invoked
   solely as standalone CLI subprocesses; never linked in-process.
+- `mpv` (GPLv2+/LGPLv2.1+ standalone player builds): invoked solely as an
+  arm's-length subprocess (`--wid` + Named Pipe JSON IPC + Windows Job Object);
+  never bundled in thin core and never linked in-process.
 - `llama.cpp` (`llama-server`, MIT, V1+): invoked as an isolated slot worker
   subprocess.
 - Third-party AI model weights (Hugging Face / optional ModelScope / user
