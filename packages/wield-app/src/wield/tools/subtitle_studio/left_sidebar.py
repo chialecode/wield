@@ -6,7 +6,7 @@ import contextlib
 from pathlib import Path
 import threading
 
-from PySide6.QtCore import QModelIndex, QObject, QPoint, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QItemSelectionModel, QModelIndex, QObject, QPoint, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -100,6 +100,9 @@ class SubtitleLeftSidebar(QWidget):
     """Collapsible left sidebar hosting root selector, background scanner, filters, and virtualized list."""
 
     media_selected = Signal(str)
+    reveal_in_explorer_requested = Signal(str)
+    open_containing_folder_requested = Signal(str)
+    copy_file_path_requested = Signal(str)
     transcribe_single_requested = Signal(str)
     batch_transcribe_requested = Signal(list)
     enqueue_selected_requested = Signal(list)
@@ -539,27 +542,58 @@ class SubtitleLeftSidebar(QWidget):
         if keys:
             self.enqueue_selected_requested.emit(keys)
 
+    def build_file_context_menu(self, entry: MediaFileEntry) -> QMenu:
+        """Build the native context menu for a file list entry."""
+        menu = QMenu(self)
+        act_reveal = QAction("在资源管理器中显示", menu)
+        act_reveal.triggered.connect(
+            lambda _checked=False, k=entry.media_key: self.reveal_in_explorer_requested.emit(k)
+        )
+        act_open_dir = QAction("打开所在文件夹", menu)
+        act_open_dir.triggered.connect(
+            lambda _checked=False, k=entry.media_key: self.open_containing_folder_requested.emit(k)
+        )
+        act_copy_path = QAction("复制文件路径", menu)
+        act_copy_path.triggered.connect(lambda _checked=False, k=entry.media_key: self.copy_file_path_requested.emit(k))
+        act_transcribe = QAction("开始 AI 字幕识别", menu)
+        act_transcribe.triggered.connect(
+            lambda _checked=False, k=entry.media_key: self.transcribe_single_requested.emit(k)
+        )
+        act_queue = QAction("加入转写队列", menu)
+        act_queue.triggered.connect(lambda _checked=False, k=entry.media_key: self.enqueue_selected_requested.emit([k]))
+
+        menu.addAction(act_reveal)
+        menu.addAction(act_open_dir)
+        menu.addAction(act_copy_path)
+        menu.addSeparator()
+        menu.addAction(act_transcribe)
+        menu.addAction(act_queue)
+        return menu
+
+    def _exec_context_menu(self, menu: QMenu, global_pos: QPoint) -> None:
+        try:
+            with contextlib.suppress(RuntimeError):
+                menu.exec(global_pos)
+        finally:
+            menu.deleteLater()
+
     def _on_context_menu(self, pos: QPoint) -> None:
         index = self._list_view.indexAt(pos)
         if not index.isValid():
             return
+        sel_model = self._list_view.selectionModel()
+        if sel_model is not None and not sel_model.isSelected(index):
+            sel_model.setCurrentIndex(
+                index,
+                QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Current,
+            )
         entry = index.data(int(MediaFileRoles.ENTRY))
         if not isinstance(entry, MediaFileEntry):
             return
-        menu = QMenu(self)
-        act_play = QAction("播放此录播", menu)
-        act_play.triggered.connect(lambda: self.media_selected.emit(entry.media_key))
-        act_transcribe = QAction("开始 AI 字幕识别", menu)
-        act_transcribe.triggered.connect(lambda: self.transcribe_single_requested.emit(entry.media_key))
-        act_queue = QAction("加入转写队列", menu)
-        act_queue.triggered.connect(lambda: self.enqueue_selected_requested.emit([entry.media_key]))
-        menu.addAction(act_play)
-        menu.addAction(act_transcribe)
-        menu.addAction(act_queue)
+        menu = self.build_file_context_menu(entry)
         viewport = self._list_view.viewport()
         if viewport is not None:
-            with contextlib.suppress(RuntimeError):
-                menu.exec(viewport.mapToGlobal(pos))
+            self._exec_context_menu(menu, viewport.mapToGlobal(pos))
 
 
 __all__ = [

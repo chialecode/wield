@@ -27,6 +27,7 @@ from wield.ui_kit.widgets import make_theme_icon_resolver
 _CATEGORY_ICON_MAP: dict[SettingsCategoryId, str] = {
     "appearance": "sidebar_left",
     "storage": "folder",
+    "network": "shortcut",
     "sources": "download",
     "asr": "subtitle_studio",
     "about": "wield_brand",

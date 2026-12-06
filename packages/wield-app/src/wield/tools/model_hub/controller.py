@@ -1,8 +1,9 @@
 """Pure-Python controller for Wield's Model & Component Download Management Center (`model_hub`).
 
 Kept strictly free of `PySide6` imports so asset inspection, resumable loopback downloads,
-cancellation, SHA-256 verification, Offline Privacy Lock enforcement, and atomic `WieldConfig`
-updates can be unit-tested on headless Linux CI without Qt GUI dependencies.
+Hugging Face Hub search/tree inspection/multi-file downloads, cancellation, SHA-256 verification,
+Offline Privacy Lock enforcement, and atomic `WieldConfig` updates can be unit-tested on headless
+Linux CI without Qt GUI dependencies.
 """
 
 from __future__ import annotations
@@ -19,13 +20,22 @@ from urllib.parse import urlsplit
 from wield.core.config import (
     AsrEngineName,
     ConfigManager,
+    CustomAsrModelEntry,
+    NetworkConfig,
     WieldConfig,
     config_path_for,
 )
 from wield.core.paths import WieldPaths
 from wield.media.asset_catalog import (
     MANAGED_ASSETS,
+    OFFICIAL_HUGGINGFACE_BASE,
+    detect_sherpa_engine_from_files,
+    get_install_recipe,
+    infer_archive_format_from_url,
+    make_custom_hf_asset_spec,
     resolve_download_url,
+    sanitize_hf_repo_slug,
+    validate_hf_repo_id,
     validate_http_url,
 )
 from wield.media.downloader import (
@@ -38,6 +48,11 @@ from wield.media.downloader import (
     assert_url_allowed_by_privacy_lock,
     is_loopback_host,
 )
+from wield.media.hf_hub import (
+    HuggingFaceHubClient,
+    HuggingFaceHubError,
+    parse_hf_query_or_repo,
+)
 from wield.sdk.events import (
     AssetDownloadCompletedEvent,
     AssetDownloadFailedEvent,
@@ -49,10 +64,12 @@ from wield.sdk.model_types import (
     AssetDownloadProgress,
     AssetInstallStatus,
     AssetKind,
+    HfRepoFileEntry,
+    HfSearchModelSummary,
     ManagedAssetSpec,
 )
 
-AssetCategory = Literal["all", "asr_model", "vad_model", "binary_tool", "component_env"]
+AssetCategory = Literal["all", "asr_model", "vad_model", "binary_tool", "component_env", "hf_search"]
 StatusTone = Literal["ok", "warn", "err", "accent", "muted"]
 
 ESSENTIAL_SUBTITLE_BUNDLE_IDS: tuple[str, ...] = (
@@ -69,13 +86,68 @@ CATEGORY_ENTRIES: tuple[tuple[AssetCategory, str], ...] = (
     ("vad_model", "VAD 语音活动检测"),
     ("binary_tool", "独立工具 (FFmpeg / mpv)"),
     ("component_env", "隔离运行环境 (envs/asr-*)"),
+    ("hf_search", "Hugging Face 搜索"),
+)
+
+HF_SEARCH_PRESETS: tuple[tuple[str, str], ...] = (
+    ("sherpa-onnx 中文", "sherpa-onnx zh int8"),
+    ("Qwen3-ASR", "sherpa-onnx qwen3-asr"),
+    ("FireRedASR2", "sherpa-onnx fire-red-asr2"),
+    ("Fun-ASR-Nano", "sherpa-onnx funasr-nano"),
+    ("SenseVoice", "sherpa-onnx sense-voice"),
+    ("Whisper", "sherpa-onnx whisper"),
 )
 
 PRIVACY_LOCK_BANNER_TEXT = "纯离线隐私锁已开启：已阻断所有外部模型与工具下载，仅可使用本地已安装资产或手动指定路径"
+HF_PRIVACY_LOCK_NOTICE = (
+    "纯离线隐私锁已开启：已阻断 Hugging Face 在线搜索与模型下载（0 字节外发），请先关闭状态栏纯离线锁后重试。"
+)
 
 _TOOL_KEY_BY_ASSET_ID: dict[str, str] = {
     "ffmpeg-essentials": "ffmpeg",
     "mpv-win64": "mpv",
+}
+
+_ASR_ENGINE_MAP: dict[str, AsrEngineName] = {
+    "sensevoice": "sensevoice",
+    "paraformer": "paraformer",
+    "firered_asr2_ctc": "firered_asr2_ctc",
+    "firered_asr2_aed": "firered_asr2_aed",
+    "funasr_nano": "funasr_nano",
+    "qwen3_asr": "qwen3_asr",
+    "whisper": "whisper",
+    "transducer": "transducer",
+    "cohere_transcribe": "cohere_transcribe",
+}
+
+_ENGINE_DISPLAY_NAMES: dict[str, str] = {
+    "ffmpeg": "FFmpeg",
+    "mpv": "mpv",
+    "silero-vad": "Silero VAD",
+    "sherpa-onnx": "sherpa-onnx",
+    "sensevoice": "SenseVoice",
+    "paraformer": "Paraformer",
+    "firered_asr2_ctc": "FireRedASR2-CTC",
+    "firered_asr2_aed": "FireRedASR2-AED",
+    "funasr_nano": "Fun-ASR-Nano",
+    "qwen3_asr": "Qwen3-ASR",
+    "whisper": "Whisper",
+    "transducer": "Transducer (Zipformer)",
+    "cohere_transcribe": "Cohere Transcribe",
+}
+
+_CURATED_CAPABILITY_ZH: dict[str, str] = {
+    "ffmpeg-essentials": "官方独立 ffmpeg / ffprobe 子进程解码抽流，按需下载并臂长隔离执行。",
+    "mpv-win64": "官方 Windows x64 mpv.exe 硬解播放引擎，支持 .mp4 / .ts / .flv 毫秒级精准跳转。",
+    "silero-vad-v5": "必选 CPU 静音切分与防幻觉门控模型（官方 Hugging Face 源），保障长录播流式切段。",
+    "sensevoice-small-int8": "轻量极速默认首选 · CPU ~20× 实时，支持中/英/日/韩/粤原生 ITN 与自动标点。",
+    "firered-asr2-ctc-int8": "2026 普通话 SOTA · 强于中英混说与 20+ 方言口音，非自回归 CTC 高吞吐。",
+    "firered-asr2-aed-int8": "FireRedASR2 完整 Encoder-Decoder 旗舰精度版，面向高难普通话与专业长语料。",
+    "funasr-nano-int8": "LLM-ASR 架构（含 Qwen3-0.6B 分词）· 强于远场噪声、方言口语与自然 ITN。",
+    "qwen3-asr-0.6b-int8": "通义 Qwen3-ASR 0.6B INT8 · 高速语流、粤语及多语种中英混说表现优异。",
+    "paraformer-zh-int8": "经典轻量普通话非自回归模型 · 体积小巧、长时广播录播稳健低延迟。",
+    "whisper-large-v3-turbo-int8": "MIT 多语种 ONNX 方案 · 仅拉取 3 个 INT8 运行时文件，零 av / faster-whisper。",
+    "asr-env-cpu": "独立 uv Python 3.12 隔离运行环境（sherpa-onnx 2.0.3 + numpy，零主进程 CUDA 冲突）。",
 }
 
 _STATUS_LABELS_ZH: dict[AssetInstallStatus, str] = {
@@ -132,6 +204,40 @@ def format_speed(speed_bps: float) -> str:
     if rate < 1024.0 * 1024.0:
         return f"{rate / 1024.0:.1f} KB/s"
     return f"{rate / (1024.0 * 1024.0):.1f} MB/s"
+
+
+def format_count(count: int) -> str:
+    """Format download / like counts concisely (e.g. `12.4k`, `1.2M`)."""
+    val = max(0, int(count))
+    if val < 1_000:
+        return str(val)
+    if val < 1_000_000:
+        return f"{val / 1_000.0:.1f}k" if val < 100_000 else f"{val / 1_000.0:.0f}k"
+    return f"{val / 1_000_000.0:.2f}M"
+
+
+def engine_display_name(raw_engine: str) -> str:
+    """Return a clean human-readable display name for any engine identifier."""
+    cleaned = raw_engine.strip()
+    if not cleaned:
+        return "通用文件"
+    return _ENGINE_DISPLAY_NAMES.get(cleaned.lower(), cleaned)
+
+
+def asset_capability_zh(spec: ManagedAssetSpec, *, is_custom_hf: bool = False) -> str:
+    """Return a concise localized Chinese capability summary for a catalog card."""
+    curated = _CURATED_CAPABILITY_ZH.get(spec.asset_id)
+    if curated:
+        return curated
+    if is_custom_hf and spec.hf_repo_id:
+        eng = engine_display_name(spec.engine)
+        return f"用户从 Hugging Face 安装的 {eng} 离线语音模型（{spec.hf_repo_id}）。"
+    return spec.description
+
+
+def custom_hf_asset_id(repo_id: str) -> str:
+    """Return the canonical custom `asset_id` for a Hugging Face `owner/repo` slug."""
+    return f"hf-{sanitize_hf_repo_slug(repo_id)}"
 
 
 def status_label_zh(status: AssetInstallStatus) -> str:
@@ -204,13 +310,11 @@ def _directory_disk_bytes(root: Path, *, max_entries: int = 50_000) -> int:
 
 def _to_asr_engine_name(raw_engine: str) -> AsrEngineName:
     cleaned = raw_engine.strip().lower()
-    if cleaned == "sensevoice":
-        return "sensevoice"
-    if cleaned == "paraformer":
-        return "paraformer"
-    if cleaned == "whisper":
-        return "whisper"
-    raise ValueError(f"Unsupported ASR engine {raw_engine!r}; expected sensevoice, paraformer, or whisper")
+    matched = _ASR_ENGINE_MAP.get(cleaned)
+    if matched is not None:
+        return matched
+    supported = ", ".join(sorted(_ASR_ENGINE_MAP))
+    raise ValueError(f"Unsupported ASR engine {raw_engine!r}; expected one of: {supported}")
 
 
 def _normalize_tool_key(asset_id_or_tool: str) -> str:
@@ -224,7 +328,7 @@ def _normalize_tool_key(asset_id_or_tool: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class AssetItemState:
-    """Point-in-time view model for a single managed asset card & inspector."""
+    """Point-in-time view model for a single managed or custom-HF asset card & inspector."""
 
     spec: ManagedAssetSpec
     progress: AssetDownloadProgress
@@ -240,6 +344,7 @@ class AssetItemState:
     is_active_download: bool
     is_queued: bool
     is_blocked_by_privacy_lock: bool
+    is_custom_hf: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,6 +364,33 @@ class HubSummary:
     category_counts: dict[str, int]
 
 
+@dataclass(frozen=True, slots=True)
+class HfSearchState:
+    """Point-in-time state for LM Studio-style Hugging Face model search."""
+
+    query: str = ""
+    sort: str = "downloads"
+    loading: bool = False
+    results: tuple[HfSearchModelSummary, ...] = ()
+    error: str = ""
+    blocked_by_privacy_lock: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class HfRepoInspectState:
+    """Point-in-time file-tree inspection state for a selected Hugging Face repo."""
+
+    repo_id: str = ""
+    loading: bool = False
+    summary: HfSearchModelSummary | None = None
+    files: tuple[HfRepoFileEntry, ...] = ()
+    detected_engine: str = ""
+    total_size_bytes: int = 0
+    license_spdx: str = ""
+    error: str = ""
+    blocked_by_privacy_lock: bool = False
+
+
 @dataclass(slots=True)
 class ModelHubListener:
     """Optional callback hooks registered by UI bridges or pure-Python observers."""
@@ -269,10 +401,13 @@ class ModelHubListener:
     on_config_changed: Callable[[WieldConfig], None] | None = None
     on_privacy_lock_changed: Callable[[bool], None] | None = None
     on_error: Callable[[str, str], None] | None = None
+    on_hf_search_updated: Callable[[HfSearchState], None] | None = None
+    on_hf_inspect_updated: Callable[[HfRepoInspectState], None] | None = None
+    on_hf_download_progress: Callable[[str, AssetDownloadProgress], None] | None = None
 
 
 class ModelHubController:
-    """Thread-safe pure-Python orchestrator for Model Hub downloads, config, and inspection."""
+    """Thread-safe pure-Python orchestrator for Model Hub downloads, HF search, config, and inspection."""
 
     def __init__(
         self,
@@ -280,6 +415,7 @@ class ModelHubController:
         *,
         config_manager: ConfigManager | None = None,
         downloader: AssetDownloader | None = None,
+        hf_client: HuggingFaceHubClient | None = None,
         catalog: Sequence[ManagedAssetSpec] | None = None,
         readonly_mounts: Sequence[Path] = (),
         chunk_size: int = DEFAULT_CHUNK_SIZE,
@@ -297,19 +433,40 @@ class ModelHubController:
         self._injected_downloader = downloader is not None
 
         if downloader is not None:
-            self._catalog: tuple[ManagedAssetSpec, ...] = tuple(catalog) if catalog is not None else downloader.catalog
+            self._base_catalog: tuple[ManagedAssetSpec, ...] = (
+                tuple(catalog) if catalog is not None else downloader.catalog
+            )
             self._effective_paths = downloader.paths
             self._downloader = downloader
             self._downloader.set_privacy_lock(self._config.privacy_lock)
             for mount in self._readonly_mounts:
                 self._downloader.add_readonly_mount(mount)
         else:
-            self._catalog = tuple(catalog) if catalog is not None else MANAGED_ASSETS
+            self._base_catalog = tuple(catalog) if catalog is not None else MANAGED_ASSETS
             self._effective_paths = self._compute_effective_paths(self._config)
+            self._catalog: tuple[ManagedAssetSpec, ...] = self._base_catalog
+            self._specs_by_id: dict[str, ManagedAssetSpec] = {}
+            self._custom_asset_ids: set[str] = set()
+            self._rebuild_catalog_locked()
             self._downloader = self._build_owned_downloader(self._effective_paths, self._config)
 
-        self._specs_by_id: dict[str, ManagedAssetSpec] = {spec.asset_id: spec for spec in self._catalog}
+        if downloader is not None:
+            self._catalog = self._base_catalog
+            self._specs_by_id = {}
+            self._custom_asset_ids = set()
+            self._rebuild_catalog_locked()
+
+        if hf_client is not None:
+            self._hf_client = hf_client
+        else:
+            self._hf_client = HuggingFaceHubClient(
+                privacy_lock_getter=self._get_privacy_lock,
+                network_config_getter=self._get_network_config,
+                hf_endpoint_getter=self._get_hf_endpoint,
+            )
+
         self._progress_by_id: dict[str, AssetDownloadProgress] = {}
+        self._target_path_cache: dict[tuple[Path, Path, Path, str, str], Path] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._worker_threads: dict[str, threading.Thread] = {}
         self._active_downloads: set[str] = set()
@@ -318,11 +475,37 @@ class ModelHubController:
         self._bundle_thread: threading.Thread | None = None
         self._listeners: list[ModelHubListener] = []
 
+        # Hugging Face search, inspection, and ad-hoc repo download state
+        self._hf_search_state = HfSearchState()
+        self._hf_inspect_state = HfRepoInspectState()
+        self._hf_summaries_by_repo: dict[str, HfSearchModelSummary] = {}
+        self._hf_inspect_cache: dict[str, HfRepoInspectState] = {}
+        self._hf_download_progress: dict[str, AssetDownloadProgress] = {}
+        self._hf_cancel_events: dict[str, threading.Event] = {}
+        self._hf_download_threads: dict[str, threading.Thread] = {}
+        self._hf_active_repos: set[str] = set()
+        self._hf_search_seq = 0
+        self._hf_inspect_seq = 0
+        self._hf_search_thread: threading.Thread | None = None
+        self._hf_inspect_thread: threading.Thread | None = None
+
         self.refresh_all()
 
     # ------------------------------------------------------------------
     # Properties & Listener Subscription
     # ------------------------------------------------------------------
+
+    def _get_privacy_lock(self) -> bool:
+        with self._lock:
+            return bool(self._config.privacy_lock)
+
+    def _get_network_config(self) -> NetworkConfig:
+        with self._lock:
+            return self._config.network
+
+    def _get_hf_endpoint(self) -> str:
+        with self._lock:
+            return self._config.custom_hf_endpoint
 
     @property
     def base_paths(self) -> WieldPaths:
@@ -348,13 +531,28 @@ class ModelHubController:
             return self._downloader
 
     @property
+    def hf_client(self) -> HuggingFaceHubClient:
+        return self._hf_client
+
+    @property
     def catalog(self) -> tuple[ManagedAssetSpec, ...]:
-        return self._catalog
+        with self._lock:
+            return self._catalog
 
     @property
     def privacy_lock(self) -> bool:
         with self._lock:
             return bool(self._config.privacy_lock)
+
+    @property
+    def hf_search_state(self) -> HfSearchState:
+        with self._lock:
+            return self._hf_search_state
+
+    @property
+    def hf_inspect_state(self) -> HfRepoInspectState:
+        with self._lock:
+            return self._hf_inspect_state
 
     def add_listener(self, listener: ModelHubListener) -> Callable[[], None]:
         with self._lock:
@@ -404,9 +602,46 @@ class ModelHubController:
             if listener.on_error is not None:
                 listener.on_error(asset_id, message)
 
+    def _notify_hf_search_updated(self, state: HfSearchState) -> None:
+        for listener in self._snapshot_listeners():
+            if listener.on_hf_search_updated is not None:
+                listener.on_hf_search_updated(state)
+
+    def _notify_hf_inspect_updated(self, state: HfRepoInspectState) -> None:
+        for listener in self._snapshot_listeners():
+            if listener.on_hf_inspect_updated is not None:
+                listener.on_hf_inspect_updated(state)
+
+    def _notify_hf_download_progress(self, repo_id: str, progress: AssetDownloadProgress) -> None:
+        for listener in self._snapshot_listeners():
+            if listener.on_hf_download_progress is not None:
+                listener.on_hf_download_progress(repo_id, progress)
+
     # ------------------------------------------------------------------
-    # Downloader & Effective Path Sync
+    # Catalog Merging, Downloader & Effective Path Sync
     # ------------------------------------------------------------------
+
+    def _rebuild_catalog_locked(self) -> None:
+        merged: list[ManagedAssetSpec] = list(self._base_catalog)
+        seen_ids: set[str] = {spec.asset_id for spec in merged}
+        custom_ids: set[str] = set()
+
+        for entry in self._config.custom_asr_models:
+            try:
+                spec = make_custom_hf_asset_spec(entry)
+            except ValueError:
+                continue
+            if spec.asset_id in seen_ids:
+                continue
+            merged.append(spec)
+            seen_ids.add(spec.asset_id)
+            custom_ids.add(spec.asset_id)
+
+        self._catalog = tuple(merged)
+        self._specs_by_id = {spec.asset_id: spec for spec in self._catalog}
+        self._custom_asset_ids = custom_ids
+        if hasattr(self, "_target_path_cache"):
+            self._target_path_cache.clear()
 
     def _compute_effective_paths(self, cfg: WieldConfig) -> WieldPaths:
         raw_models = cfg.models_dir.strip()
@@ -423,6 +658,7 @@ class ModelHubController:
             tool_paths=cfg.tool_paths,
             readonly_mounts=self._readonly_mounts,
             catalog=self._catalog,
+            network_config_getter=self._get_network_config,
             trust_env=False,
         )
 
@@ -430,6 +666,7 @@ class ModelHubController:
         new_paths = self._compute_effective_paths(cfg)
         paths_changed = new_paths.models != self._effective_paths.models
         self._effective_paths = new_paths
+        self._target_path_cache.clear()
 
         if not self._injected_downloader or rebuild_for_paths or paths_changed:
             self._downloader = self._build_owned_downloader(self._effective_paths, cfg)
@@ -468,6 +705,36 @@ class ModelHubController:
         host = urlsplit(url).hostname or ""
         return not is_loopback_host(host)
 
+    def _cached_target_path_locked(self, spec: ManagedAssetSpec) -> Path:
+        cache_key = (
+            self._effective_paths.models,
+            self._effective_paths.bin,
+            self._effective_paths.envs,
+            spec.asset_id,
+            spec.relative_target,
+        )
+        cached = self._target_path_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        resolved = self._downloader.target_path_for(spec)
+        self._target_path_cache[cache_key] = resolved
+        return resolved
+
+    def _partial_bytes_for_spec_locked(self, spec: ManagedAssetSpec, *, target_path: Path | None = None) -> int:
+        base_target = target_path if target_path is not None else self._cached_target_path_locked(spec)
+        part_path = base_target.with_name(f"{base_target.name}.wield.part")
+        if part_path.is_file():
+            try:
+                size = int(part_path.stat().st_size)
+                if size > 0:
+                    return size
+            except OSError:
+                pass
+        staging_dir = base_target.parent / f"{base_target.name}.wield-staging"
+        if staging_dir.is_dir():
+            return _directory_disk_bytes(staging_dir)
+        return 0
+
     def _build_item_state_locked(self, spec: ManagedAssetSpec) -> AssetItemState:
         progress = self._progress_by_id.get(spec.asset_id)
         if progress is None:
@@ -476,10 +743,16 @@ class ModelHubController:
 
         effective_url = self._resolve_url_locked(spec)
         custom_url = self._config.custom_download_urls.get(spec.asset_id, "").strip()
-        target_path = self._downloader.target_path_for(spec)
-        part_path = self._downloader.part_path_for(spec)
-        partial_bytes = part_path.stat().st_size if part_path.is_file() else 0
-        has_partial = partial_bytes > 0 and progress.status != AssetInstallStatus.INSTALLED
+        target_path = self._cached_target_path_locked(spec)
+        part_path = target_path.with_name(f"{target_path.name}.wield.part")
+        staging_dir = target_path.parent / f"{target_path.name}.wield-staging"
+        is_active = progress.status in (AssetInstallStatus.DOWNLOADING, AssetInstallStatus.VERIFYING)
+        if is_active or progress.status == AssetInstallStatus.INSTALLED:
+            partial_bytes = 0
+            has_partial = False
+        else:
+            partial_bytes = self._partial_bytes_for_spec_locked(spec, target_path=target_path)
+            has_partial = partial_bytes > 0
 
         manual_override = False
         if spec.kind == AssetKind.BINARY_TOOL:
@@ -489,14 +762,19 @@ class ModelHubController:
             )
 
         local_path_str = progress.local_path or str(target_path)
-        local_path_obj = Path(local_path_str)
-        is_readonly = self._downloader.is_readonly_path(target_path) or self._downloader.is_readonly_path(
-            local_path_obj
-        )
-        managed_exists = target_path.exists() or part_path.is_file()
-        is_active = progress.status in (AssetInstallStatus.DOWNLOADING, AssetInstallStatus.VERIFYING)
-        is_deletable = (
-            not is_readonly and not is_active and managed_exists and not (manual_override and not managed_exists)
+        if not self._readonly_mounts:
+            is_readonly = False
+        elif is_active:
+            is_readonly = any(target_path.is_relative_to(mount) for mount in self._readonly_mounts)
+        else:
+            local_path_obj = Path(local_path_str)
+            is_readonly = self._downloader.is_readonly_path(target_path) or self._downloader.is_readonly_path(
+                local_path_obj
+            )
+        managed_exists = (not is_active) and (target_path.exists() or part_path.is_file() or staging_dir.is_dir())
+        is_custom_hf = spec.asset_id in self._custom_asset_ids
+        is_deletable = (not is_readonly and not is_active and managed_exists) or (
+            is_custom_hf and not is_readonly and not is_active
         )
         is_default_asr = spec.kind == AssetKind.ASR_MODEL and self._config.asr.default_model_id.strip() == spec.asset_id
 
@@ -515,10 +793,11 @@ class ModelHubController:
             is_active_download=is_active,
             is_queued=spec.asset_id in self._queued_ids,
             is_blocked_by_privacy_lock=self._is_url_blocked_locked(effective_url),
+            is_custom_hf=is_custom_hf,
         )
 
     def refresh_all(self, *, verify_integrity: bool = False) -> dict[str, AssetItemState]:
-        """Re-inspect all managed assets from disk without overwriting active transfers."""
+        """Re-inspect all managed and custom-HF assets from disk without overwriting active transfers."""
         with self._lock:
             for spec in self._catalog:
                 current = self._progress_by_id.get(spec.asset_id)
@@ -555,6 +834,8 @@ class ModelHubController:
             return self._build_item_state_locked(spec)
 
     def list_states(self, category: AssetCategory = "all") -> list[AssetItemState]:
+        if category == "hf_search":
+            return []
         with self._lock:
             result: list[AssetItemState] = []
             for spec in self._catalog:
@@ -568,7 +849,7 @@ class ModelHubController:
             states = [self._build_item_state_locked(spec) for spec in self._catalog]
             by_id = {st.spec.asset_id: st for st in states}
             ready_count = sum(1 for st in states if st.progress.status == AssetInstallStatus.INSTALLED)
-            active_count = sum(1 for st in states if st.is_active_download)
+            active_count = sum(1 for st in states if st.is_active_download) + len(self._hf_active_repos)
             missing_essential = tuple(
                 aid
                 for aid in ESSENTIAL_SUBTITLE_BUNDLE_IDS
@@ -603,19 +884,843 @@ class ModelHubController:
 
     def resolved_open_directory(self, asset_id: str) -> Path:
         """Return the directory that `打开目录` should reveal for `asset_id`."""
-        state = self.get_state(asset_id)
+        with self._lock:
+            spec = self._specs_by_id[asset_id]
+            state = self._build_item_state_locked(spec)
+            target = self._downloader.target_path_for(spec)
         candidate = Path(state.local_path)
         if candidate.is_dir():
             return candidate
         if candidate.is_file():
             return candidate.parent
-        target = self._downloader.target_path_for(asset_id)
         if target.is_dir():
             return target
         return target.parent
 
+    def installed_hf_repos(self) -> dict[str, str]:
+        """Return `{repo_id_lower: asset_id}` for every curated or custom HF asset currently installed."""
+        with self._lock:
+            installed: dict[str, str] = {}
+            for spec in self._catalog:
+                if not spec.hf_repo_id.strip():
+                    continue
+                st = self._build_item_state_locked(spec)
+                if st.progress.status == AssetInstallStatus.INSTALLED:
+                    installed[spec.hf_repo_id.strip().lower()] = spec.asset_id
+            return installed
+
+    def get_cached_hf_inspect(self, repo_id: str) -> HfRepoInspectState | None:
+        with self._lock:
+            return self._hf_inspect_cache.get(repo_id.strip())
+
+    def get_hf_download_progress(self, repo_id: str) -> AssetDownloadProgress | None:
+        with self._lock:
+            return self._hf_download_progress.get(repo_id.strip())
+
+    def active_hf_downloads(self) -> dict[str, AssetDownloadProgress]:
+        with self._lock:
+            return dict(self._hf_download_progress)
+
     # ------------------------------------------------------------------
-    # Download, Cancel, Resume & Essential Bundle Queue
+    # Hugging Face Search, Tree Inspection & Ad-Hoc Multi-File Downloads
+    # ------------------------------------------------------------------
+
+    def search_huggingface(
+        self,
+        query: str,
+        *,
+        sort: str = "downloads",
+        limit: int = 20,
+    ) -> list[HfSearchModelSummary]:
+        """Synchronously search Hugging Face Hub or resolve a pasted `owner/repo` / URL."""
+        cleaned_query = query.strip()
+        cleaned_sort = sort.strip() or "downloads"
+
+        if self.privacy_lock:
+            blocked_state = HfSearchState(
+                query=cleaned_query,
+                sort=cleaned_sort,
+                loading=False,
+                results=(),
+                error=HF_PRIVACY_LOCK_NOTICE,
+                blocked_by_privacy_lock=True,
+            )
+            with self._lock:
+                self._hf_search_state = blocked_state
+            self._notify_hf_search_updated(blocked_state)
+            raise OfflinePrivacyBlockedError(HF_PRIVACY_LOCK_NOTICE)
+
+        direct_repo, free_query = parse_hf_query_or_repo(cleaned_query)
+        try:
+            if direct_repo is not None:
+                try:
+                    direct_summary = self._hf_client.fetch_repo_summary(direct_repo)
+                    results = [direct_summary]
+                    if direct_summary.files:
+                        inspect_snapshot = HfRepoInspectState(
+                            repo_id=direct_summary.repo_id,
+                            loading=False,
+                            summary=direct_summary,
+                            files=direct_summary.files,
+                            detected_engine=direct_summary.detected_engine,
+                            total_size_bytes=direct_summary.estimated_size_bytes,
+                            license_spdx=direct_summary.license_spdx,
+                            error="",
+                            blocked_by_privacy_lock=False,
+                        )
+                        with self._lock:
+                            self._hf_inspect_cache[direct_summary.repo_id] = inspect_snapshot
+                except HuggingFaceHubError:
+                    results = self._hf_client.search_models(direct_repo, limit=limit, sort=cleaned_sort)
+            else:
+                results = self._hf_client.search_models(free_query, limit=limit, sort=cleaned_sort)
+        except OfflinePrivacyBlockedError:
+            blocked_state = HfSearchState(
+                query=cleaned_query,
+                sort=cleaned_sort,
+                loading=False,
+                results=(),
+                error=HF_PRIVACY_LOCK_NOTICE,
+                blocked_by_privacy_lock=True,
+            )
+            with self._lock:
+                self._hf_search_state = blocked_state
+            self._notify_hf_search_updated(blocked_state)
+            raise
+        except (HuggingFaceHubError, ValueError) as exc:
+            err_state = HfSearchState(
+                query=cleaned_query,
+                sort=cleaned_sort,
+                loading=False,
+                results=(),
+                error=f"搜索 Hugging Face 模型失败：{exc}",
+                blocked_by_privacy_lock=False,
+            )
+            with self._lock:
+                self._hf_search_state = err_state
+            self._notify_hf_search_updated(err_state)
+            raise
+
+        next_state = HfSearchState(
+            query=cleaned_query,
+            sort=cleaned_sort,
+            loading=False,
+            results=tuple(results),
+            error="",
+            blocked_by_privacy_lock=False,
+        )
+        with self._lock:
+            for item in results:
+                self._hf_summaries_by_repo[item.repo_id] = item
+            self._hf_search_state = next_state
+        self._notify_hf_search_updated(next_state)
+        return results
+
+    def start_hf_search(
+        self,
+        query: str,
+        *,
+        sort: str = "downloads",
+        limit: int = 20,
+    ) -> bool:
+        """Start a non-blocking Hugging Face search on a daemon thread (UI entry point)."""
+        cleaned_query = query.strip()
+        cleaned_sort = sort.strip() or "downloads"
+
+        if self.privacy_lock:
+            blocked_state = HfSearchState(
+                query=cleaned_query,
+                sort=cleaned_sort,
+                loading=False,
+                results=(),
+                error=HF_PRIVACY_LOCK_NOTICE,
+                blocked_by_privacy_lock=True,
+            )
+            with self._lock:
+                self._hf_search_seq += 1
+                self._hf_search_state = blocked_state
+            self._notify_hf_search_updated(blocked_state)
+            return False
+
+        with self._lock:
+            self._hf_search_seq += 1
+            seq = self._hf_search_seq
+            loading_state = HfSearchState(
+                query=cleaned_query,
+                sort=cleaned_sort,
+                loading=True,
+                results=self._hf_search_state.results,
+                error="",
+                blocked_by_privacy_lock=False,
+            )
+            self._hf_search_state = loading_state
+
+        self._notify_hf_search_updated(loading_state)
+
+        def _worker() -> None:
+            try:
+                direct_repo, free_query = parse_hf_query_or_repo(cleaned_query)
+                if self.privacy_lock:
+                    raise OfflinePrivacyBlockedError(HF_PRIVACY_LOCK_NOTICE)
+                if direct_repo is not None:
+                    try:
+                        direct_summary = self._hf_client.fetch_repo_summary(direct_repo)
+                        results = [direct_summary]
+                        if direct_summary.files:
+                            snap = HfRepoInspectState(
+                                repo_id=direct_summary.repo_id,
+                                loading=False,
+                                summary=direct_summary,
+                                files=direct_summary.files,
+                                detected_engine=direct_summary.detected_engine,
+                                total_size_bytes=direct_summary.estimated_size_bytes,
+                                license_spdx=direct_summary.license_spdx,
+                            )
+                            with self._lock:
+                                self._hf_inspect_cache[direct_summary.repo_id] = snap
+                    except HuggingFaceHubError:
+                        results = self._hf_client.search_models(direct_repo, limit=limit, sort=cleaned_sort)
+                else:
+                    results = self._hf_client.search_models(free_query, limit=limit, sort=cleaned_sort)
+                final_state = HfSearchState(
+                    query=cleaned_query,
+                    sort=cleaned_sort,
+                    loading=False,
+                    results=tuple(results),
+                    error="",
+                    blocked_by_privacy_lock=False,
+                )
+            except OfflinePrivacyBlockedError:
+                results = []
+                final_state = HfSearchState(
+                    query=cleaned_query,
+                    sort=cleaned_sort,
+                    loading=False,
+                    results=(),
+                    error=HF_PRIVACY_LOCK_NOTICE,
+                    blocked_by_privacy_lock=True,
+                )
+            except Exception as exc:
+                results = []
+                final_state = HfSearchState(
+                    query=cleaned_query,
+                    sort=cleaned_sort,
+                    loading=False,
+                    results=(),
+                    error=f"搜索 Hugging Face 模型失败：{exc}",
+                    blocked_by_privacy_lock=False,
+                )
+
+            should_notify = False
+            with self._lock:
+                if seq == self._hf_search_seq:
+                    for item in results:
+                        self._hf_summaries_by_repo[item.repo_id] = item
+                    self._hf_search_state = final_state
+                    should_notify = True
+            if should_notify:
+                self._notify_hf_search_updated(final_state)
+
+        thread = threading.Thread(target=_worker, name="wield-hf-search", daemon=True)
+        with self._lock:
+            self._hf_search_thread = thread
+        thread.start()
+        return True
+
+    def inspect_hf_repo(self, repo_id: str) -> HfRepoInspectState:
+        """Synchronously inspect a Hugging Face repository's runtime file tree & detected ASR engine."""
+        validated_repo = validate_hf_repo_id(repo_id)
+        with self._lock:
+            existing_summary = self._hf_summaries_by_repo.get(validated_repo)
+
+        if self.privacy_lock:
+            blocked_state = HfRepoInspectState(
+                repo_id=validated_repo,
+                loading=False,
+                summary=existing_summary,
+                files=(),
+                detected_engine=existing_summary.detected_engine if existing_summary else "",
+                total_size_bytes=existing_summary.estimated_size_bytes if existing_summary else 0,
+                license_spdx=existing_summary.license_spdx if existing_summary else "",
+                error=HF_PRIVACY_LOCK_NOTICE,
+                blocked_by_privacy_lock=True,
+            )
+            with self._lock:
+                self._hf_inspect_state = blocked_state
+            self._notify_hf_inspect_updated(blocked_state)
+            raise OfflinePrivacyBlockedError(HF_PRIVACY_LOCK_NOTICE)
+
+        try:
+            files = self._hf_client.fetch_repo_tree(validated_repo, include_all=False)
+        except OfflinePrivacyBlockedError:
+            blocked_state = HfRepoInspectState(
+                repo_id=validated_repo,
+                loading=False,
+                summary=existing_summary,
+                error=HF_PRIVACY_LOCK_NOTICE,
+                blocked_by_privacy_lock=True,
+            )
+            with self._lock:
+                self._hf_inspect_state = blocked_state
+            self._notify_hf_inspect_updated(blocked_state)
+            raise
+        except (HuggingFaceHubError, ValueError) as exc:
+            err_state = HfRepoInspectState(
+                repo_id=validated_repo,
+                loading=False,
+                summary=existing_summary,
+                error=f"读取仓库文件列表失败：{exc}",
+                blocked_by_privacy_lock=False,
+            )
+            with self._lock:
+                self._hf_inspect_state = err_state
+            self._notify_hf_inspect_updated(err_state)
+            raise
+
+        detected = detect_sherpa_engine_from_files([f.path for f in files], repo_id=validated_repo)
+        if not detected and existing_summary is not None:
+            detected = existing_summary.detected_engine
+        total_size = sum(max(0, int(f.size_bytes)) for f in files)
+        license_spdx = existing_summary.license_spdx if existing_summary is not None else ""
+        author = existing_summary.author if existing_summary is not None else validated_repo.partition("/")[0]
+
+        enriched_summary = HfSearchModelSummary(
+            repo_id=validated_repo,
+            author=author,
+            downloads=existing_summary.downloads if existing_summary is not None else 0,
+            likes=existing_summary.likes if existing_summary is not None else 0,
+            license_spdx=license_spdx,
+            last_modified=existing_summary.last_modified if existing_summary is not None else "",
+            tags=existing_summary.tags if existing_summary is not None else (),
+            detected_engine=detected,
+            estimated_size_bytes=total_size,
+            files=files,
+        )
+        inspected_state = HfRepoInspectState(
+            repo_id=validated_repo,
+            loading=False,
+            summary=enriched_summary,
+            files=files,
+            detected_engine=detected,
+            total_size_bytes=total_size,
+            license_spdx=license_spdx,
+            error="",
+            blocked_by_privacy_lock=False,
+        )
+        with self._lock:
+            self._hf_summaries_by_repo[validated_repo] = enriched_summary
+            self._hf_inspect_cache[validated_repo] = inspected_state
+            self._hf_inspect_state = inspected_state
+            # Refresh matching entry inside latest search results so card shows updated size & engine.
+            if self._hf_search_state.results:
+                updated_results = tuple(
+                    enriched_summary if item.repo_id == validated_repo else item
+                    for item in self._hf_search_state.results
+                )
+                self._hf_search_state = replace(self._hf_search_state, results=updated_results)
+        self._notify_hf_inspect_updated(inspected_state)
+        return inspected_state
+
+    def start_hf_inspect(self, repo_id: str, *, force_refresh: bool = False) -> bool:
+        """Start a non-blocking Hugging Face file-tree inspection on a daemon thread."""
+        validated_repo = validate_hf_repo_id(repo_id)
+
+        with self._lock:
+            existing_summary = self._hf_summaries_by_repo.get(validated_repo)
+            cached = self._hf_inspect_cache.get(validated_repo)
+
+        if not force_refresh and cached is not None and cached.files and not cached.error:
+            with self._lock:
+                self._hf_inspect_seq += 1
+                self._hf_inspect_state = cached
+            self._notify_hf_inspect_updated(cached)
+            return True
+
+        if self.privacy_lock:
+            blocked_state = HfRepoInspectState(
+                repo_id=validated_repo,
+                loading=False,
+                summary=existing_summary,
+                files=(),
+                detected_engine=existing_summary.detected_engine if existing_summary else "",
+                total_size_bytes=existing_summary.estimated_size_bytes if existing_summary else 0,
+                license_spdx=existing_summary.license_spdx if existing_summary else "",
+                error=HF_PRIVACY_LOCK_NOTICE,
+                blocked_by_privacy_lock=True,
+            )
+            with self._lock:
+                self._hf_inspect_seq += 1
+                self._hf_inspect_state = blocked_state
+            self._notify_hf_inspect_updated(blocked_state)
+            return False
+
+        with self._lock:
+            self._hf_inspect_seq += 1
+            seq = self._hf_inspect_seq
+            loading_state = HfRepoInspectState(
+                repo_id=validated_repo,
+                loading=True,
+                summary=existing_summary,
+                files=existing_summary.files if existing_summary is not None else (),
+                detected_engine=existing_summary.detected_engine if existing_summary is not None else "",
+                total_size_bytes=existing_summary.estimated_size_bytes if existing_summary is not None else 0,
+                license_spdx=existing_summary.license_spdx if existing_summary is not None else "",
+                error="",
+                blocked_by_privacy_lock=False,
+            )
+            self._hf_inspect_state = loading_state
+
+        self._notify_hf_inspect_updated(loading_state)
+
+        def _worker() -> None:
+            try:
+                if self.privacy_lock:
+                    raise OfflinePrivacyBlockedError(HF_PRIVACY_LOCK_NOTICE)
+                files = self._hf_client.fetch_repo_tree(validated_repo, include_all=False)
+                detected = detect_sherpa_engine_from_files([f.path for f in files], repo_id=validated_repo)
+                with self._lock:
+                    summary_now = self._hf_summaries_by_repo.get(validated_repo)
+                if not detected and summary_now is not None:
+                    detected = summary_now.detected_engine
+                total_size = sum(max(0, int(f.size_bytes)) for f in files)
+                license_spdx = summary_now.license_spdx if summary_now is not None else ""
+                author = summary_now.author if summary_now is not None else validated_repo.partition("/")[0]
+                enriched = HfSearchModelSummary(
+                    repo_id=validated_repo,
+                    author=author,
+                    downloads=summary_now.downloads if summary_now is not None else 0,
+                    likes=summary_now.likes if summary_now is not None else 0,
+                    license_spdx=license_spdx,
+                    last_modified=summary_now.last_modified if summary_now is not None else "",
+                    tags=summary_now.tags if summary_now is not None else (),
+                    detected_engine=detected,
+                    estimated_size_bytes=total_size,
+                    files=files,
+                )
+                final_state = HfRepoInspectState(
+                    repo_id=validated_repo,
+                    loading=False,
+                    summary=enriched,
+                    files=files,
+                    detected_engine=detected,
+                    total_size_bytes=total_size,
+                    license_spdx=license_spdx,
+                    error="",
+                    blocked_by_privacy_lock=False,
+                )
+            except OfflinePrivacyBlockedError:
+                enriched = None
+                final_state = HfRepoInspectState(
+                    repo_id=validated_repo,
+                    loading=False,
+                    summary=existing_summary,
+                    error=HF_PRIVACY_LOCK_NOTICE,
+                    blocked_by_privacy_lock=True,
+                )
+            except Exception as exc:
+                enriched = None
+                final_state = HfRepoInspectState(
+                    repo_id=validated_repo,
+                    loading=False,
+                    summary=existing_summary,
+                    error=f"读取仓库文件列表失败：{exc}",
+                    blocked_by_privacy_lock=False,
+                )
+
+            should_notify = False
+            with self._lock:
+                if enriched is not None:
+                    self._hf_summaries_by_repo[validated_repo] = enriched
+                    self._hf_inspect_cache[validated_repo] = final_state
+                    if self._hf_search_state.results:
+                        updated_results = tuple(
+                            enriched if item.repo_id == validated_repo else item
+                            for item in self._hf_search_state.results
+                        )
+                        self._hf_search_state = replace(self._hf_search_state, results=updated_results)
+                if seq == self._hf_inspect_seq:
+                    self._hf_inspect_state = final_state
+                    should_notify = True
+            if should_notify:
+                self._notify_hf_inspect_updated(final_state)
+
+        thread = threading.Thread(target=_worker, name="wield-hf-inspect", daemon=True)
+        with self._lock:
+            self._hf_inspect_thread = thread
+        thread.start()
+        return True
+
+    def _resolve_custom_asset_id_for_repo_locked(self, repo_id: str) -> str:
+        repo_lower = repo_id.strip().lower()
+        for entry in self._config.custom_asr_models:
+            if entry.hf_repo_id.strip().lower() == repo_lower:
+                return entry.asset_id
+        return custom_hf_asset_id(repo_id)
+
+    def _run_hf_repo_download(
+        self,
+        repo_id: str,
+        *,
+        files: Sequence[HfRepoFileEntry] | None = None,
+        display_name: str = "",
+        engine: str = "",
+        license_spdx: str = "",
+        cancel_event: threading.Event,
+    ) -> AssetDownloadProgress:
+        validated_repo = validate_hf_repo_id(repo_id)
+        slug = sanitize_hf_repo_slug(validated_repo)
+
+        with self._lock:
+            asset_id = self._resolve_custom_asset_id_for_repo_locked(validated_repo)
+            cached_inspect = self._hf_inspect_cache.get(validated_repo)
+            cached_summary = self._hf_summaries_by_repo.get(validated_repo)
+            downloader = self._downloader
+            effective_models = self._effective_paths.models
+            hf_endpoint = self._config.custom_hf_endpoint
+            privacy_lock = bool(self._config.privacy_lock)
+
+        if privacy_lock:
+            blocked = AssetDownloadProgress(
+                asset_id=asset_id,
+                status=AssetInstallStatus.ERROR,
+                message=HF_PRIVACY_LOCK_NOTICE,
+            )
+            with self._lock:
+                self._hf_download_progress[validated_repo] = blocked
+            self._notify_hf_download_progress(validated_repo, blocked)
+            self._notify_error(asset_id, HF_PRIVACY_LOCK_NOTICE)
+            self._notify_state_changed()
+            raise OfflinePrivacyBlockedError(HF_PRIVACY_LOCK_NOTICE)
+
+        resolved_files: tuple[HfRepoFileEntry, ...]
+        if files is not None and len(files) > 0:
+            resolved_files = tuple(files)
+        elif cached_inspect is not None and cached_inspect.files:
+            resolved_files = cached_inspect.files
+        elif cached_summary is not None and cached_summary.files:
+            resolved_files = cached_summary.files
+        else:
+            resolved_files = self._hf_client.fetch_repo_tree(validated_repo, include_all=False)
+
+        if not resolved_files:
+            err = AssetDownloadError(f"仓库 {validated_repo} 中未找到可下载的运行时模型文件。")
+            failed = AssetDownloadProgress(
+                asset_id=asset_id,
+                status=AssetInstallStatus.ERROR,
+                message=str(err),
+            )
+            with self._lock:
+                self._hf_download_progress[validated_repo] = failed
+            self._notify_hf_download_progress(validated_repo, failed)
+            self._notify_error(asset_id, str(err))
+            self._notify_state_changed()
+            raise err
+
+        eff_engine = engine.strip().lower()
+        if not eff_engine:
+            eff_engine = detect_sherpa_engine_from_files(
+                [f.path for f in resolved_files],
+                repo_id=validated_repo,
+            ).lower()
+        if not eff_engine and cached_inspect is not None:
+            eff_engine = cached_inspect.detected_engine.strip().lower()
+        if not eff_engine and cached_summary is not None:
+            eff_engine = cached_summary.detected_engine.strip().lower()
+
+        is_asr = eff_engine in _ASR_ENGINE_MAP
+        relative_target = f"models/asr/hf/{slug}" if is_asr else f"models/hf/{slug}"
+        target_dir = (effective_models / "asr" / "hf" / slug) if is_asr else (effective_models / "hf" / slug)
+        eff_display_name = display_name.strip() or validated_repo.partition("/")[2]
+        eff_license = (
+            license_spdx.strip()
+            or (cached_inspect.license_spdx if cached_inspect is not None else "")
+            or (cached_summary.license_spdx if cached_summary is not None else "")
+        )
+        total_expected = sum(max(0, int(f.size_bytes)) for f in resolved_files)
+        high_water_bytes = 0
+
+        def _on_progress(raw: AssetDownloadProgress) -> None:
+            nonlocal high_water_bytes
+            if raw.status == AssetInstallStatus.DOWNLOADING:
+                if raw.downloaded_bytes >= high_water_bytes:
+                    high_water_bytes = raw.downloaded_bytes
+                eff_downloaded = max(high_water_bytes, raw.downloaded_bytes)
+                eff_total = max(raw.total_bytes, total_expected, eff_downloaded)
+                normalized = AssetDownloadProgress(
+                    asset_id=asset_id,
+                    status=raw.status,
+                    downloaded_bytes=eff_downloaded,
+                    total_bytes=eff_total,
+                    speed_bps=raw.speed_bps,
+                    message=raw.message,
+                    local_path=raw.local_path,
+                )
+            else:
+                normalized = AssetDownloadProgress(
+                    asset_id=asset_id,
+                    status=raw.status,
+                    downloaded_bytes=raw.downloaded_bytes,
+                    total_bytes=max(raw.total_bytes, total_expected),
+                    speed_bps=raw.speed_bps,
+                    message=raw.message,
+                    local_path=raw.local_path,
+                )
+            with self._lock:
+                self._hf_download_progress[validated_repo] = normalized
+                if asset_id in self._specs_by_id:
+                    self._progress_by_id[asset_id] = normalized
+            self._notify_hf_download_progress(validated_repo, normalized)
+            if asset_id in self._specs_by_id:
+                self._notify_progress(normalized)
+
+        try:
+            final_progress = downloader.download_hf_repo_files(
+                validated_repo,
+                resolved_files,
+                target_dir,
+                asset_id=asset_id,
+                hf_endpoint=hf_endpoint,
+                engine=eff_engine,
+                version="hf",
+                progress_cb=_on_progress,
+                cancel_event=cancel_event,
+                privacy_lock=None,
+                chunk_size=self._chunk_size,
+            )
+        except AssetDownloadCancelledError:
+            staging_dir = target_dir.parent / f"{target_dir.name}.wield-staging"
+            staged_bytes = _directory_disk_bytes(staging_dir) if staging_dir.is_dir() else 0
+            msg = "已取消下载（已保留断点文件，可随时继续）" if staged_bytes > 0 else "已取消下载"
+            cancelled = AssetDownloadProgress(
+                asset_id=asset_id,
+                status=AssetInstallStatus.CANCELLED,
+                downloaded_bytes=staged_bytes,
+                total_bytes=max(total_expected, staged_bytes),
+                speed_bps=0.0,
+                message=msg,
+                local_path=str(target_dir),
+            )
+            with self._lock:
+                self._hf_download_progress[validated_repo] = cancelled
+            self._notify_hf_download_progress(validated_repo, cancelled)
+            self._notify_state_changed()
+            raise
+        except OfflinePrivacyBlockedError as exc:
+            blocked = AssetDownloadProgress(
+                asset_id=asset_id,
+                status=AssetInstallStatus.ERROR,
+                total_bytes=total_expected,
+                message=HF_PRIVACY_LOCK_NOTICE,
+                local_path=str(target_dir),
+            )
+            with self._lock:
+                self._hf_download_progress[validated_repo] = blocked
+            self._notify_hf_download_progress(validated_repo, blocked)
+            self._notify_error(asset_id, str(exc))
+            self._notify_state_changed()
+            raise
+        except Exception as exc:
+            with self._lock:
+                latest = self._hf_download_progress.get(validated_repo)
+                if latest is None or latest.status not in (
+                    AssetInstallStatus.CORRUPTED,
+                    AssetInstallStatus.ERROR,
+                ):
+                    latest = AssetDownloadProgress(
+                        asset_id=asset_id,
+                        status=AssetInstallStatus.ERROR,
+                        total_bytes=total_expected,
+                        message=str(exc),
+                        local_path=str(target_dir),
+                    )
+                    self._hf_download_progress[validated_repo] = latest
+            self._notify_hf_download_progress(validated_repo, latest)
+            self._notify_error(asset_id, str(exc))
+            self._notify_state_changed()
+            raise
+
+        updated_cfg: WieldConfig | None = None
+        installed_bytes = max(
+            final_progress.downloaded_bytes,
+            final_progress.total_bytes,
+            _directory_disk_bytes(target_dir),
+        )
+        completed = AssetDownloadProgress(
+            asset_id=asset_id,
+            status=AssetInstallStatus.INSTALLED,
+            downloaded_bytes=installed_bytes,
+            total_bytes=installed_bytes,
+            speed_bps=0.0,
+            message="已下载并完成 SHA-256 校验",
+            local_path=str(target_dir),
+        )
+
+        if is_asr:
+            new_entry = CustomAsrModelEntry(
+                asset_id=asset_id,
+                display_name=eff_display_name,
+                hf_repo_id=validated_repo,
+                engine=eff_engine,
+                license_spdx=eff_license,
+                relative_target=relative_target,
+                size_bytes=installed_bytes,
+            )
+
+            with self._lock:
+
+                def _register_custom(cfg: WieldConfig) -> WieldConfig:
+                    next_entries = [
+                        item
+                        for item in cfg.custom_asr_models
+                        if item.asset_id != asset_id and item.hf_repo_id.strip().lower() != validated_repo.lower()
+                    ]
+                    next_entries.append(new_entry)
+                    cfg.custom_asr_models = next_entries
+                    return cfg
+
+                updated_cfg = self._config_manager.update(_register_custom)
+                self._config = updated_cfg
+                self._rebuild_catalog_locked()
+                self._sync_downloader_with_config(updated_cfg)
+                self._progress_by_id[asset_id] = completed
+                self._hf_download_progress[validated_repo] = completed
+        else:
+            with self._lock:
+                self._hf_download_progress[validated_repo] = completed
+
+        if updated_cfg is not None:
+            self._notify_config_changed(updated_cfg)
+            self._notify_asset_changed(asset_id)
+        self._notify_hf_download_progress(validated_repo, completed)
+        self._notify_state_changed()
+        return completed
+
+    def download_hf_repo_sync(
+        self,
+        repo_id: str,
+        *,
+        files: Sequence[HfRepoFileEntry] | None = None,
+        display_name: str = "",
+        engine: str = "",
+        license_spdx: str = "",
+        cancel_event: threading.Event | None = None,
+    ) -> AssetDownloadProgress:
+        """Synchronously download a Hugging Face repo's runtime files and register if ASR-compatible."""
+        validated_repo = validate_hf_repo_id(repo_id)
+        token = cancel_event if cancel_event is not None else threading.Event()
+        with self._lock:
+            self._hf_active_repos.add(validated_repo)
+            self._hf_cancel_events[validated_repo] = token
+        try:
+            return self._run_hf_repo_download(
+                validated_repo,
+                files=files,
+                display_name=display_name,
+                engine=engine,
+                license_spdx=license_spdx,
+                cancel_event=token,
+            )
+        finally:
+            with self._lock:
+                self._hf_active_repos.discard(validated_repo)
+                if self._hf_cancel_events.get(validated_repo) is token:
+                    self._hf_cancel_events.pop(validated_repo, None)
+
+    def start_hf_repo_download(
+        self,
+        repo_id: str,
+        *,
+        files: Sequence[HfRepoFileEntry] | None = None,
+        display_name: str = "",
+        engine: str = "",
+        license_spdx: str = "",
+    ) -> bool:
+        """Start a non-blocking background multi-file download for a Hugging Face repository."""
+        validated_repo = validate_hf_repo_id(repo_id)
+        blocked: AssetDownloadProgress | None = None
+
+        with self._lock:
+            asset_id = self._resolve_custom_asset_id_for_repo_locked(validated_repo)
+            existing = self._hf_download_threads.get(validated_repo)
+            if validated_repo in self._hf_active_repos or (existing is not None and existing.is_alive()):
+                return False
+
+            if self._config.privacy_lock:
+                blocked = AssetDownloadProgress(
+                    asset_id=asset_id,
+                    status=AssetInstallStatus.ERROR,
+                    message=HF_PRIVACY_LOCK_NOTICE,
+                )
+                self._hf_download_progress[validated_repo] = blocked
+
+        if blocked is not None:
+            self._notify_hf_download_progress(validated_repo, blocked)
+            self._notify_error(blocked.asset_id, HF_PRIVACY_LOCK_NOTICE)
+            self._notify_state_changed()
+            return False
+
+        cancel_event = threading.Event()
+        files_snapshot = tuple(files) if files is not None else None
+        starting = AssetDownloadProgress(
+            asset_id=asset_id,
+            status=AssetInstallStatus.DOWNLOADING,
+            downloaded_bytes=0,
+            total_bytes=sum(max(0, int(f.size_bytes)) for f in files_snapshot) if files_snapshot else 0,
+            speed_bps=0.0,
+            message="正在准备从 Hugging Face 下载...",
+        )
+
+        def _worker() -> None:
+            try:
+                self._run_hf_repo_download(
+                    validated_repo,
+                    files=files_snapshot,
+                    display_name=display_name,
+                    engine=engine,
+                    license_spdx=license_spdx,
+                    cancel_event=cancel_event,
+                )
+            except Exception:
+                # Error / cancel state has already been recorded and notified.
+                pass
+            finally:
+                with self._lock:
+                    self._hf_active_repos.discard(validated_repo)
+                    if self._hf_cancel_events.get(validated_repo) is cancel_event:
+                        self._hf_cancel_events.pop(validated_repo, None)
+                    if self._hf_download_threads.get(validated_repo) is thread:
+                        self._hf_download_threads.pop(validated_repo, None)
+
+        thread = threading.Thread(
+            target=_worker,
+            name=f"wield-hf-dl-{sanitize_hf_repo_slug(validated_repo)[:24]}",
+            daemon=True,
+        )
+        with self._lock:
+            self._hf_active_repos.add(validated_repo)
+            self._hf_cancel_events[validated_repo] = cancel_event
+            self._hf_download_threads[validated_repo] = thread
+            self._hf_download_progress[validated_repo] = starting
+        self._notify_hf_download_progress(validated_repo, starting)
+        self._notify_state_changed()
+        thread.start()
+        return True
+
+    def cancel_hf_repo_download(self, repo_id: str) -> bool:
+        """Request cancellation of an active Hugging Face repository download."""
+        cleaned = repo_id.strip()
+        cancelled = False
+        with self._lock:
+            ev = self._hf_cancel_events.get(cleaned)
+            if ev is not None:
+                ev.set()
+                cancelled = True
+        if cancelled:
+            self._notify_state_changed()
+        return cancelled
+
+    # ------------------------------------------------------------------
+    # Managed Asset Download, Cancel, Resume & Essential Bundle Queue
     # ------------------------------------------------------------------
 
     def _run_single_download(
@@ -629,6 +1734,8 @@ class ModelHubController:
         with self._lock:
             spec = self._specs_by_id[asset_id]
             url = self._resolve_url_locked(spec)
+            custom_url = self._config.custom_download_urls.get(asset_id, "").strip()
+            hf_endpoint = self._config.custom_hf_endpoint
             privacy_lock = bool(self._config.privacy_lock)
             downloader = self._downloader
 
@@ -675,22 +1782,44 @@ class ModelHubController:
             self._notify_progress(normalized)
 
         try:
-            final_progress = downloader.download_asset(
-                spec,
-                url_override=url,
-                expected_sha256=expected_sha256,
-                allow_unverified=allow_unverified,
-                progress_callback=_on_progress,
-                cancel_event=cancel_event,
-                privacy_lock=None,
-                chunk_size=self._chunk_size,
-                tar_executable=self._tar_executable,
-                uv_executable=self._uv_executable,
-            )
+            recipe = get_install_recipe(spec)
+            if (
+                recipe.archive_format == "hf_repo"
+                and not recipe.hf_files
+                and spec.hf_repo_id.strip()
+                and infer_archive_format_from_url(url) is None
+            ):
+                fetched_files = self._hf_client.fetch_repo_tree(spec.hf_repo_id, include_all=False)
+                final_progress = downloader.download_hf_repo_files(
+                    spec.hf_repo_id,
+                    fetched_files,
+                    downloader.target_path_for(spec),
+                    asset_id=spec.asset_id,
+                    hf_endpoint=hf_endpoint,
+                    base_override_url=custom_url,
+                    engine=spec.engine,
+                    version=spec.version,
+                    progress_cb=_on_progress,
+                    cancel_event=cancel_event,
+                    privacy_lock=None,
+                    chunk_size=self._chunk_size,
+                )
+            else:
+                final_progress = downloader.download_asset(
+                    spec,
+                    url_override=url,
+                    expected_sha256=expected_sha256,
+                    allow_unverified=allow_unverified,
+                    progress_callback=_on_progress,
+                    cancel_event=cancel_event,
+                    privacy_lock=None,
+                    chunk_size=self._chunk_size,
+                    tar_executable=self._tar_executable,
+                    uv_executable=self._uv_executable,
+                )
         except AssetDownloadCancelledError:
-            part_path = downloader.part_path_for(spec)
-            part_size = part_path.stat().st_size if part_path.is_file() else 0
             with self._lock:
+                part_size = self._partial_bytes_for_spec_locked(spec)
                 blocked_now = self._is_url_blocked_locked(url)
             if blocked_now:
                 cancel_msg = "纯离线隐私锁已开启，已中止外部下载"
@@ -810,8 +1939,8 @@ class ModelHubController:
             return False
 
         cancel_event = threading.Event()
-        part_path = self._downloader.part_path_for(spec)
-        initial_bytes = part_path.stat().st_size if part_path.is_file() else 0
+        with self._lock:
+            initial_bytes = self._partial_bytes_for_spec_locked(spec)
         starting = AssetDownloadProgress(
             asset_id=asset_id,
             status=AssetInstallStatus.DOWNLOADING,
@@ -984,21 +2113,28 @@ class ModelHubController:
         self._notify_state_changed()
 
     def cancel_all(self) -> None:
-        """Cancel all active single downloads and any running bundle queue."""
+        """Cancel all active single downloads, HF repo downloads, and any running bundle queue."""
         with self._lock:
             if self._bundle_cancel is not None:
                 self._bundle_cancel.set()
             for ev in self._cancel_events.values():
                 ev.set()
+            for ev in self._hf_cancel_events.values():
+                ev.set()
             self._queued_ids.clear()
         self._notify_state_changed()
 
     def wait_for_idle(self, timeout: float = 5.0) -> bool:
-        """Wait for all background download/bundle threads to finish (for tests & clean exit)."""
+        """Wait for all background download/search/inspect/bundle threads to finish."""
         with self._lock:
-            threads = list(self._worker_threads.values())
+            threads: list[threading.Thread] = list(self._worker_threads.values())
+            threads.extend(self._hf_download_threads.values())
             if self._bundle_thread is not None:
                 threads.append(self._bundle_thread)
+            if self._hf_search_thread is not None:
+                threads.append(self._hf_search_thread)
+            if self._hf_inspect_thread is not None:
+                threads.append(self._hf_inspect_thread)
         for thread in threads:
             if thread.is_alive():
                 thread.join(timeout=timeout)
@@ -1032,6 +2168,10 @@ class ModelHubController:
                         continue
                     if self._is_url_blocked_locked(self._resolve_url_locked(spec)):
                         ev.set()
+                hf_base = self._config.custom_hf_endpoint.strip() or OFFICIAL_HUGGINGFACE_BASE
+                if self._is_url_blocked_locked(hf_base):
+                    for ev in list(self._hf_cancel_events.values()):
+                        ev.set()
                 # Abort any running bundle queue containing non-loopback items.
                 if self._bundle_cancel is not None and any(
                     aid in self._specs_by_id
@@ -1044,7 +2184,7 @@ class ModelHubController:
         self._notify_state_changed()
 
     def set_default_asr_model(self, asset_id: str) -> WieldConfig:
-        """Persist `asset_id` as `WieldConfig.asr.default_model_id` and update `default_engine`."""
+        """Persist `asset_id` as `WieldConfig.asr.default_model_id` and update `default_engine` atomically."""
         with self._lock:
             spec = self._specs_by_id[asset_id]
             if spec.kind != AssetKind.ASR_MODEL:
@@ -1165,7 +2305,8 @@ class ModelHubController:
         return updated
 
     def delete_asset(self, asset_id: str) -> bool:
-        """Delete a Wield-managed asset; strictly refuses active downloads & read-only paths."""
+        """Delete a Wield-managed or custom-HF asset; refuses active downloads & read-only paths."""
+        updated_cfg: WieldConfig | None = None
         with self._lock:
             spec = self._specs_by_id[asset_id]
             state = self._build_item_state_locked(spec)
@@ -1173,19 +2314,46 @@ class ModelHubController:
                 raise AssetDownloadError(f"Cannot delete {asset_id!r} while download is active; cancel first.")
             if state.is_readonly:
                 raise ReadOnlyAssetError(f"Refusing to delete read-only external asset: {state.local_path}")
+            is_custom = asset_id in self._custom_asset_ids
             removed = self._downloader.delete_asset(spec)
-            self._progress_by_id[asset_id] = self._downloader.inspect_asset(spec)
 
+            if is_custom:
+
+                def _remove_custom(cfg: WieldConfig) -> WieldConfig:
+                    cfg.custom_asr_models = [item for item in cfg.custom_asr_models if item.asset_id != asset_id]
+                    if asset_id in cfg.custom_download_urls:
+                        next_urls = dict(cfg.custom_download_urls)
+                        next_urls.pop(asset_id, None)
+                        cfg.custom_download_urls = next_urls
+                    if cfg.asr.default_model_id.strip() == asset_id:
+                        cfg.asr.default_model_id = "sensevoice-small-int8"
+                        cfg.asr.default_engine = "sensevoice"
+                    return cfg
+
+                updated_cfg = self._config_manager.update(_remove_custom)
+                self._config = updated_cfg
+                self._rebuild_catalog_locked()
+                self._sync_downloader_with_config(updated_cfg)
+                self._progress_by_id.pop(asset_id, None)
+                if spec.hf_repo_id:
+                    self._hf_download_progress.pop(spec.hf_repo_id, None)
+                removed = True
+            else:
+                self._progress_by_id[asset_id] = self._downloader.inspect_asset(spec)
+
+        if updated_cfg is not None:
+            self._notify_config_changed(updated_cfg)
         if removed:
             self._notify_asset_changed(asset_id)
         self._notify_state_changed()
         return removed
 
     def reload_config(self) -> WieldConfig:
-        """Reload `config.toml` from disk and resynchronize downloader & asset states."""
+        """Reload `config.toml` from disk and resynchronize catalog, downloader & asset states."""
         with self._lock:
             loaded = self._config_manager.load()
             self._config = loaded
+            self._rebuild_catalog_locked()
             self._sync_downloader_with_config(loaded)
         self._notify_config_changed(loaded)
         self._notify_privacy_lock_changed(loaded.privacy_lock)
@@ -1247,12 +2415,20 @@ __all__ = [
     "AssetItemState",
     "CATEGORY_ENTRIES",
     "ESSENTIAL_SUBTITLE_BUNDLE_IDS",
+    "HF_PRIVACY_LOCK_NOTICE",
+    "HF_SEARCH_PRESETS",
+    "HfRepoInspectState",
+    "HfSearchState",
     "HubSummary",
     "ModelHubController",
     "ModelHubListener",
     "PRIVACY_LOCK_BANNER_TEXT",
     "StatusTone",
+    "asset_capability_zh",
+    "custom_hf_asset_id",
+    "engine_display_name",
     "format_bytes",
+    "format_count",
     "format_speed",
     "license_pill_text",
     "status_label_zh",

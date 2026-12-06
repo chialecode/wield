@@ -34,6 +34,8 @@ from wield.sdk import (
     AssetKind,
     GatewayEvent,
     GatewayEventKind,
+    HfRepoFileEntry,
+    HfSearchModelSummary,
     ManagedAssetSpec,
     MediaFileEntry,
     MediaProbeInfo,
@@ -73,7 +75,13 @@ def test_enums_match_expected_wire_values() -> None:
     assert [engine.value for engine in AsrEngineKind] == [
         "sensevoice",
         "paraformer",
+        "firered_asr2_ctc",
+        "firered_asr2_aed",
+        "funasr_nano",
+        "qwen3_asr",
         "whisper",
+        "transducer",
+        "cohere_transcribe",
     ]
     assert [state.value for state in PlaybackState] == [
         "idle",
@@ -258,8 +266,36 @@ def test_model_hub_asset_dtos_json_roundtrip() -> None:
         relative_target="asr/sensevoice-small-int8",
         description="Fast Mandarin + multilingual offline ASR with punctuation and ITN.",
         default_recommended=True,
+        hf_repo_id="csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09",
     )
     assert ManagedAssetSpec.from_dict(_json_roundtrip(spec.to_dict())) == spec
+
+    # Backward-compatible deserialization when hf_repo_id is omitted from legacy payload.
+    legacy_payload = _json_roundtrip(spec.to_dict())
+    legacy_payload.pop("hf_repo_id", None)
+    assert ManagedAssetSpec.from_dict(legacy_payload).hf_repo_id == ""
+
+    file_entry = HfRepoFileEntry(
+        path="model.int8.onnx",
+        size_bytes=237_115_547,
+        sha256="1" * 64,
+        lfs=True,
+    )
+    assert HfRepoFileEntry.from_dict(_json_roundtrip(file_entry.to_dict())) == file_entry
+
+    hf_summary = HfSearchModelSummary(
+        repo_id="csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
+        author="csukuangfj2",
+        downloads=12_345,
+        likes=88,
+        license_spdx="apache-2.0",
+        last_modified="2026-04-07T09:52:57.000Z",
+        tags=("onnx", "asr", "license:apache-2.0"),
+        detected_engine="qwen3_asr",
+        estimated_size_bytes=987_015_347,
+        files=(file_entry,),
+    )
+    assert HfSearchModelSummary.from_dict(_json_roundtrip(hf_summary.to_dict())) == hf_summary
 
     minimal_spec = ManagedAssetSpec(
         asset_id="mpv-win64",
@@ -419,6 +455,8 @@ def test_media_and_event_contracts_are_strictly_frozen() -> None:
         AsrJobCompletedEvent("2026-12-06T00:00:00Z", "j"),
         AsrJobFailedEvent("2026-12-06T00:00:00Z", "j", "err"),
         ManagedAssetSpec("a", AssetKind.VAD_MODEL, "Silero VAD"),
+        HfRepoFileEntry("model.int8.onnx", 1024, "a" * 64, True),
+        HfSearchModelSummary("owner/repo"),
         AssetDownloadProgress("a", AssetInstallStatus.DOWNLOADING),
         AssetDownloadProgressEvent("2026-12-06T00:00:00Z", AssetDownloadProgress("a")),
         AssetDownloadCompletedEvent("2026-12-06T00:00:00Z", "a"),

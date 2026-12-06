@@ -74,6 +74,8 @@ from wield.sdk.model_types import (
     AssetDownloadProgress,
     AssetInstallStatus,
     AssetKind,
+    HfRepoFileEntry,
+    HfSearchModelSummary,
     ManagedAssetSpec,
 )
 from wield.sdk.tool import ToolContext, WieldTool
@@ -110,6 +112,8 @@ __all__ = [
     "GatewayEventPayload",
     "GatewayHealth",
     "HealthStatus",
+    "HfRepoFileEntry",
+    "HfSearchModelSummary",
     "LaunchOrigin",
     "ManagedAssetSpec",
     "MediaFileEntry",

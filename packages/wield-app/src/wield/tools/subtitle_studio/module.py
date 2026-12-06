@@ -6,7 +6,8 @@ from collections.abc import Callable
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import QFileDialog, QWidget
 
 from wield.core.config import ConfigManager, WieldConfig
@@ -27,6 +28,7 @@ from wield.tools.subtitle_studio.controller import (
     ExportFormat,
     SubtitleStudioController,
     default_export_dir,
+    reveal_path_in_file_manager,
 )
 from wield.tools.subtitle_studio.left_sidebar import SubtitleLeftSidebar
 from wield.tools.subtitle_studio.player_panel import (
@@ -43,6 +45,15 @@ from wield.workbench.main_dock import MainDockWindow, ModuleRegistration, RailPo
 MODULE_ID = "subtitle_studio"
 MODULE_TITLE = "字幕工坊"
 MODULE_ICON = "subtitle_studio"
+
+
+def _default_open_directory(folder: Path) -> bool:
+    if os.environ.get("WIELD_QUIET", "").strip() == "1":
+        return False
+    target = folder.expanduser().resolve()
+    if not target.exists():
+        return False
+    return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))))
 
 
 def compile_subtitle_studio_qss(tokens: WieldColorTokens) -> str:
@@ -266,7 +277,7 @@ QToolButton#SubtitleExportButton {{
     color: {t.text_secondary};
     border: none;
     border-radius: 7px;
-    padding: 4px 8px;
+    padding: 4px 6px;
     font-size: 12px;
     font-weight: 500;
 }}
@@ -311,12 +322,19 @@ QPushButton#SubtitleWarnButton:hover {{
     background-color: {t.surface_hover};
 }}
 
+QLabel#SubtitleAsrModelLabel {{
+    font-size: 12px;
+    color: {t.text_muted};
+    background: transparent;
+    padding: 0px 4px;
+}}
+
 QPushButton#SubtitlePrimaryCta {{
     background-color: {t.accent_primary};
     color: {t.accent_text};
     border: none;
     border-radius: 7px;
-    padding: 5px 14px;
+    padding: 5px 10px;
     font-size: 12px;
     font-weight: 600;
 }}
@@ -478,10 +496,16 @@ class SubtitleStudioModule(QObject):
         gateway_client: AsrGatewayClient | None = None,
         readiness_checker: Callable[[], DependencyReadiness] | None = None,
         controller: SubtitleStudioController | None = None,
+        reveal_file_handler: Callable[[Path], bool] | None = None,
+        open_folder_handler: Callable[[Path], bool] | None = None,
+        copy_path_handler: Callable[[str], None] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._theme = theme
+        self._reveal_file_handler = reveal_file_handler
+        self._open_folder_handler = open_folder_handler
+        self._copy_path_handler = copy_path_handler
         self._controller = (
             controller
             if controller is not None
@@ -571,6 +595,9 @@ class SubtitleStudioModule(QObject):
     def _wire_ui_actions(self) -> None:
         # Left sidebar -> controller
         self._left_sidebar.media_selected.connect(self.open_media)
+        self._left_sidebar.reveal_in_explorer_requested.connect(self.reveal_media_in_explorer)
+        self._left_sidebar.open_containing_folder_requested.connect(self.open_media_folder)
+        self._left_sidebar.copy_file_path_requested.connect(self.copy_media_path)
         self._left_sidebar.transcribe_single_requested.connect(self._on_transcribe_single)
         self._left_sidebar.batch_transcribe_requested.connect(self._on_enqueue_batch)
         self._left_sidebar.enqueue_selected_requested.connect(self._on_enqueue_batch)
@@ -587,7 +614,7 @@ class SubtitleStudioModule(QObject):
         self._control_bar.prev_segment_clicked.connect(lambda: self._controller.step_subtitle(-1))
         self._control_bar.next_segment_clicked.connect(lambda: self._controller.step_subtitle(1))
         self._control_bar.step_ms_clicked.connect(self._controller.step_ms)
-        self._control_bar.seek_ms_requested.connect(lambda ms: self._controller.seek_ms(ms, exact=True))
+        self._control_bar.seek_ms_requested.connect(self._on_control_bar_seek_requested)
         self._control_bar.speed_changed.connect(self._controller.set_speed)
         self._control_bar.volume_changed.connect(self._controller.set_volume)
         self._control_bar.mute_toggled.connect(self._controller.set_muted)
@@ -633,10 +660,14 @@ class SubtitleStudioModule(QObject):
 
     def refresh_readiness(self) -> DependencyReadiness:
         readiness = self._controller.check_readiness()
+        model_id, display_name, engine_label = self._controller.active_asr_summary()
         self._player_panel.set_readiness(readiness)
         self._control_bar.set_readiness(
             readiness,
             allow_injected_gateway=self._controller.uses_injected_gateway,
+            active_model_label=display_name,
+            active_engine_label=engine_label,
+            active_model_id=model_id,
         )
         return readiness
 
@@ -651,6 +682,48 @@ class SubtitleStudioModule(QObject):
         if entry is not None:
             self.media_changed.emit(entry.media_key)
         return entry
+
+    def reveal_media_in_explorer(self, media_key: str) -> bool:
+        """Reveal and select the local media file in Windows Explorer (or open parent folder)."""
+        target = self._controller.media_store.get_media_path(media_key)
+        if target is None:
+            self._player_panel.set_notice("未找到该录播的本地文件路径。")
+            return False
+        if self._reveal_file_handler is not None:
+            return bool(self._reveal_file_handler(target))
+        fallback = self._open_folder_handler if self._open_folder_handler is not None else _default_open_directory
+        ok = reveal_path_in_file_manager(target, open_dir_fallback=fallback)
+        if not ok and not target.exists() and not target.parent.exists():
+            self._player_panel.set_notice(f"文件及所在目录不存在：{target}")
+        return ok
+
+    def open_media_folder(self, media_key: str) -> bool:
+        """Open the containing directory of `media_key` via OS file manager."""
+        target = self._controller.media_store.get_media_path(media_key)
+        if target is None:
+            self._player_panel.set_notice("未找到该录播的本地文件夹。")
+            return False
+        folder = target if target.is_dir() else target.parent
+        if not folder.exists():
+            self._player_panel.set_notice(f"所在文件夹不存在：{folder}")
+            return False
+        handler = self._open_folder_handler if self._open_folder_handler is not None else _default_open_directory
+        return bool(handler(folder))
+
+    def copy_media_path(self, media_key: str) -> str | None:
+        """Copy normalized local path of `media_key` to clipboard on explicit user click."""
+        target = self._controller.media_store.get_media_path(media_key)
+        if target is None:
+            return None
+        normalized = os.path.normpath(str(target))
+        if self._copy_path_handler is not None:
+            self._copy_path_handler(normalized)
+        elif os.environ.get("WIELD_QUIET", "").strip() != "1":
+            clipboard = QGuiApplication.clipboard()
+            if clipboard is not None:
+                clipboard.setText(normalized)
+        self._player_panel.set_notice(f"已复制路径：{target.name}")
+        return normalized
 
     def export_subtitles(
         self,
@@ -773,6 +846,12 @@ class SubtitleStudioModule(QObject):
                 self._player_panel.clear_notice()
                 self._controller.enqueue_batch_transcription(keys)
 
+    def _on_control_bar_seek_requested(self, ms: int) -> None:
+        self._right_sidebar.reattach_follow_play(scroll=False)
+        self._controller.seek_ms(ms, exact=True)
+        if self._controller.active_segment_index < 0:
+            self._right_sidebar.scroll_to_timestamp_ms(ms)
+
     def _on_subtitle_segment_clicked(self, seg_obj: object) -> None:
         if isinstance(seg_obj, TranscriptSegment):
             self._controller.jump_to_segment(seg_obj, autoplay=True)
@@ -785,11 +864,17 @@ class SubtitleStudioModule(QObject):
         if not isinstance(hit_obj, SubtitleSearchHit):
             return
         self._player_panel.clear_notice()
-        if self._controller.jump_to_search_hit(hit_obj, autoplay=True):
+        wid: int | None = None
+        if not self._controller.uses_injected_player and self._controller.check_readiness().is_playback_ready:
+            wid = self._player_panel.native_wid_if_valid()
+        if self._controller.jump_to_search_hit(hit_obj, autoplay=True, wid=wid):
             self._right_sidebar.tabs.setCurrentIndex(0)
+            self._right_sidebar.reattach_follow_play(scroll=False)
             active_idx = self._controller.active_segment_index
             if active_idx >= 0:
                 self._right_sidebar.set_active_segment_index(active_idx, force_scroll=True)
+            else:
+                self._right_sidebar.scroll_to_timestamp_ms(hit_obj.start_ms)
             self.media_changed.emit(hit_obj.media_key)
 
     def close(self) -> None:

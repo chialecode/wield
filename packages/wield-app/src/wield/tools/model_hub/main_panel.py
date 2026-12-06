@@ -1,35 +1,56 @@
-"""Main scrollable flat-tonal card panel for Wield's Model & Component Download Center (`model_hub`).
+"""Main scrollable flat-tonal card panel & Hugging Face search view for `model_hub`.
 
 Renders:
 - Calm translucent teal Offline Privacy Lock banner (icon + text + accessible name, zero harsh border)
-- Decluttered flat tonal `AssetCardWidget` cards with a single quiet status readout, unified inline
-  metadata subtitle, slim `4px` progress bar, borderless neutral ghost actions, and restrained
-  delete/cancel buttons (neutral at rest, subtle muted rose tint only on hover)
+- `QStackedWidget` seamlessly switching between:
+  1. Curated & custom-HF flat tonal `AssetCardWidget` catalog feed (single quiet status readout,
+     unified inline metadata subtitle, quiet HF repo source tag, concise Chinese capability summary,
+     slim `4px` progress bar, borderless neutral ghost actions, restrained delete/cancel)
+  2. LM Studio-style **Hugging Face 搜索** view: borderless soft-fill search bar, sort selector,
+     quick preset filter chips, loading/empty/privacy-blocked states, and flat tonal
+     `HfSearchResultCard` rows with compatibility badges and `查看文件` / `下载` / `取消` actions
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Literal
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QMouseEvent
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
+    QLayoutItem,
+    QLineEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from wield.sdk.model_types import AssetInstallStatus, AssetKind
+from wield.sdk.model_types import (
+    AssetDownloadProgress,
+    AssetInstallStatus,
+    AssetKind,
+    HfSearchModelSummary,
+)
 from wield.tools.model_hub.controller import (
+    HF_PRIVACY_LOCK_NOTICE,
+    HF_SEARCH_PRESETS,
     PRIVACY_LOCK_BANNER_TEXT,
     AssetItemState,
+    HfSearchState,
+    asset_capability_zh,
+    engine_display_name,
     format_bytes,
+    format_count,
     format_speed,
     license_pill_text,
     status_pill_text,
@@ -40,19 +61,13 @@ from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
 from wield.ui_kit.widgets import repolish_widget
 
-_ENGINE_DISPLAY_NAMES: dict[str, str] = {
-    "ffmpeg": "FFmpeg",
-    "mpv": "mpv",
-    "silero-vad": "Silero VAD",
-    "sensevoice": "SenseVoice",
-    "paraformer": "Paraformer",
-    "whisper": "Whisper",
-}
+MainViewMode = Literal["catalog", "hf_search"]
 
-
-def _display_engine_name(raw_engine: str) -> str:
-    cleaned = raw_engine.strip()
-    return _ENGINE_DISPLAY_NAMES.get(cleaned.lower(), cleaned)
+_HF_SORT_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("按下载量", "downloads"),
+    ("按点赞数", "likes"),
+    ("最近更新", "lastModified"),
+)
 
 
 def _alpha_tint(color_str: str, alpha: float) -> str:
@@ -90,6 +105,78 @@ def _danger_hover_bg(theme: WieldTheme) -> str:
     return _alpha_tint(theme.tokens.status_err, 0.12 if theme.is_dark else 0.10)
 
 
+class _FlowLayout(QLayout):
+    """Minimal pure-Qt wrapping layout so preset chips sit on 1 row wide and wrap cleanly narrow."""
+
+    def __init__(self, parent: QWidget | None = None, *, h_spacing: int = 6, v_spacing: int = 6) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._h_spacing = h_spacing
+        self._v_spacing = v_spacing
+
+    def addItem(self, arg__1: QLayoutItem) -> None:
+        self._items.append(arg__1)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientation:
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, arg__1: int) -> int:
+        return self._do_layout(QRect(0, 0, arg__1, 0), test_only=True)
+
+    def setGeometry(self, arg__1: QRect) -> None:
+        super().setGeometry(arg__1)
+        self._do_layout(arg__1, test_only=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        margins = self.contentsMargins()
+        size += QSize(margins.left() + margins.right(), margins.top() + margins.bottom())
+        return size
+
+    def _do_layout(self, rect: QRect, *, test_only: bool) -> int:
+        margins = self.contentsMargins()
+        eff = rect.adjusted(margins.left(), margins.top(), -margins.right(), -margins.bottom())
+        x = eff.x()
+        y = eff.y()
+        line_height = 0
+
+        for item in self._items:
+            hint = item.sizeHint()
+            next_x = x + hint.width() + self._h_spacing
+            if next_x - self._h_spacing > eff.right() and line_height > 0:
+                x = eff.x()
+                y = y + line_height + self._v_spacing
+                next_x = x + hint.width() + self._h_spacing
+                line_height = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x = next_x
+            line_height = max(line_height, hint.height())
+
+        return y + line_height - rect.y() + margins.bottom()
+
+
 def _compile_main_panel_qss(theme: WieldTheme) -> str:
     t = theme.tokens
     hover_bg = _surface_hover(theme)
@@ -98,16 +185,19 @@ def _compile_main_panel_qss(theme: WieldTheme) -> str:
     danger_bg = _danger_hover_bg(theme)
     hc_border = f"1px solid {t.border_hairline}" if theme.high_contrast else "none"
     hc_selected_border = f"1px solid {t.border_strong}" if theme.high_contrast else "none"
+    input_rest_border = f"1px solid {t.border_strong}" if theme.high_contrast else "1px solid transparent"
 
     return f"""
 QWidget#ModelHubMainPanel {{
     background: transparent;
 }}
-QScrollArea#ModelHubMainScroll {{
+QScrollArea#ModelHubMainScroll,
+QScrollArea#ModelHubHfScroll {{
     background: transparent;
     border: none;
 }}
-QWidget#ModelHubMainScrollBody {{
+QWidget#ModelHubMainScrollBody,
+QWidget#ModelHubHfScrollBody {{
     background: transparent;
 }}
 QFrame#ModelHubHeaderFrame {{
@@ -136,15 +226,18 @@ QLabel#ModelHubPrivacyBannerText {{
     color: {t.status_offline_lock};
     background: transparent;
 }}
-QFrame#ModelHubAssetCard {{
+QFrame#ModelHubAssetCard,
+QFrame#ModelHubHfCard {{
     background-color: {t.surface_subtle};
     border: {hc_border};
     border-radius: 10px;
 }}
-QFrame#ModelHubAssetCard:hover {{
+QFrame#ModelHubAssetCard:hover,
+QFrame#ModelHubHfCard:hover {{
     background-color: {hover_bg};
 }}
-QFrame#ModelHubAssetCard[selected="true"] {{
+QFrame#ModelHubAssetCard[selected="true"],
+QFrame#ModelHubHfCard[selected="true"] {{
     background-color: {selected_bg};
     border: {hc_selected_border};
 }}
@@ -152,6 +245,19 @@ QLabel#ModelHubCardTitle {{
     font-size: 14px;
     font-weight: 600;
     color: {t.text_primary};
+    background: transparent;
+}}
+QLabel#ModelHubHfRepoTitle {{
+    font-family: {MONO_FONT_FAMILY};
+    font-size: 13px;
+    font-weight: 600;
+    color: {t.text_primary};
+    background: transparent;
+}}
+QLabel#ModelHubSourceTag {{
+    font-family: {MONO_FONT_FAMILY};
+    font-size: 11px;
+    color: {t.text_muted};
     background: transparent;
 }}
 QLabel#ModelHubStatusText {{
@@ -209,6 +315,99 @@ QProgressBar#ModelHubProgressBar[tone="warn"]::chunk {{
 QLabel#ModelHubProgressReadout {{
     font-family: {MONO_FONT_FAMILY};
     font-size: 11px;
+    color: {t.text_muted};
+    background: transparent;
+}}
+QLineEdit#ModelHubHfSearchInput {{
+    background-color: {t.surface_subtle};
+    color: {t.text_primary};
+    border: {input_rest_border};
+    border-radius: 9px;
+    padding: 6px 12px;
+    font-size: 13px;
+}}
+QLineEdit#ModelHubHfSearchInput:hover {{
+    background-color: {hover_bg};
+}}
+QLineEdit#ModelHubHfSearchInput:focus {{
+    background-color: {t.surface_elevated};
+    border: 2px solid {t.accent_primary};
+    padding: 5px 11px;
+}}
+QComboBox#ModelHubHfSortCombo {{
+    background-color: {t.surface_subtle};
+    color: {t.text_secondary};
+    border: {input_rest_border};
+    border-radius: 9px;
+    padding: 6px 10px;
+    font-size: 12px;
+}}
+QComboBox#ModelHubHfSortCombo:hover {{
+    background-color: {hover_bg};
+    color: {t.text_primary};
+}}
+QComboBox#ModelHubHfSortCombo:focus {{
+    border: 2px solid {t.accent_primary};
+}}
+QComboBox#ModelHubHfSortCombo::drop-down {{
+    border: none;
+    width: 18px;
+}}
+QComboBox#ModelHubHfSortCombo QAbstractItemView {{
+    background-color: {t.surface_elevated};
+    color: {t.text_primary};
+    border: 1px solid {t.border_hairline};
+    border-radius: 8px;
+    selection-background-color: {selected_bg};
+    selection-color: {t.text_primary};
+}}
+QPushButton#ModelHubPresetChip {{
+    background-color: {t.surface_subtle};
+    color: {t.text_secondary};
+    border: {hc_border};
+    border-radius: 8px;
+    padding: 4px 11px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QPushButton#ModelHubPresetChip:hover {{
+    background-color: {hover_bg};
+    color: {t.text_primary};
+}}
+QPushButton#ModelHubPresetChip:checked {{
+    background-color: {selected_bg};
+    color: {t.text_primary};
+    font-weight: 600;
+}}
+QPushButton#ModelHubPresetChip:disabled {{
+    color: {t.text_muted};
+}}
+QLabel#ModelHubHfStatusLabel {{
+    font-size: 12px;
+    color: {t.text_muted};
+    background: transparent;
+}}
+QLabel#ModelHubHfStatusLabel[tone="err"] {{
+    color: {danger_fg};
+    font-weight: 500;
+}}
+QLabel#ModelHubHfStatusLabel[tone="lock"] {{
+    color: {t.status_offline_lock};
+    font-weight: 500;
+}}
+QFrame#ModelHubHfEmptyCard {{
+    background-color: {t.surface_subtle};
+    border: {hc_border};
+    border-radius: 10px;
+}}
+QLabel#ModelHubHfEmptyTitle {{
+    font-size: 14px;
+    font-weight: 600;
+    color: {t.text_primary};
+    background: transparent;
+}}
+QLabel#ModelHubHfEmptyDesc {{
+    font-size: 12px;
     color: {t.text_muted};
     background: transparent;
 }}
@@ -275,7 +474,8 @@ QPushButton#ModelHubActionDanger:disabled {{
 }}
 QPushButton#ModelHubActionPrimary:focus,
 QPushButton#ModelHubActionGhost:focus,
-QPushButton#ModelHubActionDanger:focus {{
+QPushButton#ModelHubActionDanger:focus,
+QPushButton#ModelHubPresetChip:focus {{
     border: 2px solid {t.accent_primary};
     outline: none;
 }}
@@ -299,6 +499,13 @@ def _make_action_button(
     btn.setAccessibleDescription(tooltip)
     btn.setToolTip(tooltip)
     return btn
+
+
+def _format_hf_date(raw_iso: str) -> str:
+    cleaned = raw_iso.strip()
+    if len(cleaned) >= 10 and cleaned[4] == "-" and cleaned[7] == "-":
+        return cleaned[:10]
+    return ""
 
 
 class AssetCardWidget(QFrame):
@@ -357,14 +564,22 @@ class AssetCardWidget(QFrame):
         self._meta_label.setMinimumWidth(0)
         layout.addWidget(self._meta_label)
 
-        # Row 3: Concise description or error/warning detail
+        # Row 3: Quiet monospace Hugging Face source repo tag (visible only for HF-backed assets)
+        self._source_tag_label = QLabel(self)
+        self._source_tag_label.setObjectName("ModelHubSourceTag")
+        self._source_tag_label.setWordWrap(True)
+        self._source_tag_label.setMinimumWidth(0)
+        self._source_tag_label.setVisible(False)
+        layout.addWidget(self._source_tag_label)
+
+        # Row 4: Concise Chinese capability description or error/warning detail
         self._desc_label = QLabel(self)
         self._desc_label.setObjectName("ModelHubCardMessage")
         self._desc_label.setWordWrap(True)
         self._desc_label.setMinimumWidth(0)
         layout.addWidget(self._desc_label)
 
-        # Row 4: Slim 4px rounded progress bar (shown only during active download/verify or .part resume)
+        # Row 5: Slim 4px rounded progress bar (shown only during active download/verify or partial resume)
         self._progress_box = QWidget(self)
         prog_layout = QVBoxLayout(self._progress_box)
         prog_layout.setContentsMargins(0, 4, 0, 2)
@@ -385,7 +600,7 @@ class AssetCardWidget(QFrame):
         self._progress_box.setVisible(False)
         layout.addWidget(self._progress_box)
 
-        # Row 5: Action buttons (one calm primary download CTA + borderless neutral ghosts + restrained delete)
+        # Row 6: Action buttons (one calm primary download CTA + borderless neutral ghosts + restrained delete)
         actions_row = QHBoxLayout()
         actions_row.setContentsMargins(0, 4, 0, 0)
         actions_row.setSpacing(6)
@@ -436,7 +651,7 @@ class AssetCardWidget(QFrame):
             "取消",
             object_name="ModelHubActionDanger",
             accessible_name="取消下载",
-            tooltip="取消当前下载并保留 .wield.part 断点",
+            tooltip="取消当前下载并保留断点以便继续下载",
             parent=self,
         )
         self._cancel_btn.clicked.connect(lambda _checked=False: self.cancel_requested.emit(self._asset_id))
@@ -461,6 +676,10 @@ class AssetCardWidget(QFrame):
     @property
     def meta_label(self) -> QLabel:
         return self._meta_label
+
+    @property
+    def source_tag_label(self) -> QLabel:
+        return self._source_tag_label
 
     @property
     def download_button(self) -> QPushButton:
@@ -512,7 +731,7 @@ class AssetCardWidget(QFrame):
         super().mousePressEvent(event)
 
     def update_state(self, state: AssetItemState) -> None:
-        """Bind `AssetItemState` cleanly to header, single metadata line, progress bar, and actions."""
+        """Bind `AssetItemState` cleanly to header, metadata, HF tag, progress bar, and actions."""
         self._state = state
         spec = state.spec
         prog = state.progress
@@ -534,14 +753,16 @@ class AssetCardWidget(QFrame):
             else (spec.size_bytes if spec.size_bytes > 0 else prog.total_bytes)
         )
         lic_text = license_pill_text(spec)
-        meta_parts: list[str] = [_display_engine_name(spec.engine)]
-        if spec.version:
+        meta_parts: list[str] = [engine_display_name(spec.engine)]
+        if spec.version and spec.version != "hf":
             meta_parts.append(spec.version)
         if display_bytes > 0:
             meta_parts.append(format_bytes(display_bytes))
         meta_parts.append(lic_text)
         if spec.default_recommended:
             meta_parts.append("推荐")
+        if state.is_custom_hf:
+            meta_parts.append("Hugging Face 自定义")
         if state.is_default_asr:
             meta_parts.append("当前默认")
         if state.is_readonly:
@@ -554,20 +775,31 @@ class AssetCardWidget(QFrame):
         self._meta_label.setText(" · ".join(meta_parts))
         is_gpl_isolated = spec.kind == AssetKind.BINARY_TOOL and "GPL" in spec.license_spdx.upper()
         self._meta_label.setToolTip(
-            f"SPDX 许可：{spec.license_spdx}" + ("（独立子进程臂长隔离，绝不同进程链接）" if is_gpl_isolated else "")
+            f"SPDX 许可：{spec.license_spdx or '未标注'}"
+            + ("（独立子进程臂长隔离，绝不同进程链接）" if is_gpl_isolated else "")
         )
 
-        # Description or error/warning feedback
+        # Quiet HF repo source tag
+        hf_repo = spec.hf_repo_id.strip()
+        if hf_repo:
+            self._source_tag_label.setText(f"HF · {hf_repo}")
+            self._source_tag_label.setToolTip(f"官方 Hugging Face 仓库：{hf_repo}")
+            self._source_tag_label.setVisible(True)
+        else:
+            self._source_tag_label.setVisible(False)
+
+        # Concise Chinese capability description or error/warning feedback
+        cap_desc = asset_capability_zh(spec, is_custom_hf=state.is_custom_hf)
         if status in (AssetInstallStatus.ERROR, AssetInstallStatus.CORRUPTED):
             detail = prog.message.strip() or "资产校验或下载失败，请重试。"
             self._desc_label.setText(detail)
             self._desc_label.setProperty("tone", "err")
         elif status == AssetInstallStatus.CANCELLED:
             detail = prog.message.strip() or "已取消下载"
-            self._desc_label.setText(f"{detail} — {spec.description}")
+            self._desc_label.setText(f"{detail} — {cap_desc}")
             self._desc_label.setProperty("tone", "warn")
         else:
-            self._desc_label.setText(spec.description)
+            self._desc_label.setText(cap_desc)
             self._desc_label.setProperty("tone", "normal")
         repolish_widget(self._desc_label)
 
@@ -639,7 +871,7 @@ class AssetCardWidget(QFrame):
             if state.is_default_asr:
                 self._set_default_btn.setText("已设为默认")
                 self._set_default_btn.setEnabled(False)
-                self._set_default_btn.setToolTip("当前已是字幕工坊默认普通话 ASR 模型")
+                self._set_default_btn.setToolTip("当前已是字幕工坊默认离线 ASR 模型")
             else:
                 self._set_default_btn.setText("设为默认")
                 self._set_default_btn.setEnabled(True)
@@ -653,7 +885,7 @@ class AssetCardWidget(QFrame):
         self._open_dir_btn.setEnabled(is_installed)
         self._open_dir_btn.setAccessibleName(f"打开 {spec.display_name} 所在目录")
 
-        show_delete = is_installed or state.has_partial or status == AssetInstallStatus.CORRUPTED
+        show_delete = is_installed or state.has_partial or status == AssetInstallStatus.CORRUPTED or state.is_custom_hf
         self._delete_btn.setVisible(show_delete and not state.is_active_download)
         if show_delete:
             self._delete_btn.setEnabled(state.is_deletable)
@@ -666,8 +898,286 @@ class AssetCardWidget(QFrame):
             self._delete_btn.setAccessibleName(f"删除 {spec.display_name}")
 
 
+class HfSearchResultCard(QFrame):
+    """Flat tonal card representing one Hugging Face search result row."""
+
+    selected = Signal(str)
+    inspect_requested = Signal(str)
+    download_requested = Signal(str)
+    cancel_requested = Signal(str)
+
+    def __init__(
+        self,
+        summary: HfSearchModelSummary,
+        *,
+        is_installed: bool = False,
+        download_progress: AssetDownloadProgress | None = None,
+        privacy_lock: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._repo_id = summary.repo_id
+        self._summary = summary
+        self._is_selected = False
+
+        self.setObjectName("ModelHubHfCard")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setProperty("selected", False)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+
+        self._build_ui()
+        self.update_view(
+            summary,
+            is_installed=is_installed,
+            download_progress=download_progress,
+            privacy_lock=privacy_lock,
+        )
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setSpacing(6)
+
+        # Row 1: Monospace repo_id + detected sherpa-onnx engine compatibility label
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(10)
+
+        self._repo_label = QLabel(self)
+        self._repo_label.setObjectName("ModelHubHfRepoTitle")
+        self._repo_label.setWordWrap(True)
+        self._repo_label.setMinimumWidth(0)
+        self._repo_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        top_row.addWidget(self._repo_label, 1)
+
+        self._compat_badge = QLabel(self)
+        self._compat_badge.setObjectName("ModelHubStatusText")
+        top_row.addWidget(self._compat_badge, 0, Qt.AlignmentFlag.AlignTop)
+
+        layout.addLayout(top_row)
+
+        # Row 2: Downloads · Likes · License · Size · Updated
+        self._meta_label = QLabel(self)
+        self._meta_label.setObjectName("ModelHubMetaLine")
+        self._meta_label.setWordWrap(True)
+        self._meta_label.setMinimumWidth(0)
+        layout.addWidget(self._meta_label)
+
+        # Row 3: Slim 4px progress bar (only when downloading / verifying / partial / error)
+        self._progress_box = QWidget(self)
+        prog_layout = QVBoxLayout(self._progress_box)
+        prog_layout.setContentsMargins(0, 3, 0, 2)
+        prog_layout.setSpacing(4)
+
+        self._progress_bar = QProgressBar(self._progress_box)
+        self._progress_bar.setObjectName("ModelHubProgressBar")
+        self._progress_bar.setFixedHeight(4)
+        self._progress_bar.setTextVisible(False)
+        self._progress_bar.setRange(0, 1000)
+        self._progress_bar.setAccessibleName("Hugging Face 仓库下载进度")
+        prog_layout.addWidget(self._progress_bar)
+
+        self._progress_readout = QLabel(self._progress_box)
+        self._progress_readout.setObjectName("ModelHubProgressReadout")
+        prog_layout.addWidget(self._progress_readout)
+
+        self._progress_box.setVisible(False)
+        layout.addWidget(self._progress_box)
+
+        # Row 4: Actions (`查看文件`, `下载`, `取消`)
+        actions_row = QHBoxLayout()
+        actions_row.setContentsMargins(0, 4, 0, 0)
+        actions_row.setSpacing(6)
+
+        self._download_btn = _make_action_button(
+            "下载",
+            object_name="ModelHubActionPrimary",
+            accessible_name="下载 Hugging Face 模型",
+            tooltip="按运行时文件清单断点下载并自动校验 LFS SHA-256",
+            parent=self,
+        )
+        self._download_btn.clicked.connect(lambda _checked=False: self.download_requested.emit(self._repo_id))
+        actions_row.addWidget(self._download_btn)
+
+        self._inspect_btn = _make_action_button(
+            "查看文件",
+            object_name="ModelHubActionGhost",
+            accessible_name="查看仓库运行时文件树",
+            tooltip="在右侧边栏查看该仓库的运行时文件清单、大小与 SHA-256 摘要",
+            parent=self,
+        )
+        self._inspect_btn.clicked.connect(lambda _checked=False: self.inspect_requested.emit(self._repo_id))
+        actions_row.addWidget(self._inspect_btn)
+
+        actions_row.addStretch(1)
+
+        self._cancel_btn = _make_action_button(
+            "取消",
+            object_name="ModelHubActionDanger",
+            accessible_name="取消仓库下载",
+            tooltip="取消当前下载并保留已下载的断点文件",
+            parent=self,
+        )
+        self._cancel_btn.clicked.connect(lambda _checked=False: self.cancel_requested.emit(self._repo_id))
+        self._cancel_btn.setVisible(False)
+        actions_row.addWidget(self._cancel_btn)
+
+        layout.addLayout(actions_row)
+
+    @property
+    def repo_id(self) -> str:
+        return self._repo_id
+
+    @property
+    def compat_badge(self) -> QLabel:
+        return self._compat_badge
+
+    @property
+    def meta_label(self) -> QLabel:
+        return self._meta_label
+
+    @property
+    def inspect_button(self) -> QPushButton:
+        return self._inspect_btn
+
+    @property
+    def download_button(self) -> QPushButton:
+        return self._download_btn
+
+    @property
+    def cancel_button(self) -> QPushButton:
+        return self._cancel_btn
+
+    @property
+    def progress_bar(self) -> QProgressBar:
+        return self._progress_bar
+
+    def set_selected(self, is_selected: bool) -> None:
+        flag = bool(is_selected)
+        if self._is_selected == flag:
+            return
+        self._is_selected = flag
+        self.setProperty("selected", flag)
+        repolish_widget(self)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.selected.emit(self._repo_id)
+        super().mousePressEvent(event)
+
+    def update_view(
+        self,
+        summary: HfSearchModelSummary,
+        *,
+        is_installed: bool = False,
+        download_progress: AssetDownloadProgress | None = None,
+        privacy_lock: bool = False,
+    ) -> None:
+        self._summary = summary
+        self._repo_id = summary.repo_id
+        self._repo_label.setText(summary.repo_id)
+
+        if summary.detected_engine:
+            eng_name = engine_display_name(summary.detected_engine)
+            badge_text = f"● 兼容 · {eng_name}" + (" · 已安装" if is_installed else "")
+            badge_tone = "ok"
+        else:
+            badge_text = "○ 通用文件" + (" · 已安装" if is_installed else "")
+            badge_tone = "muted"
+        self._compat_badge.setText(badge_text)
+        self._compat_badge.setProperty("tone", badge_tone)
+        self._compat_badge.setAccessibleName(f"{summary.repo_id} 兼容性：{badge_text}")
+        repolish_widget(self._compat_badge)
+
+        meta_parts: list[str] = [
+            f"下载 {format_count(summary.downloads)}",
+            f"点赞 {format_count(summary.likes)}",
+            summary.license_spdx or "未标注许可",
+        ]
+        if summary.estimated_size_bytes > 0:
+            meta_parts.append(f"约 {format_bytes(summary.estimated_size_bytes)}")
+        date_str = _format_hf_date(summary.last_modified)
+        if date_str:
+            meta_parts.append(f"更新 {date_str}")
+        self._meta_label.setText(" · ".join(meta_parts))
+
+        self._inspect_btn.setAccessibleName(f"查看 {summary.repo_id} 运行时文件树")
+        self._download_btn.setAccessibleName(f"下载 {summary.repo_id}")
+        self._cancel_btn.setAccessibleName(f"取消下载 {summary.repo_id}")
+
+        self.update_progress(download_progress, is_installed=is_installed, privacy_lock=privacy_lock)
+
+    def update_progress(
+        self,
+        progress: AssetDownloadProgress | None,
+        *,
+        is_installed: bool = False,
+        privacy_lock: bool = False,
+    ) -> None:
+        status = progress.status if progress is not None else AssetInstallStatus.NOT_INSTALLED
+        is_active = status in (AssetInstallStatus.DOWNLOADING, AssetInstallStatus.VERIFYING)
+        has_partial = status == AssetInstallStatus.CANCELLED and progress is not None and progress.downloaded_bytes > 0
+        is_failed = status in (AssetInstallStatus.ERROR, AssetInstallStatus.CORRUPTED)
+
+        show_prog = is_active or has_partial or is_failed
+        self._progress_box.setVisible(show_prog)
+        if show_prog and progress is not None:
+            total = progress.total_bytes if progress.total_bytes > 0 else self._summary.estimated_size_bytes
+            downloaded = progress.downloaded_bytes
+            if status == AssetInstallStatus.VERIFYING:
+                self._progress_bar.setRange(0, 0)
+                self._progress_bar.setProperty("tone", "warn")
+                self._progress_readout.setText(progress.message or "正在校验 SHA-256...")
+            elif status == AssetInstallStatus.DOWNLOADING:
+                self._progress_bar.setProperty("tone", "accent")
+                if total > 0:
+                    self._progress_bar.setRange(0, 1000)
+                    ratio = min(1.0, max(0.0, downloaded / float(total)))
+                    self._progress_bar.setValue(int(round(ratio * 1000)))
+                    pct = int(round(ratio * 100))
+                    dl_str = format_bytes(downloaded)
+                    tot_str = format_bytes(total)
+                    spd_str = format_speed(progress.speed_bps)
+                    self._progress_readout.setText(f"{dl_str} / {tot_str} ({pct}%) · {spd_str}")
+                else:
+                    self._progress_bar.setRange(0, 0)
+                    self._progress_readout.setText(progress.message or "正在下载...")
+            elif has_partial:
+                self._progress_bar.setProperty("tone", "warn")
+                if total > 0:
+                    self._progress_bar.setRange(0, 1000)
+                    ratio = min(1.0, max(0.0, downloaded / float(total)))
+                    self._progress_bar.setValue(int(round(ratio * 1000)))
+                self._progress_readout.setText(f"已保留断点：{format_bytes(downloaded)}")
+            else:
+                self._progress_bar.setRange(0, 1000)
+                self._progress_bar.setValue(0)
+                self._progress_bar.setProperty("tone", "warn")
+                self._progress_readout.setText(progress.message or "下载失败")
+            repolish_widget(self._progress_bar)
+
+        self._download_btn.setVisible(not is_active)
+        if not is_active:
+            if has_partial:
+                self._download_btn.setText("继续下载")
+            elif is_installed or status == AssetInstallStatus.INSTALLED:
+                self._download_btn.setText("重新下载")
+            else:
+                self._download_btn.setText("下载")
+            self._download_btn.setEnabled(not privacy_lock)
+            self._download_btn.setToolTip(
+                "纯离线隐私锁已开启：已阻断 Hugging Face 下载"
+                if privacy_lock
+                else f"下载 {self._repo_id} 运行时文件到本地模型目录"
+            )
+
+        self._cancel_btn.setVisible(is_active)
+        self._cancel_btn.setEnabled(status == AssetInstallStatus.DOWNLOADING)
+
+
 class ModelHubMainPanel(QWidget):
-    """Scrollable main canvas hosting the Offline Privacy Lock banner and flat `AssetCardWidget` list."""
+    """Main canvas hosting the Privacy Lock banner + stacked Catalog and Hugging Face Search views."""
 
     asset_selected = Signal(str)
     download_requested = Signal(str)
@@ -678,12 +1188,27 @@ class ModelHubMainPanel(QWidget):
     delete_requested = Signal(str)
     refresh_requested = Signal()
 
+    # Hugging Face Search view signals
+    hf_search_requested = Signal(str, str)  # (query, sort)
+    hf_repo_selected = Signal(str)
+    hf_repo_inspect_requested = Signal(str)
+    hf_repo_download_requested = Signal(str)
+    hf_repo_cancel_requested = Signal(str)
+
     def __init__(self, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._theme = theme
+        self._view_mode: MainViewMode = "catalog"
         self._cards: dict[str, AssetCardWidget] = {}
         self._selected_asset_id: str | None = None
         self._privacy_lock_active = False
+
+        # HF search view state
+        self._hf_cards: dict[str, HfSearchResultCard] = {}
+        self._hf_preset_buttons: list[QPushButton] = []
+        self._selected_hf_repo_id: str | None = None
+        self._last_hf_state = HfSearchState()
+        self._installed_hf_repos: dict[str, str] = {}
 
         self.setObjectName("ModelHubMainPanel")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -713,7 +1238,7 @@ class ModelHubMainPanel(QWidget):
         title_col.addWidget(self._header_title)
 
         self._header_subtitle = QLabel(
-            "默认直连官方源（DEC-019），支持断点续传、SHA-256 强制校验与独立进程隔离",
+            "默认直连官方 Hugging Face 与发布源（DEC-019），支持多文件断点续传、SHA-256 强制校验与独立进程隔离",
             header_frame,
         )
         self._header_subtitle.setObjectName("ModelHubPageSubtitle")
@@ -762,7 +1287,21 @@ class ModelHubMainPanel(QWidget):
         self._privacy_banner_wrap.setVisible(False)
         root.addWidget(banner_wrap)
 
-        # Scrollable flat card feed
+        # Stacked content: Page 0 = Catalog cards, Page 1 = Hugging Face Search
+        self._view_stack = QStackedWidget(self)
+        self._view_stack.setObjectName("ModelHubViewStack")
+
+        self._catalog_page = self._build_catalog_page()
+        self._hf_search_page = self._build_hf_search_page()
+        self._view_stack.addWidget(self._catalog_page)
+        self._view_stack.addWidget(self._hf_search_page)
+        self._view_stack.setCurrentIndex(0)
+
+        root.addWidget(self._view_stack, 1)
+
+        self._refresh_banner_icon()
+
+    def _build_catalog_page(self) -> QWidget:
         scroll = QScrollArea(self)
         scroll.setObjectName("ModelHubMainScroll")
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -778,9 +1317,139 @@ class ModelHubMainPanel(QWidget):
         self._cards_layout.addStretch(1)
 
         scroll.setWidget(self._cards_body)
-        root.addWidget(scroll, 1)
+        return scroll
 
-        self._refresh_banner_icon()
+    def _build_hf_search_page(self) -> QWidget:
+        page = QWidget(self)
+        page.setObjectName("ModelHubHfSearchPage")
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        page_layout.setSpacing(0)
+
+        # Top search controls (borderless soft-fill search bar + sort + primary CTA + preset chips)
+        controls = QWidget(page)
+        controls_layout = QVBoxLayout(controls)
+        controls_layout.setContentsMargins(24, 8, 24, 10)
+        controls_layout.setSpacing(10)
+
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(0, 0, 0, 0)
+        search_row.setSpacing(8)
+
+        self._hf_search_input = QLineEdit(controls)
+        self._hf_search_input.setObjectName("ModelHubHfSearchInput")
+        self._hf_search_input.setMinimumSize(140, 38)
+        self._hf_search_input.setPlaceholderText("搜索 Hugging Face 模型，或粘贴 owner/repo / 链接...")
+        self._hf_search_input.setAccessibleName("搜索 Hugging Face 模型")
+        self._hf_search_input.setToolTip("输入关键词、owner/repo 仓库名或完整 Hugging Face 模型页链接后按回车搜索")
+        self._hf_search_input.returnPressed.connect(self._emit_hf_search)
+        search_row.addWidget(self._hf_search_input, 1)
+
+        self._hf_sort_combo = QComboBox(controls)
+        self._hf_sort_combo.setObjectName("ModelHubHfSortCombo")
+        self._hf_sort_combo.setMinimumSize(102, 38)
+        self._hf_sort_combo.setAccessibleName("搜索结果排序方式")
+        self._hf_sort_combo.setToolTip("选择 Hugging Face 搜索结果排序依据")
+        for label, key in _HF_SORT_OPTIONS:
+            self._hf_sort_combo.addItem(label, key)
+        search_row.addWidget(self._hf_sort_combo, 0)
+
+        self._hf_search_btn = _make_action_button(
+            "搜索",
+            object_name="ModelHubActionPrimary",
+            accessible_name="执行 Hugging Face 模型搜索",
+            tooltip="从 Hugging Face Hub 检索匹配的模型仓库（遵循代理与纯离线锁策略）",
+            parent=controls,
+        )
+        self._hf_search_btn.setMinimumSize(72, 38)
+        self._hf_search_btn.clicked.connect(self._emit_hf_search)
+        search_row.addWidget(self._hf_search_btn, 0)
+
+        controls_layout.addLayout(search_row)
+
+        # Quick preset filter chips (wrapping cleanly across narrow and wide widths)
+        chips_wrap = QWidget(controls)
+        chips_layout = _FlowLayout(chips_wrap, h_spacing=6, v_spacing=6)
+        chips_layout.setContentsMargins(0, 0, 0, 0)
+        self._hf_preset_buttons.clear()
+        for chip_label, chip_query in HF_SEARCH_PRESETS:
+            chip = QPushButton(chip_label, chips_wrap)
+            chip.setObjectName("ModelHubPresetChip")
+            chip.setMinimumSize(32, 32)
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            chip.setAccessibleName(f"快捷搜索：{chip_label}")
+            chip.setToolTip(f"快速搜索「{chip_query}」")
+            chip.clicked.connect(lambda _checked=False, q=chip_query: self._trigger_preset_search(q))
+            chips_layout.addWidget(chip)
+            self._hf_preset_buttons.append(chip)
+        controls_layout.addWidget(chips_wrap)
+
+        self._hf_status_label = QLabel(
+            "输入关键词、粘贴 owner/repo 仓库名，或点击上方快捷标签探索兼容 sherpa-onnx 的离线 ASR 模型。",
+            controls,
+        )
+        self._hf_status_label.setObjectName("ModelHubHfStatusLabel")
+        self._hf_status_label.setWordWrap(True)
+        controls_layout.addWidget(self._hf_status_label)
+
+        page_layout.addWidget(controls, 0)
+
+        # Scrollable HF search results list
+        hf_scroll = QScrollArea(page)
+        hf_scroll.setObjectName("ModelHubHfScroll")
+        hf_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        hf_scroll.setWidgetResizable(True)
+        hf_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        self._hf_results_body = QWidget(hf_scroll)
+        self._hf_results_body.setObjectName("ModelHubHfScrollBody")
+        self._hf_results_body.setMinimumWidth(0)
+        self._hf_results_layout = QVBoxLayout(self._hf_results_body)
+        self._hf_results_layout.setContentsMargins(24, 4, 24, 20)
+        self._hf_results_layout.setSpacing(10)
+
+        # Calm empty/guidance placeholder shown before search or when results are empty
+        self._hf_empty_card = QFrame(self._hf_results_body)
+        self._hf_empty_card.setObjectName("ModelHubHfEmptyCard")
+        self._hf_empty_card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        empty_layout = QVBoxLayout(self._hf_empty_card)
+        empty_layout.setContentsMargins(20, 20, 20, 20)
+        empty_layout.setSpacing(6)
+
+        self._hf_empty_title = QLabel("发现更多 sherpa-onnx 离线语音模型", self._hf_empty_card)
+        self._hf_empty_title.setObjectName("ModelHubHfEmptyTitle")
+        empty_layout.addWidget(self._hf_empty_title)
+
+        self._hf_empty_desc = QLabel(
+            "支持直接搜索关键词或粘贴 Hugging Face 仓库链接"
+            "（如 csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25）。\n"
+            "系统会自动识别兼容的 9 种 sherpa-onnx 引擎、过滤冗余 FP32 与示例音频，"
+            "并在下载后自动注册至 ASR 模型列表。",
+            self._hf_empty_card,
+        )
+        self._hf_empty_desc.setObjectName("ModelHubHfEmptyDesc")
+        self._hf_empty_desc.setWordWrap(True)
+        empty_layout.addWidget(self._hf_empty_desc)
+
+        self._hf_results_layout.addWidget(self._hf_empty_card)
+        self._hf_results_layout.addStretch(1)
+
+        hf_scroll.setWidget(self._hf_results_body)
+        page_layout.addWidget(hf_scroll, 1)
+        return page
+
+    # ------------------------------------------------------------------
+    # Properties & View Mode Switching
+    # ------------------------------------------------------------------
+
+    @property
+    def view_mode(self) -> MainViewMode:
+        return self._view_mode
+
+    @property
+    def view_stack(self) -> QStackedWidget:
+        return self._view_stack
 
     @property
     def privacy_banner(self) -> QFrame:
@@ -790,6 +1459,43 @@ class ModelHubMainPanel(QWidget):
     def privacy_banner_text_label(self) -> QLabel:
         return self._privacy_text_label
 
+    @property
+    def hf_search_input(self) -> QLineEdit:
+        return self._hf_search_input
+
+    @property
+    def hf_search_button(self) -> QPushButton:
+        return self._hf_search_btn
+
+    @property
+    def hf_sort_combo(self) -> QComboBox:
+        return self._hf_sort_combo
+
+    @property
+    def hf_preset_buttons(self) -> tuple[QPushButton, ...]:
+        return tuple(self._hf_preset_buttons)
+
+    @property
+    def hf_status_label(self) -> QLabel:
+        return self._hf_status_label
+
+    def set_view_mode(self, mode: MainViewMode) -> None:
+        self._view_mode = mode
+        is_hf = mode == "hf_search"
+        self._view_stack.setCurrentIndex(1 if is_hf else 0)
+        self._refresh_btn.setVisible(not is_hf)
+        if is_hf:
+            self._header_title.setText("Hugging Face 在线模型搜索")
+            self._header_subtitle.setText(
+                "检索兼容 sherpa-onnx 的离线语音模型或直接粘贴 owner/repo，自动剔除冗余 FP32 与示例音频并校验 SHA-256"
+            )
+            self._sync_hf_controls_enabled()
+        else:
+            self._header_title.setText("模型与组件下载中心")
+            self._header_subtitle.setText(
+                "默认直连官方 Hugging Face 与发布源（DEC-019），支持多文件断点续传、SHA-256 强制校验与独立进程隔离"
+            )
+
     def is_privacy_banner_visible(self) -> bool:
         return self._privacy_banner_wrap.isVisibleTo(self)
 
@@ -797,11 +1503,33 @@ class ModelHubMainPanel(QWidget):
         self._privacy_lock_active = bool(enabled)
         self._privacy_banner_wrap.setVisible(self._privacy_lock_active)
         self._privacy_banner.setVisible(self._privacy_lock_active)
+        self._sync_hf_controls_enabled()
+        for repo_id, card in self._hf_cards.items():
+            installed = repo_id.lower() in self._installed_hf_repos
+            card.download_button.setEnabled(not self._privacy_lock_active)
+            if self._privacy_lock_active:
+                card.download_button.setToolTip("纯离线隐私锁已开启：已阻断 Hugging Face 下载")
+            elif installed:
+                card.download_button.setToolTip(f"重新下载 {repo_id} 运行时文件到本地模型目录")
+
+    def _sync_hf_controls_enabled(self) -> None:
+        blocked = self._privacy_lock_active
+        loading = self._last_hf_state.loading
+        self._hf_search_btn.setEnabled((not blocked) and (not loading))
+        self._hf_search_btn.setText("搜索中..." if loading else "搜索")
+        for chip in self._hf_preset_buttons:
+            chip.setEnabled((not blocked) and (not loading))
+
+    # ------------------------------------------------------------------
+    # Managed Catalog Cards
+    # ------------------------------------------------------------------
 
     def card_for(self, asset_id: str) -> AssetCardWidget | None:
         return self._cards.get(asset_id)
 
     def visible_asset_ids(self) -> list[str]:
+        if self._view_mode != "catalog":
+            return []
         return [aid for aid, card in self._cards.items() if not card.isHidden()]
 
     def set_selected_asset(self, asset_id: str | None) -> None:
@@ -820,6 +1548,8 @@ class ModelHubMainPanel(QWidget):
         else:
             for card in self._cards.values():
                 self._cards_layout.removeWidget(card)
+                card.hide()
+                card.setParent(None)
                 card.deleteLater()
             self._cards.clear()
 
@@ -828,6 +1558,8 @@ class ModelHubMainPanel(QWidget):
                 if item is not None:
                     w = item.widget()
                     if w is not None:
+                        w.hide()
+                        w.setParent(None)
                         w.deleteLater()
 
             for st in states:
@@ -859,6 +1591,176 @@ class ModelHubMainPanel(QWidget):
         self.set_selected_asset(asset_id)
         self.asset_selected.emit(asset_id)
 
+    # ------------------------------------------------------------------
+    # Hugging Face Search Results
+    # ------------------------------------------------------------------
+
+    def hf_result_card_for(self, repo_id: str) -> HfSearchResultCard | None:
+        return self._hf_cards.get(repo_id)
+
+    def visible_hf_repo_ids(self) -> list[str]:
+        return list(self._hf_cards.keys())
+
+    def set_selected_hf_repo(self, repo_id: str | None) -> None:
+        self._selected_hf_repo_id = repo_id
+        for rid, card in self._hf_cards.items():
+            card.set_selected(rid == repo_id)
+
+    def set_hf_search_state(
+        self,
+        state: HfSearchState,
+        *,
+        installed_repos: Mapping[str, str] | None = None,
+        active_downloads: Mapping[str, AssetDownloadProgress] | None = None,
+        selected_repo_id: str | None = None,
+    ) -> None:
+        """Bind `HfSearchState` to status text, empty/blocked placeholders, and result cards."""
+        self._last_hf_state = state
+        if installed_repos is not None:
+            self._installed_hf_repos = {k.lower(): v for k, v in installed_repos.items()}
+        downloads_map = active_downloads or {}
+
+        self._sync_hf_controls_enabled()
+
+        if state.blocked_by_privacy_lock or self._privacy_lock_active:
+            self._hf_status_label.setText(state.error or HF_PRIVACY_LOCK_NOTICE)
+            self._hf_status_label.setProperty("tone", "lock")
+        elif state.loading:
+            q_display = f"「{state.query}」" if state.query else ""
+            self._hf_status_label.setText(f"正在从 Hugging Face 检索 {q_display}...")
+            self._hf_status_label.setProperty("tone", "normal")
+        elif state.error:
+            self._hf_status_label.setText(state.error)
+            self._hf_status_label.setProperty("tone", "err")
+        elif state.results:
+            self._hf_status_label.setText(f"共找到 {len(state.results)} 个模型 · 点击任意卡片在右侧查看运行时文件树")
+            self._hf_status_label.setProperty("tone", "normal")
+        elif state.query:
+            self._hf_status_label.setText(f"未找到与「{state.query}」匹配的模型。")
+            self._hf_status_label.setProperty("tone", "normal")
+        else:
+            self._hf_status_label.setText(
+                "输入关键词、粘贴 owner/repo 仓库名，或点击上方快捷标签探索兼容 sherpa-onnx 的离线 ASR 模型。"
+            )
+            self._hf_status_label.setProperty("tone", "normal")
+        repolish_widget(self._hf_status_label)
+
+        desired_ids = [item.repo_id for item in state.results]
+        existing_ids = list(self._hf_cards.keys())
+
+        if desired_ids == existing_ids and desired_ids:
+            for item in state.results:
+                self._hf_cards[item.repo_id].update_view(
+                    item,
+                    is_installed=item.repo_id.lower() in self._installed_hf_repos,
+                    download_progress=downloads_map.get(item.repo_id),
+                    privacy_lock=self._privacy_lock_active,
+                )
+            self._hf_empty_card.setVisible(False)
+        else:
+            for card in self._hf_cards.values():
+                self._hf_results_layout.removeWidget(card)
+                card.hide()
+                card.setParent(None)
+                card.deleteLater()
+            self._hf_cards.clear()
+
+            # Remove stretch at the end cleanly before re-inserting cards.
+            while self._hf_results_layout.count() > 0:
+                layout_item = self._hf_results_layout.takeAt(0)
+                if layout_item is not None and layout_item.widget() is self._hf_empty_card:
+                    continue
+
+            self._hf_results_layout.addWidget(self._hf_empty_card)
+
+            if state.results:
+                self._hf_empty_card.setVisible(False)
+                for item in state.results:
+                    card = HfSearchResultCard(
+                        item,
+                        is_installed=item.repo_id.lower() in self._installed_hf_repos,
+                        download_progress=downloads_map.get(item.repo_id),
+                        privacy_lock=self._privacy_lock_active,
+                        parent=self._hf_results_body,
+                    )
+                    card.selected.connect(self._on_hf_card_selected)
+                    card.inspect_requested.connect(self._on_hf_card_inspect)
+                    card.download_requested.connect(self.hf_repo_download_requested.emit)
+                    card.cancel_requested.connect(self.hf_repo_cancel_requested.emit)
+                    self._hf_cards[item.repo_id] = card
+                    self._hf_results_layout.addWidget(card)
+            else:
+                self._hf_empty_card.setVisible(True)
+                if state.blocked_by_privacy_lock or self._privacy_lock_active:
+                    self._hf_empty_title.setText("纯离线隐私锁已开启")
+                    self._hf_empty_desc.setText(
+                        "已物理阻断 Hugging Face 在线搜索与模型下载（0 字节外发）。\n"
+                        "如需在线检索新模型，请先点击底部状态栏关闭纯离线隐私锁。"
+                    )
+                elif state.loading:
+                    self._hf_empty_title.setText("正在连接 Hugging Face Hub...")
+                    self._hf_empty_desc.setText("正在获取模型列表与文件清单元数据，请稍候。")
+                elif state.error:
+                    self._hf_empty_title.setText("无法完成 Hugging Face 搜索")
+                    self._hf_empty_desc.setText(
+                        f"{state.error}\n"
+                        "可在「设置 → 网络与代理」配置代理，或在「下载源与工具」配置自定义 HF_ENDPOINT。"
+                    )
+                elif state.query:
+                    self._hf_empty_title.setText("未找到匹配的 Hugging Face 模型")
+                    self._hf_empty_desc.setText(
+                        "请尝试更简短的关键词（如 sherpa-onnx zh），或直接粘贴完整的 owner/repo 仓库地址。"
+                    )
+                else:
+                    self._hf_empty_title.setText("发现更多 sherpa-onnx 离线语音模型")
+                    self._hf_empty_desc.setText(
+                        "支持直接搜索关键词或粘贴 Hugging Face 仓库链接"
+                        "（如 csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25）。\n"
+                        "系统会自动识别兼容的 9 种 sherpa-onnx 引擎、过滤冗余 FP32 与示例音频，"
+                        "并在下载后自动注册至 ASR 模型列表。"
+                    )
+
+            self._hf_results_layout.addStretch(1)
+
+        if selected_repo_id is not None:
+            self._selected_hf_repo_id = selected_repo_id
+        if self._selected_hf_repo_id not in self._hf_cards:
+            self._selected_hf_repo_id = desired_ids[0] if desired_ids else None
+        self.set_selected_hf_repo(self._selected_hf_repo_id)
+
+    def update_hf_download_progress(
+        self,
+        repo_id: str,
+        progress: AssetDownloadProgress,
+        *,
+        is_installed: bool = False,
+    ) -> None:
+        card = self._hf_cards.get(repo_id)
+        if card is not None:
+            card.update_progress(progress, is_installed=is_installed, privacy_lock=self._privacy_lock_active)
+
+    def _emit_hf_search(self) -> None:
+        query = self._hf_search_input.text().strip()
+        sort_data = self._hf_sort_combo.currentData()
+        sort_key = str(sort_data) if isinstance(sort_data, str) and sort_data else "downloads"
+        self.hf_search_requested.emit(query, sort_key)
+
+    def _trigger_preset_search(self, query: str) -> None:
+        self._hf_search_input.setText(query)
+        self._emit_hf_search()
+
+    def _on_hf_card_selected(self, repo_id: str) -> None:
+        self.set_selected_hf_repo(repo_id)
+        self.hf_repo_selected.emit(repo_id)
+
+    def _on_hf_card_inspect(self, repo_id: str) -> None:
+        self.set_selected_hf_repo(repo_id)
+        self.hf_repo_inspect_requested.emit(repo_id)
+
+    # ------------------------------------------------------------------
+    # Theme Sync
+    # ------------------------------------------------------------------
+
     def _refresh_banner_icon(self) -> None:
         icon = make_tinted_icon("lock", self._theme.tokens.status_offline_lock)
         self._privacy_icon_label.setPixmap(icon.pixmap(QSize(18, 18)))
@@ -871,4 +1773,4 @@ class ModelHubMainPanel(QWidget):
         self._apply_theme_qss()
 
 
-__all__ = ["AssetCardWidget", "ModelHubMainPanel"]
+__all__ = ["AssetCardWidget", "HfSearchResultCard", "MainViewMode", "ModelHubMainPanel"]

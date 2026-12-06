@@ -708,7 +708,7 @@ def test_real_win11_frameless_zero_blocking_child_hwnds_and_nchittest(tmp_path) 
     script = f"""
 import ctypes, os, sys
 from pathlib import Path
-from PySide6.QtCore import QCoreApplication, Qt
+from PySide6.QtCore import QCoreApplication, QPoint, Qt
 from PySide6.QtWidgets import QApplication
 from wield.core.lifecycle import configure_qt_application_attributes
 from wield.core.paths import resolve_paths
@@ -724,6 +724,8 @@ assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontCreateNativ
 app = QApplication([])
 paths = resolve_paths(channel="wield-dev-test", env={{"WIELD_HOME": str(Path({str(tmp_path)!r}) / "home")}})
 paths.ensure_dirs()
+(paths.bin / "mpv").mkdir(parents=True, exist_ok=True)
+(paths.bin / "mpv" / "mpv.exe").write_bytes(b"mpv")
 backend = WindowsChromeBackend()
 shell = WieldDesktopShell(
     paths=paths,
@@ -752,12 +754,37 @@ try:
     idle_children = backend.list_child_window_rects(hwnd)
     assert idle_children == [], f"Expected 0 child HWNDs at idle, found {{idle_children}}"
 
-    # 2. Even after lazily allocating mpv native video surface, ZERO child HWNDs cover titlebar or 8px edges!
+    def assert_video_hwnd_aligned(label: str, child_wid: int) -> None:
+        surface = shell.subtitle_studio.main_widget.video_surface
+        origin = backend.get_client_origin_screen(hwnd)
+        assert origin is not None
+        actual = backend.get_window_rect(child_wid)
+        assert actual is not None, f"{{label}}: GetWindowRect returned None"
+        cur_dpi = backend.get_window_dpi(hwnd)
+        cur_dpr = max(1.0, cur_dpi / 96.0)
+        tl = surface.mapTo(dock, QPoint(0, 0))
+        exp_left = origin[0] + round(tl.x() * cur_dpr)
+        exp_top = origin[1] + round(tl.y() * cur_dpr)
+        exp_w = round(surface.width() * cur_dpr)
+        exp_h = round(surface.height() * cur_dpr)
+        assert abs(actual.left - exp_left) <= 2, f"{{label}}: left mismatch actual={{actual}} exp_left={{exp_left}}"
+        assert abs(actual.top - exp_top) <= 2, f"{{label}}: top mismatch actual={{actual}} exp_top={{exp_top}}"
+        assert abs(actual.width - exp_w) <= 2, f"{{label}}: width mismatch actual={{actual}} exp_w={{exp_w}}"
+        assert abs(actual.height - exp_h) <= 2, f"{{label}}: height mismatch actual={{actual}} exp_h={{exp_h}}"
+        # Ensure wh.setGeometry never corrupted widget-local geometry inside QStackedWidget
+        assert surface.pos() == QPoint(0, 0), f"{{label}}: local pos shifted to {{surface.pos()}}"
+
+    # 2. FIRST-CALL alignment (without moving/resizing MainDockWindow!): child HWND aligns <= 2px immediately
     vid_wid = shell.subtitle_studio.main_widget.native_wid_if_valid()
-    app.processEvents()
     assert vid_wid is not None and vid_wid > 0
+    assert_video_hwnd_aligned("first-call-immediate", vid_wid)
+    app.processEvents()
+    app.processEvents()
+    assert_video_hwnd_aligned("first-call-after-events", vid_wid)
+
+    # 2b. ZERO child HWNDs cover titlebar or 8px outer resize borders!
     active_children = backend.list_child_window_rects(hwnd)
-    assert len(active_children) <= 1, f"Sibling promotion regressed! child HWNDs={{active_children}}"
+    assert len(active_children) == 1, f"Sibling promotion regressed! child HWNDs={{active_children}}"
     for child_hwnd, crect in active_children:
         assert crect.top >= win_rect.top + titlebar_px, (
             f"Child {{child_hwnd}} covers titlebar: {{crect}} vs {{win_rect}}"
@@ -765,6 +792,22 @@ try:
         assert crect.left >= win_rect.left + border_px, f"Child {{child_hwnd}} covers left edge"
         assert crect.right <= win_rect.right - border_px, f"Child {{child_hwnd}} covers right edge"
         assert crect.bottom <= win_rect.bottom - border_px, f"Child {{child_hwnd}} covers bottom edge"
+
+    # 2c. Toggling left sidebar and resizing splitter keeps child HWND aligned within <= 2px!
+    assert dock.toggle_left_sidebar() is False
+    app.processEvents()
+    app.processEvents()
+    assert_video_hwnd_aligned("left-sidebar-collapsed", vid_wid)
+
+    assert dock.toggle_left_sidebar() is True
+    app.processEvents()
+    app.processEvents()
+    assert_video_hwnd_aligned("left-sidebar-expanded", vid_wid)
+
+    dock.splitter.setSizes([310, 620, 290])
+    app.processEvents()
+    app.processEvents()
+    assert_video_hwnd_aligned("splitter-dragged", vid_wid)
 
     # 3. Live SendMessageW(hwnd, WM_NCHITTEST, ...) returns HTCAPTION, HTMAXBUTTON, and all 8 resize edges!
     user32 = ctypes.WinDLL("user32", use_last_error=True)

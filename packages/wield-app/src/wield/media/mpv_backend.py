@@ -55,6 +55,8 @@ OBSERVED_PROPERTIES: tuple[tuple[int, str], ...] = (
 )
 
 HR_SEEK_DEMUXER_OFFSET_SECONDS = "1.5"
+SEEK_GUARD_WINDOW_SEC: float = 0.65
+SEEK_GUARD_TOLERANCE_MS: int = 1_500
 
 
 def is_valid_native_window(wid: int | None) -> bool:
@@ -175,6 +177,10 @@ class MpvStateMachine:
         self._paused = False
         self._eof_reached = False
         self._idle_active = True
+        self._seek_guard_target_ms: int | None = None
+        self._seek_guard_deadline: float = 0.0
+        self._seek_guard_deferred: bool = False
+        self._seek_guard_just_cleared: bool = False
 
     @property
     def snapshot(self) -> PlaybackSnapshot:
@@ -184,10 +190,30 @@ class MpvStateMachine:
     def paused(self) -> bool:
         return self._paused
 
+    @property
+    def has_active_seek_guard(self) -> bool:
+        return self._seek_guard_target_ms is not None
+
+    def arm_seek_guard(self, position_ms: int, *, deferred: bool = False) -> None:
+        """Arm stale `time-pos` suppression for an in-flight or deferred `mpv` seek."""
+        clamped = max(0, int(position_ms))
+        if self._snapshot.duration_ms > 0:
+            clamped = min(clamped, self._snapshot.duration_ms)
+        self._seek_guard_target_ms = clamped
+        self._seek_guard_deferred = bool(deferred)
+        self._seek_guard_deadline = 0.0 if deferred else (time.monotonic() + SEEK_GUARD_WINDOW_SEC)
+
+    def clear_seek_guard(self) -> None:
+        """Disarm any active or deferred `time-pos` seek guard."""
+        self._seek_guard_target_ms = None
+        self._seek_guard_deferred = False
+        self._seek_guard_deadline = 0.0
+
     def reset(self) -> PlaybackSnapshot:
         self._paused = False
         self._eof_reached = False
         self._idle_active = True
+        self.clear_seek_guard()
         self._snapshot = PlaybackSnapshot()
         return self._snapshot
 
@@ -195,6 +221,7 @@ class MpvStateMachine:
         self._paused = not autoplay
         self._eof_reached = False
         self._idle_active = False
+        self.clear_seek_guard()
         self._snapshot = replace(
             self._snapshot,
             state=PlaybackState.LOADING,
@@ -205,11 +232,12 @@ class MpvStateMachine:
         )
         return self._snapshot
 
-    def on_optimistic_seek(self, position_ms: int) -> PlaybackSnapshot:
+    def on_optimistic_seek(self, position_ms: int, *, deferred: bool = False) -> PlaybackSnapshot:
         clamped = max(0, int(position_ms))
         if self._snapshot.duration_ms > 0:
             clamped = min(clamped, self._snapshot.duration_ms)
         self._eof_reached = False
+        self.arm_seek_guard(clamped, deferred=deferred)
         next_state = PlaybackState.PAUSED if self._snapshot.state == PlaybackState.ENDED else self._snapshot.state
         self._snapshot = replace(self._snapshot, position_ms=clamped, state=next_state)
         return self._snapshot
@@ -242,6 +270,7 @@ class MpvStateMachine:
         self._paused = False
         self._eof_reached = False
         self._idle_active = True
+        self.clear_seek_guard()
         self._snapshot = replace(
             self._snapshot,
             state=PlaybackState.IDLE,
@@ -255,6 +284,7 @@ class MpvStateMachine:
     def apply_message(self, message: Mapping[str, object]) -> PlaybackSnapshot | None:
         """Apply one parsed mpv IPC JSON object; return updated snapshot if state changed."""
         prev = self._snapshot
+        self._seek_guard_just_cleared = False
         event = message.get("event")
 
         if event == "property-change":
@@ -274,10 +304,12 @@ class MpvStateMachine:
             reason = str(message.get("reason", "")).lower()
             if reason == "eof":
                 self._eof_reached = True
+                self.clear_seek_guard()
                 self._snapshot = replace(self._snapshot, state=PlaybackState.ENDED)
             elif reason == "stop":
                 self._eof_reached = False
                 self._idle_active = True
+                self.clear_seek_guard()
                 self._snapshot = replace(
                     self._snapshot,
                     state=PlaybackState.IDLE,
@@ -286,6 +318,7 @@ class MpvStateMachine:
                     duration_ms=0,
                 )
             elif reason == "error":
+                self.clear_seek_guard()
                 detail = str(message.get("file_error") or "mpv playback error")
                 self._snapshot = replace(self._snapshot, state=PlaybackState.ERROR, error_message=detail)
         elif "error" in message and "event" not in message:
@@ -293,17 +326,32 @@ class MpvStateMachine:
             if err_val and err_val != "success":
                 self._snapshot = replace(self._snapshot, error_message=f"mpv IPC error: {err_val}")
 
-        return self._snapshot if self._snapshot != prev else None
+        if self._snapshot != prev or self._seek_guard_just_cleared:
+            return self._snapshot
+        return None
 
     def _apply_property(self, name: str, data: object) -> None:
         if name == "time-pos":
             if isinstance(data, int | float) and not isinstance(data, bool):
                 ms = max(0, int(round(float(data) * 1000.0)))
+                if self._seek_guard_target_ms is not None:
+                    if self._seek_guard_deferred:
+                        return
+                    target_ms = self._seek_guard_target_ms
+                    if abs(ms - target_ms) <= SEEK_GUARD_TOLERANCE_MS or time.monotonic() >= self._seek_guard_deadline:
+                        self.clear_seek_guard()
+                        self._seek_guard_just_cleared = True
+                    else:
+                        return
                 self._snapshot = replace(self._snapshot, position_ms=ms)
         elif name == "duration":
             if isinstance(data, int | float) and not isinstance(data, bool):
                 ms = max(0, int(round(float(data) * 1000.0)))
                 self._snapshot = replace(self._snapshot, duration_ms=ms)
+                if ms > 0 and self._seek_guard_target_ms is not None and self._seek_guard_target_ms > ms:
+                    self._seek_guard_target_ms = ms
+                    if self._snapshot.position_ms > ms:
+                        self._snapshot = replace(self._snapshot, position_ms=ms)
         elif name == "pause":
             if isinstance(data, bool):
                 self._paused = data
@@ -329,6 +377,7 @@ class MpvStateMachine:
             if isinstance(data, bool):
                 self._eof_reached = data
                 if data:
+                    self.clear_seek_guard()
                     self._snapshot = replace(self._snapshot, state=PlaybackState.ENDED)
                 elif not self._idle_active and self._snapshot.state == PlaybackState.ENDED:
                     self._snapshot = replace(
@@ -345,6 +394,7 @@ class MpvStateMachine:
                 self._idle_active = data
                 if data and self._snapshot.state not in {PlaybackState.ERROR, PlaybackState.LOADING}:
                     self._eof_reached = False
+                    self.clear_seek_guard()
                     self._snapshot = replace(
                         self._snapshot,
                         state=PlaybackState.IDLE,
@@ -1255,6 +1305,11 @@ class MpvSubprocessPlayer:
             return self._process is not None and self._process.is_running
 
     @property
+    def has_active_seek_guard(self) -> bool:
+        with self._lock:
+            return self._state.has_active_seek_guard
+
+    @property
     def ipc_address(self) -> str:
         with self._lock:
             return self._active_ipc_address
@@ -1307,16 +1362,23 @@ class MpvSubprocessPlayer:
     def _handle_ipc_message(self, message: dict[str, object]) -> None:
         pending_seek: tuple[int, bool] | None = None
         with self._lock:
-            updated = self._state.apply_message(message)
-            if message.get("event") == "file-loaded" and self._pending_seek is not None:
+            event = message.get("event")
+            if event == "file-loaded" and self._pending_seek is not None:
                 pending_seek = self._pending_seek
                 self._pending_seek = None
+                self._state.arm_seek_guard(pending_seek[0], deferred=False)
+            elif event == "end-file" and str(message.get("reason", "")).lower() in {"stop", "error"}:
+                self._pending_seek = None
+            updated = self._state.apply_message(message)
         if pending_seek is not None:
             target_ms, exact = pending_seek
             seconds = round(target_ms / 1000.0, 6)
             mode = "absolute+exact" if exact else "absolute+keyframes"
-            with contextlib.suppress(MediaPlayerError):
+            try:
                 self._send_command(["seek", seconds, mode])
+            except MediaPlayerError:
+                with self._lock:
+                    self._state.clear_seek_guard()
         if updated is not None:
             self._notify(updated)
 
@@ -1401,6 +1463,8 @@ class MpvSubprocessPlayer:
             self._send_command(["seek", 0.0, "absolute+exact"])
         self._send_command(["set_property", "pause", False])
         with self._lock:
+            if was_ended:
+                self._state.on_optimistic_seek(0)
             snap = self._state.on_optimistic_pause(False)
         self._notify(snap)
 
@@ -1433,9 +1497,14 @@ class MpvSubprocessPlayer:
                 self._pending_seek = (target_ms, exact)
             else:
                 self._pending_seek = None
-            snap = self._state.on_optimistic_seek(target_ms)
+            snap = self._state.on_optimistic_seek(target_ms, deferred=is_loading)
         if not is_loading:
-            self._send_command(["seek", seconds, mode])
+            try:
+                self._send_command(["seek", seconds, mode])
+            except Exception:
+                with self._lock:
+                    self._state.clear_seek_guard()
+                raise
         self._notify(snap)
 
     def step_ms(self, delta_ms: int) -> None:
@@ -1537,6 +1606,8 @@ __all__ = [
     "PosixManagedProcess",
     "PosixSubprocessLauncher",
     "ProcessLauncher",
+    "SEEK_GUARD_TOLERANCE_MS",
+    "SEEK_GUARD_WINDOW_SEC",
     "UnixSocketIpcTransport",
     "build_mpv_command",
     "build_mpv_ipc_address",

@@ -24,13 +24,14 @@ from typing import cast
 import httpx
 import pytest
 
-from wield.core.config import ConfigManager, WieldConfig
+from wield.core.config import AsrConfig, ConfigManager, CustomAsrModelEntry, WieldConfig
 from wield.core.media_store import (
     MediaStore,
     ScannedMediaRecord,
     compute_media_key,
 )
 from wield.core.paths import resolve_paths
+from wield.media.asset_catalog import sanitize_hf_repo_slug
 from wield.media.player_protocol import MockMediaPlayerBackend
 from wield.platform import NullWindowChromeBackend
 from wield.sdk.events import (
@@ -45,11 +46,13 @@ from wield.sdk.media_types import (
     AsrEngineKind,
     AsrJobProgress,
     AsrJobRequest,
+    PlaybackSnapshot,
     PlaybackState,
     TranscriptSegment,
     TranscriptStatus,
 )
 from wield.tools.subtitle_studio.controller import (
+    SEEK_GUARD_WINDOW_SEC,
     SPEED_PRESETS,
     DependencyReadiness,
     HttpAsrGatewayClient,
@@ -62,6 +65,7 @@ from wield.tools.subtitle_studio.controller import (
     format_time_hms,
     inspect_studio_dependencies,
     parse_sse_lines,
+    reveal_path_in_file_manager,
     status_display_label,
     status_symbol_glyph,
     step_speed,
@@ -169,6 +173,8 @@ def test_subtitle_studio_architecture_zero_hex_zero_webview_and_pep420_namespace
     assert len(py_files) == 8
 
     forbidden_mods = {
+        "ctypes",
+        "winreg",
         "qtwebengine",
         "qtwebenginecore",
         "qtwebenginewidgets",
@@ -241,6 +247,73 @@ def test_formatting_speed_stepping_and_segment_binary_search() -> None:
     assert find_adjacent_segment(segs, 6_000, 1) == segs[2]
     assert find_adjacent_segment(segs, 4_000, -1) == segs[0]
     assert find_adjacent_segment(segs, 4_000, 1) == segs[1]
+
+
+def test_reveal_path_in_file_manager_uses_safe_argv_without_shell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media_dir = tmp_path / "中文 录播 目录"
+    media_dir.mkdir()
+    sample = media_dir / "2026-12-07 直播 & 测试.mp4"
+    sample.write_bytes(b"mp4-sample")
+
+    # 1. Injectable runner receives exact ["explorer.exe", "/select,<normpath>"] with zero quote-wrapping
+    captured_argv: list[list[str]] = []
+    assert reveal_path_in_file_manager(sample, platform="win32", runner=captured_argv.append) is True
+    assert captured_argv == [["explorer.exe", f"/select,{os.path.normpath(str(sample))}"]]
+    assert '"' not in captured_argv[0][1]
+
+    # 2. Default subprocess.Popen path (with WIELD_QUIET cleared) enforces shell=False and argv list
+    import subprocess
+
+    popen_calls: list[tuple[object, dict[str, object]]] = []
+
+    def _fake_popen(argv: object, **kwargs: object) -> object:
+        popen_calls.append((argv, kwargs))
+        return object()
+
+    monkeypatch.delenv("WIELD_QUIET", raising=False)
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    assert reveal_path_in_file_manager(sample, platform="win32") is True
+    assert len(popen_calls) == 1
+    assert popen_calls[0][0] == ["explorer.exe", f"/select,{os.path.normpath(str(sample))}"]
+    assert popen_calls[0][1].get("shell") is False
+
+    # 3. WIELD_QUIET=1 never spawns real explorer.exe when no runner is injected
+    popen_calls.clear()
+    monkeypatch.setenv("WIELD_QUIET", "1")
+    assert reveal_path_in_file_manager(sample, platform="win32") is False
+    assert popen_calls == []
+
+    # 4. Non-Windows or missing file falls back cleanly to opening the parent directory
+    fallback_dirs: list[Path] = []
+    assert (
+        reveal_path_in_file_manager(
+            sample,
+            platform="linux",
+            open_dir_fallback=lambda d: fallback_dirs.append(d) or True,
+        )
+        is True
+    )
+    assert fallback_dirs == [media_dir]
+
+    missing = media_dir / "deleted_clip.ts"
+    fallback_dirs.clear()
+    assert (
+        reveal_path_in_file_manager(
+            missing,
+            platform="win32",
+            runner=captured_argv.append,
+            open_dir_fallback=lambda d: fallback_dirs.append(d) or True,
+        )
+        is True
+    )
+    assert fallback_dirs == [media_dir]
+
+    # 5. Empty or null-byte paths are rejected
+    assert reveal_path_in_file_manager("", platform="win32", runner=captured_argv.append) is False
+    assert reveal_path_in_file_manager("bad\x00path.mp4", platform="win32", runner=captured_argv.append) is False
 
 
 def test_http_asr_gateway_client_and_sse_parser_enforce_trust_env_false() -> None:
@@ -519,6 +592,130 @@ def test_dependency_readiness_detects_installed_local_assets(tmp_path: Path) -> 
     assert ready.is_asr_ready is True
     assert ready.missing_for_playback == ()
     assert ready.missing_for_asr == ()
+    assert ready.active_asr_display_name == "SenseVoiceSmall INT8"
+    assert ready.active_asr_engine == "SenseVoice"
+
+
+def test_dependency_readiness_supports_all_9_asr_engines_and_custom_hf_models(tmp_path: Path) -> None:
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    (paths.bin / "mpv").mkdir(parents=True, exist_ok=True)
+    (paths.bin / "mpv" / "mpv.exe").write_bytes(b"mpv")
+    (paths.bin / "ffmpeg").mkdir(parents=True, exist_ok=True)
+    (paths.bin / "ffmpeg" / "ffmpeg.exe").write_bytes(b"ffmpeg")
+    (paths.bin / "ffmpeg" / "ffprobe.exe").write_bytes(b"ffprobe")
+    (paths.models / "vad").mkdir(parents=True, exist_ok=True)
+    (paths.models / "vad" / "silero_vad_v5.onnx").write_bytes(b"vad")
+    env_dir = paths.envs / "asr-cpu"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    (env_dir / "pyvenv.cfg").write_text("home = .\n", encoding="utf-8")
+    py_bin = env_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    py_bin.parent.mkdir(parents=True, exist_ok=True)
+    py_bin.write_bytes(b"py")
+
+    def _write_files(base: Path, rel_files: tuple[str, ...]) -> None:
+        for rel in rel_files:
+            target = base / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"synthetic-weights")
+
+    # Curated 7 ASR engine layouts
+    curated_cases: list[tuple[str, str, tuple[str, ...], str]] = [
+        ("sensevoice", "sensevoice-small-int8", ("model.int8.onnx", "tokens.txt"), "SenseVoice"),
+        ("paraformer", "paraformer-zh-int8", ("model.int8.onnx", "tokens.txt"), "Paraformer"),
+        ("firered_asr2_ctc", "firered-asr2-ctc-int8", ("model.int8.onnx", "tokens.txt"), "FireRedASR2-CTC"),
+        (
+            "firered_asr2_aed",
+            "firered-asr2-aed-int8",
+            ("encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt"),
+            "FireRedASR2-AED",
+        ),
+        (
+            "funasr_nano",
+            "funasr-nano-int8",
+            ("encoder_adaptor.int8.onnx", "llm.int8.onnx", "embedding.int8.onnx", "Qwen3-0.6B/tokenizer.json"),
+            "Fun-ASR-Nano",
+        ),
+        (
+            "qwen3_asr",
+            "qwen3-asr-0.6b-int8",
+            ("conv_frontend.onnx", "encoder.int8.onnx", "decoder.int8.onnx", "tokenizer/vocab.json"),
+            "Qwen3-ASR",
+        ),
+        (
+            "whisper",
+            "whisper-large-v3-turbo-int8",
+            ("turbo-encoder.int8.onnx", "turbo-decoder.int8.onnx", "turbo-tokens.txt"),
+            "Whisper",
+        ),
+    ]
+
+    for engine, model_id, rel_files, expected_engine_label in curated_cases:
+        cfg = WieldConfig(asr=AsrConfig(default_engine=engine, default_model_id=model_id))  # type: ignore[arg-type]
+        # Before installing files -> missing_for_asr includes model_id
+        before = inspect_studio_dependencies(paths, cfg)
+        assert before.is_asr_ready is False
+        assert model_id in before.missing_for_asr
+
+        # Partial layout (missing first file) -> still not ready
+        model_dir = paths.models / "asr" / model_id
+        _write_files(model_dir, rel_files[1:])
+        partial = inspect_studio_dependencies(paths, cfg)
+        assert partial.is_asr_ready is False
+        assert model_id in partial.missing_for_asr
+
+        # Complete layout -> ready!
+        _write_files(model_dir, (rel_files[0],))
+        ready = inspect_studio_dependencies(paths, cfg)
+        assert ready.is_asr_ready is True
+        assert ready.asr_model_dir == model_dir.resolve()
+        assert ready.active_asr_engine == expected_engine_label
+        assert ready.active_asr_model_id == model_id
+
+    # Custom HF models for the remaining 2 engines: transducer & cohere_transcribe
+    trans_repo = "csukuangfj2/sherpa-onnx-zipformer-zh-punct-int8"
+    trans_slug = sanitize_hf_repo_slug(trans_repo)
+    trans_entry = CustomAsrModelEntry(
+        asset_id=f"hf-{trans_slug}",
+        display_name="Zipformer ZH Punct INT8",
+        hf_repo_id=trans_repo,
+        engine="transducer",
+        relative_target=f"models/asr/hf/{trans_slug}",
+    )
+    trans_cfg = WieldConfig(
+        asr=AsrConfig(default_engine="transducer", default_model_id=trans_entry.asset_id),
+        custom_asr_models=[trans_entry],
+    )
+    trans_dir = paths.models / "asr" / "hf" / trans_slug
+    _write_files(trans_dir, ("encoder-epoch-99-avg-1.int8.onnx", "decoder-epoch-99-avg-1.onnx", "tokens.txt"))
+    assert inspect_studio_dependencies(paths, trans_cfg).is_asr_ready is False  # missing joiner
+    _write_files(trans_dir, ("joiner-epoch-99-avg-1.int8.onnx",))
+    trans_ready = inspect_studio_dependencies(paths, trans_cfg)
+    assert trans_ready.is_asr_ready is True
+    assert trans_ready.asr_model_dir == trans_dir.resolve()
+    assert trans_ready.active_asr_display_name == "Zipformer ZH Punct INT8"
+    assert trans_ready.active_asr_engine == "Transducer"
+
+    cohere_repo = "csukuangfj2/sherpa-onnx-cohere-transcribe-14-lang-int8"
+    cohere_slug = sanitize_hf_repo_slug(cohere_repo)
+    cohere_entry = CustomAsrModelEntry(
+        asset_id=f"hf-{cohere_slug}",
+        display_name="Cohere Transcribe 14-Lang INT8",
+        hf_repo_id=cohere_repo,
+        engine="cohere_transcribe",
+        relative_target=f"models/asr/hf/{cohere_slug}",
+    )
+    cohere_cfg = WieldConfig(
+        asr=AsrConfig(default_engine="cohere_transcribe", default_model_id=cohere_entry.asset_id),
+        custom_asr_models=[cohere_entry],
+    )
+    cohere_dir = paths.models / "asr" / "hf" / cohere_slug
+    _write_files(cohere_dir, ("encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt"))
+    cohere_ready = inspect_studio_dependencies(paths, cohere_cfg)
+    assert cohere_ready.is_asr_ready is True
+    assert cohere_ready.asr_model_dir == cohere_dir.resolve()
+    assert cohere_ready.active_asr_display_name == "Cohere Transcribe 14-Lang INT8"
+    assert cohere_ready.active_asr_engine == "Cohere Transcribe"
 
 
 def test_multithreaded_sse_streaming_and_background_player_snapshot_on_disk_db(
@@ -748,6 +945,437 @@ def test_multithreaded_sse_streaming_and_background_player_snapshot_on_disk_db(
         assert http_client._active_sse_client is None
     finally:
         ctrl.close()
+        store.close()
+
+
+def test_seek_guard_blocks_stale_mpv_time_pos_and_auto_recovers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #50: stale in-flight mpv time-pos after seek_ms/jump_to_segment never reverts position or active row."""
+
+    class _AsyncSeekPlayerBackend(MockMediaPlayerBackend):
+        """Simulates real async mpv IPC where seek_ms/play do not emit updated time-pos synchronously."""
+
+        def seek_ms(self, position_ms: int, *, exact: bool = True) -> None:
+            clamped = max(0, int(position_ms))
+            if self._snapshot.duration_ms > 0:
+                clamped = min(clamped, self._snapshot.duration_ms)
+            self.commands.append(("seek_ms", clamped, exact))
+
+        def play(self) -> None:
+            self.commands.append(("play",))
+
+    fake_now = [1_000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: fake_now[0])
+
+    store = MediaStore(":memory:")
+    media_root = tmp_path / "long_rec"
+    media_root.mkdir()
+    rec = media_root / "2026-12-07_一小时直播录播.ts"
+    rec.write_bytes(b"ts-data")
+    store.scan_directory(media_root)
+    key = compute_media_key(rec)
+
+    segments = [
+        TranscriptSegment(
+            index=i,
+            start_ms=i * 6_000,
+            end_ms=i * 6_000 + 5_000,
+            text=f"第{i}句测试普通话字幕内容",
+        )
+        for i in range(450)
+    ]
+    store.begin_transcription(key, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
+    store.append_segments(key, segments)
+    store.finish_transcription(key, TranscriptStatus.COMPLETED)
+
+    player = _AsyncSeekPlayerBackend(default_duration_ms=3_600_000)
+    ctrl = SubtitleStudioController(
+        media_store=store,
+        player=player,
+        gateway_client=_FakeAsrGatewayClient(),
+    )
+    observed: list[tuple[int, int]] = []
+    ctrl.add_playback_listener(lambda snap, idx, _seg: observed.append((snap.position_ms, idx)))
+
+    try:
+        ctrl.open_media(key, autoplay=False)
+        # Start playing around minute 25 (segment #250: 1_500_000..1_505_000 ms)
+        player._emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PLAYING,
+                media_path=str(rec),
+                position_ms=25 * 60 * 1_000,
+                duration_ms=3_600_000,
+            )
+        )
+        assert ctrl.active_segment_index == 250
+        assert ctrl.playback_snapshot.position_ms == 25 * 60 * 1_000
+
+        # 1. jump_to_segment to minute 26 (segment #260: 1_560_000 ms) -> optimistic update immediately!
+        observed.clear()
+        ctrl.jump_to_segment(segments[260], autoplay=True)
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl.active_segment_index == 260
+        assert observed[-1] == (26 * 60 * 1_000, 260)
+
+        # Stale in-flight pre-seek time-pos from minute 25 arrives within the guard window:
+        # position_ms & active_segment_index MUST NOT revert, while speed/volume/state still update!
+        fake_now[0] += 0.10
+        player._emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PLAYING,
+                media_path=str(rec),
+                position_ms=25 * 60 * 1_000 + 400,
+                duration_ms=3_600_000,
+                speed=1.5,
+                volume=72.0,
+            )
+        )
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl.active_segment_index == 260
+        assert ctrl.playback_snapshot.speed == pytest.approx(1.5)
+        assert ctrl.playback_snapshot.volume == pytest.approx(72.0)
+
+        # Landed post-seek snapshot near minute 26 clears the guard and resumes normal tracking
+        fake_now[0] += 0.10
+        player._emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PLAYING,
+                media_path=str(rec),
+                position_ms=26 * 60 * 1_000 + 250,
+                duration_ms=3_600_000,
+                speed=1.5,
+                volume=72.0,
+            )
+        )
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000 + 250
+        assert ctrl.active_segment_index == 260
+
+        # Normal playback progression after guard clears
+        fake_now[0] += 0.10
+        player._emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PLAYING,
+                media_path=str(rec),
+                position_ms=26 * 60 * 1_000 + 12_500,
+                duration_ms=3_600_000,
+                speed=1.5,
+                volume=72.0,
+            )
+        )
+        assert ctrl.active_segment_index == 262
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000 + 12_500
+
+        # 2. seek_ms to minute 35 (2_100_000 ms, segment #350) blocks stale minute 26 snapshots
+        ctrl.seek_ms(35 * 60 * 1_000, exact=True)
+        assert ctrl.playback_snapshot.position_ms == 35 * 60 * 1_000
+        assert ctrl.active_segment_index == 350
+
+        fake_now[0] += 0.20
+        player._emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PLAYING,
+                media_path=str(rec),
+                position_ms=26 * 60 * 1_000 + 13_000,
+                duration_ms=3_600_000,
+            )
+        )
+        assert ctrl.playback_snapshot.position_ms == 35 * 60 * 1_000
+        assert ctrl.active_segment_index == 350
+
+        # 3. Guard auto-expires cleanly once SEEK_GUARD_WINDOW_SEC elapses
+        fake_now[0] += SEEK_GUARD_WINDOW_SEC + 0.05
+        player._emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PLAYING,
+                media_path=str(rec),
+                position_ms=30 * 60 * 1_000,
+                duration_ms=3_600_000,
+            )
+        )
+        assert ctrl.playback_snapshot.position_ms == 30 * 60 * 1_000
+        assert ctrl.active_segment_index == 300
+    finally:
+        ctrl.close()
+        store.close()
+
+
+def test_real_mpv_subprocess_player_seek_guard_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #50: real MpvSubprocessPlayer + InMemoryIpcTransport never snaps back on stale mpv time-pos."""
+    from wield.media.mpv_backend import InMemoryIpcTransport, ManagedProcess, MpvSubprocessPlayer
+
+    class _StubProc:
+        def __init__(self, pid: int = 61001) -> None:
+            self._pid = pid
+            self._running = True
+
+        @property
+        def pid(self) -> int:
+            return self._pid
+
+        @property
+        def is_running(self) -> bool:
+            return self._running
+
+        def terminate(self, timeout_sec: float = 2.0) -> None:
+            del timeout_sec
+            self._running = False
+
+        def close(self) -> None:
+            self._running = False
+
+    class _StubLauncher:
+        def spawn(self, argv: list[str]) -> ManagedProcess:
+            del argv
+            return _StubProc()
+
+    class _EchoingNonMpvAsyncBackend:
+        """Non-mpv async backend that emits synchronous optimistic echo during seek_ms()."""
+
+        def __init__(self) -> None:
+            self._snapshot = PlaybackSnapshot(
+                state=PlaybackState.PAUSED,
+                media_path="echo.ts",
+                position_ms=25 * 60 * 1_000,
+                duration_ms=3_600_000,
+            )
+            self._listeners: list[object] = []
+
+        @property
+        def snapshot(self) -> PlaybackSnapshot:
+            return self._snapshot
+
+        @property
+        def is_running(self) -> bool:
+            return True
+
+        def add_listener(self, cb):
+            self._listeners.append(cb)
+            return lambda: self._listeners.remove(cb) if cb in self._listeners else None
+
+        def emit(self, snap: PlaybackSnapshot) -> None:
+            self._snapshot = snap
+            for cb in list(self._listeners):
+                cb(snap)  # type: ignore[operator]
+
+        def start(self, wid: int | None = None) -> None:
+            del wid
+
+        def load_file(self, path: Path, *, autoplay: bool = True) -> None:
+            self.emit(
+                replace(
+                    self._snapshot,
+                    media_path=str(path),
+                    state=PlaybackState.PLAYING if autoplay else PlaybackState.PAUSED,
+                    position_ms=0,
+                )
+            )
+
+        def play(self) -> None:
+            self.emit(replace(self._snapshot, state=PlaybackState.PLAYING))
+
+        def pause(self) -> None:
+            self.emit(replace(self._snapshot, state=PlaybackState.PAUSED))
+
+        def toggle_pause(self) -> None:
+            self.pause() if self._snapshot.state == PlaybackState.PLAYING else self.play()
+
+        def seek_ms(self, position_ms: int, *, exact: bool = True) -> None:
+            del exact
+            # Synchronous optimistic echo (NOT yet confirmed by underlying async engine!)
+            self.emit(replace(self._snapshot, position_ms=max(0, int(position_ms))))
+
+        def step_ms(self, delta_ms: int) -> None:
+            self.seek_ms(self._snapshot.position_ms + delta_ms, exact=True)
+
+        def set_speed(self, speed: float) -> None:
+            self.emit(replace(self._snapshot, speed=float(speed)))
+
+        def set_volume(self, volume: int) -> None:
+            self.emit(replace(self._snapshot, volume=float(volume)))
+
+        def set_muted(self, muted: bool) -> None:
+            self.emit(replace(self._snapshot, muted=bool(muted)))
+
+        def load_subtitle(self, path: Path) -> None:
+            del path
+
+        def stop(self) -> None:
+            self.emit(replace(self._snapshot, state=PlaybackState.IDLE, media_path="", position_ms=0))
+
+        def close(self) -> None:
+            pass
+
+        def probe_media(self, path: Path):
+            raise NotImplementedError(path)
+
+    fake_now = [3_000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: fake_now[0])
+
+    store = MediaStore(":memory:")
+    media_root = tmp_path / "mpv_long"
+    media_root.mkdir()
+    rec = media_root / "2026-12-07_mpv实机长录播.ts"
+    rec.write_bytes(b"ts-data")
+    store.scan_directory(media_root)
+    key = compute_media_key(rec)
+
+    segments = [
+        TranscriptSegment(
+            index=i,
+            start_ms=i * 6_000,
+            end_ms=i * 6_000 + 5_000,
+            text=f"第{i}句真实mpv状态机测试字幕",
+        )
+        for i in range(450)
+    ]
+    store.begin_transcription(key, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
+    store.append_segments(key, segments)
+    store.finish_transcription(key, TranscriptStatus.COMPLETED)
+
+    transport = InMemoryIpcTransport()
+    mpv_player = MpvSubprocessPlayer(
+        mpv_path=tmp_path / "mpv.exe",
+        process_launcher=_StubLauncher(),
+        ipc_transport=transport,
+    )
+    ctrl = SubtitleStudioController(
+        media_store=store,
+        player=mpv_player,
+        gateway_client=_FakeAsrGatewayClient(),
+    )
+
+    try:
+        # Scenario 1: open_media(seek_ms=26:00) + file-loaded + time-pos: 0.0 MUST NOT snap back to #0
+        ctrl.open_media(key, autoplay=True, seek_ms=26 * 60 * 1_000)
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl.active_segment_index == 260
+
+        fake_now[0] += 1.0  # large .ts load takes 1s before file-loaded
+        transport.feed_message({"event": "property-change", "name": "duration", "data": 3600.0})
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 0.0})
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl.active_segment_index == 260
+
+        transport.feed_message({"event": "file-loaded"})
+        assert transport.sent_commands[-1]["command"] == ["seek", 1560.0, "absolute+exact"]
+        fake_now[0] += 0.1
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 0.0})
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl.active_segment_index == 260
+
+        # Landed post-seek time-pos clears guard
+        fake_now[0] += 0.1
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1560.15})
+        assert ctrl.playback_snapshot.position_ms == 1_560_150
+        assert ctrl.active_segment_index == 260
+        assert mpv_player.has_active_seek_guard is False
+
+        # Scenario 2: PAUSED at minute 25 (#250) -> jump_to_segment(#260, autoplay=True)
+        # + async pause=False / speed / volume + stale time-pos=1500.3 MUST stay at #260!
+        ctrl.pause()
+        transport.feed_message({"event": "property-change", "name": "pause", "data": True})
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1500.0})
+        assert ctrl.playback_snapshot.state == PlaybackState.PAUSED
+        assert ctrl.active_segment_index == 250
+
+        ctrl.jump_to_segment(segments[260], autoplay=True)
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl.active_segment_index == 260
+        assert mpv_player.has_active_seek_guard is True
+
+        fake_now[0] += 0.08
+        transport.feed_message({"event": "property-change", "name": "pause", "data": False})
+        transport.feed_message({"event": "property-change", "name": "speed", "data": 1.5})
+        transport.feed_message({"event": "property-change", "name": "volume", "data": 72.0})
+        assert ctrl.playback_snapshot.state == PlaybackState.PLAYING
+        assert ctrl.playback_snapshot.speed == pytest.approx(1.5)
+        assert ctrl.playback_snapshot.volume == pytest.approx(72.0)
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl.active_segment_index == 260
+
+        fake_now[0] += 0.08
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1500.3})
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl.active_segment_index == 260
+
+        # Exact landing (1560.0) clears both mpv & controller guards, so 1572.0 advances immediately
+        fake_now[0] += 0.08
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1560.0})
+        assert mpv_player.has_active_seek_guard is False
+        fake_now[0] += 0.05
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1572.0})
+        assert ctrl.playback_snapshot.position_ms == 1_572_000
+        assert ctrl.active_segment_index == 262
+
+        # Scenario 3: seek_ms(35:00) + stale time-pos=1500.6 stays at #350; deadline expiry auto-recovers
+        ctrl.seek_ms(35 * 60 * 1_000, exact=True)
+        assert ctrl.playback_snapshot.position_ms == 35 * 60 * 1_000
+        assert ctrl.active_segment_index == 350
+
+        fake_now[0] += 0.15
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1500.6})
+        assert ctrl.playback_snapshot.position_ms == 35 * 60 * 1_000
+        assert ctrl.active_segment_index == 350
+
+        fake_now[0] += SEEK_GUARD_WINDOW_SEC + 0.05
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1800.0})
+        assert ctrl.playback_snapshot.position_ms == 1_800_000
+        assert ctrl.active_segment_index == 300
+    finally:
+        ctrl.close()
+        mpv_player.close()
+
+    # Scenario 4: Non-mpv async backend with synchronous optimistic echo inside seek_ms() stays guarded!
+    echo_player = _EchoingNonMpvAsyncBackend()
+    ctrl_echo = SubtitleStudioController(
+        media_store=store,
+        player=echo_player,  # type: ignore[arg-type]
+        gateway_client=_FakeAsrGatewayClient(),
+    )
+    try:
+        ctrl_echo.open_media(key, autoplay=False)
+        echo_player.emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PAUSED,
+                media_path=str(rec),
+                position_ms=25 * 60 * 1_000,
+                duration_ms=3_600_000,
+            )
+        )
+        ctrl_echo.jump_to_segment(segments[260], autoplay=True)
+        assert ctrl_echo.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl_echo.active_segment_index == 260
+
+        fake_now[0] += 0.10
+        echo_player.emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PLAYING,
+                media_path=str(rec),
+                position_ms=25 * 60 * 1_000 + 300,
+                duration_ms=3_600_000,
+            )
+        )
+        assert ctrl_echo.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl_echo.active_segment_index == 260
+
+        fake_now[0] += 0.10
+        echo_player.emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PLAYING,
+                media_path=str(rec),
+                position_ms=26 * 60 * 1_000 + 100,
+                duration_ms=3_600_000,
+            )
+        )
+        assert ctrl_echo.playback_snapshot.position_ms == 26 * 60 * 1_000 + 100
+    finally:
+        ctrl_echo.close()
         store.close()
 
 
@@ -1034,6 +1662,55 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         assert rgba_col.isValid() and 0 < rgba_col.alpha() < 255
         assert (rgba_col.red(), rgba_col.green(), rgba_col.blue()) != (0, 0, 0)
 
+        # Control bar displays compact active ASR model cleanly (full name in tooltip) without overlapping buttons!
+        assert module.bottom_bar.asr_model_label.full_text() == "SenseVoice"
+        assert module.bottom_bar.asr_model_label.text().startswith("Sense")
+        assert "SenseVoiceSmall" in module.bottom_bar.asr_model_label.toolTip()
+        module.controller._config.asr.default_engine = "firered_asr2_ctc"
+        module.controller._config.asr.default_model_id = "firered-asr2-ctc-int8"
+        module.refresh_readiness()
+        win.resize(1280, 800)
+        qapp.processEvents()
+        qapp.processEvents()
+        assert module.bottom_bar.asr_model_label.full_text() == "FireRed2-CTC"
+        assert module.bottom_bar.asr_model_label.text().startswith("Fire")
+        assert "FireRedASR2-CTC INT8" in module.bottom_bar.asr_model_label.toolTip()
+        lbl = module.bottom_bar.asr_model_label
+        assert lbl.fontMetrics().horizontalAdvance(lbl.text()) <= lbl.contentsRect().width() + 1
+
+        def _assert_zero_row2_overlap(case_name: str) -> None:
+            bar_rect = module.bottom_bar.rect()
+            visible_widgets = [w for w in module.bottom_bar.row2_widgets if w.isVisibleTo(module.bottom_bar)]
+            for idx_a, wa in enumerate(visible_widgets):
+                ra = wa.geometry()
+                assert ra.left() >= bar_rect.left() and ra.right() <= bar_rect.right(), (
+                    f"{case_name}: {wa.objectName()} clipped outside bar ({ra} vs {bar_rect})"
+                )
+                for wb in visible_widgets[idx_a + 1 :]:
+                    rb = wb.geometry()
+                    assert not ra.intersects(rb), (
+                        f"{case_name}: overlap between {wa.objectName()} ({ra}) and {wb.objectName()} ({rb})"
+                    )
+
+        _assert_zero_row2_overlap("1280x800-firered-ready")
+
+        # Even when "装组件" warning button is ALSO visible alongside FireRedASR2-CTC INT8 at 1280x800, ZERO overlap!
+        module.bottom_bar.set_readiness(
+            DependencyReadiness(
+                missing_for_asr=("firered-asr2-ctc-int8",),
+                active_asr_display_name="FireRedASR2-CTC INT8",
+                active_asr_engine="FireRedASR2-CTC",
+                active_asr_model_id="firered-asr2-ctc-int8",
+            ),
+            allow_injected_gateway=False,
+        )
+        qapp.processEvents()
+        qapp.processEvents()
+        assert module.bottom_bar.missing_deps_button.isVisibleTo(module.bottom_bar) is True
+        _assert_zero_row2_overlap("1280x800-firered-missing-deps")
+        module.refresh_readiness()
+        qapp.processEvents()
+
         # Control bar accessibility & >=32x32 hit targets
         for btn in module.bottom_bar.findChildren(QAbstractButton):
             assert btn.accessibleName().strip(), f"Missing accessibleName on {btn.objectName()}"
@@ -1118,6 +1795,285 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         missing_module.main_widget.missing_mpv_button.click()
         assert requested_targets == ["model_hub"]
         missing_module.close()
+    finally:
+        module.close()
+        win.close()
+        win.deleteLater()
+        store.close()
+
+
+@pytest.mark.gui
+def test_file_list_right_click_context_menu_selects_row_and_wires_actions(
+    qapp,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QMenu
+
+    from wield.tools.subtitle_studio.module import SubtitleStudioModule
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench import MainDockWindow
+
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    store = MediaStore(paths.workspace / "workspace.db")
+    media_root = tmp_path / "clips"
+    media_root.mkdir()
+    clip_a = media_root / "01_开场演示.mp4"
+    clip_b = media_root / "02_右键菜单测试.ts"
+    clip_a.write_bytes(b"a")
+    clip_b.write_bytes(b"b")
+    store.scan_directory(media_root)
+
+    revealed_paths: list[Path] = []
+    opened_folders: list[Path] = []
+    copied_paths: list[str] = []
+    fake_gw = _FakeAsrGatewayClient()
+
+    theme = WieldTheme(mode="light", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+    module = SubtitleStudioModule(
+        media_store=store,
+        theme=theme,
+        paths=paths,
+        player=MockMediaPlayerBackend(),
+        gateway_client=fake_gw,
+        reveal_file_handler=lambda p: revealed_paths.append(p) or True,
+        open_folder_handler=lambda d: opened_folders.append(d) or True,
+        copy_path_handler=copied_paths.append,
+    )
+    module.register_on(win)
+    win.show()
+    qapp.processEvents()
+
+    try:
+        list_view = module.left_sidebar.list_view
+        assert list_view.contextMenuPolicy() == Qt.ContextMenuPolicy.CustomContextMenu
+        idx_b = module.left_sidebar.file_model.index(1, 0)
+        assert idx_b.isValid()
+        row_rect = list_view.visualRect(idx_b)
+        assert not row_rect.isEmpty()
+
+        popped_menus: list[QMenu] = []
+
+        def _capture_exec(menu: QMenu, _global_pos: object) -> None:
+            popped_menus.append(menu)
+
+        monkeypatch.setattr(module.left_sidebar, "_exec_context_menu", _capture_exec)
+        module.left_sidebar._on_context_menu(row_rect.center())
+        qapp.processEvents()
+
+        # Right-clicking an unselected row selects it immediately
+        sel_model = list_view.selectionModel()
+        assert sel_model is not None and sel_model.isSelected(idx_b) is True
+        assert len(popped_menus) == 1
+
+        menu = popped_menus[0]
+        action_map = {act.text(): act for act in menu.actions() if not act.isSeparator()}
+        assert "在资源管理器中显示" in action_map
+        assert "打开所在文件夹" in action_map
+        assert "复制文件路径" in action_map
+        assert "开始 AI 字幕识别" in action_map
+        assert any(act.isSeparator() for act in menu.actions())
+
+        # Trigger every context menu action safely without spawning real Explorer or touching real clipboard
+        action_map["在资源管理器中显示"].trigger()
+        action_map["打开所在文件夹"].trigger()
+        action_map["复制文件路径"].trigger()
+        action_map["开始 AI 字幕识别"].trigger()
+        qapp.processEvents()
+
+        assert revealed_paths == [clip_b.resolve()]
+        assert opened_folders == [media_root.resolve()]
+        assert copied_paths == [os.path.normpath(str(clip_b.resolve()))]
+        assert len(fake_gw.submitted) == 1
+        assert Path(fake_gw.submitted[0][0].media_path).resolve() == clip_b.resolve()
+    finally:
+        module.close()
+        win.close()
+        win.deleteLater()
+        store.close()
+
+
+@pytest.mark.gui
+def test_long_subtitle_timeline_click_and_seek_zero_upward_jump(qapp, tmp_path: Path) -> None:
+    """Issue #50: 450 wrapped Chinese subtitle rows stay anchored on click and re-attach on progress seek."""
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QAbstractItemView, QListView, QStyleOptionViewItem
+
+    from wield.tools.subtitle_studio.module import SubtitleStudioModule
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench import MainDockWindow
+
+    class _DelayedSeekPlayer(MockMediaPlayerBackend):
+        """Async mpv-like test double: seek_ms/play do not emit updated time-pos synchronously."""
+
+        def seek_ms(self, position_ms: int, *, exact: bool = True) -> None:
+            clamped = max(0, int(position_ms))
+            if self._snapshot.duration_ms > 0:
+                clamped = min(clamped, self._snapshot.duration_ms)
+            self.commands.append(("seek_ms", clamped, exact))
+
+        def play(self) -> None:
+            self.commands.append(("play",))
+
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    store = MediaStore(paths.workspace / "workspace.db")
+    media_root = tmp_path / "long_recordings"
+    media_root.mkdir()
+    rec = media_root / "2026-12-07_45分钟深度技术录播.mp4"
+    rec.write_bytes(b"mp4-long")
+    store.scan_directory(media_root)
+    key = compute_media_key(rec)
+
+    # 450 variable-length wrapped Chinese segments (> old batchSize=120), 6s per cue (45 minutes total)
+    long_phrases = (
+        "短句开场。",
+        "这一段会展开介绍本地离线语音识别与显存单核仲裁在长录播场景下的流式处理细节，确保自动换行达到两到三行高度。",
+        "中段说明：字幕时间轴支持毫秒级精准跳转与全文检索，点击任意字幕条目应稳定停留在当前视口位置而不会向上回跳。",
+        "超长技术复盘片段：当录播包含数百条不等高多行中文字幕时，列表视图必须使用精确单次布局并结合真实视口宽度计算换行高度，否则在第120条之后点击高亮会触发累计高度重算从而导致剧烈向上跳动。",
+    )
+    segments = [
+        TranscriptSegment(
+            index=i,
+            start_ms=i * 6_000,
+            end_ms=i * 6_000 + 5_000,
+            text=f"第{i:03d}条：{long_phrases[i % len(long_phrases)]}",
+        )
+        for i in range(450)
+    ]
+    store.begin_transcription(key, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
+    store.append_segments(key, segments)
+    store.finish_transcription(key, TranscriptStatus.COMPLETED)
+
+    player = _DelayedSeekPlayer(default_duration_ms=3_600_000)
+    theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+    module = SubtitleStudioModule(
+        media_store=store,
+        theme=theme,
+        paths=paths,
+        player=player,
+        gateway_client=_FakeAsrGatewayClient(),
+    )
+    module.register_on(win)
+    win.resize(1280, 800)
+    win.show()
+    qapp.processEvents()
+
+    try:
+        module.open_media(key, autoplay=False)
+        qapp.processEvents()
+        qapp.processEvents()
+
+        # Simulate active playback currently sitting around minute 25 (#250)
+        player.simulate_position_ms(25 * 60 * 1_000)
+        qapp.processEvents()
+
+        sidebar = module.right_sidebar
+        view = sidebar.subtitle_list_view
+        model = sidebar.subtitle_model
+        vp = view.viewport()
+        assert vp is not None
+
+        assert model.rowCount() == 450
+        assert model.active_raw_index == 250
+        assert view.layoutMode() == QListView.LayoutMode.SinglePass
+
+        # Verify delegate sizeHint reads real viewport width (even when option.rect is empty)
+        opt = QStyleOptionViewItem()
+        opt.font = view.font()
+        idx_3 = model.index(3, 0)
+        hint_3 = view.itemDelegate().sizeHint(opt, idx_3)
+        expected_avail_w = max(140, vp.width() - 32) if vp.width() > 40 else 260
+        assert hint_3.width() == expected_avail_w + 32
+        assert hint_3.height() > 54  # multi-line wrapped Chinese cue
+
+        # Scroll down past old batchSize=120 to segment #260 (minute 26: 1_560_000 ms) and detach follow-play
+        idx_260 = model.index(260, 0)
+        view.scrollTo(idx_260, QAbstractItemView.ScrollHint.PositionAtCenter)
+        qapp.processEvents()
+        sidebar.detach_follow_play()
+        qapp.processEvents()
+        assert sidebar.follow_detached is True
+        assert sidebar.back_to_current_button.isVisibleTo(sidebar) is True
+
+        vp_rect = vp.rect()
+        before_rect = view.visualRect(idx_260)
+        assert not before_rect.isEmpty() and vp_rect.contains(before_rect)
+
+        # Real mouse click on segment #260 -> MUST fire single seek, re-attach follow-play, and NOT jump upward!
+        player.commands.clear()
+        QTest.mouseClick(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, before_rect.center())
+        qapp.processEvents()
+        qapp.processEvents()
+
+        seek_cmds = [cmd for cmd in player.commands if cmd[0] == "seek_ms"]
+        assert seek_cmds == [("seek_ms", 260 * 6_000, True)]
+        assert model.active_raw_index == 260
+        assert sidebar.follow_detached is False
+        assert sidebar.back_to_current_button.isVisibleTo(sidebar) is False
+        assert module.bottom_bar.time_label.text().startswith("00:26:00")
+
+        # Stale in-flight mpv time-pos from minute 25 arrives right after click -> MUST NOT snap list back!
+        player.simulate_position_ms(25 * 60 * 1_000 + 300)
+        qapp.processEvents()
+        assert model.active_raw_index == 260
+        assert module.bottom_bar.time_label.text().startswith("00:26:00")
+
+        after_rect = view.visualRect(idx_260)
+        assert not after_rect.isEmpty()
+        assert vp_rect.contains(after_rect), (
+            f"Clicked row #260 jumped out of viewport! before={before_rect}, after={after_rect}, vp={vp_rect}"
+        )
+        assert abs(after_rect.top() - before_rect.top()) <= 4
+
+        # Landed post-seek snapshot clears guard
+        player.simulate_position_ms(260 * 6_000 + 150)
+        qapp.processEvents()
+        assert model.active_raw_index == 260
+
+        # Manual wheel scroll still detaches cleanly without fighting the user
+        wheel_ev = QWheelEvent(
+            QPointF(vp_rect.center()),
+            QPointF(vp.mapToGlobal(vp_rect.center())),
+            QPoint(0, 0),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        qapp.sendEvent(vp, wheel_ev)
+        qapp.processEvents()
+        assert sidebar.follow_detached is True
+        assert sidebar.back_to_current_button.isVisibleTo(sidebar) is True
+
+        # Seeking via bottom progress bar to minute 35 (segment #350: 2_100_000 ms) re-attaches & centers #350!
+        module.bottom_bar.seek_ms_requested.emit(35 * 60 * 1_000)
+        qapp.processEvents()
+        qapp.processEvents()
+
+        idx_350 = model.index(350, 0)
+        rect_350 = view.visualRect(idx_350)
+        assert model.active_raw_index == 350
+        assert sidebar.follow_detached is False
+        assert sidebar.back_to_current_button.isVisibleTo(sidebar) is False
+        assert not rect_350.isEmpty() and vp.rect().intersects(rect_350), (
+            f"Progress bar seek to minute 35 did not scroll row #350 into viewport: {rect_350} vs {vp.rect()}"
+        )
+
+        # Seeking into a silent gap (between #350 and #351: 2_105_500 ms) still keeps list anchored at minute 35
+        sidebar.detach_follow_play()
+        assert sidebar.follow_detached is True
+        module.bottom_bar.seek_ms_requested.emit(35 * 60 * 1_000 + 5_500)
+        qapp.processEvents()
+        assert sidebar.follow_detached is False
+        assert vp.rect().intersects(view.visualRect(idx_350))
     finally:
         module.close()
         win.close()

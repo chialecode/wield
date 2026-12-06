@@ -1,4 +1,4 @@
-"""Wield arm's-length media playback engine (`mpv.exe`) and official-source asset downloader."""
+"""Wield arm's-length media playback engine (`mpv.exe`), Hugging Face Hub client, proxy, and asset downloader."""
 
 from __future__ import annotations
 
@@ -7,13 +7,21 @@ from wield.media.asset_catalog import (
     FORBIDDEN_COMPONENT_PACKAGES,
     MANAGED_ASSETS,
     AssetArchiveFormat,
+    AssetFileEntry,
     AssetInstallRecipe,
+    build_hf_file_url,
+    detect_sherpa_engine_from_files,
     get_asset_spec,
     get_install_recipe,
     infer_archive_format,
+    infer_archive_format_from_url,
     list_assets,
+    make_custom_hf_asset_spec,
     resolve_asset_target_path,
     resolve_download_url,
+    sanitize_hf_repo_slug,
+    select_runtime_hf_files,
+    validate_hf_repo_id,
     validate_http_url,
 )
 from wield.media.downloader import (
@@ -36,6 +44,12 @@ from wield.media.downloader import (
     validate_7z_listing,
     validate_archive_member_path,
 )
+from wield.media.hf_hub import (
+    HF_HUB_USER_AGENT,
+    HuggingFaceHubClient,
+    HuggingFaceHubError,
+    parse_hf_query_or_repo,
+)
 from wield.media.mpv_backend import (
     HR_SEEK_DEMUXER_OFFSET_SECONDS,
     OBSERVED_PROPERTIES,
@@ -52,6 +66,16 @@ from wield.media.mpv_backend import (
     build_mpv_ipc_address,
     encode_ipc_command,
     is_valid_native_window,
+)
+from wield.media.network import (
+    SystemProxyInfo,
+    build_subprocess_proxy_env,
+    detect_system_proxy,
+    redact_proxy_url,
+    resolve_effective_proxy,
+    should_bypass_proxy,
+    test_endpoint_connectivity,
+    validate_proxy_url,
 )
 from wield.media.player_protocol import (
     MediaPlayerBackend,
@@ -75,9 +99,13 @@ __all__ = [
     "AssetDownloadCancelledError",
     "AssetDownloadError",
     "AssetDownloader",
+    "AssetFileEntry",
     "AssetInstallRecipe",
     "FORBIDDEN_COMPONENT_PACKAGES",
+    "HF_HUB_USER_AGENT",
     "HR_SEEK_DEMUXER_OFFSET_SECONDS",
+    "HuggingFaceHubClient",
+    "HuggingFaceHubError",
     "InMemoryIpcTransport",
     "MANAGED_ASSETS",
     "ManagedProcess",
@@ -98,13 +126,18 @@ __all__ = [
     "ProcessLauncher",
     "ProgressCallback",
     "ReadOnlyAssetError",
+    "SystemProxyInfo",
     "UnsafeArchiveError",
     "assert_url_allowed_by_privacy_lock",
     "build_ffmpeg_pcm_command",
     "build_ffprobe_command",
+    "build_hf_file_url",
     "build_mpv_command",
     "build_mpv_ipc_address",
+    "build_subprocess_proxy_env",
     "compute_file_sha256",
+    "detect_sherpa_engine_from_files",
+    "detect_system_proxy",
     "encode_ipc_command",
     "extract_7z_safe",
     "extract_pcm_f32le",
@@ -113,15 +146,26 @@ __all__ = [
     "get_asset_spec",
     "get_install_recipe",
     "infer_archive_format",
+    "infer_archive_format_from_url",
     "is_loopback_host",
     "is_valid_native_window",
     "iter_pcm_f32le_chunks",
     "list_assets",
+    "make_custom_hf_asset_spec",
     "parse_ffprobe_json",
+    "parse_hf_query_or_repo",
     "probe_media",
+    "redact_proxy_url",
     "resolve_asset_target_path",
     "resolve_download_url",
+    "resolve_effective_proxy",
+    "sanitize_hf_repo_slug",
+    "select_runtime_hf_files",
+    "should_bypass_proxy",
+    "test_endpoint_connectivity",
     "validate_7z_listing",
     "validate_archive_member_path",
+    "validate_hf_repo_id",
     "validate_http_url",
+    "validate_proxy_url",
 ]
