@@ -1,10 +1,10 @@
-"""Main scrollable Fluent card panel for Wield's Model & Component Download Center (`model_hub`).
+"""Main scrollable flat-tonal card panel for Wield's Model & Component Download Center (`model_hub`).
 
 Renders:
-- Prominent teal Offline Privacy Lock banner (icon + text + accessible name, never color-only)
-- Clean scrollable list of Fluent `AssetCardWidget` cards for every `ManagedAssetSpec`
-- Live monotonic progress bar, downloaded/total MB, and MB/s speed readout
-- Context-aware action buttons (`下载` / `继续下载` / `取消` / `设为默认` / `指定本地路径...` / `打开目录` / `删除`)
+- Calm translucent teal Offline Privacy Lock banner (icon + text + accessible name, zero harsh border)
+- Decluttered flat tonal `AssetCardWidget` cards with a single quiet status readout, unified inline
+  metadata subtitle, slim `4px` progress bar, borderless neutral ghost actions, and restrained
+  delete/cancel buttons (neutral at rest, subtle muted rose tint only on hover)
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QColor, QMouseEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -40,10 +40,69 @@ from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
 from wield.ui_kit.widgets import repolish_widget
 
+_ENGINE_DISPLAY_NAMES: dict[str, str] = {
+    "ffmpeg": "FFmpeg",
+    "mpv": "mpv",
+    "silero-vad": "Silero VAD",
+    "sensevoice": "SenseVoice",
+    "paraformer": "Paraformer",
+    "whisper": "Whisper",
+}
+
+
+def _display_engine_name(raw_engine: str) -> str:
+    cleaned = raw_engine.strip()
+    return _ENGINE_DISPLAY_NAMES.get(cleaned.lower(), cleaned)
+
+
+def _alpha_tint(color_str: str, alpha: float) -> str:
+    color = QColor(color_str)
+    if not color.isValid():
+        return color_str
+    return f"rgba({color.red()}, {color.green()}, {color.blue()}, {alpha:.3f})"
+
+
+def _surface_hover(theme: WieldTheme) -> str:
+    raw: object = getattr(theme.tokens, "surface_hover", None)
+    if isinstance(raw, str) and raw:
+        return raw
+    return _alpha_tint(theme.tokens.text_primary, 0.06 if theme.is_dark else 0.045)
+
+
+def _surface_selected(theme: WieldTheme) -> str:
+    raw: object = getattr(theme.tokens, "surface_selected", None)
+    if isinstance(raw, str) and raw:
+        return raw
+    return _alpha_tint(theme.tokens.text_primary, 0.10 if theme.is_dark else 0.075)
+
+
+def _danger_text(theme: WieldTheme) -> str:
+    raw: object = getattr(theme.tokens, "status_err_muted", None)
+    if isinstance(raw, str) and raw:
+        return raw
+    return theme.tokens.status_err
+
+
+def _danger_hover_bg(theme: WieldTheme) -> str:
+    raw: object = getattr(theme.tokens, "status_err_hover_bg", None)
+    if isinstance(raw, str) and raw:
+        return raw
+    return _alpha_tint(theme.tokens.status_err, 0.12 if theme.is_dark else 0.10)
+
 
 def _compile_main_panel_qss(theme: WieldTheme) -> str:
     t = theme.tokens
+    hover_bg = _surface_hover(theme)
+    selected_bg = _surface_selected(theme)
+    danger_fg = _danger_text(theme)
+    danger_bg = _danger_hover_bg(theme)
+    hc_border = f"1px solid {t.border_hairline}" if theme.high_contrast else "none"
+    hc_selected_border = f"1px solid {t.border_strong}" if theme.high_contrast else "none"
+
     return f"""
+QWidget#ModelHubMainPanel {{
+    background: transparent;
+}}
 QScrollArea#ModelHubMainScroll {{
     background: transparent;
     border: none;
@@ -53,29 +112,41 @@ QWidget#ModelHubMainScrollBody {{
 }}
 QFrame#ModelHubHeaderFrame {{
     background: transparent;
-    border-bottom: 1px solid {t.border_hairline};
+    border: none;
+}}
+QLabel#ModelHubPageTitle {{
+    font-size: 18px;
+    font-weight: 600;
+    color: {t.text_primary};
+    background: transparent;
+}}
+QLabel#ModelHubPageSubtitle {{
+    font-size: 13px;
+    color: {t.text_muted};
+    background: transparent;
 }}
 QFrame#ModelHubPrivacyBanner {{
     background-color: {t.status_offline_lock_bg};
-    border: 1px solid {t.status_offline_lock_border};
-    border-radius: 8px;
+    border: {hc_border};
+    border-radius: 10px;
 }}
 QLabel#ModelHubPrivacyBannerText {{
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
     color: {t.status_offline_lock};
     background: transparent;
 }}
 QFrame#ModelHubAssetCard {{
-    background-color: {t.surface_elevated};
-    border: 1px solid {t.border_hairline};
+    background-color: {t.surface_subtle};
+    border: {hc_border};
     border-radius: 10px;
 }}
 QFrame#ModelHubAssetCard:hover {{
-    border: 1px solid {t.border_strong};
+    background-color: {hover_bg};
 }}
 QFrame#ModelHubAssetCard[selected="true"] {{
-    border: 1px solid {t.accent_primary};
+    background-color: {selected_bg};
+    border: {hc_selected_border};
 }}
 QLabel#ModelHubCardTitle {{
     font-size: 14px;
@@ -83,65 +154,50 @@ QLabel#ModelHubCardTitle {{
     color: {t.text_primary};
     background: transparent;
 }}
-QLabel#ModelHubPill {{
-    font-size: 11px;
-    font-weight: 600;
-    border-radius: 4px;
-    padding: 2px 7px;
-    border: 1px solid {t.border_hairline};
-    background-color: {t.surface_subtle};
-    color: {t.text_secondary};
+QLabel#ModelHubStatusText {{
+    font-size: 12px;
+    font-weight: 500;
+    color: {t.text_muted};
+    background: transparent;
+    border: none;
+    padding: 0px;
 }}
-QLabel#ModelHubPill[tone="accent"] {{
-    background-color: {t.accent_subtle};
-    border: 1px solid {t.accent_primary};
+QLabel#ModelHubStatusText[tone="accent"] {{
     color: {t.accent_primary};
 }}
-QLabel#ModelHubPill[tone="ok"] {{
-    background-color: {t.surface_subtle};
-    border: 1px solid {t.status_ok};
+QLabel#ModelHubStatusText[tone="ok"] {{
     color: {t.status_ok};
 }}
-QLabel#ModelHubPill[tone="warn"] {{
-    background-color: {t.surface_subtle};
-    border: 1px solid {t.status_warn};
+QLabel#ModelHubStatusText[tone="warn"] {{
     color: {t.status_warn};
 }}
-QLabel#ModelHubPill[tone="err"] {{
-    background-color: {t.surface_subtle};
-    border: 1px solid {t.status_err};
-    color: {t.status_err};
+QLabel#ModelHubStatusText[tone="err"] {{
+    color: {danger_fg};
 }}
-QLabel#ModelHubPill[tone="muted"] {{
-    background-color: {t.surface_subtle};
-    border: 1px solid {t.border_hairline};
-    color: {t.text_secondary};
+QLabel#ModelHubStatusText[tone="muted"] {{
+    color: {t.text_muted};
 }}
-QLabel#ModelHubMetaPill {{
-    font-family: {MONO_FONT_FAMILY};
-    font-size: 11px;
-    color: {t.text_secondary};
-    background-color: {t.surface_subtle};
-    border: 1px solid {t.border_hairline};
-    border-radius: 4px;
-    padding: 2px 6px;
-}}
-QLabel#ModelHubCardMessage {{
+QLabel#ModelHubMetaLine {{
     font-size: 12px;
     color: {t.text_secondary};
     background: transparent;
 }}
+QLabel#ModelHubCardMessage {{
+    font-size: 12px;
+    color: {t.text_muted};
+    background: transparent;
+}}
 QLabel#ModelHubCardMessage[tone="err"] {{
-    color: {t.status_err};
+    color: {danger_fg};
     font-weight: 500;
 }}
 QLabel#ModelHubCardMessage[tone="warn"] {{
     color: {t.status_warn};
 }}
 QProgressBar#ModelHubProgressBar {{
-    background-color: {t.surface_subtle};
-    border: 1px solid {t.border_hairline};
-    border-radius: 3px;
+    background-color: {selected_bg};
+    border: none;
+    border-radius: 2px;
 }}
 QProgressBar#ModelHubProgressBar::chunk {{
     background-color: {t.accent_primary};
@@ -150,12 +206,18 @@ QProgressBar#ModelHubProgressBar::chunk {{
 QProgressBar#ModelHubProgressBar[tone="warn"]::chunk {{
     background-color: {t.status_warn};
 }}
+QLabel#ModelHubProgressReadout {{
+    font-family: {MONO_FONT_FAMILY};
+    font-size: 11px;
+    color: {t.text_muted};
+    background: transparent;
+}}
 QPushButton#ModelHubActionPrimary {{
     background-color: {t.accent_primary};
     color: {t.accent_text};
-    border: 1px solid transparent;
-    border-radius: 6px;
-    padding: 4px 12px;
+    border: none;
+    border-radius: 8px;
+    padding: 6px 14px;
     font-size: 12px;
     font-weight: 600;
 }}
@@ -168,39 +230,51 @@ QPushButton#ModelHubActionPrimary:pressed {{
 QPushButton#ModelHubActionPrimary:disabled {{
     background-color: {t.surface_subtle};
     color: {t.text_muted};
-    border: 1px solid {t.border_hairline};
+    border: none;
 }}
-QPushButton#ModelHubActionSubtle {{
-    background-color: {t.surface_subtle};
-    color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 6px;
-    padding: 4px 10px;
+QPushButton#ModelHubActionGhost {{
+    background: transparent;
+    color: {t.text_secondary};
+    border: none;
+    border-radius: 8px;
+    padding: 6px 10px;
     font-size: 12px;
+    font-weight: 500;
 }}
-QPushButton#ModelHubActionSubtle:hover {{
-    border: 1px solid {t.border_strong};
+QPushButton#ModelHubActionGhost:hover {{
+    background-color: {hover_bg};
+    color: {t.text_primary};
 }}
-QPushButton#ModelHubActionSubtle:disabled {{
+QPushButton#ModelHubActionGhost:pressed {{
+    background-color: {selected_bg};
+}}
+QPushButton#ModelHubActionGhost:disabled {{
     color: {t.text_muted};
+    background: transparent;
 }}
 QPushButton#ModelHubActionDanger {{
-    background-color: {t.surface_subtle};
-    color: {t.status_err};
-    border: 1px solid {t.border_hairline};
-    border-radius: 6px;
-    padding: 4px 10px;
+    background: transparent;
+    color: {t.text_secondary};
+    border: none;
+    border-radius: 8px;
+    padding: 6px 10px;
     font-size: 12px;
+    font-weight: 500;
 }}
 QPushButton#ModelHubActionDanger:hover {{
-    border: 1px solid {t.status_err};
+    background-color: {danger_bg};
+    color: {danger_fg};
+}}
+QPushButton#ModelHubActionDanger:pressed {{
+    background-color: {danger_bg};
+    color: {danger_fg};
 }}
 QPushButton#ModelHubActionDanger:disabled {{
     color: {t.text_muted};
-    border: 1px solid {t.border_hairline};
+    background: transparent;
 }}
 QPushButton#ModelHubActionPrimary:focus,
-QPushButton#ModelHubActionSubtle:focus,
+QPushButton#ModelHubActionGhost:focus,
 QPushButton#ModelHubActionDanger:focus {{
     border: 2px solid {t.accent_primary};
     outline: none;
@@ -228,7 +302,7 @@ def _make_action_button(
 
 
 class AssetCardWidget(QFrame):
-    """Single Fluent card representing one `ManagedAssetSpec` with live transfer progress."""
+    """Flat tonal card representing one `ManagedAssetSpec` with calm inline metadata & actions."""
 
     selected = Signal(str)
     download_requested = Signal(str)
@@ -255,13 +329,13 @@ class AssetCardWidget(QFrame):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(7)
+        layout.setContentsMargins(18, 15, 18, 15)
+        layout.setSpacing(5)
 
-        # Row 1: Title + Recommended / Default badges + Status pill
+        # Row 1: Crisp asset title + single quiet borderless status label
         top_row = QHBoxLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
-        top_row.setSpacing(6)
+        top_row.setSpacing(12)
 
         self._title_label = QLabel(self)
         self._title_label.setObjectName("ModelHubCardTitle")
@@ -270,82 +344,51 @@ class AssetCardWidget(QFrame):
         self._title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         top_row.addWidget(self._title_label, 1)
 
-        self._recommended_pill = QLabel("默认推荐", self)
-        self._recommended_pill.setObjectName("ModelHubPill")
-        self._recommended_pill.setProperty("tone", "accent")
-        self._recommended_pill.setAccessibleName("默认推荐资产")
-        top_row.addWidget(self._recommended_pill, 0, Qt.AlignmentFlag.AlignTop)
-
-        self._default_pill = QLabel("当前默认", self)
-        self._default_pill.setObjectName("ModelHubPill")
-        self._default_pill.setProperty("tone", "ok")
-        self._default_pill.setAccessibleName("当前默认 ASR 模型")
-        top_row.addWidget(self._default_pill, 0, Qt.AlignmentFlag.AlignTop)
-
         self._status_pill = QLabel(self)
-        self._status_pill.setObjectName("ModelHubPill")
+        self._status_pill.setObjectName("ModelHubStatusText")
         top_row.addWidget(self._status_pill, 0, Qt.AlignmentFlag.AlignTop)
 
         layout.addLayout(top_row)
 
-        # Row 2: Metadata pills (engine/version, SPDX license, size, manual/readonly tags)
-        meta_row = QHBoxLayout()
-        meta_row.setContentsMargins(0, 0, 0, 0)
-        meta_row.setSpacing(6)
+        # Row 2: Single unified quiet secondary-text metadata subtitle (zero competing bordered badges)
+        self._meta_label = QLabel(self)
+        self._meta_label.setObjectName("ModelHubMetaLine")
+        self._meta_label.setWordWrap(True)
+        self._meta_label.setMinimumWidth(0)
+        layout.addWidget(self._meta_label)
 
-        self._engine_pill = QLabel(self)
-        self._engine_pill.setObjectName("ModelHubMetaPill")
-        meta_row.addWidget(self._engine_pill)
-
-        self._license_pill = QLabel(self)
-        self._license_pill.setObjectName("ModelHubPill")
-        meta_row.addWidget(self._license_pill)
-
-        self._size_pill = QLabel(self)
-        self._size_pill.setObjectName("ModelHubMetaPill")
-        meta_row.addWidget(self._size_pill)
-
-        self._source_pill = QLabel(self)
-        self._source_pill.setObjectName("ModelHubPill")
-        self._source_pill.setProperty("tone", "muted")
-        self._source_pill.setVisible(False)
-        meta_row.addWidget(self._source_pill)
-
-        meta_row.addStretch(1)
-        layout.addLayout(meta_row)
-
-        # Row 3: Description & status/error detail
+        # Row 3: Concise description or error/warning detail
         self._desc_label = QLabel(self)
         self._desc_label.setObjectName("ModelHubCardMessage")
         self._desc_label.setWordWrap(True)
         self._desc_label.setMinimumWidth(0)
         layout.addWidget(self._desc_label)
 
-        # Row 4: Live transfer progress strip (shown during download/verify or when .wield.part exists)
+        # Row 4: Slim 4px rounded progress bar (shown only during active download/verify or .part resume)
         self._progress_box = QWidget(self)
         prog_layout = QVBoxLayout(self._progress_box)
-        prog_layout.setContentsMargins(0, 2, 0, 2)
+        prog_layout.setContentsMargins(0, 4, 0, 2)
         prog_layout.setSpacing(4)
 
         self._progress_bar = QProgressBar(self._progress_box)
         self._progress_bar.setObjectName("ModelHubProgressBar")
-        self._progress_bar.setFixedHeight(6)
+        self._progress_bar.setFixedHeight(4)
         self._progress_bar.setTextVisible(False)
         self._progress_bar.setRange(0, 1000)
         self._progress_bar.setAccessibleName("资产下载进度")
         prog_layout.addWidget(self._progress_bar)
 
         self._progress_readout = QLabel(self._progress_box)
-        self._progress_readout.setObjectName("WieldMonoText")
+        self._progress_readout.setObjectName("ModelHubProgressReadout")
         prog_layout.addWidget(self._progress_readout)
 
         self._progress_box.setVisible(False)
         layout.addWidget(self._progress_box)
 
-        # Row 5: Context-aware action buttons (all >=32x32)
+        # Row 5: Action buttons (one calm primary download CTA + borderless neutral ghosts + restrained delete)
         actions_row = QHBoxLayout()
-        actions_row.setContentsMargins(0, 2, 0, 0)
-        actions_row.setSpacing(8)
+        actions_row.setContentsMargins(0, 4, 0, 0)
+        actions_row.setSpacing(6)
 
         self._download_btn = _make_action_button(
             "下载",
@@ -354,8 +397,40 @@ class AssetCardWidget(QFrame):
             tooltip="从配置源下载并校验 SHA-256",
             parent=self,
         )
-        self._download_btn.clicked.connect(lambda: self.download_requested.emit(self._asset_id))
+        self._download_btn.clicked.connect(lambda _checked=False: self.download_requested.emit(self._asset_id))
         actions_row.addWidget(self._download_btn)
+
+        self._set_default_btn = _make_action_button(
+            "设为默认",
+            object_name="ModelHubActionGhost",
+            accessible_name="设为默认 ASR 模型",
+            tooltip="将此模型设为字幕工坊默认离线普通话识别模型",
+            parent=self,
+        )
+        self._set_default_btn.clicked.connect(lambda _checked=False: self.set_default_requested.emit(self._asset_id))
+        actions_row.addWidget(self._set_default_btn)
+
+        self._locate_btn = _make_action_button(
+            "指定本地路径...",
+            object_name="ModelHubActionGhost",
+            accessible_name="指定本地可执行文件路径",
+            tooltip="手动选择本机已有可执行文件（纯离线模式下同样可用）",
+            parent=self,
+        )
+        self._locate_btn.clicked.connect(lambda _checked=False: self.locate_local_requested.emit(self._asset_id))
+        actions_row.addWidget(self._locate_btn)
+
+        self._open_dir_btn = _make_action_button(
+            "打开目录",
+            object_name="ModelHubActionGhost",
+            accessible_name="在文件管理器中打开所在目录",
+            tooltip="打开当前资产所在的本地目录",
+            parent=self,
+        )
+        self._open_dir_btn.clicked.connect(lambda _checked=False: self.open_dir_requested.emit(self._asset_id))
+        actions_row.addWidget(self._open_dir_btn)
+
+        actions_row.addStretch(1)
 
         self._cancel_btn = _make_action_button(
             "取消",
@@ -364,38 +439,8 @@ class AssetCardWidget(QFrame):
             tooltip="取消当前下载并保留 .wield.part 断点",
             parent=self,
         )
-        self._cancel_btn.clicked.connect(lambda: self.cancel_requested.emit(self._asset_id))
+        self._cancel_btn.clicked.connect(lambda _checked=False: self.cancel_requested.emit(self._asset_id))
         actions_row.addWidget(self._cancel_btn)
-
-        self._set_default_btn = _make_action_button(
-            "设为默认",
-            object_name="ModelHubActionSubtle",
-            accessible_name="设为默认 ASR 模型",
-            tooltip="将此模型设为字幕工坊默认离线普通话识别模型",
-            parent=self,
-        )
-        self._set_default_btn.clicked.connect(lambda: self.set_default_requested.emit(self._asset_id))
-        actions_row.addWidget(self._set_default_btn)
-
-        self._locate_btn = _make_action_button(
-            "指定本地路径...",
-            object_name="ModelHubActionSubtle",
-            accessible_name="指定本地可执行文件路径",
-            tooltip="手动选择本机已有可执行文件（纯离线模式下同样可用）",
-            parent=self,
-        )
-        self._locate_btn.clicked.connect(lambda: self.locate_local_requested.emit(self._asset_id))
-        actions_row.addWidget(self._locate_btn)
-
-        self._open_dir_btn = _make_action_button(
-            "打开目录",
-            object_name="ModelHubActionSubtle",
-            accessible_name="在文件管理器中打开所在目录",
-            tooltip="打开当前资产所在的本地目录",
-            parent=self,
-        )
-        self._open_dir_btn.clicked.connect(lambda: self.open_dir_requested.emit(self._asset_id))
-        actions_row.addWidget(self._open_dir_btn)
 
         self._delete_btn = _make_action_button(
             "删除",
@@ -404,15 +449,18 @@ class AssetCardWidget(QFrame):
             tooltip="删除本地托管资产文件以释放磁盘空间",
             parent=self,
         )
-        self._delete_btn.clicked.connect(lambda: self.delete_requested.emit(self._asset_id))
+        self._delete_btn.clicked.connect(lambda _checked=False: self.delete_requested.emit(self._asset_id))
         actions_row.addWidget(self._delete_btn)
 
-        actions_row.addStretch(1)
         layout.addLayout(actions_row)
 
     @property
     def asset_id(self) -> str:
         return self._asset_id
+
+    @property
+    def meta_label(self) -> QLabel:
+        return self._meta_label
 
     @property
     def download_button(self) -> QPushButton:
@@ -464,15 +512,13 @@ class AssetCardWidget(QFrame):
         super().mousePressEvent(event)
 
     def update_state(self, state: AssetItemState) -> None:
-        """Bind `AssetItemState` cleanly to every pill, progress bar, and button."""
+        """Bind `AssetItemState` cleanly to header, single metadata line, progress bar, and actions."""
         self._state = state
         spec = state.spec
         prog = state.progress
         status = prog.status
 
         self._title_label.setText(spec.display_name)
-        self._recommended_pill.setVisible(spec.default_recommended)
-        self._default_pill.setVisible(state.is_default_asr)
 
         tone = status_semantic_tone(status)
         pill_text = status_pill_text(status)
@@ -481,44 +527,40 @@ class AssetCardWidget(QFrame):
         self._status_pill.setAccessibleName(f"{spec.display_name} 状态：{pill_text}")
         repolish_widget(self._status_pill)
 
-        engine_tag = f"{spec.engine} · {spec.version}" if spec.version else spec.engine
-        self._engine_pill.setText(engine_tag)
-
-        lic_text = license_pill_text(spec)
-        self._license_pill.setText(lic_text)
-        is_gpl_isolated = spec.kind == AssetKind.BINARY_TOOL and "GPL" in spec.license_spdx.upper()
-        self._license_pill.setProperty("tone", "warn" if is_gpl_isolated else "muted")
-        self._license_pill.setToolTip(
-            f"SPDX 许可：{spec.license_spdx}" + ("（独立子进程臂长隔离，绝不同进程链接）" if is_gpl_isolated else "")
-        )
-        repolish_widget(self._license_pill)
-
+        # Single quiet secondary-text metadata line (no competing bordered badges)
         display_bytes = (
             prog.total_bytes
             if status == AssetInstallStatus.INSTALLED and prog.total_bytes > 0
             else (spec.size_bytes if spec.size_bytes > 0 else prog.total_bytes)
         )
-        self._size_pill.setText(format_bytes(display_bytes))
-
+        lic_text = license_pill_text(spec)
+        meta_parts: list[str] = [_display_engine_name(spec.engine)]
+        if spec.version:
+            meta_parts.append(spec.version)
+        if display_bytes > 0:
+            meta_parts.append(format_bytes(display_bytes))
+        meta_parts.append(lic_text)
+        if spec.default_recommended:
+            meta_parts.append("推荐")
+        if state.is_default_asr:
+            meta_parts.append("当前默认")
         if state.is_readonly:
-            self._source_pill.setText("只读挂载")
-            self._source_pill.setToolTip("外部只读挂载目录，受保护禁止删除")
-            self._source_pill.setVisible(True)
+            meta_parts.append("只读挂载")
         elif state.is_manual_override:
-            self._source_pill.setText("手动路径")
-            self._source_pill.setToolTip(f"已手动指定本机路径：{state.local_path}")
-            self._source_pill.setVisible(True)
+            meta_parts.append("手动路径")
         elif state.is_queued and not state.is_active_download:
-            self._source_pill.setText("排队中")
-            self._source_pill.setToolTip("已加入字幕工坊必备套件安装队列")
-            self._source_pill.setVisible(True)
-        else:
-            self._source_pill.setVisible(False)
+            meta_parts.append("排队中")
+
+        self._meta_label.setText(" · ".join(meta_parts))
+        is_gpl_isolated = spec.kind == AssetKind.BINARY_TOOL and "GPL" in spec.license_spdx.upper()
+        self._meta_label.setToolTip(
+            f"SPDX 许可：{spec.license_spdx}" + ("（独立子进程臂长隔离，绝不同进程链接）" if is_gpl_isolated else "")
+        )
 
         # Description or error/warning feedback
         if status in (AssetInstallStatus.ERROR, AssetInstallStatus.CORRUPTED):
             detail = prog.message.strip() or "资产校验或下载失败，请重试。"
-            self._desc_label.setText(f"{detail}")
+            self._desc_label.setText(detail)
             self._desc_label.setProperty("tone", "err")
         elif status == AssetInstallStatus.CANCELLED:
             detail = prog.message.strip() or "已取消下载"
@@ -529,7 +571,7 @@ class AssetCardWidget(QFrame):
             self._desc_label.setProperty("tone", "normal")
         repolish_widget(self._desc_label)
 
-        # Live progress strip
+        # Slim 4px progress bar strip
         show_progress = state.is_active_download or state.has_partial
         self._progress_box.setVisible(show_progress)
         if show_progress:
@@ -553,7 +595,6 @@ class AssetCardWidget(QFrame):
                     self._progress_bar.setRange(0, 0)
                     self._progress_readout.setText(f"{format_bytes(downloaded)} · {format_speed(prog.speed_bps)}")
             else:
-                # Partial .wield.part retained on disk
                 self._progress_bar.setProperty("tone", "warn")
                 if total > 0:
                     self._progress_bar.setRange(0, 1000)
@@ -574,7 +615,6 @@ class AssetCardWidget(QFrame):
         is_binary_tool = spec.kind == AssetKind.BINARY_TOOL
         is_asr_model = spec.kind == AssetKind.ASR_MODEL
 
-        # Download / Resume
         show_download = not is_installed and not state.is_active_download
         self._download_btn.setVisible(show_download)
         if show_download:
@@ -590,12 +630,10 @@ class AssetCardWidget(QFrame):
                     f"从 {state.effective_url} {'断点续传' if state.has_partial else '下载'}并校验 SHA-256"
                 )
 
-        # Cancel
         self._cancel_btn.setVisible(state.is_active_download)
         self._cancel_btn.setEnabled(status == AssetInstallStatus.DOWNLOADING)
         self._cancel_btn.setAccessibleName(f"取消下载 {spec.display_name}")
 
-        # Set Default (ASR models when installed)
         self._set_default_btn.setVisible(is_installed and is_asr_model)
         if is_installed and is_asr_model:
             if state.is_default_asr:
@@ -607,17 +645,14 @@ class AssetCardWidget(QFrame):
                 self._set_default_btn.setEnabled(True)
                 self._set_default_btn.setToolTip(f"将 {spec.display_name} 设为默认 ASR 模型")
 
-        # Manual local binary path picker (for ffmpeg / mpv — ALWAYS allowed even in Privacy Lock!)
         self._locate_btn.setVisible(is_binary_tool and not state.is_active_download)
         self._locate_btn.setEnabled(True)
         self._locate_btn.setAccessibleName(f"为 {spec.display_name} 指定本地路径")
 
-        # Open Directory
         self._open_dir_btn.setVisible(is_installed)
         self._open_dir_btn.setEnabled(is_installed)
         self._open_dir_btn.setAccessibleName(f"打开 {spec.display_name} 所在目录")
 
-        # Delete (disabled for external readonly=True or external-only manual override)
         show_delete = is_installed or state.has_partial or status == AssetInstallStatus.CORRUPTED
         self._delete_btn.setVisible(show_delete and not state.is_active_download)
         if show_delete:
@@ -632,7 +667,7 @@ class AssetCardWidget(QFrame):
 
 
 class ModelHubMainPanel(QWidget):
-    """Scrollable main canvas hosting the Offline Privacy Lock banner and `AssetCardWidget` list."""
+    """Scrollable main canvas hosting the Offline Privacy Lock banner and flat `AssetCardWidget` list."""
 
     asset_selected = Signal(str)
     download_requested = Signal(str)
@@ -662,33 +697,33 @@ class ModelHubMainPanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # Top Section Header
+        # Clean borderless page header
         header_frame = QFrame(self)
         header_frame.setObjectName("ModelHubHeaderFrame")
         header_layout = QHBoxLayout(header_frame)
-        header_layout.setContentsMargins(16, 12, 16, 10)
-        header_layout.setSpacing(10)
+        header_layout.setContentsMargins(24, 18, 24, 10)
+        header_layout.setSpacing(12)
 
         title_col = QVBoxLayout()
         title_col.setContentsMargins(0, 0, 0, 0)
-        title_col.setSpacing(2)
+        title_col.setSpacing(3)
 
         self._header_title = QLabel("模型与组件下载中心", header_frame)
-        self._header_title.setObjectName("WieldSectionTitle")
+        self._header_title.setObjectName("ModelHubPageTitle")
         title_col.addWidget(self._header_title)
 
         self._header_subtitle = QLabel(
-            "默认直连官方源（DEC-019），支持 .part 断点续传、SHA-256 强制校验与独立进程隔离",
+            "默认直连官方源（DEC-019），支持断点续传、SHA-256 强制校验与独立进程隔离",
             header_frame,
         )
-        self._header_subtitle.setObjectName("WieldMutedText")
+        self._header_subtitle.setObjectName("ModelHubPageSubtitle")
         self._header_subtitle.setWordWrap(True)
         title_col.addWidget(self._header_subtitle)
         header_layout.addLayout(title_col, 1)
 
         self._refresh_btn = _make_action_button(
             "刷新",
-            object_name="ModelHubActionSubtle",
+            object_name="ModelHubActionGhost",
             accessible_name="刷新全部资产状态",
             tooltip="重新扫描磁盘并刷新模型与组件状态",
             parent=header_frame,
@@ -698,10 +733,10 @@ class ModelHubMainPanel(QWidget):
 
         root.addWidget(header_frame)
 
-        # Prominent Teal Offline Privacy Lock Banner (icon + text, never color-only)
+        # Soft translucent teal Offline Privacy Lock banner (icon + text, zero harsh border)
         banner_wrap = QWidget(self)
         banner_wrap_layout = QVBoxLayout(banner_wrap)
-        banner_wrap_layout.setContentsMargins(16, 10, 16, 0)
+        banner_wrap_layout.setContentsMargins(24, 4, 24, 4)
         banner_wrap_layout.setSpacing(0)
 
         self._privacy_banner = QFrame(banner_wrap)
@@ -709,7 +744,7 @@ class ModelHubMainPanel(QWidget):
         self._privacy_banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._privacy_banner.setAccessibleName("纯离线隐私锁提示横幅")
         banner_layout = QHBoxLayout(self._privacy_banner)
-        banner_layout.setContentsMargins(12, 9, 12, 9)
+        banner_layout.setContentsMargins(14, 10, 14, 10)
         banner_layout.setSpacing(10)
 
         self._privacy_icon_label = QLabel(self._privacy_banner)
@@ -727,7 +762,7 @@ class ModelHubMainPanel(QWidget):
         self._privacy_banner_wrap.setVisible(False)
         root.addWidget(banner_wrap)
 
-        # Scrollable Card Feed
+        # Scrollable flat card feed
         scroll = QScrollArea(self)
         scroll.setObjectName("ModelHubMainScroll")
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -738,7 +773,7 @@ class ModelHubMainPanel(QWidget):
         self._cards_body.setObjectName("ModelHubMainScrollBody")
         self._cards_body.setMinimumWidth(0)
         self._cards_layout = QVBoxLayout(self._cards_body)
-        self._cards_layout.setContentsMargins(14, 12, 14, 16)
+        self._cards_layout.setContentsMargins(24, 8, 24, 20)
         self._cards_layout.setSpacing(10)
         self._cards_layout.addStretch(1)
 
@@ -783,13 +818,11 @@ class ModelHubMainPanel(QWidget):
             for st in states:
                 self._cards[st.spec.asset_id].update_state(st)
         else:
-            # Rebuild layout cleanly while detaching old cards.
             for card in self._cards.values():
                 self._cards_layout.removeWidget(card)
                 card.deleteLater()
             self._cards.clear()
 
-            # Remove trailing stretch before re-inserting cards.
             while self._cards_layout.count() > 0:
                 item = self._cards_layout.takeAt(0)
                 if item is not None:
