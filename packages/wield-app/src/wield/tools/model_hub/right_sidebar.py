@@ -1,33 +1,56 @@
-"""Right sidebar Inspector & Storage Root panel for Model & Component Download Center (`model_hub`).
+"""Right sidebar Inspector, Hugging Face File Tree Viewer & Storage Root panel for `model_hub`.
 
 Clean flat layout separated by gentle whitespace & typography rather than nested bordered boxes:
-- Selected asset inspector: description, borderless soft-fill read-only fields for Official URL,
-  SHA-256 checksum, and Local Path, plus editable custom download URL override (DEC-019)
-- Storage root block: `<WIELD_MODELS_DIR>` selector supporting non-system drives
+- Mode 0 (`asset`): Selected managed/custom asset inspector with Hugging Face repo slug, Official URL,
+  Active Resolved URL (reflecting `HF_ENDPOINT` / override), per-file or single SHA-256 summary,
+  Local Path, and editable custom download URL override (DEC-019)
+- Mode 1 (`hf_search`): Selected Hugging Face search result inspector with author/license, detected
+  `sherpa-onnx` engine compatibility, scrollable runtime file tree list (filename + size + LFS
+  SHA-256 badge), total download size, live progress bar + cancel, and primary CTA `下载到模型目录`
+- Shared Storage Root block at bottom: `<WIELD_MODELS_DIR>` selector supporting non-system drives
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from wield.tools.model_hub.controller import AssetItemState, license_pill_text, status_pill_text
+from wield.media.asset_catalog import get_install_recipe
+from wield.sdk.model_types import AssetDownloadProgress, AssetInstallStatus, HfRepoFileEntry
+from wield.tools.model_hub.controller import (
+    AssetItemState,
+    HfRepoInspectState,
+    engine_display_name,
+    format_bytes,
+    format_count,
+    format_speed,
+    license_pill_text,
+    status_pill_text,
+)
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
 from wield.ui_kit.widgets import repolish_widget
+
+InspectorMode = Literal["asset", "hf_search"]
 
 
 def _alpha_tint(color_str: str, alpha: float) -> str:
@@ -58,11 +81,19 @@ def _danger_text(theme: WieldTheme) -> str:
     return theme.tokens.status_err
 
 
+def _danger_hover_bg(theme: WieldTheme) -> str:
+    raw: object = getattr(theme.tokens, "status_err_hover_bg", None)
+    if isinstance(raw, str) and raw:
+        return raw
+    return _alpha_tint(theme.tokens.status_err, 0.12 if theme.is_dark else 0.10)
+
+
 def _compile_right_sidebar_qss(theme: WieldTheme) -> str:
     t = theme.tokens
     hover_bg = _surface_hover(theme)
     selected_bg = _surface_selected(theme)
     danger_fg = _danger_text(theme)
+    danger_bg = _danger_hover_bg(theme)
     hc_border = f"1px solid {t.border_hairline}" if theme.high_contrast else "none"
     input_rest_border = f"1px solid {t.border_strong}" if theme.high_contrast else "1px solid transparent"
 
@@ -89,6 +120,13 @@ QLabel#ModelHubInspectorTitle {{
     color: {t.text_primary};
     background: transparent;
 }}
+QLabel#ModelHubHfInspectorRepo {{
+    font-family: {MONO_FONT_FAMILY};
+    font-size: 13px;
+    font-weight: 600;
+    color: {t.text_primary};
+    background: transparent;
+}}
 QLabel#ModelHubSectionHeading {{
     font-size: 13px;
     font-weight: 600;
@@ -100,6 +138,18 @@ QLabel#ModelHubFieldLabel {{
     font-weight: 500;
     color: {t.text_muted};
     background: transparent;
+}}
+QLabel#ModelHubHfEngineReadout {{
+    font-size: 12px;
+    font-weight: 600;
+    color: {t.text_secondary};
+    background: transparent;
+}}
+QLabel#ModelHubHfEngineReadout[tone="ok"] {{
+    color: {t.status_ok};
+}}
+QLabel#ModelHubHfEngineReadout[tone="muted"] {{
+    color: {t.text_muted};
 }}
 QLineEdit#ModelHubReadOnlyInput {{
     font-family: {MONO_FONT_FAMILY};
@@ -127,6 +177,53 @@ QLineEdit#ModelHubEditableInput:focus {{
     border: 2px solid {t.accent_primary};
     padding: 5px 9px;
 }}
+QListWidget#ModelHubHfFileList {{
+    background-color: {t.surface_subtle};
+    border: {hc_border};
+    border-radius: 8px;
+    padding: 4px;
+    outline: none;
+}}
+QListWidget#ModelHubHfFileList::item {{
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    padding: 2px 4px;
+}}
+QListWidget#ModelHubHfFileList::item:hover {{
+    background-color: {hover_bg};
+}}
+QLabel#ModelHubHfFileName {{
+    font-family: {MONO_FONT_FAMILY};
+    font-size: 11px;
+    color: {t.text_primary};
+    background: transparent;
+}}
+QLabel#ModelHubHfFileMeta {{
+    font-family: {MONO_FONT_FAMILY};
+    font-size: 10px;
+    color: {t.text_muted};
+    background: transparent;
+}}
+QLabel#ModelHubHfShaBadge {{
+    font-family: {MONO_FONT_FAMILY};
+    font-size: 10px;
+    font-weight: 600;
+    color: {t.status_ok};
+    background: transparent;
+}}
+QProgressBar#ModelHubInspectorProgress {{
+    background-color: {selected_bg};
+    border: none;
+    border-radius: 2px;
+}}
+QProgressBar#ModelHubInspectorProgress::chunk {{
+    background-color: {t.accent_primary};
+    border-radius: 2px;
+}}
+QProgressBar#ModelHubInspectorProgress[tone="warn"]::chunk {{
+    background-color: {t.status_warn};
+}}
 QLabel#ModelHubFeedback {{
     font-size: 11px;
     color: {t.text_secondary};
@@ -138,10 +235,33 @@ QLabel#ModelHubFeedback[tone="ok"] {{
 QLabel#ModelHubFeedback[tone="err"] {{
     color: {danger_fg};
 }}
+QLabel#ModelHubFeedback[tone="lock"] {{
+    color: {t.status_offline_lock};
+}}
 QFrame#ModelHubInspectorDivider {{
     background-color: {t.border_hairline};
     min-height: 1px;
     max-height: 1px;
+}}
+QPushButton#ModelHubHfPrimaryBtn {{
+    background-color: {t.accent_primary};
+    color: {t.accent_text};
+    border: none;
+    border-radius: 8px;
+    padding: 7px 14px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+QPushButton#ModelHubHfPrimaryBtn:hover {{
+    background-color: {t.accent_hover};
+}}
+QPushButton#ModelHubHfPrimaryBtn:pressed {{
+    background-color: {t.accent_pressed};
+}}
+QPushButton#ModelHubHfPrimaryBtn:disabled {{
+    background-color: {t.surface_subtle};
+    color: {t.text_muted};
+    border: none;
 }}
 QPushButton#ModelHubInspectorTonal {{
     background-color: {t.surface_subtle};
@@ -181,8 +301,27 @@ QPushButton#ModelHubInspectorGhost:disabled {{
     color: {t.text_muted};
     background: transparent;
 }}
+QPushButton#ModelHubInspectorDanger {{
+    background: transparent;
+    color: {t.text_secondary};
+    border: none;
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QPushButton#ModelHubInspectorDanger:hover {{
+    background-color: {danger_bg};
+    color: {danger_fg};
+}}
+QPushButton#ModelHubInspectorDanger:disabled {{
+    color: {t.text_muted};
+    background: transparent;
+}}
+QPushButton#ModelHubHfPrimaryBtn:focus,
 QPushButton#ModelHubInspectorTonal:focus,
-QPushButton#ModelHubInspectorGhost:focus {{
+QPushButton#ModelHubInspectorGhost:focus,
+QPushButton#ModelHubInspectorDanger:focus {{
     border: 2px solid {t.accent_primary};
     outline: none;
 }}
@@ -218,8 +357,55 @@ def _make_btn(
     return btn
 
 
+class _HfFileRowWidget(QWidget):
+    """Single compact row inside the HF runtime file tree inspector."""
+
+    def __init__(self, entry: HfRepoFileEntry, *, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(3)
+
+        name_lbl = QLabel(entry.path, self)
+        name_lbl.setObjectName("ModelHubHfFileName")
+        name_lbl.setWordWrap(True)
+        name_lbl.setMinimumHeight(16)
+        name_lbl.setToolTip(entry.path)
+        layout.addWidget(name_lbl)
+
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(8)
+
+        size_lbl = QLabel(format_bytes(entry.size_bytes) if entry.size_bytes > 0 else "大小待确定", self)
+        size_lbl.setObjectName("ModelHubHfFileMeta")
+        size_lbl.setMinimumHeight(15)
+        meta_row.addWidget(size_lbl)
+
+        meta_row.addStretch(1)
+
+        if entry.sha256:
+            sha_lbl = QLabel(f"LFS · SHA-256 {entry.sha256[:8]}…", self)
+            sha_lbl.setObjectName("ModelHubHfShaBadge")
+            sha_lbl.setMinimumHeight(15)
+            sha_lbl.setToolTip(f"LFS SHA-256: {entry.sha256}")
+            meta_row.addWidget(sha_lbl)
+        elif entry.lfs:
+            lfs_lbl = QLabel("LFS", self)
+            lfs_lbl.setObjectName("ModelHubHfFileMeta")
+            lfs_lbl.setMinimumHeight(15)
+            meta_row.addWidget(lfs_lbl)
+        else:
+            git_lbl = QLabel("Git 文件", self)
+            git_lbl.setObjectName("ModelHubHfFileMeta")
+            git_lbl.setMinimumHeight(15)
+            meta_row.addWidget(git_lbl)
+
+        layout.addLayout(meta_row)
+
+
 class ModelHubRightSidebar(QWidget):
-    """Flat asset detail inspector, custom URL override form, and `<WIELD_MODELS_DIR>` selector."""
+    """Flat asset detail inspector, HF file-tree inspector, and `<WIELD_MODELS_DIR>` selector."""
 
     custom_url_saved = Signal(str, str)
     custom_url_reset = Signal(str)
@@ -228,10 +414,16 @@ class ModelHubRightSidebar(QWidget):
     reset_models_dir_requested = Signal()
     open_models_dir_requested = Signal()
 
+    hf_download_requested = Signal(str)
+    hf_cancel_requested = Signal(str)
+
     def __init__(self, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._theme = theme
+        self._inspector_mode: InspectorMode = "asset"
         self._current_asset_id: str | None = None
+        self._current_hf_repo_id: str | None = None
+        self._current_hf_state: HfRepoInspectState | None = None
 
         self.setObjectName("ModelHubRightSidebar")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -251,9 +443,9 @@ class ModelHubRightSidebar(QWidget):
         header_layout.setContentsMargins(16, 16, 16, 6)
         header_layout.setSpacing(6)
 
-        header_title = QLabel("资产详情与存储", header)
-        header_title.setObjectName("ModelHubRightHeaderTitle")
-        header_layout.addWidget(header_title, 1)
+        self._header_title = QLabel("资产详情与存储", header)
+        self._header_title.setObjectName("ModelHubRightHeaderTitle")
+        header_layout.addWidget(self._header_title, 1)
         root.addWidget(header)
 
         scroll = QScrollArea(self)
@@ -269,98 +461,15 @@ class ModelHubRightSidebar(QWidget):
         body_layout.setContentsMargins(16, 8, 16, 18)
         body_layout.setSpacing(14)
 
-        # ---- Flat Section 1: Selected Asset Inspector ----
-        insp_section = QVBoxLayout()
-        insp_section.setContentsMargins(0, 0, 0, 0)
-        insp_section.setSpacing(8)
-
-        self._asset_title_label = QLabel("未选择资产", body)
-        self._asset_title_label.setObjectName("ModelHubInspectorTitle")
-        self._asset_title_label.setWordWrap(True)
-        self._asset_title_label.setMinimumWidth(0)
-        insp_section.addWidget(self._asset_title_label)
-
-        self._asset_id_label = QLabel("", body)
-        self._asset_id_label.setObjectName("WieldMonoText")
-        self._asset_id_label.setWordWrap(True)
-        self._asset_id_label.setMinimumWidth(0)
-        insp_section.addWidget(self._asset_id_label)
-
-        self._asset_desc_label = QLabel(
-            "在中间列表点击任意资产卡片以查看官方下载源、SHA-256 校验和与自定义覆写。",
-            body,
-        )
-        self._asset_desc_label.setObjectName("WieldSecondaryText")
-        self._asset_desc_label.setWordWrap(True)
-        self._asset_desc_label.setMinimumWidth(0)
-        insp_section.addWidget(self._asset_desc_label)
-
-        insp_section.addSpacing(2)
-        insp_section.addWidget(self._field_label("官方下载源（只读可复制）", body))
-        self._official_url_field = _make_readonly_field("官方下载源 URL", body)
-        insp_section.addWidget(self._official_url_field)
-
-        insp_section.addWidget(self._field_label("SHA-256 校验和", body))
-        self._sha256_field = _make_readonly_field("SHA-256 校验和", body)
-        insp_section.addWidget(self._sha256_field)
-
-        insp_section.addWidget(self._field_label("解析本地路径", body))
-        self._local_path_field = _make_readonly_field("资产本地路径", body)
-        insp_section.addWidget(self._local_path_field)
-
-        self._clear_manual_btn = _make_btn(
-            "清除手动本地路径",
-            object_name="ModelHubInspectorGhost",
-            accessible_name="清除当前二进制工具的手动路径覆写",
-            tooltip="移除手动指定的本机路径并恢复由 Wield 托管解析",
-            parent=body,
-        )
-        self._clear_manual_btn.setVisible(False)
-        self._clear_manual_btn.clicked.connect(self._on_clear_manual_clicked)
-        insp_section.addWidget(self._clear_manual_btn, 0, Qt.AlignmentFlag.AlignLeft)
-
-        insp_section.addSpacing(4)
-        insp_section.addWidget(self._field_label("自定义下载 URL 覆写（留空直连官方源，DEC-019）", body))
-        self._custom_url_input = QLineEdit(body)
-        self._custom_url_input.setObjectName("ModelHubEditableInput")
-        self._custom_url_input.setMinimumSize(0, 34)
-        self._custom_url_input.setPlaceholderText("留空使用默认官方源（https://...）")
-        self._custom_url_input.setAccessibleName("自定义下载 URL 覆写")
-        insp_section.addWidget(self._custom_url_input)
-
-        self._url_feedback_label = QLabel("", body)
-        self._url_feedback_label.setObjectName("ModelHubFeedback")
-        self._url_feedback_label.setWordWrap(True)
-        self._url_feedback_label.setVisible(False)
-        insp_section.addWidget(self._url_feedback_label)
-
-        url_btn_row = QHBoxLayout()
-        url_btn_row.setContentsMargins(0, 2, 0, 0)
-        url_btn_row.setSpacing(6)
-
-        self._save_url_btn = _make_btn(
-            "保存覆写",
-            object_name="ModelHubInspectorTonal",
-            accessible_name="保存自定义下载 URL 覆写",
-            tooltip="将自定义下载 URL 保存到 config.toml（留空则恢复官方源）",
-            parent=body,
-        )
-        self._save_url_btn.clicked.connect(self._on_save_url_clicked)
-        url_btn_row.addWidget(self._save_url_btn)
-
-        self._reset_url_btn = _make_btn(
-            "恢复官方源",
-            object_name="ModelHubInspectorGhost",
-            accessible_name="重置为默认官方源",
-            tooltip="清空自定义下载 URL 并恢复直连官方源",
-            parent=body,
-        )
-        self._reset_url_btn.clicked.connect(self._on_reset_url_clicked)
-        url_btn_row.addWidget(self._reset_url_btn)
-        url_btn_row.addStretch(1)
-        insp_section.addLayout(url_btn_row)
-
-        body_layout.addLayout(insp_section)
+        # ---- Top Section: Stacked Managed Asset Inspector vs HF Repo Tree Inspector ----
+        self._inspector_stack = QStackedWidget(body)
+        self._inspector_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._asset_inspector_page = self._build_asset_inspector_page(self._inspector_stack)
+        self._hf_inspector_page = self._build_hf_inspector_page(self._inspector_stack)
+        self._inspector_stack.addWidget(self._asset_inspector_page)
+        self._inspector_stack.addWidget(self._hf_inspector_page)
+        self._inspector_stack.setCurrentIndex(0)
+        body_layout.addWidget(self._inspector_stack)
 
         # Single subtle hairline separator between inspector and storage block
         divider = QFrame(body)
@@ -432,6 +541,220 @@ class ModelHubRightSidebar(QWidget):
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
 
+    def _build_asset_inspector_page(self, parent: QWidget) -> QWidget:
+        page = QWidget(parent)
+        insp_section = QVBoxLayout(page)
+        insp_section.setContentsMargins(0, 0, 0, 0)
+        insp_section.setSpacing(8)
+
+        self._asset_title_label = QLabel("未选择资产", page)
+        self._asset_title_label.setObjectName("ModelHubInspectorTitle")
+        self._asset_title_label.setWordWrap(True)
+        self._asset_title_label.setMinimumWidth(0)
+        insp_section.addWidget(self._asset_title_label)
+
+        self._asset_id_label = QLabel("", page)
+        self._asset_id_label.setObjectName("WieldMonoText")
+        self._asset_id_label.setWordWrap(True)
+        self._asset_id_label.setMinimumWidth(0)
+        insp_section.addWidget(self._asset_id_label)
+
+        self._asset_desc_label = QLabel(
+            "在中间列表点击任意资产卡片以查看官方下载源、SHA-256 校验和与自定义覆写。",
+            page,
+        )
+        self._asset_desc_label.setObjectName("WieldSecondaryText")
+        self._asset_desc_label.setWordWrap(True)
+        self._asset_desc_label.setMinimumWidth(0)
+        insp_section.addWidget(self._asset_desc_label)
+
+        insp_section.addSpacing(2)
+
+        self._hf_repo_label = self._field_label("Hugging Face 仓库", page)
+        self._hf_repo_field = _make_readonly_field("Hugging Face 仓库标识", page)
+        self._hf_repo_label.setVisible(False)
+        self._hf_repo_field.setVisible(False)
+        insp_section.addWidget(self._hf_repo_label)
+        insp_section.addWidget(self._hf_repo_field)
+
+        insp_section.addWidget(self._field_label("官方下载源（只读可复制）", page))
+        self._official_url_field = _make_readonly_field("官方下载源 URL", page)
+        insp_section.addWidget(self._official_url_field)
+
+        self._effective_url_label = self._field_label("当前生效地址（遵循 HF_ENDPOINT / 覆写）", page)
+        self._effective_url_field = _make_readonly_field("当前生效下载源 URL", page)
+        insp_section.addWidget(self._effective_url_label)
+        insp_section.addWidget(self._effective_url_field)
+
+        insp_section.addWidget(self._field_label("SHA-256 校验与文件摘要", page))
+        self._sha256_field = _make_readonly_field("SHA-256 校验和", page)
+        insp_section.addWidget(self._sha256_field)
+
+        insp_section.addWidget(self._field_label("解析本地路径", page))
+        self._local_path_field = _make_readonly_field("资产本地路径", page)
+        insp_section.addWidget(self._local_path_field)
+
+        self._clear_manual_btn = _make_btn(
+            "清除手动本地路径",
+            object_name="ModelHubInspectorGhost",
+            accessible_name="清除当前二进制工具的手动路径覆写",
+            tooltip="移除手动指定的本机路径并恢复由 Wield 托管解析",
+            parent=page,
+        )
+        self._clear_manual_btn.setVisible(False)
+        self._clear_manual_btn.clicked.connect(self._on_clear_manual_clicked)
+        insp_section.addWidget(self._clear_manual_btn, 0, Qt.AlignmentFlag.AlignLeft)
+
+        insp_section.addSpacing(4)
+        insp_section.addWidget(self._field_label("自定义下载 URL 覆写（留空直连官方源，DEC-019）", page))
+        self._custom_url_input = QLineEdit(page)
+        self._custom_url_input.setObjectName("ModelHubEditableInput")
+        self._custom_url_input.setMinimumSize(0, 34)
+        self._custom_url_input.setPlaceholderText("留空使用默认官方源（https://...）")
+        self._custom_url_input.setAccessibleName("自定义下载 URL 覆写")
+        insp_section.addWidget(self._custom_url_input)
+
+        self._url_feedback_label = QLabel("", page)
+        self._url_feedback_label.setObjectName("ModelHubFeedback")
+        self._url_feedback_label.setWordWrap(True)
+        self._url_feedback_label.setVisible(False)
+        insp_section.addWidget(self._url_feedback_label)
+
+        url_btn_row = QHBoxLayout()
+        url_btn_row.setContentsMargins(0, 2, 0, 0)
+        url_btn_row.setSpacing(6)
+
+        self._save_url_btn = _make_btn(
+            "保存覆写",
+            object_name="ModelHubInspectorTonal",
+            accessible_name="保存自定义下载 URL 覆写",
+            tooltip="将自定义下载 URL 保存到 config.toml（留空则恢复官方源）",
+            parent=page,
+        )
+        self._save_url_btn.clicked.connect(self._on_save_url_clicked)
+        url_btn_row.addWidget(self._save_url_btn)
+
+        self._reset_url_btn = _make_btn(
+            "恢复官方源",
+            object_name="ModelHubInspectorGhost",
+            accessible_name="重置为默认官方源",
+            tooltip="清空自定义下载 URL 并恢复直连官方源",
+            parent=page,
+        )
+        self._reset_url_btn.clicked.connect(self._on_reset_url_clicked)
+        url_btn_row.addWidget(self._reset_url_btn)
+        url_btn_row.addStretch(1)
+        insp_section.addLayout(url_btn_row)
+
+        return page
+
+    def _build_hf_inspector_page(self, parent: QWidget) -> QWidget:
+        page = QWidget(parent)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+
+        self._hf_repo_title_label = QLabel("未选择 Hugging Face 模型", page)
+        self._hf_repo_title_label.setObjectName("ModelHubHfInspectorRepo")
+        self._hf_repo_title_label.setWordWrap(True)
+        self._hf_repo_title_label.setMinimumWidth(0)
+        layout.addWidget(self._hf_repo_title_label)
+
+        self._hf_meta_label = QLabel(
+            "在中间搜索结果中点击任意模型卡片，以查看运行时文件清单、总大小、许可与兼容引擎。",
+            page,
+        )
+        self._hf_meta_label.setObjectName("WieldSecondaryText")
+        self._hf_meta_label.setWordWrap(True)
+        self._hf_meta_label.setMinimumWidth(0)
+        layout.addWidget(self._hf_meta_label)
+
+        self._hf_engine_label = QLabel("", page)
+        self._hf_engine_label.setObjectName("ModelHubHfEngineReadout")
+        self._hf_engine_label.setWordWrap(True)
+        self._hf_engine_label.setVisible(False)
+        layout.addWidget(self._hf_engine_label)
+
+        self._hf_size_label = QLabel("", page)
+        self._hf_size_label.setObjectName("ModelHubFieldLabel")
+        self._hf_size_label.setWordWrap(True)
+        self._hf_size_label.setVisible(False)
+        layout.addWidget(self._hf_size_label)
+
+        layout.addWidget(self._field_label("运行时文件树（已自动过滤 FP32 与示例音频）", page))
+
+        self._hf_file_list = QListWidget(page)
+        self._hf_file_list.setObjectName("ModelHubHfFileList")
+        self._hf_file_list.setFrameShape(QFrame.Shape.NoFrame)
+        self._hf_file_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self._hf_file_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._hf_file_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._hf_file_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._hf_file_list.setMinimumHeight(130)
+        self._hf_file_list.setMaximumHeight(240)
+        self._hf_file_list.setAccessibleName("Hugging Face 运行时文件清单")
+        layout.addWidget(self._hf_file_list)
+
+        # Live download progress inside inspector
+        self._hf_progress_box = QWidget(page)
+        prog_layout = QVBoxLayout(self._hf_progress_box)
+        prog_layout.setContentsMargins(0, 2, 0, 2)
+        prog_layout.setSpacing(4)
+
+        self._hf_progress_bar = QProgressBar(self._hf_progress_box)
+        self._hf_progress_bar.setObjectName("ModelHubInspectorProgress")
+        self._hf_progress_bar.setFixedHeight(4)
+        self._hf_progress_bar.setTextVisible(False)
+        self._hf_progress_bar.setRange(0, 1000)
+        self._hf_progress_bar.setAccessibleName("仓库文件下载进度")
+        prog_layout.addWidget(self._hf_progress_bar)
+
+        self._hf_progress_readout = QLabel("", self._hf_progress_box)
+        self._hf_progress_readout.setObjectName("WieldMonoText")
+        self._hf_progress_readout.setWordWrap(True)
+        prog_layout.addWidget(self._hf_progress_readout)
+
+        self._hf_progress_box.setVisible(False)
+        layout.addWidget(self._hf_progress_box)
+
+        self._hf_feedback_label = QLabel("", page)
+        self._hf_feedback_label.setObjectName("ModelHubFeedback")
+        self._hf_feedback_label.setWordWrap(True)
+        self._hf_feedback_label.setVisible(False)
+        layout.addWidget(self._hf_feedback_label)
+
+        cta_row = QHBoxLayout()
+        cta_row.setContentsMargins(0, 4, 0, 0)
+        cta_row.setSpacing(6)
+
+        self._hf_download_btn = _make_btn(
+            "下载到模型目录",
+            object_name="ModelHubHfPrimaryBtn",
+            accessible_name="下载选中的 Hugging Face 模型到模型目录",
+            tooltip="逐文件断点下载上方运行时文件，完成 LFS SHA-256 校验后自动注册到模型目录",
+            parent=page,
+        )
+        self._hf_download_btn.setMinimumHeight(36)
+        self._hf_download_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._hf_download_btn.setEnabled(False)
+        self._hf_download_btn.clicked.connect(self._on_hf_download_clicked)
+        cta_row.addWidget(self._hf_download_btn, 1)
+
+        self._hf_cancel_btn = _make_btn(
+            "取消",
+            object_name="ModelHubInspectorDanger",
+            accessible_name="取消当前 Hugging Face 模型下载",
+            tooltip="中止下载并保留断点文件",
+            parent=page,
+        )
+        self._hf_cancel_btn.setMinimumHeight(36)
+        self._hf_cancel_btn.setVisible(False)
+        self._hf_cancel_btn.clicked.connect(self._on_hf_cancel_clicked)
+        cta_row.addWidget(self._hf_cancel_btn, 0)
+
+        layout.addLayout(cta_row)
+        return page
+
     @staticmethod
     def _field_label(text: str, parent: QWidget) -> QLabel:
         lbl = QLabel(text, parent)
@@ -439,9 +762,25 @@ class ModelHubRightSidebar(QWidget):
         lbl.setWordWrap(True)
         return lbl
 
+    # ------------------------------------------------------------------
+    # Properties
+    # ------------------------------------------------------------------
+
+    @property
+    def inspector_mode(self) -> InspectorMode:
+        return self._inspector_mode
+
+    @property
+    def hf_repo_field(self) -> QLineEdit:
+        return self._hf_repo_field
+
     @property
     def official_url_field(self) -> QLineEdit:
         return self._official_url_field
+
+    @property
+    def effective_url_field(self) -> QLineEdit:
+        return self._effective_url_field
 
     @property
     def sha256_field(self) -> QLineEdit:
@@ -479,13 +818,55 @@ class ModelHubRightSidebar(QWidget):
     def url_feedback_label(self) -> QLabel:
         return self._url_feedback_label
 
+    @property
+    def hf_repo_title_label(self) -> QLabel:
+        return self._hf_repo_title_label
+
+    @property
+    def hf_engine_label(self) -> QLabel:
+        return self._hf_engine_label
+
+    @property
+    def hf_size_label(self) -> QLabel:
+        return self._hf_size_label
+
+    @property
+    def hf_file_list_widget(self) -> QListWidget:
+        return self._hf_file_list
+
+    @property
+    def hf_download_button(self) -> QPushButton:
+        return self._hf_download_btn
+
+    @property
+    def hf_cancel_button(self) -> QPushButton:
+        return self._hf_cancel_btn
+
+    @property
+    def hf_progress_bar(self) -> QProgressBar:
+        return self._hf_progress_bar
+
+    # ------------------------------------------------------------------
+    # Mode & State Binding
+    # ------------------------------------------------------------------
+
+    def set_inspector_mode(self, mode: InspectorMode) -> None:
+        self._inspector_mode = mode
+        is_hf = mode == "hf_search"
+        self._inspector_stack.setCurrentIndex(1 if is_hf else 0)
+        self._header_title.setText("仓库文件树与存储" if is_hf else "资产详情与存储")
+
     def set_asset(self, state: AssetItemState | None) -> None:
         if state is None:
             self._current_asset_id = None
             self._asset_title_label.setText("未选择资产")
             self._asset_id_label.setText("")
             self._asset_desc_label.setText("请选择左侧或列表中的资产以查看详情。")
+            self._hf_repo_label.setVisible(False)
+            self._hf_repo_field.setVisible(False)
+            self._hf_repo_field.setText("")
             self._official_url_field.setText("")
+            self._effective_url_field.setText("")
             self._sha256_field.setText("")
             self._local_path_field.setText("")
             self._custom_url_input.setText("")
@@ -504,9 +885,38 @@ class ModelHubRightSidebar(QWidget):
         )
         self._asset_desc_label.setText(spec.description)
 
+        hf_repo = spec.hf_repo_id.strip()
+        self._hf_repo_label.setVisible(bool(hf_repo))
+        self._hf_repo_field.setVisible(bool(hf_repo))
+        if hf_repo:
+            self._hf_repo_field.setText(hf_repo)
+            self._hf_repo_field.setCursorPosition(0)
+
         self._official_url_field.setText(spec.official_url)
         self._official_url_field.setCursorPosition(0)
-        self._sha256_field.setText(spec.sha256 or "（uv 隔离环境由官方 PyPI 包索引校验）")
+
+        self._effective_url_field.setText(state.effective_url)
+        self._effective_url_field.setCursorPosition(0)
+
+        recipe = get_install_recipe(spec)
+        if spec.sha256:
+            self._sha256_field.setText(spec.sha256)
+            self._sha256_field.setToolTip(f"SHA-256: {spec.sha256}")
+        elif recipe.archive_format == "hf_repo" and recipe.hf_files:
+            verified_n = sum(1 for entry in recipe.hf_files if entry.sha256)
+            self._sha256_field.setText(f"多文件逐项校验（{len(recipe.hf_files)} 个文件 · {verified_n} 项 SHA-256）")
+            lines = [
+                f"{entry.rel_path} ({format_bytes(entry.size_bytes)})"
+                + (f" — {entry.sha256[:12]}…" if entry.sha256 else "")
+                for entry in recipe.hf_files
+            ]
+            self._sha256_field.setToolTip("\n".join(lines))
+        elif hf_repo:
+            self._sha256_field.setText("多文件 Hugging Face 仓库（下载时校验 LFS SHA-256）")
+            self._sha256_field.setToolTip("下载阶段自动校验每个 LFS 文件的 64 位 SHA-256 摘要")
+        else:
+            self._sha256_field.setText("（uv 隔离环境由官方 PyPI 包索引校验）")
+            self._sha256_field.setToolTip("独立 Python 虚拟环境由 uv 从官方 PyPI 安装校验")
         self._sha256_field.setCursorPosition(0)
 
         local_display = state.local_path
@@ -526,6 +936,167 @@ class ModelHubRightSidebar(QWidget):
 
         self._save_url_btn.setEnabled(True)
         self._reset_url_btn.setEnabled(bool(state.custom_url) or bool(self._custom_url_input.text().strip()))
+
+    def set_hf_inspect_state(
+        self,
+        state: HfRepoInspectState | None,
+        *,
+        download_progress: AssetDownloadProgress | None = None,
+        is_installed: bool = False,
+        privacy_lock: bool = False,
+    ) -> None:
+        self._current_hf_state = state
+        if state is None or not state.repo_id:
+            self._current_hf_repo_id = None
+            self._hf_repo_title_label.setText("未选择 Hugging Face 模型")
+            self._hf_meta_label.setText(
+                "在中间搜索结果中点击任意模型卡片，以查看运行时文件清单、总大小、许可与兼容引擎。"
+            )
+            self._hf_engine_label.setVisible(False)
+            self._hf_size_label.setVisible(False)
+            self._hf_file_list.clear()
+            self._hf_progress_box.setVisible(False)
+            self._hf_feedback_label.setVisible(False)
+            self._hf_download_btn.setEnabled(False)
+            self._hf_download_btn.setText("下载到模型目录")
+            self._hf_cancel_btn.setVisible(False)
+            return
+
+        self._current_hf_repo_id = state.repo_id
+        self._hf_repo_title_label.setText(state.repo_id)
+
+        summary = state.summary
+        author = summary.author if summary is not None and summary.author else state.repo_id.partition("/")[0]
+        lic = state.license_spdx or (summary.license_spdx if summary is not None else "") or "未标注许可"
+        meta_parts = [f"作者 {author}", f"许可 {lic}"]
+        if summary is not None and (summary.downloads > 0 or summary.likes > 0):
+            meta_parts.append(f"下载 {format_count(summary.downloads)} · 点赞 {format_count(summary.likes)}")
+        self._hf_meta_label.setText(" · ".join(meta_parts))
+
+        if state.detected_engine:
+            eng_name = engine_display_name(state.detected_engine)
+            self._hf_engine_label.setText(f"● 兼容引擎：{eng_name}（下载后自动加入 ASR 模型）")
+            self._hf_engine_label.setProperty("tone", "ok")
+        else:
+            self._hf_engine_label.setText("○ 未识别为 sherpa-onnx ASR 引擎（将下载至 models/hf/）")
+            self._hf_engine_label.setProperty("tone", "muted")
+        self._hf_engine_label.setVisible(True)
+        repolish_widget(self._hf_engine_label)
+
+        self._hf_file_list.clear()
+        if state.loading:
+            self._hf_size_label.setText("正在读取仓库文件树与 LFS 大小...")
+            self._hf_size_label.setVisible(True)
+        elif state.files:
+            sha_count = sum(1 for f in state.files if f.sha256)
+            self._hf_size_label.setText(
+                f"共 {len(state.files)} 个运行时文件 · 总计 {format_bytes(state.total_size_bytes)}"
+                + (f" · {sha_count} 项 LFS SHA-256" if sha_count > 0 else "")
+            )
+            self._hf_size_label.setVisible(True)
+            for entry in state.files:
+                item = QListWidgetItem(self._hf_file_list)
+                row_widget = _HfFileRowWidget(entry, parent=self._hf_file_list)
+                row_widget.ensurePolished()
+                hint = row_widget.sizeHint()
+                item.setSizeHint(QSize(0, max(48, hint.height() + 6)))
+                self._hf_file_list.addItem(item)
+                self._hf_file_list.setItemWidget(item, row_widget)
+        else:
+            self._hf_size_label.setText("未检测到可下载的运行时文件")
+            self._hf_size_label.setVisible(True)
+
+        if state.blocked_by_privacy_lock or privacy_lock:
+            self._hf_feedback_label.setText(state.error or "纯离线隐私锁已开启：已阻断外部查询与下载。")
+            self._hf_feedback_label.setProperty("tone", "lock")
+            self._hf_feedback_label.setVisible(True)
+        elif state.error:
+            self._hf_feedback_label.setText(state.error)
+            self._hf_feedback_label.setProperty("tone", "err")
+            self._hf_feedback_label.setVisible(True)
+        else:
+            self._hf_feedback_label.setVisible(False)
+        repolish_widget(self._hf_feedback_label)
+
+        self.update_hf_download_progress(
+            download_progress,
+            is_installed=is_installed,
+            privacy_lock=privacy_lock,
+            loading_tree=state.loading,
+            has_files=bool(state.files),
+        )
+
+    def update_hf_download_progress(
+        self,
+        progress: AssetDownloadProgress | None,
+        *,
+        is_installed: bool = False,
+        privacy_lock: bool = False,
+        loading_tree: bool = False,
+        has_files: bool = True,
+    ) -> None:
+        status = progress.status if progress is not None else AssetInstallStatus.NOT_INSTALLED
+        is_active = status in (AssetInstallStatus.DOWNLOADING, AssetInstallStatus.VERIFYING)
+        has_partial = status == AssetInstallStatus.CANCELLED and progress is not None and progress.downloaded_bytes > 0
+
+        self._hf_progress_box.setVisible(is_active or has_partial)
+        if (is_active or has_partial) and progress is not None:
+            total = progress.total_bytes
+            downloaded = progress.downloaded_bytes
+            if status == AssetInstallStatus.VERIFYING:
+                self._hf_progress_bar.setRange(0, 0)
+                self._hf_progress_bar.setProperty("tone", "warn")
+                self._hf_progress_readout.setText(progress.message or "正在校验 LFS SHA-256...")
+            elif status == AssetInstallStatus.DOWNLOADING:
+                self._hf_progress_bar.setProperty("tone", "accent")
+                if total > 0:
+                    self._hf_progress_bar.setRange(0, 1000)
+                    ratio = min(1.0, max(0.0, downloaded / float(total)))
+                    self._hf_progress_bar.setValue(int(round(ratio * 1000)))
+                    pct = int(round(ratio * 100))
+                    dl_str = format_bytes(downloaded)
+                    tot_str = format_bytes(total)
+                    spd_str = format_speed(progress.speed_bps)
+                    self._hf_progress_readout.setText(f"{dl_str} / {tot_str} ({pct}%) · {spd_str}")
+                else:
+                    self._hf_progress_bar.setRange(0, 0)
+                    self._hf_progress_readout.setText(progress.message or "正在下载...")
+            else:
+                self._hf_progress_bar.setProperty("tone", "warn")
+                if total > 0:
+                    self._hf_progress_bar.setRange(0, 1000)
+                    self._hf_progress_bar.setValue(int(round(min(1.0, downloaded / float(total)) * 1000)))
+                self._hf_progress_readout.setText(f"已保留断点：{format_bytes(downloaded)}")
+            repolish_widget(self._hf_progress_bar)
+
+        if progress is not None and status == AssetInstallStatus.INSTALLED:
+            self._hf_feedback_label.setText(progress.message or "已下载并完成 SHA-256 校验，已注册到模型列表。")
+            self._hf_feedback_label.setProperty("tone", "ok")
+            self._hf_feedback_label.setVisible(True)
+            repolish_widget(self._hf_feedback_label)
+        elif progress is not None and status in (AssetInstallStatus.ERROR, AssetInstallStatus.CORRUPTED):
+            self._hf_feedback_label.setText(progress.message or "下载或校验失败，请重试。")
+            self._hf_feedback_label.setProperty("tone", "err")
+            self._hf_feedback_label.setVisible(True)
+            repolish_widget(self._hf_feedback_label)
+
+        if is_active:
+            self._hf_download_btn.setText("正在下载..." if status == AssetInstallStatus.DOWNLOADING else "正在校验...")
+            self._hf_download_btn.setEnabled(False)
+        elif has_partial:
+            self._hf_download_btn.setText("继续下载到模型目录")
+            self._hf_download_btn.setEnabled(not privacy_lock and not loading_tree and has_files)
+        elif is_installed or status == AssetInstallStatus.INSTALLED:
+            self._hf_download_btn.setText("重新下载到模型目录")
+            self._hf_download_btn.setEnabled(not privacy_lock and not loading_tree and has_files)
+        else:
+            self._hf_download_btn.setText("下载到模型目录")
+            self._hf_download_btn.setEnabled(
+                self._current_hf_repo_id is not None and not privacy_lock and not loading_tree and has_files
+            )
+
+        self._hf_cancel_btn.setVisible(is_active)
+        self._hf_cancel_btn.setEnabled(status == AssetInstallStatus.DOWNLOADING)
 
     def set_models_dir(self, models_path: Path, *, has_custom_override: bool) -> None:
         self._models_dir_field.setText(str(models_path))
@@ -554,6 +1125,14 @@ class ModelHubRightSidebar(QWidget):
             return
         self.clear_manual_tool_path_requested.emit(self._current_asset_id)
 
+    def _on_hf_download_clicked(self) -> None:
+        if self._current_hf_repo_id:
+            self.hf_download_requested.emit(self._current_hf_repo_id)
+
+    def _on_hf_cancel_clicked(self) -> None:
+        if self._current_hf_repo_id:
+            self.hf_cancel_requested.emit(self._current_hf_repo_id)
+
     def _apply_theme_qss(self) -> None:
         self.setStyleSheet(_compile_right_sidebar_qss(self._theme))
 
@@ -561,4 +1140,4 @@ class ModelHubRightSidebar(QWidget):
         self._apply_theme_qss()
 
 
-__all__ = ["ModelHubRightSidebar"]
+__all__ = ["InspectorMode", "ModelHubRightSidebar"]

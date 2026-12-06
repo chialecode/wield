@@ -156,6 +156,10 @@ class SubtitleControlBar(QFrame):
         return self._missing_deps_btn
 
     @property
+    def asr_model_label(self) -> QLabel:
+        return self._asr_model_label
+
+    @property
     def export_button(self) -> QToolButton:
         return self._export_btn
 
@@ -253,6 +257,15 @@ class SubtitleControlBar(QFrame):
         row2.addWidget(self._volume_slider)
 
         row2.addStretch(1)
+
+        # Quiet borderless active ASR model readout (zero extra visual clutter)
+        self._asr_model_label = QLabel("", self)
+        self._asr_model_label.setObjectName("SubtitleAsrModelLabel")
+        self._asr_model_label.setMaximumWidth(180)
+        self._asr_model_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._asr_model_label.setAccessibleName("当前离线 ASR 模型")
+        self._asr_model_label.setVisible(False)
+        row2.addWidget(self._asr_model_label, 0, Qt.AlignmentFlag.AlignVCenter)
 
         # Missing dependency guidance button (shown only if ffmpeg / ASR model / env missing)
         self._missing_deps_btn = QPushButton("装组件", self)
@@ -394,12 +407,42 @@ class SubtitleControlBar(QFrame):
         self._transcribe_btn.setProperty("transcribing", self._is_transcribing)
         repolish_widget(self._transcribe_btn)
 
-    def set_readiness(self, readiness: DependencyReadiness, *, allow_injected_gateway: bool = False) -> None:
+    def set_readiness(
+        self,
+        readiness: DependencyReadiness,
+        *,
+        allow_injected_gateway: bool = False,
+        active_model_label: str = "",
+        active_engine_label: str = "",
+        active_model_id: str = "",
+    ) -> None:
         show_missing = (not allow_injected_gateway) and (not readiness.is_asr_ready)
         self._missing_deps_btn.setVisible(show_missing)
         if show_missing:
             missing_str = "、".join(readiness.missing_for_asr)
             self._missing_deps_btn.setToolTip(f"缺少识别依赖：{missing_str}；点击前往模型与组件中心安装")
+
+        model_name = (readiness.active_asr_display_name or active_model_label).strip()
+        engine_name = (readiness.active_asr_engine or active_engine_label).strip()
+        model_id = (readiness.active_asr_model_id or active_model_id).strip()
+        if model_name:
+            compact = model_name if len(model_name) <= 22 else f"{model_name[:20]}…"
+            self._asr_model_label.setText(compact)
+            self._asr_model_label.setVisible(True)
+            status_note = "已就绪" if readiness.is_asr_ready else "未就绪（可在模型中心下载）"
+            tip_lines = [f"当前默认离线 ASR 模型：{model_name}"]
+            if engine_name:
+                tip_lines.append(f"引擎：{engine_name}")
+            if model_id:
+                tip_lines.append(f"标识：{model_id}")
+            tip_lines.append(f"状态：{status_note}")
+            self._asr_model_label.setToolTip("\n".join(tip_lines))
+            self._asr_model_label.setAccessibleName(f"当前离线 ASR 模型：{model_name}")
+            self._transcribe_btn.setToolTip(
+                f"使用 {model_name}" + (f" ({engine_name})" if engine_name else "") + " 调用本地 L1 网关离线识别字幕"
+            )
+        else:
+            self._asr_model_label.setVisible(False)
 
 
 __all__ = [

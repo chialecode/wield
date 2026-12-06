@@ -311,6 +311,13 @@ QPushButton#SubtitleWarnButton:hover {{
     background-color: {t.surface_hover};
 }}
 
+QLabel#SubtitleAsrModelLabel {{
+    font-size: 12px;
+    color: {t.text_muted};
+    background: transparent;
+    padding: 0px 6px;
+}}
+
 QPushButton#SubtitlePrimaryCta {{
     background-color: {t.accent_primary};
     color: {t.accent_text};
@@ -633,10 +640,14 @@ class SubtitleStudioModule(QObject):
 
     def refresh_readiness(self) -> DependencyReadiness:
         readiness = self._controller.check_readiness()
+        model_id, display_name, engine_label = self._controller.active_asr_summary()
         self._player_panel.set_readiness(readiness)
         self._control_bar.set_readiness(
             readiness,
             allow_injected_gateway=self._controller.uses_injected_gateway,
+            active_model_label=display_name,
+            active_engine_label=engine_label,
+            active_model_id=model_id,
         )
         return readiness
 

@@ -24,13 +24,14 @@ from typing import cast
 import httpx
 import pytest
 
-from wield.core.config import ConfigManager, WieldConfig
+from wield.core.config import AsrConfig, ConfigManager, CustomAsrModelEntry, WieldConfig
 from wield.core.media_store import (
     MediaStore,
     ScannedMediaRecord,
     compute_media_key,
 )
 from wield.core.paths import resolve_paths
+from wield.media.asset_catalog import sanitize_hf_repo_slug
 from wield.media.player_protocol import MockMediaPlayerBackend
 from wield.platform import NullWindowChromeBackend
 from wield.sdk.events import (
@@ -519,6 +520,130 @@ def test_dependency_readiness_detects_installed_local_assets(tmp_path: Path) -> 
     assert ready.is_asr_ready is True
     assert ready.missing_for_playback == ()
     assert ready.missing_for_asr == ()
+    assert ready.active_asr_display_name == "SenseVoiceSmall INT8"
+    assert ready.active_asr_engine == "SenseVoice"
+
+
+def test_dependency_readiness_supports_all_9_asr_engines_and_custom_hf_models(tmp_path: Path) -> None:
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    (paths.bin / "mpv").mkdir(parents=True, exist_ok=True)
+    (paths.bin / "mpv" / "mpv.exe").write_bytes(b"mpv")
+    (paths.bin / "ffmpeg").mkdir(parents=True, exist_ok=True)
+    (paths.bin / "ffmpeg" / "ffmpeg.exe").write_bytes(b"ffmpeg")
+    (paths.bin / "ffmpeg" / "ffprobe.exe").write_bytes(b"ffprobe")
+    (paths.models / "vad").mkdir(parents=True, exist_ok=True)
+    (paths.models / "vad" / "silero_vad_v5.onnx").write_bytes(b"vad")
+    env_dir = paths.envs / "asr-cpu"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    (env_dir / "pyvenv.cfg").write_text("home = .\n", encoding="utf-8")
+    py_bin = env_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    py_bin.parent.mkdir(parents=True, exist_ok=True)
+    py_bin.write_bytes(b"py")
+
+    def _write_files(base: Path, rel_files: tuple[str, ...]) -> None:
+        for rel in rel_files:
+            target = base / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"synthetic-weights")
+
+    # Curated 7 ASR engine layouts
+    curated_cases: list[tuple[str, str, tuple[str, ...], str]] = [
+        ("sensevoice", "sensevoice-small-int8", ("model.int8.onnx", "tokens.txt"), "SenseVoice"),
+        ("paraformer", "paraformer-zh-int8", ("model.int8.onnx", "tokens.txt"), "Paraformer"),
+        ("firered_asr2_ctc", "firered-asr2-ctc-int8", ("model.int8.onnx", "tokens.txt"), "FireRedASR2-CTC"),
+        (
+            "firered_asr2_aed",
+            "firered-asr2-aed-int8",
+            ("encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt"),
+            "FireRedASR2-AED",
+        ),
+        (
+            "funasr_nano",
+            "funasr-nano-int8",
+            ("encoder_adaptor.int8.onnx", "llm.int8.onnx", "embedding.int8.onnx", "Qwen3-0.6B/tokenizer.json"),
+            "Fun-ASR-Nano",
+        ),
+        (
+            "qwen3_asr",
+            "qwen3-asr-0.6b-int8",
+            ("conv_frontend.onnx", "encoder.int8.onnx", "decoder.int8.onnx", "tokenizer/vocab.json"),
+            "Qwen3-ASR",
+        ),
+        (
+            "whisper",
+            "whisper-large-v3-turbo-int8",
+            ("turbo-encoder.int8.onnx", "turbo-decoder.int8.onnx", "turbo-tokens.txt"),
+            "Whisper",
+        ),
+    ]
+
+    for engine, model_id, rel_files, expected_engine_label in curated_cases:
+        cfg = WieldConfig(asr=AsrConfig(default_engine=engine, default_model_id=model_id))  # type: ignore[arg-type]
+        # Before installing files -> missing_for_asr includes model_id
+        before = inspect_studio_dependencies(paths, cfg)
+        assert before.is_asr_ready is False
+        assert model_id in before.missing_for_asr
+
+        # Partial layout (missing first file) -> still not ready
+        model_dir = paths.models / "asr" / model_id
+        _write_files(model_dir, rel_files[1:])
+        partial = inspect_studio_dependencies(paths, cfg)
+        assert partial.is_asr_ready is False
+        assert model_id in partial.missing_for_asr
+
+        # Complete layout -> ready!
+        _write_files(model_dir, (rel_files[0],))
+        ready = inspect_studio_dependencies(paths, cfg)
+        assert ready.is_asr_ready is True
+        assert ready.asr_model_dir == model_dir.resolve()
+        assert ready.active_asr_engine == expected_engine_label
+        assert ready.active_asr_model_id == model_id
+
+    # Custom HF models for the remaining 2 engines: transducer & cohere_transcribe
+    trans_repo = "csukuangfj2/sherpa-onnx-zipformer-zh-punct-int8"
+    trans_slug = sanitize_hf_repo_slug(trans_repo)
+    trans_entry = CustomAsrModelEntry(
+        asset_id=f"hf-{trans_slug}",
+        display_name="Zipformer ZH Punct INT8",
+        hf_repo_id=trans_repo,
+        engine="transducer",
+        relative_target=f"models/asr/hf/{trans_slug}",
+    )
+    trans_cfg = WieldConfig(
+        asr=AsrConfig(default_engine="transducer", default_model_id=trans_entry.asset_id),
+        custom_asr_models=[trans_entry],
+    )
+    trans_dir = paths.models / "asr" / "hf" / trans_slug
+    _write_files(trans_dir, ("encoder-epoch-99-avg-1.int8.onnx", "decoder-epoch-99-avg-1.onnx", "tokens.txt"))
+    assert inspect_studio_dependencies(paths, trans_cfg).is_asr_ready is False  # missing joiner
+    _write_files(trans_dir, ("joiner-epoch-99-avg-1.int8.onnx",))
+    trans_ready = inspect_studio_dependencies(paths, trans_cfg)
+    assert trans_ready.is_asr_ready is True
+    assert trans_ready.asr_model_dir == trans_dir.resolve()
+    assert trans_ready.active_asr_display_name == "Zipformer ZH Punct INT8"
+    assert trans_ready.active_asr_engine == "Transducer"
+
+    cohere_repo = "csukuangfj2/sherpa-onnx-cohere-transcribe-14-lang-int8"
+    cohere_slug = sanitize_hf_repo_slug(cohere_repo)
+    cohere_entry = CustomAsrModelEntry(
+        asset_id=f"hf-{cohere_slug}",
+        display_name="Cohere Transcribe 14-Lang INT8",
+        hf_repo_id=cohere_repo,
+        engine="cohere_transcribe",
+        relative_target=f"models/asr/hf/{cohere_slug}",
+    )
+    cohere_cfg = WieldConfig(
+        asr=AsrConfig(default_engine="cohere_transcribe", default_model_id=cohere_entry.asset_id),
+        custom_asr_models=[cohere_entry],
+    )
+    cohere_dir = paths.models / "asr" / "hf" / cohere_slug
+    _write_files(cohere_dir, ("encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt"))
+    cohere_ready = inspect_studio_dependencies(paths, cohere_cfg)
+    assert cohere_ready.is_asr_ready is True
+    assert cohere_ready.asr_model_dir == cohere_dir.resolve()
+    assert cohere_ready.active_asr_display_name == "Cohere Transcribe 14-Lang INT8"
+    assert cohere_ready.active_asr_engine == "Cohere Transcribe"
 
 
 def test_multithreaded_sse_streaming_and_background_player_snapshot_on_disk_db(
@@ -1033,6 +1158,14 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         rgba_col = parse_theme_color(theme.tokens.accent_subtle)
         assert rgba_col.isValid() and 0 < rgba_col.alpha() < 255
         assert (rgba_col.red(), rgba_col.green(), rgba_col.blue()) != (0, 0, 0)
+
+        # Control bar displays active ASR model cleanly without visual clutter
+        assert "SenseVoiceSmall" in module.bottom_bar.asr_model_label.text()
+        module.controller._config.asr.default_engine = "firered_asr2_ctc"
+        module.controller._config.asr.default_model_id = "firered-asr2-ctc-int8"
+        module.refresh_readiness()
+        qapp.processEvents()
+        assert "FireRedASR2-CTC" in module.bottom_bar.asr_model_label.text()
 
         # Control bar accessibility & >=32x32 hit targets
         for btn in module.bottom_bar.findChildren(QAbstractButton):

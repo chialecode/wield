@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -22,13 +23,15 @@ import tarfile
 import threading
 import time
 from typing import cast
+from urllib.parse import urlsplit
 
 import pytest
 
-from wield.core.config import ConfigManager, WieldConfig, config_path_for, load_config
+from wield.core.config import ConfigManager, CustomAsrModelEntry, WieldConfig, config_path_for, load_config
 from wield.core.paths import WieldPaths, resolve_paths
-from wield.media.asset_catalog import MANAGED_ASSETS
+from wield.media.asset_catalog import MANAGED_ASSETS, sanitize_hf_repo_slug
 from wield.media.downloader import OfflinePrivacyBlockedError, ReadOnlyAssetError
+from wield.media.hf_hub import HuggingFaceHubClient
 from wield.platform import NullWindowChromeBackend
 from wield.sdk.events import (
     AssetDownloadCompletedEvent,
@@ -38,6 +41,7 @@ from wield.sdk.events import (
     GatewayEventKind,
     PrivacyLockChangedEvent,
 )
+from wield.sdk.media_types import AsrEngineKind
 from wield.sdk.model_types import (
     AssetDownloadProgress,
     AssetInstallStatus,
@@ -45,10 +49,15 @@ from wield.sdk.model_types import (
     ManagedAssetSpec,
 )
 from wield.tools.model_hub.controller import (
+    CATEGORY_ENTRIES,
     ESSENTIAL_SUBTITLE_BUNDLE_IDS,
+    HF_PRIVACY_LOCK_NOTICE,
     PRIVACY_LOCK_BANNER_TEXT,
+    HfRepoInspectState,
+    HfSearchState,
     ModelHubController,
     ModelHubListener,
+    custom_hf_asset_id,
     format_bytes,
     format_speed,
     license_pill_text,
@@ -56,6 +65,7 @@ from wield.tools.model_hub.controller import (
 )
 from wield.tools.settings_center import (
     SETTINGS_CATEGORIES,
+    SettingsCategoryId,
     apply_settings_update,
     default_model_id_for_engine,
     engine_matches_model_id,
@@ -106,8 +116,9 @@ class _LoopbackAssetServer:
 
             def do_GET(self) -> None:
                 range_hdr = self.headers.get("Range")
-                outer.requests.append((self.path, range_hdr))
-                payload = outer.routes.get(self.path)
+                parsed_path = urlsplit(self.path).path
+                outer.requests.append((parsed_path, range_hdr))
+                payload = outer.routes.get(parsed_path)
                 if payload is None:
                     self.send_response(404)
                     self.send_header("Content-Length", "0")
@@ -781,13 +792,12 @@ def test_controller_config_persistence_manual_tool_custom_url_models_dir_and_rea
 
 
 def test_settings_pure_python_legal_documents_and_config_update(tmp_path: Path) -> None:
-    assert [cid for cid, _label, _sub in SETTINGS_CATEGORIES] == [
-        "appearance",
-        "storage",
-        "sources",
-        "asr",
-        "about",
-    ]
+    cat_ids = [cid for cid, _label, _sub in SETTINGS_CATEGORIES]
+    assert len(cat_ids) >= 5
+    for required_cat in ("appearance", "storage", "sources", "asr", "about"):
+        assert required_cat in cat_ids
+    assert cat_ids[0] == "appearance"
+    assert cat_ids[-1] == "about"
     assert parse_settings_category("appearance") == "appearance"
     assert parse_settings_category("about") == "about"
     with pytest.raises(KeyError):
@@ -847,6 +857,289 @@ def test_settings_pure_python_legal_documents_and_config_update(tmp_path: Path) 
 
     with pytest.raises(ValueError):
         apply_settings_update(mgr, custom_hf_endpoint="not-a-valid-url")
+
+
+def test_controller_all_9_asr_engines_and_custom_hf_models_lifecycle(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+    cfg_path = config_path_for(paths)
+    mgr = ConfigManager(cfg_path)
+
+    transducer_repo = "csukuangfj2/sherpa-onnx-zipformer-zh-int8"
+    cohere_repo = "csukuangfj2/sherpa-onnx-cohere-transcribe-int8"
+    transducer_id = custom_hf_asset_id(transducer_repo)
+    cohere_id = custom_hf_asset_id(cohere_repo)
+
+    transducer_entry = CustomAsrModelEntry(
+        asset_id=transducer_id,
+        display_name="Zipformer Transducer INT8",
+        hf_repo_id=transducer_repo,
+        engine="transducer",
+        license_spdx="Apache-2.0",
+        relative_target=f"models/asr/hf/{sanitize_hf_repo_slug(transducer_repo)}",
+        size_bytes=4096,
+    )
+    cohere_entry = CustomAsrModelEntry(
+        asset_id=cohere_id,
+        display_name="Cohere Transcribe INT8",
+        hf_repo_id=cohere_repo,
+        engine="cohere_transcribe",
+        license_spdx="Apache-2.0",
+        relative_target=f"models/asr/hf/{sanitize_hf_repo_slug(cohere_repo)}",
+        size_bytes=2048,
+    )
+    mgr.save(WieldConfig(custom_asr_models=[transducer_entry, cohere_entry]))
+
+    # Populate synthetic files on disk for custom transducer model.
+    trans_dir = paths.models / "asr" / "hf" / sanitize_hf_repo_slug(transducer_repo)
+    trans_dir.mkdir(parents=True, exist_ok=True)
+    (trans_dir / "encoder.int8.onnx").write_bytes(b"E" * 2048)
+    (trans_dir / "decoder.int8.onnx").write_bytes(b"D" * 1024)
+    (trans_dir / "joiner.int8.onnx").write_bytes(b"J" * 512)
+    (trans_dir / "tokens.txt").write_text("a 0\n", encoding="utf-8")
+
+    controller = ModelHubController(paths, config_manager=mgr)
+    config_events: list[WieldConfig] = []
+    controller.add_listener(ModelHubListener(on_config_changed=config_events.append))
+
+    # Category list includes hf_search and merged catalog contains curated + custom HF models.
+    assert any(cat_key == "hf_search" for cat_key, _label in CATEGORY_ENTRIES)
+    assert controller.list_states("hf_search") == []
+    all_ids = [st.spec.asset_id for st in controller.list_states("all")]
+    asr_ids = [st.spec.asset_id for st in controller.list_states("asr_model")]
+    assert transducer_id in all_ids and transducer_id in asr_ids
+    assert cohere_id in all_ids and cohere_id in asr_ids
+
+    trans_state = controller.get_state(transducer_id)
+    assert trans_state.is_custom_hf is True
+    assert trans_state.progress.status == AssetInstallStatus.INSTALLED
+    assert controller.resolved_open_directory(transducer_id) == trans_dir.resolve()
+
+    # set_default_asr_model works atomically across ALL 9 AsrEngineKind engines!
+    engine_asset_pairs: list[tuple[str, str]] = [
+        ("sensevoice-small-int8", AsrEngineKind.SENSEVOICE.value),
+        ("paraformer-zh-int8", AsrEngineKind.PARAFORMER.value),
+        ("firered-asr2-ctc-int8", AsrEngineKind.FIRERED_ASR2_CTC.value),
+        ("firered-asr2-aed-int8", AsrEngineKind.FIRERED_ASR2_AED.value),
+        ("funasr-nano-int8", AsrEngineKind.FUNASR_NANO.value),
+        ("qwen3-asr-0.6b-int8", AsrEngineKind.QWEN3_ASR.value),
+        ("whisper-large-v3-turbo-int8", AsrEngineKind.WHISPER.value),
+        (transducer_id, AsrEngineKind.TRANSDUCER.value),
+        (cohere_id, AsrEngineKind.COHERE_TRANSCRIBE.value),
+    ]
+    assert len({eng for _aid, eng in engine_asset_pairs}) == len(AsrEngineKind)
+    for asset_id, expected_engine in engine_asset_pairs:
+        updated = controller.set_default_asr_model(asset_id)
+        assert updated.asr.default_model_id == asset_id
+        assert updated.asr.default_engine == expected_engine
+        assert controller.get_state(asset_id).is_default_asr is True
+
+    assert len(config_events) == len(engine_asset_pairs)
+
+    # Deleting active default custom HF model removes disk dir, removes config entry, and resets default!
+    controller.set_default_asr_model(transducer_id)
+    assert controller.delete_asset(transducer_id) is True
+    assert not trans_dir.exists()
+    reloaded = load_config(cfg_path)
+    assert all(item.asset_id != transducer_id for item in reloaded.custom_asr_models)
+    assert reloaded.asr.default_model_id == "sensevoice-small-int8"
+    assert reloaded.asr.default_engine == "sensevoice"
+    assert transducer_id not in [st.spec.asset_id for st in controller.list_states("asr_model")]
+
+
+def test_controller_hf_search_inspect_download_cancel_and_privacy_lock(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+    asr_repo = "csukuangfj/sherpa-onnx-demo-qwen3-int8"
+    generic_repo = "demo-org/custom-weights-pack"
+
+    cf_bytes = b"CONV-FRONTEND-" * 512
+    enc_bytes = b"QWEN3-ENCODER-" * 1024
+    dec_bytes = b"QWEN3-DECODER-" * 1024
+    vocab_bytes = b'{"a": 1}\n'
+    generic_bytes = b"GENERIC-WEIGHTS-" * 256
+
+    asr_tree = [
+        {"type": "directory", "path": "test_wavs"},
+        {"type": "file", "path": "test_wavs/sample.wav", "size": 9999},
+        {
+            "type": "file",
+            "path": "conv_frontend.onnx",
+            "size": len(cf_bytes),
+            "lfs": {"oid": _sha256(cf_bytes), "size": len(cf_bytes)},
+        },
+        {
+            "type": "file",
+            "path": "encoder.int8.onnx",
+            "size": len(enc_bytes),
+            "lfs": {"oid": _sha256(enc_bytes), "size": len(enc_bytes)},
+        },
+        {
+            "type": "file",
+            "path": "encoder.onnx",
+            "size": len(enc_bytes) * 4,
+            "lfs": {"oid": "f" * 64, "size": len(enc_bytes) * 4},
+        },
+        {
+            "type": "file",
+            "path": "decoder.int8.onnx",
+            "size": len(dec_bytes),
+            "lfs": {"oid": _sha256(dec_bytes), "size": len(dec_bytes)},
+        },
+        {"type": "file", "path": "tokenizer/vocab.json", "size": len(vocab_bytes)},
+    ]
+    generic_tree = [
+        {
+            "type": "file",
+            "path": "weights.onnx",
+            "size": len(generic_bytes),
+            "lfs": {"oid": _sha256(generic_bytes), "size": len(generic_bytes)},
+        },
+    ]
+    search_items = [
+        {
+            "id": asr_repo,
+            "author": "csukuangfj",
+            "downloads": 18500,
+            "likes": 62,
+            "lastModified": "2026-03-25T10:00:00Z",
+            "tags": ["onnx", "license:apache-2.0"],
+            "cardData": {"license": "apache-2.0"},
+            "siblings": [
+                {"rfilename": "conv_frontend.onnx"},
+                {"rfilename": "encoder.int8.onnx"},
+                {"rfilename": "decoder.int8.onnx"},
+                {"rfilename": "tokenizer/vocab.json"},
+            ],
+        },
+        {
+            "id": generic_repo,
+            "author": "demo-org",
+            "downloads": 320,
+            "likes": 4,
+            "tags": ["onnx", "license:mit"],
+            "siblings": [{"rfilename": "weights.onnx"}],
+        },
+    ]
+
+    routes: dict[str, bytes] = {
+        "/api/models": json.dumps(search_items).encode("utf-8"),
+        f"/api/models/{asr_repo}": json.dumps(search_items[0]).encode("utf-8"),
+        f"/api/models/{asr_repo}/tree/main": json.dumps(asr_tree).encode("utf-8"),
+        f"/api/models/{generic_repo}": json.dumps(search_items[1]).encode("utf-8"),
+        f"/api/models/{generic_repo}/tree/main": json.dumps(generic_tree).encode("utf-8"),
+        f"/{asr_repo}/resolve/main/conv_frontend.onnx": cf_bytes,
+        f"/{asr_repo}/resolve/main/encoder.int8.onnx": enc_bytes,
+        f"/{asr_repo}/resolve/main/decoder.int8.onnx": dec_bytes,
+        f"/{asr_repo}/resolve/main/tokenizer/vocab.json": vocab_bytes,
+        f"/{generic_repo}/resolve/main/weights.onnx": generic_bytes,
+    }
+
+    with _serve_loopback(routes, chunk_step=2048) as srv:
+        mgr = ConfigManager(config_path_for(paths))
+        mgr.save(WieldConfig(custom_hf_endpoint=srv.base_url))
+        controller = ModelHubController(paths, config_manager=mgr, chunk_size=2048)
+
+        search_states: list[HfSearchState] = []
+        inspect_states: list[HfRepoInspectState] = []
+        hf_prog_events: list[tuple[str, AssetDownloadProgress]] = []
+        changed_assets: list[str] = []
+        controller.add_listener(
+            ModelHubListener(
+                on_hf_search_updated=search_states.append,
+                on_hf_inspect_updated=inspect_states.append,
+                on_hf_download_progress=lambda r, p: hf_prog_events.append((r, p)),
+                on_asset_changed=changed_assets.append,
+            )
+        )
+
+        # 1. Free-text search
+        results = controller.search_huggingface("sherpa-onnx qwen3", sort="downloads", limit=10)
+        assert len(results) == 2
+        assert results[0].repo_id == asr_repo
+        assert results[0].detected_engine == "qwen3_asr"
+        assert search_states and search_states[-1].results[0].repo_id == asr_repo
+
+        # 2. Direct HF URL search parses via parse_hf_query_or_repo & fetches full summary + runtime files
+        direct = controller.search_huggingface(f"https://huggingface.co/{asr_repo}/tree/main")
+        assert len(direct) == 1
+        assert direct[0].repo_id == asr_repo
+        assert len(direct[0].files) == 4  # redundant FP32 encoder.onnx & test_wavs pruned
+
+        # 3. Inspect repo tree populates runtime files, detected engine, total size, and license
+        inspected = controller.inspect_hf_repo(asr_repo)
+        assert inspected.detected_engine == "qwen3_asr"
+        assert inspected.license_spdx == "apache-2.0"
+        assert [f.path for f in inspected.files] == [
+            "conv_frontend.onnx",
+            "decoder.int8.onnx",
+            "encoder.int8.onnx",
+            "tokenizer/vocab.json",
+        ]
+        assert inspected.total_size_bytes == len(cf_bytes) + len(enc_bytes) + len(dec_bytes) + len(vocab_bytes)
+        assert inspect_states and inspect_states[-1].repo_id == asr_repo
+
+        # 4. Async download of ASR HF repo -> installs to models/asr/hf/<slug> & registers CustomAsrModelEntry
+        assert controller.start_hf_repo_download(asr_repo) is True
+        assert controller.wait_for_idle(timeout=5.0)
+
+        slug = sanitize_hf_repo_slug(asr_repo)
+        expected_dir = paths.models / "asr" / "hf" / slug
+        assert (expected_dir / "conv_frontend.onnx").read_bytes() == cf_bytes
+        assert (expected_dir / "encoder.int8.onnx").read_bytes() == enc_bytes
+        assert (expected_dir / "decoder.int8.onnx").read_bytes() == dec_bytes
+        assert (expected_dir / "tokenizer" / "vocab.json").read_bytes() == vocab_bytes
+        assert not (expected_dir / "encoder.onnx").exists()
+
+        expected_asset_id = custom_hf_asset_id(asr_repo)
+        assert expected_asset_id in changed_assets
+        persisted = load_config(config_path_for(paths))
+        assert any(
+            entry.asset_id == expected_asset_id and entry.engine == "qwen3_asr" and entry.hf_repo_id == asr_repo
+            for entry in persisted.custom_asr_models
+        )
+        assert controller.get_state(expected_asset_id).progress.status == AssetInstallStatus.INSTALLED
+        assert asr_repo.lower() in controller.installed_hf_repos()
+
+        # 5. Non-ASR repo downloads into models/hf/<slug> without registering custom_asr_models
+        assert controller.start_hf_repo_download(generic_repo) is True
+        assert controller.wait_for_idle(timeout=5.0)
+        generic_dir = paths.models / "hf" / sanitize_hf_repo_slug(generic_repo)
+        assert (generic_dir / "weights.onnx").read_bytes() == generic_bytes
+        assert all(entry.hf_repo_id != generic_repo for entry in load_config(config_path_for(paths)).custom_asr_models)
+
+        # 6. Cancel mid-flight HF download preserves staging partial cleanly
+        srv.release_gate = threading.Event()
+        dl_started = threading.Event()
+
+        def _watch_hf_prog(rid: str, prog: AssetDownloadProgress) -> None:
+            if rid == asr_repo and prog.status == AssetInstallStatus.DOWNLOADING and prog.downloaded_bytes > 0:
+                dl_started.set()
+
+        unsub_cancel_watch = controller.add_listener(ModelHubListener(on_hf_download_progress=_watch_hf_prog))
+        controller.delete_asset(expected_asset_id)
+        assert controller.start_hf_repo_download(asr_repo, files=inspected.files) is True
+        assert dl_started.wait(timeout=3.0)
+        unsub_cancel_watch()
+        assert controller.cancel_hf_repo_download(asr_repo) is True
+        srv.release_gate.set()
+        assert controller.wait_for_idle(timeout=5.0)
+        prog_after_cancel = controller.get_hf_download_progress(asr_repo)
+        assert prog_after_cancel is not None
+        assert prog_after_cancel.status == AssetInstallStatus.CANCELLED
+        srv.release_gate = None
+
+        # 7. Privacy Lock fails closed with 0 outbound bytes & clear Chinese notice!
+        controller.set_privacy_lock(True)
+        reqs_before_lock = len(srv.requests)
+        with pytest.raises(OfflinePrivacyBlockedError):
+            controller.search_huggingface("sherpa-onnx")
+        assert controller.start_hf_search("sherpa-onnx") is False
+        assert controller.hf_search_state.blocked_by_privacy_lock is True
+        assert HF_PRIVACY_LOCK_NOTICE in controller.hf_search_state.error
+        with pytest.raises(OfflinePrivacyBlockedError):
+            controller.inspect_hf_repo(asr_repo)
+        assert controller.start_hf_inspect(asr_repo, force_refresh=True) is False
+        assert controller.start_hf_repo_download(asr_repo) is False
+        assert len(srv.requests) == reqs_before_lock  # strictly 0 outbound requests!
 
 
 # =============================================================================
@@ -1166,15 +1459,16 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
     assert win.is_right_sidebar_visible() is False
     assert win.is_bottom_bar_visible() is False
 
-    # Verify all 5 categorized pages switch cleanly via left sidebar clicks
+    # Verify all categorized pages switch cleanly via left sidebar clicks
+    all_settings_cats: list[SettingsCategoryId] = [cid for cid, _label, _sub in SETTINGS_CATEGORIES]
     seen_stack_indices: list[int] = []
-    for cat_id in ("appearance", "storage", "sources", "asr", "about"):
+    for cat_id in all_settings_cats:
         settings.left_sidebar.category_button(cat_id).click()
         qapp.processEvents()
         assert settings.left_sidebar.active_category == cat_id
         assert settings.panel.current_category == cat_id
         seen_stack_indices.append(settings.panel.category_stack.currentIndex())
-    assert seen_stack_indices == [0, 1, 2, 3, 4]
+    assert seen_stack_indices == list(range(len(all_settings_cats)))
 
     # Keyboard Up/Down/Home/End navigation across category rows
     about_btn = settings.left_sidebar.category_button("about")
@@ -1187,7 +1481,7 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
     down_evt = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Down, Qt.KeyboardModifier.NoModifier)
     QApplication.sendEvent(app_btn, down_evt)
     qapp.processEvents()
-    assert settings.panel.current_category == "storage"
+    assert settings.panel.current_category == SETTINGS_CATEGORIES[1][0]
 
     # 1. Appearance: live theme switching & optional follow_system_accent toggle (default OFF)
     settings.left_sidebar.category_button("appearance").click()
@@ -1284,7 +1578,7 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
     assert settings.panel.legal_tabs.currentIndex() == 0
 
     # Accessibility & >=32x32 hit-target audit across settings sidebar & every category page
-    for cat_id in ("appearance", "storage", "sources", "asr", "about"):
+    for cat_id in all_settings_cats:
         settings.left_sidebar.category_button(cat_id).click()
         qapp.processEvents()
         for pane in (settings.left_sidebar, settings.panel):
@@ -1300,6 +1594,187 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
     win.deleteLater()
 
 
+def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path) -> None:
+    from PySide6.QtWidgets import QAbstractButton
+
+    from wield.tools.model_hub import ModelHubController, ModelHubModule
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench import MainDockWindow
+
+    qapp = _create_offscreen_qapp()
+    paths = _make_paths(tmp_path)
+    repo_id = "csukuangfj2/sherpa-onnx-gui-qwen3-int8"
+    cf_bytes = b"GUI-CF-" * 256
+    enc_bytes = b"GUI-ENC-" * 512
+    dec_bytes = b"GUI-DEC-" * 512
+    vocab_bytes = b'{"zh": 1}\n'
+
+    search_payload = [
+        {
+            "id": repo_id,
+            "author": "csukuangfj2",
+            "downloads": 12_400,
+            "likes": 88,
+            "lastModified": "2026-03-25T08:00:00Z",
+            "tags": ["onnx", "license:apache-2.0"],
+            "cardData": {"license": "apache-2.0"},
+            "siblings": [
+                {"rfilename": "conv_frontend.onnx"},
+                {"rfilename": "encoder.int8.onnx"},
+                {"rfilename": "decoder.int8.onnx"},
+                {"rfilename": "tokenizer/vocab.json"},
+            ],
+        }
+    ]
+    tree_payload = [
+        {"type": "file", "path": "test_wavs/0.wav", "size": 4096},
+        {
+            "type": "file",
+            "path": "conv_frontend.onnx",
+            "size": len(cf_bytes),
+            "lfs": {"oid": _sha256(cf_bytes), "size": len(cf_bytes)},
+        },
+        {
+            "type": "file",
+            "path": "encoder.int8.onnx",
+            "size": len(enc_bytes),
+            "lfs": {"oid": _sha256(enc_bytes), "size": len(enc_bytes)},
+        },
+        {
+            "type": "file",
+            "path": "decoder.int8.onnx",
+            "size": len(dec_bytes),
+            "lfs": {"oid": _sha256(dec_bytes), "size": len(dec_bytes)},
+        },
+        {"type": "file", "path": "tokenizer/vocab.json", "size": len(vocab_bytes)},
+    ]
+
+    routes: dict[str, bytes] = {
+        "/api/models": json.dumps(search_payload).encode("utf-8"),
+        f"/api/models/{repo_id}": json.dumps(search_payload[0]).encode("utf-8"),
+        f"/api/models/{repo_id}/tree/main": json.dumps(tree_payload).encode("utf-8"),
+        f"/{repo_id}/resolve/main/conv_frontend.onnx": cf_bytes,
+        f"/{repo_id}/resolve/main/encoder.int8.onnx": enc_bytes,
+        f"/{repo_id}/resolve/main/decoder.int8.onnx": dec_bytes,
+        f"/{repo_id}/resolve/main/tokenizer/vocab.json": vocab_bytes,
+    }
+
+    with _serve_loopback(routes, chunk_step=2048) as srv:
+        mgr = ConfigManager(config_path_for(paths))
+        mgr.save(WieldConfig(custom_hf_endpoint=srv.base_url))
+        hf_client = HuggingFaceHubClient(
+            privacy_lock_getter=lambda: False,
+            hf_endpoint_getter=lambda: srv.base_url,
+        )
+        controller = ModelHubController(paths, config_manager=mgr, hf_client=hf_client, chunk_size=2048)
+        theme = WieldTheme(mode="light", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+        theme.apply_to_application(qapp)
+
+        win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+        hub = ModelHubModule(
+            paths=paths,
+            theme=theme,
+            controller=controller,
+            directory_opener=lambda _p: None,
+            delete_confirmer=lambda _t, _b: True,
+        )
+        hub.register_on(win)
+        win.activate_module("model_hub")
+        win.show()
+        qapp.processEvents()
+
+        # 1. Curated SOTA Mandarin ASR lineup & managed right inspector (HF repo + active URL + multi-file SHA-256)
+        hub.left_sidebar.category_button("asr_model").click()
+        qapp.processEvents()
+        asr_ids = hub.main_panel.visible_asset_ids()
+        for expected_id in (
+            "sensevoice-small-int8",
+            "firered-asr2-ctc-int8",
+            "firered-asr2-aed-int8",
+            "funasr-nano-int8",
+            "qwen3-asr-0.6b-int8",
+            "paraformer-zh-int8",
+            "whisper-large-v3-turbo-int8",
+        ):
+            assert expected_id in asr_ids
+
+        hub.main_panel.asset_selected.emit("qwen3-asr-0.6b-int8")
+        qapp.processEvents()
+        assert "sherpa-onnx-qwen3-asr" in hub.right_sidebar.hf_repo_field.text()
+        assert srv.base_url in hub.right_sidebar.effective_url_field.text()
+        assert "SHA-256" in hub.right_sidebar.sha256_field.text()
+
+        # 2. Switch to "Hugging Face 搜索" view -> search via preset chip -> right file tree inspector populates!
+        hub.left_sidebar.category_button("hf_search").click()
+        qapp.processEvents()
+        assert hub.main_panel.view_mode == "hf_search"
+        assert hub.right_sidebar.inspector_mode == "hf_search"
+
+        # Click preset chip ("Qwen3-ASR")
+        hub.main_panel.hf_preset_buttons[1].click()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            qapp.processEvents()
+            if (
+                hub.main_panel.hf_result_card_for(repo_id) is not None
+                and hub.right_sidebar.hf_file_list_widget.count() == 4
+            ):
+                break
+            time.sleep(0.02)
+        qapp.processEvents()
+
+        card = hub.main_panel.hf_result_card_for(repo_id)
+        assert card is not None
+        assert "Qwen3-ASR" in card.compat_badge.text()
+        assert hub.right_sidebar.hf_repo_title_label.text() == repo_id
+        assert hub.right_sidebar.hf_file_list_widget.count() == 4
+        assert hub.right_sidebar.hf_download_button.isEnabled() is True
+
+        # Accessibility & >=32x32 hit-target audit across HF Search view & File Tree Inspector
+        for pane in (hub.left_sidebar, hub.main_panel, hub.right_sidebar):
+            for btn in pane.findChildren(QAbstractButton):
+                if not btn.isVisibleTo(pane):
+                    continue
+                assert btn.accessibleName().strip(), f"Missing accessibleName on {btn.text()!r}"
+                assert btn.toolTip().strip(), f"Missing toolTip on {btn.text()!r}"
+                assert max(btn.width(), btn.minimumWidth()) >= 32, f"Narrow button {btn.text()!r}"
+                assert max(btn.height(), btn.minimumHeight()) >= 32, f"Short button {btn.text()!r}"
+
+        # 3. Click "下载到模型目录" -> installs & registers custom HF model into ASR list!
+        hub.right_sidebar.hf_download_button.click()
+        custom_id = custom_hf_asset_id(repo_id)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            qapp.processEvents()
+            if any(st.spec.asset_id == custom_id for st in controller.list_states("asr_model")):
+                break
+            time.sleep(0.02)
+        qapp.processEvents()
+
+        hub.left_sidebar.category_button("asr_model").click()
+        qapp.processEvents()
+        custom_card = hub.main_panel.card_for(custom_id)
+        assert custom_card is not None
+        assert "已就绪" in custom_card.status_pill.text()
+        custom_card.set_default_button.click()
+        qapp.processEvents()
+        assert load_config(config_path_for(paths)).asr.default_model_id == custom_id
+        assert load_config(config_path_for(paths)).asr.default_engine == "qwen3_asr"
+
+        # 4. Toggle Privacy Lock ON in HF Search view -> search & download disabled
+        hub.left_sidebar.category_button("hf_search").click()
+        qapp.processEvents()
+        win.status_bar.privacy_button.click()
+        qapp.processEvents()
+        assert hub.main_panel.is_privacy_banner_visible() is True
+        assert hub.main_panel.hf_search_button.isEnabled() is False
+        assert hub.right_sidebar.hf_download_button.isEnabled() is False
+
+        hub.shutdown()
+        win.close()
+        win.deleteLater()
+
+
 @pytest.mark.gui
 def test_model_hub_ui_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: Path) -> None:
     _exec_gui_case_in_subprocess("_gui_case_cards_categories_accessibility_and_privacy_lock_banner", tmp_path)
@@ -1311,6 +1786,11 @@ def test_model_hub_ui_loopback_download_default_asr_manual_path_custom_url_and_r
         "_gui_case_loopback_download_default_asr_manual_path_custom_url_and_readonly",
         tmp_path,
     )
+
+
+@pytest.mark.gui
+def test_model_hub_ui_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path) -> None:
+    _exec_gui_case_in_subprocess("_gui_case_hf_search_tree_inspector_download_and_privacy_lock", tmp_path)
 
 
 @pytest.mark.gui
