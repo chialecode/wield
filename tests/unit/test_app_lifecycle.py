@@ -209,47 +209,42 @@ def test_entrypoint_quit_for_update_and_quiet_gui_flags(
     assert main(["--channel", "wield-dev", "--gui", "--background"]) == 0
 
 
-@pytest.mark.gui
-def test_control_pipe_server_and_placeholder_window_offscreen(tmp_path: Path) -> None:
-    """Verify QLocalServer control pipe & placeholder window in an isolated offscreen Qt process."""
+def _run_offscreen_qt_snippet(script: str, tmp_path: Path) -> Any:
     import os
     import subprocess
     import sys
 
+    env = dict(os.environ)
+    env["WIELD_QUIET"] = "1"
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env["WIELD_HOME"] = str(tmp_path)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+        timeout=30.0,
+        check=False,
+    )
+
+
+def test_control_pipe_server_roundtrip_offscreen(tmp_path: Path) -> None:
+    """Verify QLocalServer UserAccessOption NDJSON control plane (zero QtWidgets/EGL dependency)."""
     pipe_name = f"wield-unit-{uuid.uuid4().hex[:12]}"
     script = f"""
-import os, sys
-from pathlib import Path
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtNetwork import QLocalSocket
-from PySide6.QtWidgets import QApplication
 from wield.core import lifecycle
-from wield.core.paths import resolve_paths
 
-app = QApplication([])
-paths = resolve_paths(channel="wield-dev-test", env={{"WIELD_HOME": os.environ["WIELD_HOME"]}})
-paths.ensure_dirs()
-
-window_states = []
-quit_requested = []
+app = QCoreApplication([])
 activated_calls = []
+quit_requested = []
 busy_flag = [False]
-
-icon = lifecycle._build_channel_qicon("wield-dev-test")
-win = lifecycle.create_placeholder_window(
-    paths=paths,
-    version="0.1.0-dev.202612061230",
-    icon=icon,
-    on_window_state_change=window_states.append,
-    on_request_quit=lambda: quit_requested.append(True),
-)
-win.show()
-QCoreApplication.processEvents()
-assert window_states[-1] is True, window_states
-win.close()
-QCoreApplication.processEvents()
-assert not win.isVisible()
-assert window_states[-1] is False, window_states
 
 server = lifecycle.ControlPipeServer(
     {pipe_name!r},
@@ -259,7 +254,7 @@ server = lifecycle.ControlPipeServer(
         on_activate=activated_calls.append,
         on_quit_for_update=lambda: quit_requested.append(True),
         is_busy=lambda: (busy_flag[0], "job active" if busy_flag[0] else ""),
-        is_window_open=lambda: bool(win.isVisible()),
+        is_window_open=lambda: False,
     ),
 )
 assert server.start() is True
@@ -299,25 +294,52 @@ try:
     assert quit_resp["status"] == "quitting"
 finally:
     server.stop()
+    QCoreApplication.processEvents()
+"""
+    res = _run_offscreen_qt_snippet(script, tmp_path)
+    assert res.returncode == 0, f"offscreen QLocalServer test failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+
+
+@pytest.mark.gui
+def test_placeholder_window_hides_to_tray_on_close(tmp_path: Path) -> None:
+    """Verify placeholder QMainWindow hides to tray on close in an isolated offscreen Qt process."""
+    import sys
+
+    script = """
+import os
+from PySide6.QtCore import QCoreApplication
+from PySide6.QtWidgets import QApplication
+from wield.core import lifecycle
+from wield.core.paths import resolve_paths
+
+app = QApplication([])
+paths = resolve_paths(channel="wield-dev-test", env={"WIELD_HOME": os.environ["WIELD_HOME"]})
+paths.ensure_dirs()
+
+window_states = []
+quit_requested = []
+icon = lifecycle._build_channel_qicon("wield-dev-test")
+win = lifecycle.create_placeholder_window(
+    paths=paths,
+    version="0.1.0-dev.202612061230",
+    icon=icon,
+    on_window_state_change=window_states.append,
+    on_request_quit=lambda: quit_requested.append(True),
+)
+try:
+    win.show()
+    QCoreApplication.processEvents()
+    assert window_states[-1] is True, window_states
+    win.close()
+    QCoreApplication.processEvents()
+    assert not win.isVisible()
+    assert window_states[-1] is False, window_states
+finally:
     win.allow_real_close()
     win.close()
     QCoreApplication.processEvents()
 """
-    env = dict(os.environ)
-    env["WIELD_QUIET"] = "1"
-    env["QT_QPA_PLATFORM"] = "offscreen"
-    env["WIELD_HOME"] = str(tmp_path)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    res = subprocess.run(
-        [sys.executable, "-B", "-c", script],
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        stdin=subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
-        timeout=30.0,
-        check=False,
-    )
-    assert res.returncode == 0, f"offscreen Qt lifecycle test failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+    res = _run_offscreen_qt_snippet(script, tmp_path)
+    if res.returncode != 0 and sys.platform.startswith("linux") and "libEGL.so.1" in res.stderr:
+        pytest.skip("headless Linux runner lacks libEGL.so.1 required by PySide6.QtWidgets")
+    assert res.returncode == 0, f"offscreen QtWidgets window test failed:\nstdout={res.stdout}\nstderr={res.stderr}"

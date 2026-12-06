@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -360,10 +360,10 @@ def sanitize_receipt_path(
 
     # Redact any remaining drive-letter or Unix home path for public hygiene
     if re.match(r"^[A-Za-z]:[\\/]", norm_text):
-        leaf = Path(norm_text).name
+        leaf = PureWindowsPath(norm_text).name
         return f"<local-dir>\\{leaf}" if leaf else "<local-dir>"
     if re.match(r"^/(?:Users|home)/", text):
-        leaf = Path(text).name
+        leaf = PurePosixPath(text).name
         return f"<user-dir>/{leaf}" if leaf else "<user-dir>"
     return text
 

@@ -409,7 +409,7 @@ class SingleInstanceMutex:
 
     def acquire(self) -> bool:
         """Attempt to claim ownership of the named mutex; return False if already held."""
-        if not self._enabled:
+        if not self._enabled or sys.platform != "win32":
             return True
         if self._handle is not None:
             return True
@@ -434,7 +434,7 @@ class SingleInstanceMutex:
 
     def release(self) -> None:
         """Release and close the owned mutex handle."""
-        if self._handle is None:
+        if self._handle is None or sys.platform != "win32":
             return
         try:
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
