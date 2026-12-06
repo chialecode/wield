@@ -82,6 +82,8 @@ class PositiveTests(FixtureCase):
         self.assertEqual(self.run_check(), [])
 
     def test_repository_working_tree_passes(self) -> None:
+        if os.environ.get("WIELD_CHECK_SKIP_LIVE_SELF") == "1":
+            self.skipTest("already verified by scripts/check.py docs step")
         errors, count, _ = check_docs.check(REPO_ROOT)
         self.assertEqual(errors, [])
         self.assertGreater(count, 0)

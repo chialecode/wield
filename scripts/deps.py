@@ -16,6 +16,7 @@ on network failure, records `status="not-run"` and exits 2 (never fakes a pass).
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 import fnmatch
@@ -27,6 +28,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 import urllib.error
@@ -43,6 +45,7 @@ GITHUB_API_BASE = "https://api.github.com"
 DEFAULT_COOLDOWN_DAYS = 7
 OSV_BATCH_SIZE = 500
 HTTP_TIMEOUT_SECONDS = 20
+MAX_AUDIT_WORKERS = 8
 USER_AGENT = "wield-deps-audit/1"
 
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -435,6 +438,7 @@ class UrllibHttpClient:
 
     def __init__(self, timeout: int = HTTP_TIMEOUT_SECONDS) -> None:
         self.timeout = timeout
+        self._lock = threading.Lock()
         self._gh_token_checked = False
         self._gh_token: str | None = (
             os.environ.get("GITHUB_TOKEN", "").strip() or os.environ.get("GH_TOKEN", "").strip() or None
@@ -506,12 +510,18 @@ class UrllibHttpClient:
         try:
             return self._request_json(url, method="GET", headers=self._github_headers(headers))
         except NetworkError as first_err:
-            if "rate-limited" in str(first_err) and not self._gh_token and not self._gh_token_checked:
-                self._gh_token_checked = True
-                token = _probe_gh_auth_token()
-                if token:
-                    self._gh_token = token
-                    return self._request_json(url, method="GET", headers=self._github_headers(headers, token=token))
+            if "rate-limited" in str(first_err):
+                with self._lock:
+                    if not self._gh_token and not self._gh_token_checked:
+                        self._gh_token_checked = True
+                        token = _probe_gh_auth_token()
+                        if token:
+                            self._gh_token = token
+                    token_to_use = self._gh_token
+                if token_to_use:
+                    return self._request_json(
+                        url, method="GET", headers=self._github_headers(headers, token=token_to_use)
+                    )
             raise
 
     def post_json(
@@ -535,8 +545,46 @@ def audit_direct_dependencies(
     warnings: list[str] = []
     results: list[dict[str, object]] = []
     pypi_cache: dict[str, dict[str, object]] = {}
+    pypi_errors: dict[str, str] = {}
 
-    for dep in sorted(direct_deps, key=lambda d: (d.manifest, d.section, d.normalized)):
+    ordered_deps = sorted(direct_deps, key=lambda d: (d.manifest, d.section, d.normalized))
+    unique_registry_deps: dict[str, str] = {}
+    for dep in ordered_deps:
+        locked_pkg = locked.get(dep.normalized)
+        if locked_pkg is not None and locked_pkg.source_type == "registry":
+            unique_registry_deps.setdefault(dep.normalized, dep.name)
+
+    def _fetch_pypi(norm_name: str, display_name: str) -> tuple[str, dict[str, object] | None, str | None]:
+        url = f"{PYPI_JSON_BASE}/{urllib.parse.quote(norm_name, safe='')}/json"
+        try:
+            data = client.get_json(url)
+        except HttpStatusError as exc:
+            return norm_name, None, f"PyPI lookup failed for {display_name}: {exc}"
+        if not isinstance(data, dict):
+            return norm_name, None, f"unexpected PyPI payload for {display_name}"
+        return norm_name, data, None
+
+    if len(unique_registry_deps) > 1:
+        with ThreadPoolExecutor(max_workers=min(MAX_AUDIT_WORKERS, len(unique_registry_deps))) as pool:
+            futures = [
+                pool.submit(_fetch_pypi, norm_name, display_name)
+                for norm_name, display_name in unique_registry_deps.items()
+            ]
+            for fut in futures:
+                norm_name, data, err = fut.result()
+                if err is not None:
+                    pypi_errors[norm_name] = err
+                elif data is not None:
+                    pypi_cache[norm_name] = data
+    elif len(unique_registry_deps) == 1:
+        norm_name, display_name = next(iter(unique_registry_deps.items()))
+        _, data, err = _fetch_pypi(norm_name, display_name)
+        if err is not None:
+            pypi_errors[norm_name] = err
+        elif data is not None:
+            pypi_cache[norm_name] = data
+
+    for dep in ordered_deps:
         locked_pkg = locked.get(dep.normalized)
         if locked_pkg is None:
             errors.append(f"direct dependency {dep.name} ({dep.manifest}) not found in uv.lock")
@@ -544,17 +592,9 @@ def audit_direct_dependencies(
         if locked_pkg.source_type != "registry":
             continue
 
-        if dep.normalized not in pypi_cache:
-            url = f"{PYPI_JSON_BASE}/{urllib.parse.quote(dep.normalized, safe='')}/json"
-            try:
-                data = client.get_json(url)
-            except HttpStatusError as exc:
-                errors.append(f"PyPI lookup failed for {dep.name}: {exc}")
-                continue
-            if not isinstance(data, dict):
-                errors.append(f"unexpected PyPI payload for {dep.name}")
-                continue
-            pypi_cache[dep.normalized] = data
+        if dep.normalized in pypi_errors:
+            errors.append(pypi_errors[dep.normalized])
+            continue
 
         pkg_data = pypi_cache[dep.normalized]
         releases = pkg_data.get("releases")
@@ -778,7 +818,49 @@ def audit_github_actions(
 
     latest_release_cache: dict[str, dict[str, object] | None] = {}
     tag_commit_cache: dict[tuple[str, str], str] = {}
+    tag_error_cache: dict[tuple[str, str], HttpStatusError] = {}
     warned_upgrades: set[tuple[str, str | None]] = set()
+
+    if not offline and client is not None:
+        unique_tags = list(dict.fromkeys((ref.repo, ref.comment_tag) for ref in action_refs if ref.comment_tag))
+        unique_repos = list(dict.fromkeys(ref.repo for ref in action_refs))
+        total_gh_tasks = len(unique_tags) + len(unique_repos)
+
+        def _fetch_tag(repo: str, tag: str) -> tuple[str | None, HttpStatusError | None]:
+            try:
+                return _resolve_github_tag_commit(client, repo, tag), None
+            except HttpStatusError as exc:
+                return None, exc
+
+        def _fetch_latest_release(repo: str) -> dict[str, object] | None:
+            rel_url = f"{GITHUB_API_BASE}/repos/{repo}/releases/latest"
+            try:
+                rel_data = client.get_json(rel_url)
+                return rel_data if isinstance(rel_data, dict) else None
+            except HttpStatusError:
+                return None
+
+        if total_gh_tasks > 1:
+            with ThreadPoolExecutor(max_workers=min(MAX_AUDIT_WORKERS, total_gh_tasks)) as pool:
+                tag_futs = {key: pool.submit(_fetch_tag, key[0], key[1]) for key in unique_tags}
+                rel_futs = {repo: pool.submit(_fetch_latest_release, repo) for repo in unique_repos}
+                for key, fut in tag_futs.items():
+                    sha, err = fut.result()
+                    if err is not None:
+                        tag_error_cache[key] = err
+                    elif sha is not None:
+                        tag_commit_cache[key] = sha
+                for repo, fut in rel_futs.items():
+                    latest_release_cache[repo] = fut.result()
+        else:
+            for key in unique_tags:
+                sha, err = _fetch_tag(key[0], key[1])
+                if err is not None:
+                    tag_error_cache[key] = err
+                elif sha is not None:
+                    tag_commit_cache[key] = sha
+            for repo in unique_repos:
+                latest_release_cache[repo] = _fetch_latest_release(repo)
 
     for ref in action_refs:
         is_sha40 = bool(SHA40_RE.fullmatch(ref.pinned_ref))
@@ -809,9 +891,13 @@ def audit_github_actions(
         if not offline and client is not None:
             if ref.comment_tag:
                 cache_key = (ref.repo, ref.comment_tag)
-                try:
-                    if cache_key not in tag_commit_cache:
-                        tag_commit_cache[cache_key] = _resolve_github_tag_commit(client, ref.repo, ref.comment_tag)
+                if cache_key in tag_error_cache:
+                    sha_match = False
+                    errors.append(
+                        f"{ref.workflow}:{ref.line}: cannot resolve tag {ref.comment_tag} for {ref.repo}: "
+                        f"{tag_error_cache[cache_key]}"
+                    )
+                else:
                     resolved_sha = tag_commit_cache[cache_key]
                     sha_match = is_sha40 and (resolved_sha == ref.pinned_ref.lower())
                     if not sha_match:
@@ -819,23 +905,10 @@ def audit_github_actions(
                             f"{ref.workflow}:{ref.line}: {ref.action} pinned SHA {ref.pinned_ref} "
                             f"!= tag {ref.comment_tag} commit {resolved_sha}"
                         )
-                except HttpStatusError as exc:
-                    sha_match = False
-                    errors.append(
-                        f"{ref.workflow}:{ref.line}: cannot resolve tag {ref.comment_tag} for {ref.repo}: {exc}"
-                    )
             else:
                 sha_match = False
 
-            if ref.repo not in latest_release_cache:
-                rel_url = f"{GITHUB_API_BASE}/repos/{ref.repo}/releases/latest"
-                try:
-                    rel_data = client.get_json(rel_url)
-                    latest_release_cache[ref.repo] = rel_data if isinstance(rel_data, dict) else None
-                except HttpStatusError:
-                    latest_release_cache[ref.repo] = None
-
-            rel_info = latest_release_cache[ref.repo]
+            rel_info = latest_release_cache.get(ref.repo)
             if rel_info and isinstance(rel_info.get("tag_name"), str):
                 latest_tag = rel_info["tag_name"].strip()
                 pub_raw = str(rel_info.get("published_at") or rel_info.get("created_at") or "").strip()
@@ -926,32 +999,47 @@ def run_audit(
     else:
         warnings.append("uv.lock not present yet; skipping Python package cooldown and OSV scan")
 
-    if not offline and uv_lock_present and not network_errors:
-        try:
-            direct_deps_info, dep_errors, dep_warnings = audit_direct_dependencies(
-                root, locked, http_client, now, cooldown_days
+    if offline:
+        actions_info, act_errors, act_warnings = audit_github_actions(
+            root, http_client, now, cooldown_days, offline=True
+        )
+        errors.extend(act_errors)
+        warnings.extend(act_warnings)
+    else:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            dep_fut = (
+                pool.submit(audit_direct_dependencies, root, locked, http_client, now, cooldown_days)
+                if uv_lock_present
+                else None
             )
-            errors.extend(dep_errors)
-            warnings.extend(dep_warnings)
-        except NetworkError as exc:
-            network_errors.append(f"pypi: {exc}")
-
-    if not offline and uv_lock_present and not network_errors and not exc_errors:
-        try:
-            osv_info, osv_errors = audit_osv(root, locked, http_client, now.date())
-            errors.extend(osv_errors)
-        except NetworkError as exc:
-            network_errors.append(f"osv: {exc}")
-
-    if not network_errors:
-        try:
-            actions_info, act_errors, act_warnings = audit_github_actions(
-                root, http_client, now, cooldown_days, offline=offline
+            osv_fut = (
+                pool.submit(audit_osv, root, locked, http_client, now.date())
+                if uv_lock_present and not exc_errors
+                else None
             )
-            errors.extend(act_errors)
-            warnings.extend(act_warnings)
-        except NetworkError as exc:
-            network_errors.append(f"github-actions: {exc}")
+            act_fut = pool.submit(audit_github_actions, root, http_client, now, cooldown_days, offline=False)
+
+            if dep_fut is not None:
+                try:
+                    direct_deps_info, dep_errors, dep_warnings = dep_fut.result()
+                    errors.extend(dep_errors)
+                    warnings.extend(dep_warnings)
+                except NetworkError as exc:
+                    network_errors.append(f"pypi: {exc}")
+
+            if osv_fut is not None:
+                try:
+                    osv_info, osv_errors = osv_fut.result()
+                    errors.extend(osv_errors)
+                except NetworkError as exc:
+                    network_errors.append(f"osv: {exc}")
+
+            try:
+                actions_info, act_errors, act_warnings = act_fut.result()
+                errors.extend(act_errors)
+                warnings.extend(act_warnings)
+            except NetworkError as exc:
+                network_errors.append(f"github-actions: {exc}")
 
     if network_errors:
         status = "not-run"

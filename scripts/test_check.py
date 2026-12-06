@@ -61,20 +61,22 @@ class GateOrchestrationTests(unittest.TestCase):
 
     def _make_fake_runner(self, *, fail_contains: str | None = None):
         calls: list[list[str]] = []
+        envs: list[dict[str, str]] = []
 
         def runner(cmd: list[str], cwd: Path, env: dict[str, str]) -> check.CommandResult:
             calls.append(cmd)
+            envs.append(dict(env))
             joined = " ".join(cmd)
             if fail_contains and fail_contains in joined:
                 return check.CommandResult(1, "", f"forced failure on {fail_contains}")
             return check.CommandResult(0, "ok\n", "")
 
-        return calls, runner
+        return calls, envs, runner
 
     def test_m1_quick_and_ci_modes_skip_uv_steps_cleanly_without_pyproject(self) -> None:
         for mode in ("quick", "ci"):
             with self.subTest(mode=mode):
-                calls, runner = self._make_fake_runner()
+                calls, envs, runner = self._make_fake_runner()
                 rc, results = check.run_gate(
                     self.root,
                     mode=mode,
@@ -87,20 +89,25 @@ class GateOrchestrationTests(unittest.TestCase):
                 by_name = {r.name: r for r in results}
                 for passed_step in ("python-version", "docs", "git-diff", "scripts-tests", "deps-offline"):
                     self.assertEqual(by_name[passed_step].status, "passed")
-                for skipped_step in ("ruff-check", "ruff-format", "pyright", "pytest-unit", "pytest-compliance"):
+                for skipped_step in ("ruff-check", "ruff-format", "pyright", "pytest", "pytest-compliance"):
                     self.assertEqual(by_name[skipped_step].status, "not-run")
                 self.assertNotIn("deps-audit", by_name)
                 self.assertTrue(any("--offline" in cmd for cmd in calls))
+                unittest_idx = next(i for i, cmd in enumerate(calls) if "unittest" in cmd)
+                self.assertIn("discover", calls[unittest_idx])
+                self.assertEqual(envs[unittest_idx].get(check.SKIP_LIVE_SELF_ENV), "1")
 
-    def test_workspace_auto_takeover_runs_uv_ruff_pyright_pytest_and_compliance(self) -> None:
+    def test_workspace_auto_takeover_runs_merged_pytest_frozen_no_sync_and_markers(self) -> None:
         (self.root / "pyproject.toml").write_text('[project]\nname = "wield"\n', encoding="utf-8", newline="\n")
+        (self.root / "uv.lock").write_text("version = 1\n", encoding="utf-8", newline="\n")
+        (self.root / ".venv").mkdir()
         (self.root / "tests" / "unit").mkdir(parents=True)
         (self.root / "tests" / "compliance").mkdir(parents=True)
 
-        calls, runner = self._make_fake_runner()
+        calls, _envs, runner = self._make_fake_runner()
         rc, results = check.run_gate(
             self.root,
-            mode="ci",
+            mode="quick",
             platform="linux",
             runner=runner,
             tool_finder=lambda name: f"/mock/bin/{name}",
@@ -108,20 +115,24 @@ class GateOrchestrationTests(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         by_name = {r.name: r for r in results}
-        for step_name in ("ruff-check", "ruff-format", "pyright", "pytest-unit", "pytest-compliance"):
+        for step_name in ("ruff-check", "ruff-format", "pyright", "pytest"):
             self.assertEqual(by_name[step_name].status, "passed")
         joined_calls = [" ".join(cmd) for cmd in calls]
-        self.assertTrue(any("ruff check ." in c for c in joined_calls))
-        self.assertTrue(any("ruff format --check ." in c for c in joined_calls))
-        self.assertTrue(any("pyright" in c for c in joined_calls))
-        self.assertTrue(any("pytest tests/unit" in c for c in joined_calls))
-        self.assertTrue(any("pytest tests/compliance" in c for c in joined_calls))
+        self.assertTrue(any("--frozen --no-sync ruff check ." in c for c in joined_calls))
+        self.assertTrue(any("--frozen --no-sync ruff format --check ." in c for c in joined_calls))
+        self.assertTrue(any("--frozen --no-sync pyright" in c for c in joined_calls))
+        pytest_calls = [c for c in joined_calls if "pytest" in c]
+        self.assertEqual(len(pytest_calls), 1)
+        self.assertIn("--frozen --no-sync pytest", pytest_calls[0])
+        self.assertIn("not slow and not integration and not hardware", pytest_calls[0])
+        self.assertIn("tests/unit", pytest_calls[0])
+        self.assertIn("tests/compliance", pytest_calls[0])
 
     def test_workspace_mode_fails_when_uv_missing_or_check_fails(self) -> None:
         (self.root / "pyproject.toml").write_text('[project]\nname = "wield"\n', encoding="utf-8", newline="\n")
         (self.root / "tests" / "compliance").mkdir(parents=True)
 
-        _, runner = self._make_fake_runner()
+        _, _, runner = self._make_fake_runner()
         rc, results = check.run_gate(
             self.root,
             mode="quick",
@@ -134,7 +145,7 @@ class GateOrchestrationTests(unittest.TestCase):
         self.assertEqual(by_name["ruff-check"].status, "failed")
         self.assertIn("uv executable not found", by_name["ruff-check"].detail)
 
-        _, fail_runner = self._make_fake_runner(fail_contains="tests/compliance")
+        _, _, fail_runner = self._make_fake_runner(fail_contains="tests/compliance")
         rc2, results2 = check.run_gate(
             self.root,
             mode="ci",
@@ -144,14 +155,16 @@ class GateOrchestrationTests(unittest.TestCase):
         )
         self.assertEqual(rc2, 1)
         by_name2 = {r.name: r for r in results2}
-        self.assertEqual(by_name2["pytest-compliance"].status, "failed")
+        self.assertEqual(by_name2["pytest"].status, "failed")
 
     def test_full_mode_adds_deps_audit_integration_and_windows_rehearsal(self) -> None:
         (self.root / "pyproject.toml").write_text('[project]\nname = "wield"\n', encoding="utf-8", newline="\n")
+        (self.root / "tests" / "unit").mkdir(parents=True)
+        (self.root / "tests" / "compliance").mkdir(parents=True)
         (self.root / "tests" / "integration").mkdir(parents=True)
         (self.root / "scripts" / "package.py").write_text("# stub\n", encoding="utf-8", newline="\n")
 
-        _, runner_linux = self._make_fake_runner()
+        calls_linux, _, runner_linux = self._make_fake_runner()
         rc_linux, res_linux = check.run_gate(
             self.root,
             mode="full",
@@ -163,10 +176,13 @@ class GateOrchestrationTests(unittest.TestCase):
         self.assertEqual(rc_linux, 0)
         linux_map = {r.name: r for r in res_linux}
         self.assertEqual(linux_map["deps-audit"].status, "passed")
-        self.assertEqual(linux_map["pytest-integration"].status, "passed")
+        self.assertEqual(linux_map["pytest"].status, "passed")
         self.assertEqual(linux_map["package-rehearsal"].status, "not-run")
+        pytest_call = next(" ".join(c) for c in calls_linux if "pytest" in c)
+        self.assertIn("tests/integration", pytest_call)
+        self.assertIn("-m not hardware", pytest_call)
 
-        _, runner_win = self._make_fake_runner()
+        _, _, runner_win = self._make_fake_runner()
         rc_win, res_win = check.run_gate(
             self.root,
             mode="full",
@@ -178,6 +194,28 @@ class GateOrchestrationTests(unittest.TestCase):
         self.assertEqual(rc_win, 0)
         win_map = {r.name: r for r in res_win}
         self.assertEqual(win_map["package-rehearsal"].status, "passed")
+
+    def test_pyright_uses_direct_node_when_bundled_dist_exists(self) -> None:
+        (self.root / "pyproject.toml").write_text('[project]\nname = "wield"\n', encoding="utf-8", newline="\n")
+        (self.root / "uv.lock").write_text("version = 1\n", encoding="utf-8", newline="\n")
+        pyright_js = self.root / ".venv" / "Lib" / "site-packages" / "pyright" / "dist" / "index.js"
+        pyright_js.parent.mkdir(parents=True)
+        pyright_js.write_text("// stub\n", encoding="utf-8", newline="\n")
+
+        calls, _, runner = self._make_fake_runner()
+        step = check._run_pyright_step(self.root, runner, lambda name: f"/mock/bin/{name}")
+        self.assertEqual(step.status, "passed")
+        self.assertEqual(step.detail, "direct node")
+        self.assertEqual(calls, [["/mock/bin/node", str(pyright_js)]])
+
+        calls_no_node, _, runner_no_node = self._make_fake_runner()
+        step_fb = check._run_pyright_step(
+            self.root,
+            runner_no_node,
+            lambda name: "/mock/bin/uv" if name == "uv" else None,
+        )
+        self.assertEqual(step_fb.status, "passed")
+        self.assertEqual(calls_no_node, [["/mock/bin/uv", "run", "--frozen", "--no-sync", "pyright"]])
 
     def test_print_results_formats_summary(self) -> None:
         out = io.StringIO()

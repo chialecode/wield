@@ -336,6 +336,7 @@ class WorkflowAndPolicyContractTests(unittest.TestCase):
         pwsh_steps = [s for s in build_steps if s.get("run")]
         self.assertTrue(pwsh_steps)
         pwsh_exe = shutil.which("pwsh") or (shutil.which("powershell") if sys.platform == "win32" else None)
+        pwsh_payload: list[dict[str, str]] = []
         for step in pwsh_steps:
             self.assertEqual(step.get("shell"), "pwsh")
             run_text = str(step["run"])
@@ -346,36 +347,40 @@ class WorkflowAndPolicyContractTests(unittest.TestCase):
                 r"<<-?\s*['\"]?[A-Za-z_]",
                 f"pwsh step {step.get('name')!r} must not use POSIX heredoc syntax",
             )
-            if pwsh_exe:
-                ast_cmd = [
-                    pwsh_exe,
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-Command",
-                    (
-                        "$code = [Console]::In.ReadToEnd(); "
-                        "$tokens = $null; $errs = $null; "
-                        "[void][System.Management.Automation.Language.Parser]"
-                        "::ParseInput($code, [ref]$tokens, [ref]$errs); "
-                        "if ($errs.Count -gt 0) { $errs | ForEach-Object { "
-                        "[Console]::Error.WriteLine($_.Message) }; exit 1 }"
-                    ),
-                ]
-                proc = subprocess.run(
-                    ast_cmd,
-                    input=run_text,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-                    check=False,
-                )
-                self.assertEqual(
-                    proc.returncode,
-                    0,
-                    f"pwsh AST parse failed for step {step.get('name')!r}: {proc.stderr.strip()}",
-                )
+            pwsh_payload.append({"name": str(step.get("name", "")), "code": run_text})
+        if pwsh_exe and pwsh_payload:
+            ast_cmd = [
+                pwsh_exe,
+                "-NoLogo",
+                "-NoProfile",
+                "-Command",
+                (
+                    "$items = [Console]::In.ReadToEnd() | ConvertFrom-Json; "
+                    "$failed = $false; "
+                    "foreach ($item in @($items)) { "
+                    "$tokens = $null; $errs = $null; "
+                    "[void][System.Management.Automation.Language.Parser]"
+                    "::ParseInput([string]$item.code, [ref]$tokens, [ref]$errs); "
+                    "if ($errs.Count -gt 0) { $failed = $true; $errs | ForEach-Object { "
+                    '[Console]::Error.WriteLine("$($item.name): $($_.Message)") } } }; '
+                    "if ($failed) { exit 1 }"
+                ),
+            ]
+            proc = subprocess.run(
+                ast_cmd,
+                input=json.dumps(pwsh_payload),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"pwsh AST parse failed: {proc.stderr.strip()}",
+            )
 
         upload_steps = [s for s in build_steps if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
         self.assertEqual(len(upload_steps), 1)
