@@ -1,0 +1,323 @@
+"""Quiet, offscreen unit tests for `wield.core.lifecycle` and `wield.entrypoint` GUI flags."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+import uuid
+
+import pytest
+
+from wield.core import lifecycle
+from wield.core.paths import resolve_paths
+from wield.entrypoint import main
+
+
+def test_channel_identifiers_pipe_and_mutex_isolation() -> None:
+    assert lifecycle.mutex_name_for_channel("wield") == "Local\\WieldSingleInstance-wield"
+    assert lifecycle.mutex_name_for_channel("wield-dev") == "Local\\WieldSingleInstance-wield-dev"
+    assert lifecycle.mutex_name_for_channel("wield-dev-test") == "Local\\WieldSingleInstance-wield-dev-test"
+
+    pipe_prod = lifecycle.control_pipe_name("wield", username="Alice")
+    pipe_dev = lifecycle.control_pipe_name("wield-dev", username="Alice")
+    pipe_test = lifecycle.control_pipe_name("wield-dev-test", username="Alice")
+    pipe_bob = lifecycle.control_pipe_name("wield-dev", username="Bob")
+
+    assert pipe_prod.startswith("wield-ctrl-") and len(pipe_prod) == len("wield-ctrl-") + 12
+    assert len({pipe_prod, pipe_dev, pipe_test, pipe_bob}) == 4
+    # Username normalization is case-insensitive
+    assert pipe_dev == lifecycle.control_pipe_name("wield-dev", username="alice")
+    assert (
+        lifecycle.control_pipe_full_path("wield-dev", username="alice", platform="win32") == f"\\\\.\\pipe\\{pipe_dev}"
+    )
+
+
+def test_control_frame_codec_rejects_pickle_and_malformed_payloads() -> None:
+    encoded = lifecycle.encode_control_frame({"type": "quit_for_update", "sender_pid": 42})
+    assert encoded.endswith(b"\n")
+    decoded = lifecycle.decode_control_frame(encoded)
+    assert decoded["type"] == "quit_for_update"
+    assert decoded["sender_pid"] == 42
+
+    for bad in (
+        b"\x80\x04\x95\x05\x00\x00\x00\x00\x00\x00\x00\x8c\x01x\x94.",
+        b"[1, 2, 3]",
+        b"{}",
+        b'{"type": ""}',
+        b'{"ok": "yes"}',
+        b'{"type": "ping"}\x00',
+        b"   ",
+    ):
+        with pytest.raises(lifecycle.ControlFrameError):
+            lifecycle.decode_control_frame(bad)
+
+
+def test_runtime_window_and_instance_atomic_state_files(tmp_path: Path) -> None:
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path)})
+    paths.ensure_dirs()
+
+    win_path = lifecycle.write_runtime_window_state(
+        paths,
+        pid=1234,
+        launcher_pid=1200,
+        window_open=True,
+        updated_at="2026-12-06T12:00:00Z",
+    )
+    inst_path = lifecycle.write_running_instance_state(
+        paths,
+        pid=1234,
+        launcher_pid=1200,
+        version="0.1.0-dev.202612061200",
+        exec_path="wield-dev.exe",
+    )
+
+    win_data = json.loads(win_path.read_text(encoding="utf-8"))
+    assert win_data == {
+        "pid": 1234,
+        "launcherPid": 1200,
+        "channel": "wield-dev",
+        "windowOpen": True,
+        "updatedAt": "2026-12-06T12:00:00Z",
+    }
+    inst_data = json.loads(inst_path.read_text(encoding="utf-8"))
+    assert inst_data == {
+        "pid": 1234,
+        "launcherPid": 1200,
+        "channel": "wield-dev",
+        "version": "0.1.0-dev.202612061200",
+        "execPath": "wield-dev.exe",
+    }
+
+    # Another PID must not delete our running-instance.json
+    lifecycle.clear_runtime_state_on_exit(paths, pid=9999, launcher_pid=9900)
+    assert inst_path.is_file()
+
+    # Matching PID clears running-instance.json and sets windowOpen=false
+    lifecycle.clear_runtime_state_on_exit(paths, pid=1234, launcher_pid=1200)
+    assert not inst_path.is_file()
+    win_after = json.loads(win_path.read_text(encoding="utf-8"))
+    assert win_after["windowOpen"] is False
+
+
+def test_request_quit_for_update_exit_codes() -> None:
+    # 1. No instance running (pipe unreachable, mutex absent) -> exit 0
+    assert (
+        lifecycle.request_quit_for_update(
+            "wield-dev",
+            pipe_name="wield-test-none",
+            mutex_exists_fn=lambda _m: False,
+            send_fn=lambda _p, _reqs: None,
+        )
+        == 0
+    )
+
+    # 2. Mutex held but pipe unreachable -> exit 5
+    assert (
+        lifecycle.request_quit_for_update(
+            "wield-dev",
+            pipe_name="wield-test-dead",
+            mutex_exists_fn=lambda _m: True,
+            send_fn=lambda _p, _reqs: None,
+        )
+        == 5
+    )
+
+    # 3. Primary reports busy -> exit 3
+    assert (
+        lifecycle.request_quit_for_update(
+            "wield-dev",
+            pipe_name="wield-test-busy",
+            mutex_exists_fn=lambda _m: True,
+            send_fn=lambda _p, _reqs: [{"ok": False, "status": "busy", "reason": "encoding"}],
+        )
+        == 3
+    )
+
+    # 4. Primary acknowledges graceful quit -> exit 0
+    assert (
+        lifecycle.request_quit_for_update(
+            "wield-dev",
+            pipe_name="wield-test-ok",
+            mutex_exists_fn=lambda _m: True,
+            send_fn=lambda _p, _reqs: [{"ok": True, "status": "quitting", "primary_pid": 555}],
+        )
+        == 0
+    )
+
+
+def test_forward_activate_grants_foreground_right_before_activate() -> None:
+    events: list[tuple[str, Any]] = []
+
+    def fake_send(_pipe: str, reqs: list[Any]) -> list[dict[str, Any]]:
+        req_type = reqs[0]["type"]
+        events.append(("send", req_type))
+        if req_type == "hello":
+            return [{"ok": True, "primary_pid": 7777}]
+        return [{"ok": True, "status": "activated"}]
+
+    def fake_allow_fg(pid: int) -> bool:
+        events.append(("allow_fg", pid))
+        return True
+
+    ok = lifecycle.forward_activate_to_primary(
+        "wield-dev",
+        show_window=True,
+        pipe_name="wield-test-act",
+        allow_fg_fn=fake_allow_fg,
+        send_fn=fake_send,
+    )
+    assert ok is True
+    assert events == [("send", "hello"), ("allow_fg", 7777), ("send", "activate")]
+
+
+def test_resolve_runtime_version_and_channel_icons(tmp_path: Path) -> None:
+    launcher_dir = tmp_path / "inst"
+    launcher_dir.mkdir()
+    launcher_exe = launcher_dir / "wield-dev.exe"
+    launcher_exe.write_bytes(b"")
+    (launcher_dir / "VERSION.txt").write_text("0.1.0-dev.202612061230\n", encoding="utf-8", newline="\n")
+
+    assert lifecycle.resolve_runtime_version(launcher_exe=launcher_exe, env={}) == "0.1.0-dev.202612061230"
+    assert lifecycle.resolve_runtime_version(launcher_exe=launcher_exe, env={"WIELD_APP_VERSION": "0.1.1"}) == "0.1.1"
+
+    icon_prod = lifecycle.resolve_channel_icon_path("wield")
+    icon_dev = lifecycle.resolve_channel_icon_path("wield-dev")
+    assert icon_prod is not None and icon_prod.name == "icon.ico"
+    assert icon_dev is not None and icon_dev.name == "icon-dev.ico"
+
+
+def test_entrypoint_quit_for_update_and_quiet_gui_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("WIELD_QUIET", "1")
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("WIELD_HOME", str(tmp_path))
+
+    # --quit-for-update wins even when launcher prefixes --gui
+    called: list[str] = []
+    monkeypatch.setattr(
+        "wield.entrypoint.request_quit_for_update",
+        lambda ch: called.append(ch) or 0,
+    )
+    assert main(["--channel", "wield-dev", "--gui", "--quit-for-update"]) == 0
+    assert called == ["wield-dev"]
+
+    # --gui / --background in quiet test mode return 0 without creating real tray/mutex
+    assert main(["--channel", "wield-dev", "--gui"]) == 0
+    assert main(["--channel", "wield-dev", "--gui", "--background"]) == 0
+
+
+@pytest.mark.gui
+def test_control_pipe_server_and_placeholder_window_offscreen(tmp_path: Path) -> None:
+    """Verify QLocalServer control pipe & placeholder window in an isolated offscreen Qt process."""
+    import os
+    import subprocess
+    import sys
+
+    pipe_name = f"wield-unit-{uuid.uuid4().hex[:12]}"
+    script = f"""
+import os, sys
+from pathlib import Path
+from PySide6.QtCore import QCoreApplication
+from PySide6.QtNetwork import QLocalSocket
+from PySide6.QtWidgets import QApplication
+from wield.core import lifecycle
+from wield.core.paths import resolve_paths
+
+app = QApplication([])
+paths = resolve_paths(channel="wield-dev-test", env={{"WIELD_HOME": os.environ["WIELD_HOME"]}})
+paths.ensure_dirs()
+
+window_states = []
+quit_requested = []
+activated_calls = []
+busy_flag = [False]
+
+icon = lifecycle._build_channel_qicon("wield-dev-test")
+win = lifecycle.create_placeholder_window(
+    paths=paths,
+    version="0.1.0-dev.202612061230",
+    icon=icon,
+    on_window_state_change=window_states.append,
+    on_request_quit=lambda: quit_requested.append(True),
+)
+win.show()
+QCoreApplication.processEvents()
+assert window_states[-1] is True, window_states
+win.close()
+QCoreApplication.processEvents()
+assert not win.isVisible()
+assert window_states[-1] is False, window_states
+
+server = lifecycle.ControlPipeServer(
+    {pipe_name!r},
+    channel="wield-dev-test",
+    version="0.1.0-dev.202612061230",
+    callbacks=lifecycle.ControlServerCallbacks(
+        on_activate=activated_calls.append,
+        on_quit_for_update=lambda: quit_requested.append(True),
+        is_busy=lambda: (busy_flag[0], "job active" if busy_flag[0] else ""),
+        is_window_open=lambda: bool(win.isVisible()),
+    ),
+)
+assert server.start() is True
+try:
+    def _roundtrip(req):
+        sock = QLocalSocket()
+        sock.connectToServer({pipe_name!r})
+        assert sock.waitForConnected(1000)
+        sock.write(lifecycle.encode_control_frame(req))
+        sock.flush()
+        for _ in range(40):
+            QCoreApplication.processEvents()
+            if sock.bytesAvailable() > 0 or sock.waitForReadyRead(25):
+                break
+        data = bytes(sock.readAll().data())
+        sock.disconnectFromServer()
+        sock.close()
+        return lifecycle.decode_control_frame(data.splitlines()[0])
+
+    hello = _roundtrip({{"type": "hello"}})
+    assert hello["ok"] is True
+    assert hello["channel"] == "wield-dev-test"
+
+    act = _roundtrip({{"type": "activate", "show_window": True}})
+    assert act["ok"] is True
+    QCoreApplication.processEvents()
+    assert activated_calls == [True]
+
+    busy_flag[0] = True
+    busy_resp = _roundtrip({{"type": "quit_for_update"}})
+    assert busy_resp["ok"] is False
+    assert busy_resp["status"] == "busy"
+
+    busy_flag[0] = False
+    quit_resp = _roundtrip({{"type": "quit_for_update"}})
+    assert quit_resp["ok"] is True
+    assert quit_resp["status"] == "quitting"
+finally:
+    server.stop()
+    win.allow_real_close()
+    win.close()
+    QCoreApplication.processEvents()
+"""
+    env = dict(os.environ)
+    env["WIELD_QUIET"] = "1"
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env["WIELD_HOME"] = str(tmp_path)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    res = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+        timeout=30.0,
+        check=False,
+    )
+    assert res.returncode == 0, f"offscreen Qt lifecycle test failed:\nstdout={res.stdout}\nstderr={res.stderr}"

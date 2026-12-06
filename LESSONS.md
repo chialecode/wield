@@ -22,6 +22,10 @@
   - **原因**：默认 `ziamath.config.svg2 = True` 会生成 SVG 2 `<symbol>` 与无命名空间 `<use href>` 复用字形；Qt 6.12 `QtSvg` 对此返回 `isValid() == True` 却实际渲染 `0` 个可见像素，导致公式完全隐形无任何报错；设为 `False` 后改输出 SVG 1.1 `<path>` 即可正常锐利渲染。
   - **证据**：PR #14（[POC-2 报告](docs/research/2026-12-06-poc-2-streaming-markdown-ziamath.md#verification-b)）
   - **出现次数**：1
+- **规则**：NSIS `3.13` 脚本中凡循环调用 `FileRead` 直至 EOF 的辅助函数（如读写 `pyvenv.cfg` 或通道标记文件），返回前必须显式执行 `ClearErrors`，并避免将安装包命名为裸 `setup.exe`（规避 `-WX` 下的 warning 9000）。
+  - **原因**：NSIS `FileRead` 到达文件尾时会主动置位全局粘滞错误标志；若辅助函数未在 EOF 后清理该标志，调用方紧随其后的 `IfErrors` 写失败保护（如退出码 `8`）会被误触发导致正常安装静默中止。
+  - **证据**：2026-12-06（Issue #28 隔离安装演练实测）
+  - **出现次数**：1
 
 ## 网关、显存与多进程
 
