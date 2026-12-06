@@ -1102,6 +1102,283 @@ def test_seek_guard_blocks_stale_mpv_time_pos_and_auto_recovers(
         store.close()
 
 
+def test_real_mpv_subprocess_player_seek_guard_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #50: real MpvSubprocessPlayer + InMemoryIpcTransport never snaps back on stale mpv time-pos."""
+    from wield.media.mpv_backend import InMemoryIpcTransport, ManagedProcess, MpvSubprocessPlayer
+
+    class _StubProc:
+        def __init__(self, pid: int = 61001) -> None:
+            self._pid = pid
+            self._running = True
+
+        @property
+        def pid(self) -> int:
+            return self._pid
+
+        @property
+        def is_running(self) -> bool:
+            return self._running
+
+        def terminate(self, timeout_sec: float = 2.0) -> None:
+            del timeout_sec
+            self._running = False
+
+        def close(self) -> None:
+            self._running = False
+
+    class _StubLauncher:
+        def spawn(self, argv: list[str]) -> ManagedProcess:
+            del argv
+            return _StubProc()
+
+    class _EchoingNonMpvAsyncBackend:
+        """Non-mpv async backend that emits synchronous optimistic echo during seek_ms()."""
+
+        def __init__(self) -> None:
+            self._snapshot = PlaybackSnapshot(
+                state=PlaybackState.PAUSED,
+                media_path="echo.ts",
+                position_ms=25 * 60 * 1_000,
+                duration_ms=3_600_000,
+            )
+            self._listeners: list[object] = []
+
+        @property
+        def snapshot(self) -> PlaybackSnapshot:
+            return self._snapshot
+
+        @property
+        def is_running(self) -> bool:
+            return True
+
+        def add_listener(self, cb):
+            self._listeners.append(cb)
+            return lambda: self._listeners.remove(cb) if cb in self._listeners else None
+
+        def emit(self, snap: PlaybackSnapshot) -> None:
+            self._snapshot = snap
+            for cb in list(self._listeners):
+                cb(snap)  # type: ignore[operator]
+
+        def start(self, wid: int | None = None) -> None:
+            del wid
+
+        def load_file(self, path: Path, *, autoplay: bool = True) -> None:
+            self.emit(
+                replace(
+                    self._snapshot,
+                    media_path=str(path),
+                    state=PlaybackState.PLAYING if autoplay else PlaybackState.PAUSED,
+                    position_ms=0,
+                )
+            )
+
+        def play(self) -> None:
+            self.emit(replace(self._snapshot, state=PlaybackState.PLAYING))
+
+        def pause(self) -> None:
+            self.emit(replace(self._snapshot, state=PlaybackState.PAUSED))
+
+        def toggle_pause(self) -> None:
+            self.pause() if self._snapshot.state == PlaybackState.PLAYING else self.play()
+
+        def seek_ms(self, position_ms: int, *, exact: bool = True) -> None:
+            del exact
+            # Synchronous optimistic echo (NOT yet confirmed by underlying async engine!)
+            self.emit(replace(self._snapshot, position_ms=max(0, int(position_ms))))
+
+        def step_ms(self, delta_ms: int) -> None:
+            self.seek_ms(self._snapshot.position_ms + delta_ms, exact=True)
+
+        def set_speed(self, speed: float) -> None:
+            self.emit(replace(self._snapshot, speed=float(speed)))
+
+        def set_volume(self, volume: int) -> None:
+            self.emit(replace(self._snapshot, volume=float(volume)))
+
+        def set_muted(self, muted: bool) -> None:
+            self.emit(replace(self._snapshot, muted=bool(muted)))
+
+        def load_subtitle(self, path: Path) -> None:
+            del path
+
+        def stop(self) -> None:
+            self.emit(replace(self._snapshot, state=PlaybackState.IDLE, media_path="", position_ms=0))
+
+        def close(self) -> None:
+            pass
+
+        def probe_media(self, path: Path):
+            raise NotImplementedError(path)
+
+    fake_now = [3_000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: fake_now[0])
+
+    store = MediaStore(":memory:")
+    media_root = tmp_path / "mpv_long"
+    media_root.mkdir()
+    rec = media_root / "2026-12-07_mpv实机长录播.ts"
+    rec.write_bytes(b"ts-data")
+    store.scan_directory(media_root)
+    key = compute_media_key(rec)
+
+    segments = [
+        TranscriptSegment(
+            index=i,
+            start_ms=i * 6_000,
+            end_ms=i * 6_000 + 5_000,
+            text=f"第{i}句真实mpv状态机测试字幕",
+        )
+        for i in range(450)
+    ]
+    store.begin_transcription(key, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
+    store.append_segments(key, segments)
+    store.finish_transcription(key, TranscriptStatus.COMPLETED)
+
+    transport = InMemoryIpcTransport()
+    mpv_player = MpvSubprocessPlayer(
+        mpv_path=tmp_path / "mpv.exe",
+        process_launcher=_StubLauncher(),
+        ipc_transport=transport,
+    )
+    ctrl = SubtitleStudioController(
+        media_store=store,
+        player=mpv_player,
+        gateway_client=_FakeAsrGatewayClient(),
+    )
+
+    try:
+        # Scenario 1: open_media(seek_ms=26:00) + file-loaded + time-pos: 0.0 MUST NOT snap back to #0
+        ctrl.open_media(key, autoplay=True, seek_ms=26 * 60 * 1_000)
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl.active_segment_index == 260
+
+        fake_now[0] += 1.0  # large .ts load takes 1s before file-loaded
+        transport.feed_message({"event": "property-change", "name": "duration", "data": 3600.0})
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 0.0})
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl.active_segment_index == 260
+
+        transport.feed_message({"event": "file-loaded"})
+        assert transport.sent_commands[-1]["command"] == ["seek", 1560.0, "absolute+exact"]
+        fake_now[0] += 0.1
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 0.0})
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl.active_segment_index == 260
+
+        # Landed post-seek time-pos clears guard
+        fake_now[0] += 0.1
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1560.15})
+        assert ctrl.playback_snapshot.position_ms == 1_560_150
+        assert ctrl.active_segment_index == 260
+        assert mpv_player.has_active_seek_guard is False
+
+        # Scenario 2: PAUSED at minute 25 (#250) -> jump_to_segment(#260, autoplay=True)
+        # + async pause=False / speed / volume + stale time-pos=1500.3 MUST stay at #260!
+        ctrl.pause()
+        transport.feed_message({"event": "property-change", "name": "pause", "data": True})
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1500.0})
+        assert ctrl.playback_snapshot.state == PlaybackState.PAUSED
+        assert ctrl.active_segment_index == 250
+
+        ctrl.jump_to_segment(segments[260], autoplay=True)
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl.active_segment_index == 260
+        assert mpv_player.has_active_seek_guard is True
+
+        fake_now[0] += 0.08
+        transport.feed_message({"event": "property-change", "name": "pause", "data": False})
+        transport.feed_message({"event": "property-change", "name": "speed", "data": 1.5})
+        transport.feed_message({"event": "property-change", "name": "volume", "data": 72.0})
+        assert ctrl.playback_snapshot.state == PlaybackState.PLAYING
+        assert ctrl.playback_snapshot.speed == pytest.approx(1.5)
+        assert ctrl.playback_snapshot.volume == pytest.approx(72.0)
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl.active_segment_index == 260
+
+        fake_now[0] += 0.08
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1500.3})
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl.active_segment_index == 260
+
+        # Exact landing (1560.0) clears both mpv & controller guards, so 1572.0 advances immediately
+        fake_now[0] += 0.08
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1560.0})
+        assert mpv_player.has_active_seek_guard is False
+        fake_now[0] += 0.05
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1572.0})
+        assert ctrl.playback_snapshot.position_ms == 1_572_000
+        assert ctrl.active_segment_index == 262
+
+        # Scenario 3: seek_ms(35:00) + stale time-pos=1500.6 stays at #350; deadline expiry auto-recovers
+        ctrl.seek_ms(35 * 60 * 1_000, exact=True)
+        assert ctrl.playback_snapshot.position_ms == 35 * 60 * 1_000
+        assert ctrl.active_segment_index == 350
+
+        fake_now[0] += 0.15
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1500.6})
+        assert ctrl.playback_snapshot.position_ms == 35 * 60 * 1_000
+        assert ctrl.active_segment_index == 350
+
+        fake_now[0] += SEEK_GUARD_WINDOW_SEC + 0.05
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1800.0})
+        assert ctrl.playback_snapshot.position_ms == 1_800_000
+        assert ctrl.active_segment_index == 300
+    finally:
+        ctrl.close()
+        mpv_player.close()
+
+    # Scenario 4: Non-mpv async backend with synchronous optimistic echo inside seek_ms() stays guarded!
+    echo_player = _EchoingNonMpvAsyncBackend()
+    ctrl_echo = SubtitleStudioController(
+        media_store=store,
+        player=echo_player,  # type: ignore[arg-type]
+        gateway_client=_FakeAsrGatewayClient(),
+    )
+    try:
+        ctrl_echo.open_media(key, autoplay=False)
+        echo_player.emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PAUSED,
+                media_path=str(rec),
+                position_ms=25 * 60 * 1_000,
+                duration_ms=3_600_000,
+            )
+        )
+        ctrl_echo.jump_to_segment(segments[260], autoplay=True)
+        assert ctrl_echo.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl_echo.active_segment_index == 260
+
+        fake_now[0] += 0.10
+        echo_player.emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PLAYING,
+                media_path=str(rec),
+                position_ms=25 * 60 * 1_000 + 300,
+                duration_ms=3_600_000,
+            )
+        )
+        assert ctrl_echo.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl_echo.active_segment_index == 260
+
+        fake_now[0] += 0.10
+        echo_player.emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PLAYING,
+                media_path=str(rec),
+                position_ms=26 * 60 * 1_000 + 100,
+                duration_ms=3_600_000,
+            )
+        )
+        assert ctrl_echo.playback_snapshot.position_ms == 26 * 60 * 1_000 + 100
+    finally:
+        ctrl_echo.close()
+        store.close()
+
+
 # =============================================================================
 # Part 2: Offscreen Qt Widget & MainDockWindow Integration Tests
 # =============================================================================

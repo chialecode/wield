@@ -20,6 +20,7 @@ import pytest
 from wield.media.mpv_backend import (
     HR_SEEK_DEMUXER_OFFSET_SECONDS,
     OBSERVED_PROPERTIES,
+    SEEK_GUARD_WINDOW_SEC,
     InMemoryIpcTransport,
     ManagedProcess,
     MpvIpcFramer,
@@ -358,6 +359,88 @@ def test_mpv_subprocess_player_defers_seek_during_loading_until_file_loaded(tmp_
     assert transport.sent_commands[-1]["command"] == ["seek", 3.5, "absolute+exact"]
     assert player.snapshot.state == PlaybackState.PAUSED
     player.close()
+
+
+def test_mpv_subprocess_player_seek_guard_blocks_stale_time_pos_and_deferred_zero(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #50: MpvStateMachine guards stale pre-seek & post-file-loaded time-pos across non-position IPC events."""
+    fake_now = [2_000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: fake_now[0])
+
+    launcher = _StubProcessLauncher()
+    transport = InMemoryIpcTransport()
+    player = MpvSubprocessPlayer(
+        mpv_path=tmp_path / "mpv.exe",
+        process_launcher=launcher,
+        ipc_transport=transport,
+    )
+    player.start(wid=None)
+
+    try:
+        # 1. Load file while deferred seek is queued -> time-pos=0.0 before/after file-loaded must NOT clobber target
+        player.load_file(tmp_path / "long_stream.ts", autoplay=True)
+        player.seek_ms(1_560_000, exact=True)
+        assert player.snapshot.position_ms == 1_560_000
+        assert player.has_active_seek_guard is True
+
+        # Even if opening a large .ts takes >1s, deferred seek guard suppresses pre-file-loaded time-pos: 0.0
+        fake_now[0] += 1.2
+        transport.feed_message({"event": "property-change", "name": "duration", "data": 3600.0})
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 0.0})
+        assert player.snapshot.duration_ms == 3_600_000
+        assert player.snapshot.position_ms == 1_560_000
+
+        # file-loaded dispatches deferred seek and arms a fresh timed seek guard window
+        transport.feed_message({"event": "file-loaded"})
+        assert transport.sent_commands[-1]["command"] == ["seek", 1560.0, "absolute+exact"]
+        assert player.snapshot.state == PlaybackState.PLAYING
+        assert player.snapshot.position_ms == 1_560_000
+        assert player.has_active_seek_guard is True
+
+        fake_now[0] += 0.1
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 0.0})
+        assert player.snapshot.position_ms == 1_560_000
+
+        # Landed time-pos clears guard cleanly (even exact match 1560.0)
+        fake_now[0] += 0.1
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1560.0})
+        assert player.has_active_seek_guard is False
+        assert player.snapshot.position_ms == 1_560_000
+
+        # 2. PAUSED -> seek + play + interleaved pause/speed/volume must keep guard armed against stale time-pos
+        player.pause()
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1500.0})
+        assert player.snapshot.position_ms == 1_500_000
+
+        player.seek_ms(2_100_000, exact=True)
+        player.play()
+        assert player.has_active_seek_guard is True
+        assert player.snapshot.position_ms == 2_100_000
+
+        fake_now[0] += 0.1
+        transport.feed_message({"event": "property-change", "name": "pause", "data": False})
+        transport.feed_message({"event": "property-change", "name": "speed", "data": 1.5})
+        transport.feed_message({"event": "property-change", "name": "volume", "data": 80.0})
+        assert player.has_active_seek_guard is True
+        assert player.snapshot.speed == pytest.approx(1.5)
+        assert player.snapshot.volume == pytest.approx(80.0)
+        assert player.snapshot.position_ms == 2_100_000
+
+        # Stale pre-seek time-pos from minute 25 is dropped
+        fake_now[0] += 0.1
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1500.3})
+        assert player.snapshot.position_ms == 2_100_000
+        assert player.has_active_seek_guard is True
+
+        # Deadline expiry auto-clears guard and accepts actual mpv time-pos
+        fake_now[0] += SEEK_GUARD_WINDOW_SEC + 0.05
+        transport.feed_message({"event": "property-change", "name": "time-pos", "data": 1800.0})
+        assert player.has_active_seek_guard is False
+        assert player.snapshot.position_ms == 1_800_000
+    finally:
+        player.close()
 
 
 def test_mpv_subprocess_player_terminates_process_if_ipc_connect_fails(tmp_path: Path) -> None:

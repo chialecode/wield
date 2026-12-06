@@ -45,7 +45,7 @@ from wield.media.asset_catalog import (
 )
 from wield.media.downloader import AssetDownloader
 from wield.media.mpv_backend import MpvSubprocessPlayer
-from wield.media.player_protocol import MediaPlayerBackend, MediaPlayerError
+from wield.media.player_protocol import MediaPlayerBackend, MediaPlayerError, MockMediaPlayerBackend
 from wield.sdk.events import (
     AsrJobCompletedEvent,
     AsrJobFailedEvent,
@@ -992,6 +992,8 @@ class SubtitleStudioController:
         self._playback_snapshot: PlaybackSnapshot = self._player.snapshot
         self._pending_seek_target_ms: int | None = None
         self._pending_seek_deadline: float = 0.0
+        self._in_seek_dispatch: int = 0
+        self._seek_dispatch_notified: bool = False
 
         self._active_asr_job_id: str | None = None
         self._active_asr_media_key: str | None = None
@@ -1394,7 +1396,12 @@ class SubtitleStudioController:
                         with self._lock:
                             self._arm_seek_guard_locked(target_pos)
                             self._playback_snapshot = replace(self._playback_snapshot, position_ms=target_pos)
-                        self._player.seek_ms(target_pos, exact=True)
+                            self._in_seek_dispatch += 1
+                        try:
+                            self._player.seek_ms(target_pos, exact=True)
+                        finally:
+                            with self._lock:
+                                self._in_seek_dispatch = max(0, self._in_seek_dispatch - 1)
                 except (FileNotFoundError, MediaPlayerError, OSError) as exc:
                     with self._lock:
                         self._clear_seek_guard_locked()
@@ -1412,17 +1419,28 @@ class SubtitleStudioController:
 
     def _on_player_snapshot(self, snapshot: PlaybackSnapshot) -> None:
         with self._lock:
+            if self._in_seek_dispatch > 0:
+                self._seek_dispatch_notified = True
             effective_snapshot = snapshot
             if self._pending_seek_target_ms is not None:
                 target_ms = self._pending_seek_target_ms
-                if (
-                    snapshot.state in {PlaybackState.IDLE, PlaybackState.ERROR}
-                    or abs(snapshot.position_ms - target_ms) <= SEEK_GUARD_TOLERANCE_MS
-                    or time.monotonic() >= self._pending_seek_deadline
+                is_sync_optimistic_echo = self._in_seek_dispatch > 0 and not isinstance(
+                    self._player, MockMediaPlayerBackend
+                )
+                player_still_guarding = bool(getattr(self._player, "has_active_seek_guard", False))
+                if snapshot.state in {PlaybackState.IDLE, PlaybackState.ENDED, PlaybackState.ERROR}:
+                    self._clear_seek_guard_locked()
+                elif (
+                    not is_sync_optimistic_echo
+                    and not player_still_guarding
+                    and (
+                        abs(snapshot.position_ms - target_ms) <= SEEK_GUARD_TOLERANCE_MS
+                        or time.monotonic() >= self._pending_seek_deadline
+                    )
                 ):
                     self._clear_seek_guard_locked()
-                else:
-                    # Stale in-flight pre-seek `time-pos` from mpv: preserve target position
+                elif abs(snapshot.position_ms - target_ms) > SEEK_GUARD_TOLERANCE_MS:
+                    # Stale in-flight pre-seek `time-pos` from async backend: preserve target position
                     # while accepting non-position updates (state/duration/volume/speed/muted).
                     effective_snapshot = replace(snapshot, position_ms=target_ms)
 
@@ -1482,6 +1500,7 @@ class SubtitleStudioController:
             )
             self._active_segment_index = idx
             optimistic_seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else segment
+            self._in_seek_dispatch += 1
 
         try:
             self._player.seek_ms(target_ms, exact=True)
@@ -1491,6 +1510,9 @@ class SubtitleStudioController:
             with self._lock:
                 self._clear_seek_guard_locked()
             self._emit_error(str(exc))
+        finally:
+            with self._lock:
+                self._in_seek_dispatch = max(0, self._in_seek_dispatch - 1)
 
         with self._lock:
             self._active_segment_index = idx
@@ -1542,6 +1564,7 @@ class SubtitleStudioController:
             )
             if idx >= 0:
                 self._active_segment_index = idx
+            self._in_seek_dispatch += 1
 
         try:
             self._player.seek_ms(target_ms, exact=True)
@@ -1552,6 +1575,9 @@ class SubtitleStudioController:
                 self._clear_seek_guard_locked()
             self._emit_error(str(exc))
             return False
+        finally:
+            with self._lock:
+                self._in_seek_dispatch = max(0, self._in_seek_dispatch - 1)
 
         with self._lock:
             if idx >= 0:
@@ -1602,6 +1628,8 @@ class SubtitleStudioController:
             self._active_segment_index = idx
             optimistic_snap = self._playback_snapshot
             optimistic_seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else None
+            self._in_seek_dispatch += 1
+            self._seek_dispatch_notified = False
 
         player_notified = False
         try:
@@ -1611,7 +1639,10 @@ class SubtitleStudioController:
                 self._clear_seek_guard_locked()
         else:
             with self._lock:
-                player_notified = self._pending_seek_target_ms is None
+                player_notified = self._seek_dispatch_notified
+        finally:
+            with self._lock:
+                self._in_seek_dispatch = max(0, self._in_seek_dispatch - 1)
 
         if not player_notified:
             for cb in list(self._playback_listeners):
@@ -1628,6 +1659,8 @@ class SubtitleStudioController:
             self._active_segment_index = idx
             optimistic_snap = self._playback_snapshot
             optimistic_seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else None
+            self._in_seek_dispatch += 1
+            self._seek_dispatch_notified = False
 
         player_notified = False
         try:
@@ -1637,7 +1670,10 @@ class SubtitleStudioController:
                 self._clear_seek_guard_locked()
         else:
             with self._lock:
-                player_notified = self._pending_seek_target_ms is None
+                player_notified = self._seek_dispatch_notified
+        finally:
+            with self._lock:
+                self._in_seek_dispatch = max(0, self._in_seek_dispatch - 1)
 
         if not player_notified:
             for cb in list(self._playback_listeners):
