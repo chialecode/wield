@@ -18,12 +18,13 @@ from pathlib import Path
 import threading
 import tomllib
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError, field_validator
 import tomlkit
 from tomlkit.container import Container
 from tomlkit.exceptions import TOMLKitError
-from tomlkit.items import Item, Table
+from tomlkit.items import AoT, Item, Table
 from watchfiles import watch as watch_files
 
 from wield.core.paths import WieldPaths, atomic_write_bytes, atomic_write_text
@@ -31,9 +32,97 @@ from wield.core.paths import WieldPaths, atomic_write_bytes, atomic_write_text
 DEFAULT_CONFIG_FILENAME = "config.toml"
 
 ThemeMode = Literal["system", "light", "dark"]
-AsrEngineName = Literal["sensevoice", "paraformer", "whisper"]
+ProxyMode = Literal["system", "direct", "custom"]
+AsrEngineName = Literal[
+    "sensevoice",
+    "paraformer",
+    "firered_asr2_ctc",
+    "firered_asr2_aed",
+    "funasr_nano",
+    "qwen3_asr",
+    "whisper",
+    "transducer",
+    "cohere_transcribe",
+]
 
+ALLOWED_PROXY_SCHEMES: frozenset[str] = frozenset({"http", "https", "socks5", "socks5h"})
 _DYNAMIC_MAP_KEYS: frozenset[str] = frozenset({"custom_download_urls", "tool_paths"})
+_AOT_KEYS: frozenset[str] = frozenset({"custom_asr_models"})
+
+
+def _validate_proxy_url_string(url: str) -> str:
+    """Validate optional outbound proxy URL (empty, or http/https/socks5/socks5h with host and no credentials)."""
+    cleaned = url.strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Proxy URL must not contain whitespace or control characters")
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ALLOWED_PROXY_SCHEMES:
+        raise ValueError(f"Unsupported proxy URL scheme: {parsed.scheme!r}; expected http, https, socks5, or socks5h")
+    if not parsed.hostname:
+        raise ValueError(f"Proxy URL is missing hostname: {cleaned!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Credentials embedded in proxy URL are not allowed")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid proxy URL port in {cleaned!r}") from exc
+    return cleaned
+
+
+class NetworkConfig(BaseModel):
+    """Outbound proxy & bypass preferences persisted under `[network]`.
+
+    Strictly subordinate to Offline Privacy Lock (`privacy_lock = true` blocks all
+    non-loopback traffic with zero bytes transmitted) and loopback isolation.
+    """
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    proxy_mode: ProxyMode = "system"
+    proxy_url: str = ""
+    no_proxy: str = ""
+
+    @field_validator("proxy_url", mode="before")
+    @classmethod
+    def _validate_proxy_url(cls, value: object) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("proxy_url must be a string")
+        return _validate_proxy_url_string(value)
+
+    @field_validator("no_proxy", mode="before")
+    @classmethod
+    def _normalize_no_proxy(cls, value: object) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("no_proxy must be a string")
+        return value.strip()
+
+
+class CustomAsrModelEntry(BaseModel):
+    """User-downloaded custom Hugging Face ASR model metadata persisted under `[[custom_asr_models]]`."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    asset_id: str
+    display_name: str
+    hf_repo_id: str
+    engine: str
+    license_spdx: str = ""
+    relative_target: str = ""
+    size_bytes: StrictInt = Field(default=0, ge=0)
+
+    @field_validator("asset_id", "display_name", "hf_repo_id", "engine", mode="before")
+    @classmethod
+    def _require_non_empty_str(cls, value: object) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Required custom ASR model field must be a non-empty string")
+        return value.strip()
 
 
 class AsrConfig(BaseModel):
@@ -83,8 +172,10 @@ class WieldConfig(BaseModel):
     custom_hf_endpoint: str = ""
     custom_download_urls: dict[str, str] = Field(default_factory=dict)
     tool_paths: dict[str, str] = Field(default_factory=dict)
+    network: NetworkConfig = Field(default_factory=NetworkConfig)
     asr: AsrConfig = Field(default_factory=AsrConfig)
     subtitle_studio: SubtitleStudioConfig = Field(default_factory=SubtitleStudioConfig)
+    custom_asr_models: list[CustomAsrModelEntry] = Field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +232,16 @@ def _assign_preserving_trivia(container: Container | Table, key: str, value: obj
     container[key] = new_item
 
 
+def _build_aot_from_entries(entries: list[Mapping[str, Any]]) -> AoT:
+    aot = tomlkit.aot()
+    for entry in entries:
+        tbl = tomlkit.table()
+        for sub_key, sub_val in entry.items():
+            tbl[sub_key] = sub_val
+        aot.append(tbl)
+    return aot
+
+
 def _merge_mapping_into_toml(
     container: Container | Table,
     data: Mapping[str, Any],
@@ -155,7 +256,13 @@ def _merge_mapping_into_toml(
                 del container[existing_key]
 
     for key, value in data.items():
-        if isinstance(value, Mapping):
+        if key in _AOT_KEYS and isinstance(value, list):
+            dict_entries = [item for item in value if isinstance(item, Mapping)]
+            if dict_entries:
+                container[key] = _build_aot_from_entries(dict_entries)
+            elif key in container:
+                del container[key]
+        elif isinstance(value, Mapping):
             sub_prune = prune_unknown_keys or (key in _DYNAMIC_MAP_KEYS)
             existing = container.get(key)
             if isinstance(existing, Table):
@@ -186,11 +293,15 @@ def _build_default_document(config: WieldConfig) -> tomlkit.TOMLDocument:
         doc[key] = payload[key]
 
     doc.add(tomlkit.nl())
-    for table_key in ("custom_download_urls", "tool_paths", "asr", "subtitle_studio"):
+    for table_key in ("custom_download_urls", "tool_paths", "network", "asr", "subtitle_studio"):
         tbl = tomlkit.table()
         for sub_key, sub_val in payload[table_key].items():
             tbl[sub_key] = sub_val
         doc[table_key] = tbl
+
+    custom_models = payload.get("custom_asr_models") or []
+    if custom_models:
+        doc["custom_asr_models"] = _build_aot_from_entries(custom_models)
 
     return doc
 
@@ -399,11 +510,15 @@ class ConfigManager:
 
 
 __all__ = [
+    "ALLOWED_PROXY_SCHEMES",
     "AsrConfig",
     "AsrEngineName",
     "ConfigLoadResult",
     "ConfigManager",
+    "CustomAsrModelEntry",
     "DEFAULT_CONFIG_FILENAME",
+    "NetworkConfig",
+    "ProxyMode",
     "SubtitleStudioConfig",
     "ThemeMode",
     "WieldConfig",

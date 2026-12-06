@@ -30,6 +30,7 @@ from wield.tools.subtitle_studio.controller import (
     inspect_studio_dependencies,
     parse_sse_lines,
     resolve_media_store_db_path,
+    reveal_path_in_file_manager,
     scan_filesystem_media_records,
     status_display_label,
     status_symbol_glyph,
@@ -37,7 +38,11 @@ from wield.tools.subtitle_studio.controller import (
 )
 
 if TYPE_CHECKING:
-    from wield.tools.subtitle_studio.control_bar import CONTROL_BAR_HEIGHT, SubtitleControlBar
+    from wield.tools.subtitle_studio.control_bar import (
+        CONTROL_BAR_HEIGHT,
+        SubtitleControlBar,
+        compact_asr_model_label,
+    )
     from wield.tools.subtitle_studio.file_model import (
         DEFAULT_PAGE_SIZE,
         MAX_CACHED_PAGES,
@@ -81,6 +86,7 @@ if TYPE_CHECKING:
 _LAZY_EXPORTS: dict[str, str] = {
     "CONTROL_BAR_HEIGHT": "wield.tools.subtitle_studio.control_bar",
     "SubtitleControlBar": "wield.tools.subtitle_studio.control_bar",
+    "compact_asr_model_label": "wield.tools.subtitle_studio.control_bar",
     "DEFAULT_PAGE_SIZE": "wield.tools.subtitle_studio.file_model",
     "MAX_CACHED_PAGES": "wield.tools.subtitle_studio.file_model",
     "MEDIA_ROW_HEIGHT": "wield.tools.subtitle_studio.file_model",
@@ -160,6 +166,7 @@ __all__ = [
     "SubtitleShortcutFilter",
     "SubtitleStudioController",
     "SubtitleStudioModule",
+    "compact_asr_model_label",
     "compile_subtitle_studio_qss",
     "default_export_dir",
     "discover_gateway_base_url",
@@ -173,6 +180,7 @@ __all__ = [
     "is_text_input_widget",
     "parse_sse_lines",
     "resolve_media_store_db_path",
+    "reveal_path_in_file_manager",
     "scan_filesystem_media_records",
     "should_ignore_playback_shortcut",
     "status_display_label",

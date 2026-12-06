@@ -6,7 +6,8 @@ import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import shutil
 import threading
 from typing import Protocol
@@ -43,8 +44,45 @@ from wield.sdk.media_types import (
 DEFAULT_MODEL_ID_BY_ENGINE: Mapping[AsrEngineKind, str] = {
     AsrEngineKind.SENSEVOICE: "sensevoice-small-int8",
     AsrEngineKind.PARAFORMER: "paraformer-zh-int8",
-    AsrEngineKind.WHISPER: "whisper-large-v3-turbo",
+    AsrEngineKind.FIRERED_ASR2_CTC: "firered-asr2-ctc-int8",
+    AsrEngineKind.FIRERED_ASR2_AED: "firered-asr2-aed-int8",
+    AsrEngineKind.FUNASR_NANO: "funasr-nano-int8",
+    AsrEngineKind.QWEN3_ASR: "qwen3-asr-0.6b-int8",
+    AsrEngineKind.WHISPER: "whisper-large-v3-turbo-int8",
+    AsrEngineKind.TRANSDUCER: "",
+    AsrEngineKind.COHERE_TRANSCRIBE: "",
 }
+
+_SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _sanitize_hf_repo_for_dir(repo_id: str) -> str:
+    cleaned = repo_id.strip().strip("/")
+    owner, sep, repo = cleaned.partition("/")
+    if not sep:
+        return _SAFE_SLUG_RE.sub("-", cleaned).strip(".-")
+    safe_owner = _SAFE_SLUG_RE.sub("-", owner).strip(".-")
+    safe_repo = _SAFE_SLUG_RE.sub("-", repo).strip(".-")
+    if not safe_owner or not safe_repo:
+        raise ValueError(f"Unsafe Hugging Face model identifier: {repo_id!r}")
+    return f"{safe_owner}--{safe_repo}"
+
+
+def _resolve_relative_under_models(models_root: Path, raw_rel: str) -> Path:
+    cleaned = raw_rel.replace("\\", "/").strip()
+    if not cleaned or "\x00" in cleaned:
+        raise ValueError(f"Invalid custom ASR relative_target: {raw_rel!r}")
+    rel = PurePosixPath(cleaned)
+    if rel.is_absolute() or any(part in ("", ".", "..") or ":" in part for part in rel.parts):
+        raise ValueError(f"Unsafe custom ASR relative_target: {raw_rel!r}")
+    parts = rel.parts[1:] if rel.parts[0] == "models" else rel.parts
+    if not parts:
+        raise ValueError(f"Empty custom ASR relative_target: {raw_rel!r}")
+    base = models_root.resolve()
+    candidate = base.joinpath(*parts).resolve()
+    if not candidate.is_relative_to(base):
+        raise ValueError(f"Custom ASR relative_target escapes models root: {raw_rel!r}")
+    return candidate
 
 
 class AsrJobCancelledError(RuntimeError):
@@ -178,8 +216,46 @@ class SubprocessAsrWorkerRunner:
     def _resolve_model_dir(self, request: AsrJobRequest, overrides: RuntimeConfigOverrides | None = None) -> Path:
         if self._model_dir_override is not None:
             return self._model_dir_override
-        model_id = request.model_id or DEFAULT_MODEL_ID_BY_ENGINE.get(request.engine, "sensevoice-small-int8")
-        return self._resolve_models_root(overrides) / "asr" / model_id
+        effective_overrides = overrides if overrides is not None else self._load_runtime_overrides()
+        models_root = self._resolve_models_root(effective_overrides)
+        model_id = request.model_id.strip() or DEFAULT_MODEL_ID_BY_ENGINE.get(request.engine, "sensevoice-small-int8")
+        if not model_id or "\x00" in model_id or ".." in model_id or ":" in model_id:
+            raise ValueError(f"Unsafe or empty ASR model_id: {model_id!r}")
+
+        custom_rel = effective_overrides.custom_asr_targets.get(model_id)
+        if custom_rel:
+            return _resolve_relative_under_models(models_root, custom_rel)
+
+        asr_root = (models_root / "asr").resolve()
+        hf_root = (asr_root / "hf").resolve()
+
+        normalized_id = model_id.replace("\\", "/").strip("/")
+        if normalized_id.startswith("hf/"):
+            hf_tail = normalized_id[len("hf/") :]
+            if not hf_tail or "/" in hf_tail:
+                hf_tail = _sanitize_hf_repo_for_dir(hf_tail)
+            candidate_hf = (hf_root / hf_tail).resolve()
+            if not candidate_hf.is_relative_to(hf_root):
+                raise ValueError(f"Unsafe HF model_id: {model_id!r}")
+            return candidate_hf
+
+        if "/" not in normalized_id:
+            direct = (asr_root / normalized_id).resolve()
+            if not direct.is_relative_to(asr_root):
+                raise ValueError(f"Unsafe ASR model_id: {model_id!r}")
+            if direct.is_dir():
+                return direct
+            hf_direct = (hf_root / normalized_id).resolve()
+            if hf_direct.is_relative_to(hf_root) and hf_direct.is_dir():
+                return hf_direct
+            return direct
+
+        # Direct Hugging Face `owner/repo` slug -> `models/asr/hf/<owner>--<repo>`.
+        slug = _sanitize_hf_repo_for_dir(normalized_id)
+        hf_slug_dir = (hf_root / slug).resolve()
+        if not hf_slug_dir.is_relative_to(hf_root):
+            raise ValueError(f"Unsafe HF model_id: {model_id!r}")
+        return hf_slug_dir
 
     def build_command(self, request: AsrJobRequest) -> tuple[list[str], dict[str, str]]:
         """Build isolated `python -I -X utf8 asr_worker.py ...` command and sanitized env."""

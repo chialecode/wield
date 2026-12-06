@@ -1,7 +1,8 @@
 """Left sidebar for Wield's Model & Component Download Center (`model_hub`).
 
 Provides:
-- Borderless flat category navigation rows with soft neutral tonal pills
+- Borderless flat category navigation rows with soft neutral tonal pills (including
+  `Hugging Face 搜索` for on-demand online model discovery)
 - Clean flat readiness & disk usage summary block
 - One calm primary CTA button: `一键安装字幕工坊必备套件`
 """
@@ -10,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QKeyEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -30,6 +31,7 @@ from wield.tools.model_hub.controller import (
     HubSummary,
     format_bytes,
 )
+from wield.ui_kit.icons import make_tinted_icon
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
 from wield.ui_kit.widgets import WieldIconButton, repolish_widget
@@ -261,6 +263,16 @@ class ModelHubLeftSidebar(QWidget):
         cat_container.setSpacing(3)
 
         for cat_key, label in CATEGORY_ENTRIES:
+            if cat_key == "hf_search":
+                cat_container.addSpacing(4)
+                hf_divider = QFrame(body)
+                hf_divider.setObjectName("ModelHubSectionDivider")
+                cat_container.addWidget(hf_divider)
+                cat_container.addSpacing(4)
+                online_group = QLabel("在线模型库", body)
+                online_group.setObjectName("ModelHubGroupLabel")
+                cat_container.addWidget(online_group)
+
             btn = QPushButton(label, body)
             btn.setObjectName("ModelHubCategoryBtn")
             btn.setCheckable(True)
@@ -268,8 +280,13 @@ class ModelHubLeftSidebar(QWidget):
             btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-            btn.setAccessibleName(f"筛选分类：{label}")
-            btn.setToolTip(f"仅显示「{label}」")
+            if cat_key == "hf_search":
+                btn.setAccessibleName("Hugging Face 在线模型搜索")
+                btn.setToolTip("搜索 Hugging Face 兼容 sherpa-onnx 的离线语音模型并按需下载")
+                btn.setIconSize(QSize(15, 15))
+            else:
+                btn.setAccessibleName(f"筛选分类：{label}")
+                btn.setToolTip(f"仅显示「{label}」")
             btn.clicked.connect(self._make_category_handler(cat_key))
             btn.installEventFilter(self)
             self._cat_group.addButton(btn)
@@ -359,6 +376,8 @@ class ModelHubLeftSidebar(QWidget):
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
 
+        self._refresh_category_icons()
+
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent) and isinstance(watched, QPushButton):
             key = event.key()
@@ -420,6 +439,7 @@ class ModelHubLeftSidebar(QWidget):
         btn.blockSignals(False)
         changed = self._active_category != category
         self._active_category = category
+        self._refresh_category_icons()
         if changed:
             self.category_changed.emit(category)
 
@@ -432,9 +452,12 @@ class ModelHubLeftSidebar(QWidget):
     def update_summary(self, summary: HubSummary) -> None:
         """Refresh category counts, ready counter, disk usage, and bundle CTA state."""
         for cat_key, base_label in self._category_labels.items():
-            count = summary.category_counts.get(cat_key, 0)
             btn = self._category_buttons[cat_key]
-            btn.setText(f"{base_label} ({count})")
+            if cat_key == "hf_search":
+                btn.setText(base_label)
+            else:
+                count = summary.category_counts.get(cat_key, 0)
+                btn.setText(f"{base_label} ({count})")
 
         self._ready_value_label.setText(f"{summary.ready_count} / {summary.total_count} 已就绪")
         all_ready = summary.total_count > 0 and summary.ready_count == summary.total_count
@@ -479,8 +502,19 @@ class ModelHubLeftSidebar(QWidget):
 
         repolish_widget(self._bundle_btn)
 
+    def _refresh_category_icons(self) -> None:
+        hf_btn = self._category_buttons.get("hf_search")
+        if hf_btn is not None:
+            color = (
+                self._theme.tokens.text_primary
+                if self._active_category == "hf_search"
+                else self._theme.tokens.text_secondary
+            )
+            hf_btn.setIcon(make_tinted_icon("search", color))
+
     def _apply_theme_qss(self) -> None:
         self.setStyleSheet(_compile_left_sidebar_qss(self._theme))
+        self._refresh_category_icons()
 
     def _on_theme_changed(self, _resolved: str) -> None:
         self._apply_theme_qss()

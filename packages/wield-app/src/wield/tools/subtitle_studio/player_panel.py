@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, Qt, Signal
-from PySide6.QtGui import QColor, QKeyEvent, QPalette
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QHideEvent, QKeyEvent, QMoveEvent, QPalette, QResizeEvent, QShowEvent
 from PySide6.QtWidgets import (
     QAbstractButton,
     QAbstractSpinBox,
@@ -22,8 +22,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+import shiboken6
 
 from wield.media.mpv_backend import is_valid_native_window
+from wield.platform import WindowChromeBackend, create_window_chrome_backend
 from wield.sdk.media_types import MediaFileEntry, PlaybackSnapshot, PlaybackState, TranscriptSegment
 from wield.tools.subtitle_studio.controller import (
     DependencyReadiness,
@@ -73,8 +75,19 @@ class _NativeVideoSurface(QWidget):
     chrome widgets (titlebar, sidebars, status bar) are NEVER promoted to native child `HWND`s.
     """
 
-    def __init__(self, *, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        chrome_backend: WindowChromeBackend | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._chrome_backend: WindowChromeBackend | None = chrome_backend
+        self._watched_ancestors: list[QWidget] = []
+        self._last_synced_rect: tuple[int, int, int, int] | None = None
+        self._syncing_geometry: bool = False
+        self._sync_scheduled: bool = False
+        self._sync_force_pending: bool = False
         self.setObjectName("SubtitleVideoSurface")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors, True)
@@ -111,12 +124,126 @@ class _NativeVideoSurface(QWidget):
         self._overlay_meta.setPalette(meta_pal)
         layout.addWidget(self._overlay_meta)
 
+    def _resolve_chrome_backend(self) -> WindowChromeBackend:
+        if self._chrome_backend is not None:
+            return self._chrome_backend
+        top = self.window()
+        top_backend = getattr(top, "chrome_backend", None)
+        if isinstance(top_backend, WindowChromeBackend):
+            return top_backend
+        self._chrome_backend = create_window_chrome_backend()
+        return self._chrome_backend
+
+    def _refresh_ancestor_watchers(self) -> None:
+        chain: list[QWidget] = []
+        cur = self.parentWidget()
+        while cur is not None:
+            chain.append(cur)
+            if cur.isWindow():
+                break
+            cur = cur.parentWidget()
+        existing = [w for w in self._watched_ancestors if shiboken6.isValid(w)]
+        if existing == chain:
+            self._watched_ancestors = existing
+            return
+        for old in existing:
+            old.removeEventFilter(self)
+        for ancestor in chain:
+            ancestor.installEventFilter(self)
+        self._watched_ancestors = chain
+
+    def _schedule_sync(self, *, force: bool = False) -> None:
+        if not self.has_native_window():
+            return
+        if force:
+            self._sync_force_pending = True
+        if self._sync_scheduled:
+            return
+        self._sync_scheduled = True
+        QTimer.singleShot(0, self._run_scheduled_sync)
+
+    def _run_scheduled_sync(self) -> None:
+        self._sync_scheduled = False
+        force = self._sync_force_pending
+        self._sync_force_pending = False
+        if shiboken6.isValid(self):
+            self.sync_native_geometry(force=force)
+
     def has_native_window(self) -> bool:
         """Return True iff this surface already owns a valid native desktop window handle."""
         if not self.testAttribute(Qt.WidgetAttribute.WA_NativeWindow):
             return False
         wid = int(self.internalWinId())
         return wid > 0 and is_valid_native_window(wid)
+
+    def sync_native_geometry(self, *, force: bool = False) -> bool:
+        """Align the lazily-created native child HWND to this widget's exact mapped viewport rect."""
+        if self._syncing_geometry or not self.has_native_window():
+            return False
+        if not self.isVisible() or self.width() <= 0 or self.height() <= 0:
+            self._last_synced_rect = None
+            return False
+        top = self.window()
+        if top is None or top is self:
+            return False
+        child_hwnd = int(self.internalWinId())
+        if child_hwnd <= 0:
+            return False
+
+        top_left = self.mapTo(top, QPoint(0, 0))
+        logical_w = self.width()
+        logical_h = self.height()
+        if logical_w <= 0 or logical_h <= 0:
+            return False
+        logical_rect = QRect(top_left, self.size())
+
+        backend = self._resolve_chrome_backend()
+        parent_hwnd = int(top.internalWinId())
+        if parent_hwnd <= 0 and top.testAttribute(Qt.WidgetAttribute.WA_NativeWindow):
+            parent_hwnd = int(top.winId())
+
+        if backend.is_supported and parent_hwnd > 0 and backend.is_valid_window(parent_hwnd):
+            dpr = max(1.0, backend.get_window_dpi(parent_hwnd) / 96.0)
+        else:
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+
+        left_px = round(top_left.x() * dpr)
+        top_px = round(top_left.y() * dpr)
+        width_px = max(1, round((top_left.x() + logical_w) * dpr) - left_px)
+        height_px = max(1, round((top_left.y() + logical_h) * dpr) - top_px)
+        target_phys = (left_px, top_px, width_px, height_px)
+
+        needs_sync = force or (self._last_synced_rect != target_phys)
+        if not needs_sync and backend.is_supported and parent_hwnd > 0 and backend.is_valid_window(parent_hwnd):
+            origin = backend.get_client_origin_screen(parent_hwnd)
+            actual = backend.get_window_rect(child_hwnd)
+            if origin is not None and actual is not None:
+                exp_left = origin[0] + left_px
+                exp_top = origin[1] + top_px
+                if (
+                    abs(actual.left - exp_left) > 1
+                    or abs(actual.top - exp_top) > 1
+                    or abs(actual.width - width_px) > 1
+                    or abs(actual.height - height_px) > 1
+                ):
+                    needs_sync = True
+        if not needs_sync:
+            return False
+
+        self._syncing_geometry = True
+        try:
+            wh = self.windowHandle()
+            if wh is not None and wh.geometry() != logical_rect:
+                wh.setGeometry(logical_rect)
+            if backend.is_supported and parent_hwnd > 0 and backend.is_valid_window(parent_hwnd):
+                if backend.set_child_window_rect(parent_hwnd, child_hwnd, left_px, top_px, width_px, height_px):
+                    self._last_synced_rect = target_phys
+                    return True
+                return False
+            self._last_synced_rect = target_phys
+            return True
+        finally:
+            self._syncing_geometry = False
 
     def native_wid_if_valid(self) -> int | None:
         """Lazily allocate & return native OS window handle iff on a real desktop display."""
@@ -126,8 +253,44 @@ class _NativeVideoSurface(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors, True)
         if not self.testAttribute(Qt.WidgetAttribute.WA_NativeWindow):
             self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        self._refresh_ancestor_watchers()
         wid = int(self.winId())
-        return wid if is_valid_native_window(wid) else None
+        if not is_valid_native_window(wid):
+            return None
+        self.sync_native_geometry(force=True)
+        self._schedule_sync(force=True)
+        return wid
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self._refresh_ancestor_watchers()
+        if self.has_native_window():
+            self.sync_native_geometry(force=True)
+            self._schedule_sync(force=True)
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        self._last_synced_rect = None
+        super().hideEvent(event)
+
+    def moveEvent(self, event: QMoveEvent) -> None:
+        super().moveEvent(event)
+        if self.has_native_window():
+            self.sync_native_geometry()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if self.has_native_window():
+            self.sync_native_geometry()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched in self._watched_ancestors and self.has_native_window():
+            ev_type = event.type()
+            if ev_type in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show):
+                self.sync_native_geometry()
+                self._schedule_sync()
+            elif ev_type in (QEvent.Type.LayoutRequest, QEvent.Type.WindowStateChange):
+                self._schedule_sync(force=True)
+        return super().eventFilter(watched, event)
 
     def set_overlay_state(self, *, visible: bool, title: str = "", meta: str = "") -> None:
         self._overlay_title.setVisible(visible)

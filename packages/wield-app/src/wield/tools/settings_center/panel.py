@@ -4,9 +4,10 @@ Displays a single active category page inside a `QStackedWidget` paired with
 `SettingsCenterLeftSidebar`:
 1. `appearance` — 外观与界面（主题模式热切换 + 可选跟随 Windows 系统强调色开关）
 2. `storage` — 存储与路径（运行通道、目录模式、应用数据/导出/模型目录、浏览与快捷打开）
-3. `sources` — 下载源与工具（DEC-019 官方源说明、自定义 `HF_ENDPOINT`、手动 `ffmpeg`/`mpv` 路径）
-4. `asr` — 语音识别（ASR）（默认引擎联动 `default_model_id`、默认语言、Silero VAD、CPU 线程数）
-5. `about` — 关于与许可（版本与通道摘要、MIT 声明、`LICENSE` 与 `THIRD-PARTY-NOTICES.txt` 只读阅读器）
+3. `network` — 网络与代理（纯离线隐私锁与回环直连声明、代理模式、系统代理探测、手动代理校验、NO_PROXY 与连通性测试）
+4. `sources` — 下载源与工具（DEC-019 官方源说明、自定义 `HF_ENDPOINT`、手动 `ffmpeg`/`mpv` 路径）
+5. `asr` — 语音识别（ASR）（动态精选与自定义 HF 模型联动 `default_model_id` / `default_engine`、语言、VAD、线程数）
+6. `about` — 关于与许可（版本与通道摘要、MIT 声明、`LICENSE` 与 `THIRD-PARTY-NOTICES.txt` 只读阅读器）
 """
 
 from __future__ import annotations
@@ -14,8 +15,13 @@ from __future__ import annotations
 from collections.abc import Callable
 import os
 from pathlib import Path
+import re
 import sys
+import threading
+import time
+from typing import Any
 
+import httpx
 from PySide6.QtCore import QPointF, QRectF, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPainterPath, QPaintEvent, QPen
 from PySide6.QtWidgets import (
@@ -37,27 +43,49 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+import shiboken6
 
-from wield.core.config import AsrEngineName, ConfigManager, ThemeMode, WieldConfig, config_path_for
+from wield.core.config import (
+    AsrEngineName,
+    ConfigManager,
+    NetworkConfig,
+    ProxyMode,
+    ThemeMode,
+    WieldConfig,
+    config_path_for,
+)
 from wield.core.lifecycle import resolve_launcher_exe
 from wield.core.paths import WieldPaths
+from wield.media.asset_catalog import OFFICIAL_HUGGINGFACE_BASE
+from wield.media.network import (
+    OfflinePrivacyBlockedError,
+    SystemProxyInfo,
+    detect_system_proxy,
+    test_endpoint_connectivity,
+)
 from wield.tools.settings_center import (
-    ASR_ENGINE_OPTIONS,
     ASR_LANGUAGE_PRESETS,
+    PROXY_MODE_OPTIONS,
     PYSIDE6_REPO_URL,
     QT_LGPL_SOURCE_URL,
     SETTINGS_CATEGORIES,
     THEME_MODE_OPTIONS,
+    AsrModelOption,
     LegalDocuments,
     SettingsCategoryId,
     apply_settings_update,
     config_supports_follow_system_accent,
     get_follow_system_accent,
+    list_asr_model_options,
     load_legal_documents,
+    parse_asr_engine,
+    parse_proxy_mode,
     parse_settings_category,
+    resolve_connectivity_probe_url,
     resolve_documents_dir,
     resolve_effective_models_dir,
     resolve_runtime_version,
+    validate_proxy_url_input,
 )
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
@@ -67,6 +95,14 @@ ThemeSwitchCallback = Callable[[ThemeMode], None]
 FilePicker = Callable[[str, str], str]
 DirPicker = Callable[[str, str], str]
 DirectoryOpener = Callable[[Path], None]
+SystemProxyDetector = Callable[[], SystemProxyInfo]
+ConnectivityTester = Callable[[str, NetworkConfig, bool], tuple[bool, int, str]]
+
+ASR_MODEL_ID_ROLE = int(Qt.ItemDataRole.UserRole)
+ASR_ENGINE_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+
+_ELAPSED_MS_RE = re.compile(r"\((\d+)\s*ms\)\s*$")
+_PRIVACY_BLOCKED_MSG_ZH = "纯离线隐私锁已阻断外网请求"
 
 
 def _default_open_directory(directory: Path) -> None:
@@ -110,6 +146,7 @@ def _compile_settings_qss(theme: WieldTheme) -> str:
     err_color = _danger_text(theme)
     hc_border = f"1px solid {t.border_hairline}" if theme.high_contrast else "none"
     input_rest_border = f"1px solid {t.border_strong}" if theme.high_contrast else "1px solid transparent"
+    proxy_checked_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_hairline}"
 
     return f"""
 QWidget#SettingsCenterPanel {{
@@ -150,6 +187,18 @@ QLabel#SettingsFieldHint {{
     color: {t.text_muted};
     background: transparent;
 }}
+QLabel#SettingsAsrMeta {{
+    font-family: {MONO_FONT_FAMILY};
+    font-size: 12px;
+    color: {t.text_muted};
+    background: transparent;
+}}
+QLabel#SettingsInlineError {{
+    font-size: 12px;
+    font-weight: 500;
+    color: {err_color};
+    background: transparent;
+}}
 QFrame#SettingsDivider {{
     background-color: {t.border_hairline};
     min-height: 1px;
@@ -159,6 +208,67 @@ QFrame#SettingsCallout {{
     background-color: {t.surface_subtle};
     border: {hc_border};
     border-radius: 10px;
+}}
+QFrame#SettingsPrivacyBanner {{
+    background-color: {t.surface_subtle};
+    border: {hc_border};
+    border-radius: 10px;
+}}
+QFrame#SettingsPrivacyBanner[privacyLock="true"] {{
+    background-color: {t.status_offline_lock_bg};
+    border: 1px solid {t.status_offline_lock_border};
+}}
+QLabel#SettingsPrivacyBannerTitle {{
+    font-size: 13px;
+    font-weight: 600;
+    color: {t.text_primary};
+    background: transparent;
+}}
+QLabel#SettingsPrivacyBannerTitle[privacyLock="true"] {{
+    color: {t.status_offline_lock};
+}}
+QLabel#SettingsPrivacyBannerPill {{
+    font-size: 11px;
+    font-weight: 600;
+    color: {t.text_secondary};
+    background-color: {selected_bg};
+    border: none;
+    border-radius: 5px;
+    padding: 2px 8px;
+}}
+QLabel#SettingsPrivacyBannerPill[privacyLock="true"] {{
+    color: {t.status_offline_lock};
+    background-color: {t.status_offline_lock_bg};
+    border: 1px solid {t.status_offline_lock_border};
+}}
+QLabel#SettingsPrivacyBannerBody {{
+    font-size: 12px;
+    color: {t.text_secondary};
+    background: transparent;
+}}
+QFrame#SettingsSegmentTrack {{
+    background-color: {t.surface_subtle};
+    border: {hc_border};
+    border-radius: 10px;
+}}
+QPushButton#SettingsProxyModeBtn {{
+    background: transparent;
+    color: {t.text_secondary};
+    border: 1px solid transparent;
+    border-radius: 7px;
+    padding: 6px 14px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QPushButton#SettingsProxyModeBtn:hover {{
+    background-color: {hover_bg};
+    color: {t.text_primary};
+}}
+QPushButton#SettingsProxyModeBtn:checked {{
+    background-color: {t.surface_elevated};
+    color: {t.text_primary};
+    border: {proxy_checked_border};
+    font-weight: 600;
 }}
 QLineEdit#SettingsReadOnly,
 QLineEdit#SettingsInput,
@@ -181,10 +291,17 @@ QLineEdit#SettingsInput {{
     font-family: {MONO_FONT_FAMILY};
     font-size: 12px;
 }}
+QLineEdit#SettingsInput:disabled {{
+    color: {t.text_muted};
+    background-color: {t.surface_subtle};
+}}
 QLineEdit#SettingsInput:hover,
 QComboBox#SettingsCombo:hover,
 QSpinBox#SettingsSpin:hover {{
     background-color: {hover_bg};
+}}
+QLineEdit#SettingsInput:disabled:hover {{
+    background-color: {t.surface_subtle};
 }}
 QLineEdit#SettingsInput:focus,
 QComboBox#SettingsCombo:focus,
@@ -318,7 +435,8 @@ QPushButton#SettingsSegmentBtn:checked {{
 QPushButton#SettingsPrimaryBtn:focus,
 QPushButton#SettingsTonalBtn:focus,
 QPushButton#SettingsGhostBtn:focus,
-QPushButton#SettingsSegmentBtn:focus {{
+QPushButton#SettingsSegmentBtn:focus,
+QPushButton#SettingsProxyModeBtn:focus {{
     border: 2px solid {t.accent_primary};
     outline: none;
 }}
@@ -326,16 +444,22 @@ QFrame#SettingsFooterBar {{
     background: transparent;
     border-top: 1px solid {t.border_hairline};
 }}
-QLabel#SettingsFeedback {{
+QLabel#SettingsFeedback,
+QLabel#SettingsConnectivityResult {{
     font-size: 12px;
     font-weight: 500;
     color: {t.text_muted};
     background: transparent;
 }}
-QLabel#SettingsFeedback[tone="ok"] {{
+QLabel#SettingsFeedback[tone="ok"],
+QLabel#SettingsConnectivityResult[tone="ok"] {{
     color: {t.status_ok};
 }}
-QLabel#SettingsFeedback[tone="err"] {{
+QLabel#SettingsConnectivityResult[tone="lock"] {{
+    color: {t.status_offline_lock};
+}}
+QLabel#SettingsFeedback[tone="err"],
+QLabel#SettingsConnectivityResult[tone="err"] {{
     color: {err_color};
 }}
 QTabWidget#SettingsLegalTabs::pane {{
@@ -376,6 +500,26 @@ class _CalmComboBox(QComboBox):
         path.lineTo(QPointF(cx + 4.0, cy - 2.0))
         painter.drawPath(path)
         painter.end()
+
+
+class _AsrModelComboBox(_CalmComboBox):
+    """Dynamic ASR model combobox storing `model_id` in `UserRole` and `engine` in `ASR_ENGINE_ROLE`.
+
+    Falls back to matching `ASR_ENGINE_ROLE` when `findData(value)` is queried with an engine key
+    so both exact model-ID selection and legacy engine-name lookups work seamlessly.
+    """
+
+    def findData(
+        self,
+        data: Any,
+        /,
+        role: int = ASR_MODEL_ID_ROLE,
+        flags: Qt.MatchFlag = Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchCaseSensitive,
+    ) -> int:
+        idx = super().findData(data, role, flags)
+        if idx < 0 and role == ASR_MODEL_ID_ROLE:
+            return super().findData(data, ASR_ENGINE_ROLE, flags)
+        return idx
 
 
 class _CalmSpinBox(QSpinBox):
@@ -468,6 +612,7 @@ class SettingsCenterPanel(QWidget):
     theme_mode_changed = Signal(str)
     config_changed = Signal(object)
     category_changed = Signal(str)
+    _connectivity_probe_finished = Signal(int, bool, int, str, bool)
 
     def __init__(
         self,
@@ -481,6 +626,9 @@ class SettingsCenterPanel(QWidget):
         file_picker: FilePicker | None = None,
         dir_picker: DirPicker | None = None,
         directory_opener: DirectoryOpener | None = None,
+        system_proxy_detector: SystemProxyDetector | None = None,
+        connectivity_tester: ConnectivityTester | None = None,
+        connectivity_transport: httpx.BaseTransport | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -505,15 +653,29 @@ class SettingsCenterPanel(QWidget):
         self._file_picker = file_picker
         self._dir_picker = dir_picker
         self._directory_opener = directory_opener if directory_opener is not None else _default_open_directory
+        self._system_proxy_detector = (
+            system_proxy_detector if system_proxy_detector is not None else detect_system_proxy
+        )
+        self._connectivity_tester = connectivity_tester
+        self._connectivity_transport = connectivity_transport
+
         self._config: WieldConfig = self._config_manager.load()
+        self._privacy_lock: bool = bool(self._config.privacy_lock)
+        self._selected_proxy_mode: ProxyMode = self._config.network.proxy_mode
+        self._proxy_mode_buttons: dict[ProxyMode, QPushButton] = {}
+        self._asr_options: tuple[AsrModelOption, ...] = ()
+        self._connectivity_req_id: int = 0
+        self._connectivity_busy: bool = False
         self._current_category: SettingsCategoryId = "appearance"
         self._page_widgets: dict[SettingsCategoryId, QWidget] = {}
 
         self.setObjectName("SettingsCenterPanel")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
+        self._connectivity_probe_finished.connect(self._on_connectivity_probe_finished)
         self._build_ui()
         self.load_from_config(self._config)
+        self.refresh_system_proxy()
         self.set_category("appearance")
         self._apply_theme_qss()
         self._theme.theme_changed.connect(self._on_theme_updated)
@@ -530,6 +692,7 @@ class SettingsCenterPanel(QWidget):
         builders: dict[SettingsCategoryId, Callable[[], QWidget]] = {
             "appearance": self._build_appearance_page,
             "storage": self._build_storage_page,
+            "network": self._build_network_page,
             "sources": self._build_sources_page,
             "asr": self._build_asr_page,
             "about": self._build_about_page,
@@ -566,7 +729,7 @@ class SettingsCenterPanel(QWidget):
         self._save_btn = _make_btn(
             "保存设置",
             object_name="SettingsPrimaryBtn",
-            accessible_name="保存目录、下载源与 ASR 设置",
+            accessible_name="保存目录、网络代理、下载源与 ASR 设置",
             tooltip="校验并原子写入 config.toml（完整保留用户注释）",
             parent=self._footer_bar,
         )
@@ -812,7 +975,214 @@ class SettingsCenterPanel(QWidget):
         return scroll
 
     # ------------------------------------------------------------------
-    # Category 3: 下载源与工具
+    # Category 3: 网络与代理
+    # ------------------------------------------------------------------
+
+    def _build_network_page(self) -> QWidget:
+        scroll, body, layout = self._create_category_page("network")
+        layout.setSpacing(10)
+
+        # 1. Privacy & Loopback Safety Banner (flat tonal strip)
+        self._privacy_banner = QFrame(body)
+        self._privacy_banner.setObjectName("SettingsPrivacyBanner")
+        self._privacy_banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        banner_layout = QVBoxLayout(self._privacy_banner)
+        banner_layout.setContentsMargins(14, 10, 14, 10)
+        banner_layout.setSpacing(4)
+
+        banner_head = QHBoxLayout()
+        banner_head.setContentsMargins(0, 0, 0, 0)
+        banner_head.setSpacing(10)
+
+        self._privacy_banner_title = QLabel("纯离线隐私锁与本地回环隔离", self._privacy_banner)
+        self._privacy_banner_title.setObjectName("SettingsPrivacyBannerTitle")
+        banner_head.addWidget(self._privacy_banner_title, 1)
+
+        self._privacy_banner_pill = QLabel("", self._privacy_banner)
+        self._privacy_banner_pill.setObjectName("SettingsPrivacyBannerPill")
+        self._privacy_banner_pill.setAccessibleName("纯离线隐私锁当前状态")
+        banner_head.addWidget(self._privacy_banner_pill, 0)
+        banner_layout.addLayout(banner_head)
+
+        self._privacy_banner_body = QLabel("", self._privacy_banner)
+        self._privacy_banner_body.setObjectName("SettingsPrivacyBannerBody")
+        self._privacy_banner_body.setWordWrap(True)
+        banner_layout.addWidget(self._privacy_banner_body)
+        layout.addWidget(self._privacy_banner)
+
+        # 2. Proxy mode segmented control
+        mode_col = QVBoxLayout()
+        mode_col.setContentsMargins(0, 2, 0, 0)
+        mode_col.setSpacing(4)
+        mode_col.addWidget(self._field_label("代理模式", body))
+        mode_col.addWidget(
+            self._field_hint(
+                "控制模型下载与 Hugging Face 搜索的出站代理策略；保存后立即对后续外网请求生效。",
+                body,
+            )
+        )
+
+        track = QFrame(body)
+        track.setObjectName("SettingsSegmentTrack")
+        track.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        track_layout = QHBoxLayout(track)
+        track_layout.setContentsMargins(3, 3, 3, 3)
+        track_layout.setSpacing(4)
+
+        self._proxy_mode_group = QButtonGroup(self)
+        self._proxy_mode_group.setExclusive(True)
+        mode_tooltips: dict[ProxyMode, str] = {
+            "system": "自动读取操作系统与环境变量中的代理配置（推荐）",
+            "direct": "忽略系统与环境变量代理，所有允许的外网请求均直接连接",
+            "custom": "使用下方手动填写的 HTTP / HTTPS / SOCKS5 代理地址",
+        }
+        for mode_key, mode_label in PROXY_MODE_OPTIONS:
+            btn = _make_btn(
+                mode_label,
+                object_name="SettingsProxyModeBtn",
+                accessible_name=f"代理模式：{mode_label}",
+                tooltip=mode_tooltips[mode_key],
+                parent=track,
+                checkable=True,
+            )
+            btn.setMinimumHeight(34)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            btn.clicked.connect(self._make_proxy_mode_handler(mode_key))
+            self._proxy_mode_group.addButton(btn)
+            self._proxy_mode_buttons[mode_key] = btn
+            track_layout.addWidget(btn, 1)
+
+        mode_col.addWidget(track)
+        layout.addLayout(mode_col)
+
+        # 3. Current system proxy detection (read-only) + quiet ghost redetect button
+        sys_col = QVBoxLayout()
+        sys_col.setContentsMargins(0, 2, 0, 0)
+        sys_col.setSpacing(4)
+        sys_col.addWidget(self._field_label("当前系统代理探测（只读）", body))
+
+        sys_row = QHBoxLayout()
+        sys_row.setContentsMargins(0, 0, 0, 0)
+        sys_row.setSpacing(8)
+
+        self._system_proxy_field = self._make_readonly("当前系统代理探测结果", body)
+        sys_row.addWidget(self._system_proxy_field, 1)
+
+        self._redetect_proxy_btn = _make_btn(
+            "重新探测",
+            object_name="SettingsGhostBtn",
+            accessible_name="重新探测系统代理",
+            tooltip="重新读取当前操作系统与环境变量中的出站代理设置（内嵌凭据自动脱敏）",
+            parent=body,
+        )
+        self._redetect_proxy_btn.clicked.connect(self._on_redetect_system_proxy)
+        sys_row.addWidget(self._redetect_proxy_btn, 0)
+        sys_col.addLayout(sys_row)
+
+        self._system_proxy_hint = QLabel("", body)
+        self._system_proxy_hint.setObjectName("SettingsFieldHint")
+        self._system_proxy_hint.setWordWrap(True)
+        sys_col.addWidget(self._system_proxy_hint)
+        layout.addLayout(sys_col)
+
+        layout.addWidget(self._divider(body))
+
+        # 4. Manual proxy URL input with live/save validation
+        url_col = QVBoxLayout()
+        url_col.setContentsMargins(0, 0, 0, 0)
+        url_col.setSpacing(4)
+        url_col.addWidget(self._field_label("手动代理地址", body))
+        url_col.addWidget(
+            self._field_hint(
+                "仅在「手动配置代理」模式下生效；支持 http://、https://、socks5://、socks5h://，禁止内嵌账号密码。",
+                body,
+            )
+        )
+
+        self._proxy_url_input = QLineEdit(body)
+        self._proxy_url_input.setObjectName("SettingsInput")
+        self._proxy_url_input.setMinimumHeight(34)
+        self._proxy_url_input.setPlaceholderText("http://127.0.0.1:8080 或 socks5://127.0.0.1:1080")
+        self._proxy_url_input.setAccessibleName("手动代理地址")
+        self._proxy_url_input.setToolTip("填写手动出站代理地址（禁止包含 user:pass@ 明文凭据）")
+        self._proxy_url_input.textChanged.connect(self._on_proxy_url_text_changed)
+        url_col.addWidget(self._proxy_url_input)
+
+        self._proxy_url_error_label = QLabel("", body)
+        self._proxy_url_error_label.setObjectName("SettingsInlineError")
+        self._proxy_url_error_label.setWordWrap(True)
+        self._proxy_url_error_label.setAccessibleName("手动代理地址校验提示")
+        self._proxy_url_error_label.setVisible(False)
+        url_col.addWidget(self._proxy_url_error_label)
+        layout.addLayout(url_col)
+
+        # 5. NO_PROXY bypass list
+        bypass_col = QVBoxLayout()
+        bypass_col.setContentsMargins(0, 0, 0, 0)
+        bypass_col.setSpacing(4)
+        bypass_col.addWidget(self._field_label("不走代理列表（NO_PROXY）", body))
+
+        self._no_proxy_input = QLineEdit(body)
+        self._no_proxy_input.setObjectName("SettingsInput")
+        self._no_proxy_input.setMinimumHeight(34)
+        self._no_proxy_input.setPlaceholderText("例如：.corp.local, 10.0.0.0/8")
+        self._no_proxy_input.setAccessibleName("不走代理列表")
+        self._no_proxy_input.setToolTip("以英文逗号分隔不经过代理的主机名后缀或网段")
+        bypass_col.addWidget(self._no_proxy_input)
+
+        bypass_col.addWidget(
+            self._field_hint(
+                "以英文逗号分隔需直连的域名或网段；127.0.0.1, localhost, ::1 始终自动绕过代理且不可覆盖。",
+                body,
+            )
+        )
+        layout.addLayout(bypass_col)
+
+        layout.addWidget(self._divider(body))
+
+        # 6. Connectivity test section using live draft values
+        probe_col = QVBoxLayout()
+        probe_col.setContentsMargins(0, 0, 0, 0)
+        probe_col.setSpacing(6)
+
+        probe_header = QVBoxLayout()
+        probe_header.setContentsMargins(0, 0, 0, 0)
+        probe_header.setSpacing(2)
+        probe_header.addWidget(self._field_label("连通性测试", body))
+        self._connectivity_target_label = QLabel("", body)
+        self._connectivity_target_label.setObjectName("SettingsFieldHint")
+        self._connectivity_target_label.setWordWrap(True)
+        probe_header.addWidget(self._connectivity_target_label)
+        probe_col.addLayout(probe_header)
+
+        probe_row = QHBoxLayout()
+        probe_row.setContentsMargins(0, 0, 0, 0)
+        probe_row.setSpacing(12)
+
+        self._test_connectivity_btn = _make_btn(
+            "测试 Hugging Face 连通性",
+            object_name="SettingsTonalBtn",
+            accessible_name="测试 Hugging Face 连通性",
+            tooltip="使用当前表单草稿中的代理模式、地址与绕过列表探测目标 Hugging Face 端点连通性",
+            parent=body,
+        )
+        self._test_connectivity_btn.clicked.connect(self._on_test_connectivity_clicked)
+        probe_row.addWidget(self._test_connectivity_btn, 0)
+
+        self._connectivity_result_label = QLabel("", body)
+        self._connectivity_result_label.setObjectName("SettingsConnectivityResult")
+        self._connectivity_result_label.setWordWrap(True)
+        self._connectivity_result_label.setAccessibleName("连通性测试结果")
+        probe_row.addWidget(self._connectivity_result_label, 1)
+
+        probe_col.addLayout(probe_row)
+        layout.addLayout(probe_col)
+
+        layout.addStretch(1)
+        return scroll
+
+    # ------------------------------------------------------------------
+    # Category 4: 下载源与工具
     # ------------------------------------------------------------------
 
     def _build_sources_page(self) -> QWidget:
@@ -855,6 +1225,7 @@ class SettingsCenterPanel(QWidget):
         self._hf_endpoint_input.setMinimumHeight(36)
         self._hf_endpoint_input.setPlaceholderText("留空默认直连官方源 https://huggingface.co（DEC-019）")
         self._hf_endpoint_input.setAccessibleName("自定义 HF_ENDPOINT")
+        self._hf_endpoint_input.textChanged.connect(self._refresh_connectivity_target_hint)
         hf_row.addWidget(self._hf_endpoint_input, 1)
 
         self._clear_hf_btn = _make_btn(
@@ -953,28 +1324,36 @@ class SettingsCenterPanel(QWidget):
         return scroll
 
     # ------------------------------------------------------------------
-    # Category 4: 语音识别（ASR）
+    # Category 5: 语音识别（ASR）
     # ------------------------------------------------------------------
 
     def _build_asr_page(self) -> QWidget:
         scroll, body, layout = self._create_category_page("asr")
 
-        # Default ASR engine
+        # Default ASR model / engine (dynamically populated from curated catalog + custom HF models)
         engine_col = QVBoxLayout()
         engine_col.setContentsMargins(0, 2, 0, 2)
         engine_col.setSpacing(6)
-        engine_col.addWidget(self._field_label("默认识别引擎", body))
+        engine_col.addWidget(self._field_label("默认识别模型与引擎", body))
         engine_col.addWidget(
-            self._field_hint("切换引擎时会自动与对应的默认本地模型权重（default_model_id）保持联动一致。", body)
+            self._field_hint(
+                "动态列出全部精选普通话 / 多语种 INT8 模型及从模型中心下载的自定义 Hugging Face 模型，"
+                "保存时同步更新 default_model_id 与 default_engine。",
+                body,
+            )
         )
-        self._asr_engine_combo = _CalmComboBox(theme=self._theme, parent=body)
+        self._asr_engine_combo = _AsrModelComboBox(theme=self._theme, parent=body)
         self._asr_engine_combo.setObjectName("SettingsCombo")
         self._asr_engine_combo.setMinimumHeight(36)
-        self._asr_engine_combo.setAccessibleName("默认 ASR 引擎")
-        self._asr_engine_combo.setToolTip("选择字幕工坊离线转写默认使用的语音识别引擎")
-        for engine_key, engine_label in ASR_ENGINE_OPTIONS:
-            self._asr_engine_combo.addItem(engine_label, engine_key)
+        self._asr_engine_combo.setAccessibleName("默认 ASR 模型与引擎")
+        self._asr_engine_combo.setToolTip("选择字幕工坊离线转写默认使用的语音识别模型与引擎")
+        self._asr_engine_combo.currentIndexChanged.connect(self._on_asr_model_combo_changed)
         engine_col.addWidget(self._asr_engine_combo)
+
+        self._asr_selected_meta_label = QLabel("", body)
+        self._asr_selected_meta_label.setObjectName("SettingsAsrMeta")
+        self._asr_selected_meta_label.setWordWrap(True)
+        engine_col.addWidget(self._asr_selected_meta_label)
         layout.addLayout(engine_col)
 
         # Default language
@@ -1044,7 +1423,7 @@ class SettingsCenterPanel(QWidget):
         return scroll
 
     # ------------------------------------------------------------------
-    # Category 5: 关于与许可
+    # Category 6: 关于与许可
     # ------------------------------------------------------------------
 
     def _build_about_page(self) -> QWidget:
@@ -1196,7 +1575,7 @@ class SettingsCenterPanel(QWidget):
         return block
 
     # ------------------------------------------------------------------
-    # Properties & Accessors (Backward-Compatible + New Category API)
+    # Properties & Accessors (Backward-Compatible + Network/ASR API)
     # ------------------------------------------------------------------
 
     @property
@@ -1232,8 +1611,97 @@ class SettingsCenterPanel(QWidget):
         return self._mpv_input
 
     @property
+    def privacy_lock(self) -> bool:
+        return self._privacy_lock
+
+    @property
+    def privacy_banner(self) -> QFrame:
+        return self._privacy_banner
+
+    @property
+    def privacy_banner_pill(self) -> QLabel:
+        return self._privacy_banner_pill
+
+    @property
+    def privacy_banner_body(self) -> QLabel:
+        return self._privacy_banner_body
+
+    @property
+    def proxy_mode(self) -> ProxyMode:
+        return self._selected_proxy_mode
+
+    def proxy_mode_button(self, mode: ProxyMode) -> QPushButton:
+        return self._proxy_mode_buttons[mode]
+
+    @property
+    def system_proxy_field(self) -> QLineEdit:
+        return self._system_proxy_field
+
+    @property
+    def system_proxy_hint(self) -> QLabel:
+        return self._system_proxy_hint
+
+    @property
+    def redetect_proxy_button(self) -> QPushButton:
+        return self._redetect_proxy_btn
+
+    @property
+    def proxy_url_input(self) -> QLineEdit:
+        return self._proxy_url_input
+
+    @property
+    def proxy_url_error_label(self) -> QLabel:
+        return self._proxy_url_error_label
+
+    @property
+    def no_proxy_input(self) -> QLineEdit:
+        return self._no_proxy_input
+
+    @property
+    def connectivity_target_label(self) -> QLabel:
+        return self._connectivity_target_label
+
+    @property
+    def test_connectivity_button(self) -> QPushButton:
+        return self._test_connectivity_btn
+
+    @property
+    def connectivity_result_label(self) -> QLabel:
+        return self._connectivity_result_label
+
+    @property
     def asr_engine_combo(self) -> QComboBox:
         return self._asr_engine_combo
+
+    @property
+    def asr_model_combo(self) -> QComboBox:
+        return self._asr_engine_combo
+
+    @property
+    def asr_selected_meta_label(self) -> QLabel:
+        return self._asr_selected_meta_label
+
+    def asr_model_options(self) -> tuple[AsrModelOption, ...]:
+        return self._asr_options
+
+    def select_asr_model(self, model_id: str) -> bool:
+        idx = self._asr_engine_combo.findData(model_id.strip(), ASR_MODEL_ID_ROLE)
+        if idx < 0:
+            return False
+        self._asr_engine_combo.setCurrentIndex(idx)
+        return True
+
+    def selected_asr_model_id(self) -> str:
+        raw = self._asr_engine_combo.currentData(ASR_MODEL_ID_ROLE)
+        return str(raw).strip() if isinstance(raw, str) else ""
+
+    def selected_asr_engine(self) -> AsrEngineName:
+        raw = self._asr_engine_combo.currentData(ASR_ENGINE_ROLE)
+        if isinstance(raw, str):
+            parsed = parse_asr_engine(raw)
+            if parsed is not None:
+                return parsed
+        return "sensevoice"
 
     @property
     def asr_language_combo(self) -> QComboBox:
@@ -1246,6 +1714,10 @@ class SettingsCenterPanel(QWidget):
     @property
     def asr_threads_spinbox(self) -> QSpinBox:
         return self._asr_threads_spin
+
+    @property
+    def reset_button(self) -> QPushButton:
+        return self._reset_btn
 
     @property
     def save_button(self) -> QPushButton:
@@ -1299,8 +1771,249 @@ class SettingsCenterPanel(QWidget):
         self._current_category = valid
         self._category_stack.setCurrentWidget(self._page_widgets[valid])
         self._footer_bar.setVisible(valid != "about")
+        if valid == "network":
+            self._refresh_connectivity_target_hint()
         if changed:
             self.category_changed.emit(valid)
+
+    # ------------------------------------------------------------------
+    # Network & Privacy Lock Helpers
+    # ------------------------------------------------------------------
+
+    def set_privacy_lock(self, enabled: bool) -> None:
+        """Update live Offline Privacy Lock status shown on the Network & Proxy banner."""
+        self._privacy_lock = bool(enabled)
+        self._refresh_privacy_banner()
+
+    def _refresh_privacy_banner(self) -> None:
+        locked = self._privacy_lock
+        lock_prop = "true" if locked else "false"
+        self._privacy_banner.setProperty("privacyLock", lock_prop)
+        self._privacy_banner_title.setProperty("privacyLock", lock_prop)
+        self._privacy_banner_pill.setProperty("privacyLock", lock_prop)
+
+        if locked:
+            self._privacy_banner_pill.setText("纯离线隐私锁：已开启")
+            self._privacy_banner_body.setText(
+                "全局「纯离线隐私锁」当前已激活：代理配置已被覆盖，所有非回环外网请求均在传输层物理阻断"
+                "（0 字节外发）；L0 ↔ L1 本地回环通信（127.0.0.1 / ::1 / localhost，trust_env=False）保持直连可用。"
+            )
+        else:
+            self._privacy_banner_pill.setText("纯离线隐私锁：未开启")
+            self._privacy_banner_body.setText(
+                "L0 ↔ L1 本地回环通信（127.0.0.1 / ::1 / localhost）始终强制直连（trust_env=False），"
+                "绝不经过任何代理。开启全局「纯离线隐私锁」后，将立即覆盖代理配置"
+                "并物理阻断一切非回环外网请求（0 字节外发）。"
+            )
+
+        repolish_widget(self._privacy_banner)
+        repolish_widget(self._privacy_banner_title)
+        repolish_widget(self._privacy_banner_pill)
+
+    def _make_proxy_mode_handler(self, mode: ProxyMode) -> Callable[[bool], None]:
+        def _handle(_checked: bool = False) -> None:
+            self.set_proxy_mode(mode)
+
+        return _handle
+
+    def set_proxy_mode(self, mode: ProxyMode) -> None:
+        """Select a proxy mode in the form and toggle manual proxy URL availability."""
+        valid_mode = parse_proxy_mode(mode)
+        self._selected_proxy_mode = valid_mode
+        for key, btn in self._proxy_mode_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(key == valid_mode)
+            btn.blockSignals(False)
+            btn.update()
+        self._proxy_url_input.setEnabled(valid_mode == "custom")
+        self._validate_proxy_url_live(show_empty_error=False)
+
+    def refresh_system_proxy(self) -> SystemProxyInfo:
+        """Probe OS/environment proxy settings and render the redacted read-only summary."""
+        info = self._system_proxy_detector()
+        self._system_proxy_field.setText(info.summary or "Direct (no system proxy detected)")
+        self._system_proxy_field.setCursorPosition(0)
+        if info.enabled:
+            self._system_proxy_hint.setText(
+                "已探测到系统/环境代理（内嵌凭据已自动脱敏）；仅在「跟随系统代理」模式下生效。"
+            )
+        else:
+            self._system_proxy_hint.setText("未检测到系统代理；「跟随系统代理」模式下将按直连方式请求目标地址。")
+        return info
+
+    def _on_redetect_system_proxy(self) -> None:
+        self.refresh_system_proxy()
+
+    def _on_proxy_url_text_changed(self, _text: str) -> None:
+        self._validate_proxy_url_live(show_empty_error=False)
+
+    def _validate_proxy_url_live(self, *, show_empty_error: bool) -> str | None:
+        raw = self._proxy_url_input.text()
+        required = show_empty_error and self._selected_proxy_mode == "custom"
+        _, err = validate_proxy_url_input(raw, required=required)
+        if err is not None:
+            self._proxy_url_error_label.setText(err)
+            self._proxy_url_error_label.setVisible(True)
+        else:
+            self._proxy_url_error_label.setText("")
+            self._proxy_url_error_label.setVisible(False)
+        return err
+
+    def _refresh_connectivity_target_hint(self, *_args: object) -> None:
+        raw = self._hf_endpoint_input.text().strip().rstrip("/")
+        target = raw if raw else OFFICIAL_HUGGINGFACE_BASE
+        self._connectivity_target_label.setText(f"使用当前表单中的代理草稿配置与离线隐私锁状态测试目标端点：{target}")
+
+    def _set_connectivity_result(self, message: str, *, tone: str) -> None:
+        self._connectivity_result_label.setText(message)
+        self._connectivity_result_label.setProperty("tone", tone)
+        repolish_widget(self._connectivity_result_label)
+
+    def _on_test_connectivity_clicked(self) -> None:
+        self.start_connectivity_test()
+
+    def start_connectivity_test(self) -> bool:
+        """Run a background connectivity probe using live draft form values; returns False on invalid input."""
+        if self._connectivity_busy:
+            return False
+
+        proxy_mode = self._selected_proxy_mode
+        proxy_err = self._validate_proxy_url_live(show_empty_error=(proxy_mode == "custom"))
+        if proxy_err is not None:
+            self._set_connectivity_result(f"连接失败：{proxy_err}", tone="err")
+            return False
+
+        raw_hf = self._hf_endpoint_input.text()
+        try:
+            target_url = resolve_connectivity_probe_url(raw_hf)
+        except ValueError as exc:
+            self._set_connectivity_result(f"连接失败：自定义 HF_ENDPOINT 无效（{exc}）", tone="err")
+            return False
+
+        draft_url = self._proxy_url_input.text().strip()
+        draft_no_proxy = self._no_proxy_input.text().strip()
+        try:
+            draft_network = NetworkConfig(
+                proxy_mode=proxy_mode,
+                proxy_url=draft_url,
+                no_proxy=draft_no_proxy,
+            )
+        except ValueError as exc:
+            self._set_connectivity_result(f"连接失败：{exc}", tone="err")
+            return False
+
+        draft_privacy_lock = bool(self._privacy_lock)
+        self._connectivity_req_id += 1
+        req_id = self._connectivity_req_id
+        self._connectivity_busy = True
+        self._test_connectivity_btn.setEnabled(False)
+        self._set_connectivity_result("正在测试连通性...", tone="busy")
+
+        tester = self._connectivity_tester
+        transport = self._connectivity_transport
+
+        def _worker() -> None:
+            started = time.monotonic()
+            ok = False
+            elapsed_ms = 0
+            detail = ""
+            blocked = False
+            try:
+                if tester is not None:
+                    ok, _status, detail = tester(target_url, draft_network, draft_privacy_lock)
+                else:
+                    ok, _status, detail = test_endpoint_connectivity(
+                        target_url,
+                        network_cfg=draft_network,
+                        privacy_lock=draft_privacy_lock,
+                        timeout_sec=5.0,
+                        transport=transport,
+                    )
+                match = _ELAPSED_MS_RE.search(detail)
+                if match is not None:
+                    elapsed_ms = int(match.group(1))
+                else:
+                    elapsed_ms = max(0, int(round((time.monotonic() - started) * 1000.0)))
+            except OfflinePrivacyBlockedError:
+                ok = False
+                blocked = True
+                elapsed_ms = 0
+                detail = _PRIVACY_BLOCKED_MSG_ZH
+            except Exception as exc:
+                ok = False
+                elapsed_ms = max(0, int(round((time.monotonic() - started) * 1000.0)))
+                detail = str(exc) or exc.__class__.__name__
+
+            if shiboken6.isValid(self):
+                self._connectivity_probe_finished.emit(req_id, ok, elapsed_ms, detail, blocked)
+
+        threading.Thread(
+            target=_worker,
+            name=f"wield-connectivity-probe-{req_id}",
+            daemon=True,
+        ).start()
+        return True
+
+    def _on_connectivity_probe_finished(
+        self,
+        req_id: int,
+        ok: bool,
+        elapsed_ms: int,
+        detail: str,
+        blocked: bool,
+    ) -> None:
+        if req_id != self._connectivity_req_id:
+            return
+        self._connectivity_busy = False
+        self._test_connectivity_btn.setEnabled(True)
+        if blocked:
+            self._set_connectivity_result(_PRIVACY_BLOCKED_MSG_ZH, tone="lock")
+        elif ok:
+            self._set_connectivity_result(f"连通正常 · {elapsed_ms} ms", tone="ok")
+        else:
+            self._set_connectivity_result(f"连接失败：{detail}", tone="err")
+
+    # ------------------------------------------------------------------
+    # Dynamic ASR Model Selector Helpers
+    # ------------------------------------------------------------------
+
+    def _rebuild_asr_model_combo(self, config: WieldConfig) -> None:
+        options = list_asr_model_options(config)
+        self._asr_options = options
+
+        self._asr_engine_combo.blockSignals(True)
+        self._asr_engine_combo.clear()
+        for opt in options:
+            idx = self._asr_engine_combo.count()
+            self._asr_engine_combo.addItem(opt.label, opt.model_id)
+            self._asr_engine_combo.setItemData(idx, opt.engine, ASR_ENGINE_ROLE)
+            tip = f"模型 ID：{opt.model_id} · 引擎：{opt.engine}"
+            if opt.hf_repo_id:
+                tip = f"{tip} · HF：{opt.hf_repo_id}"
+            self._asr_engine_combo.setItemData(idx, tip, Qt.ItemDataRole.ToolTipRole)
+
+        target_idx = -1
+        if config.asr.default_model_id.strip():
+            target_idx = self._asr_engine_combo.findData(config.asr.default_model_id.strip(), ASR_MODEL_ID_ROLE)
+        if target_idx < 0:
+            target_idx = self._asr_engine_combo.findData(config.asr.default_engine, ASR_ENGINE_ROLE)
+        self._asr_engine_combo.setCurrentIndex(target_idx if target_idx >= 0 else 0)
+        self._asr_engine_combo.blockSignals(False)
+        self._refresh_asr_selected_meta()
+
+    def _on_asr_model_combo_changed(self, _index: int) -> None:
+        self._refresh_asr_selected_meta()
+
+    def _refresh_asr_selected_meta(self) -> None:
+        idx = self._asr_engine_combo.currentIndex()
+        if 0 <= idx < len(self._asr_options):
+            opt = self._asr_options[idx]
+            origin = "自定义 HF" if opt.is_custom else "官方精选"
+            self._asr_selected_meta_label.setText(
+                f"当前选定：引擎 {opt.engine}  ·  模型 ID {opt.model_id}  ·  {origin}"
+            )
+        else:
+            self._asr_selected_meta_label.setText("")
 
     # ------------------------------------------------------------------
     # Data Binding & Actions
@@ -1309,6 +2022,8 @@ class SettingsCenterPanel(QWidget):
     def load_from_config(self, config: WieldConfig) -> None:
         """Populate every form widget from `config` without emitting spurious change signals."""
         self._config = config.model_copy(deep=True)
+        self._privacy_lock = bool(config.privacy_lock)
+        self._refresh_privacy_banner()
 
         self._theme_combo.blockSignals(True)
         idx = self._theme_combo.findData(config.theme)
@@ -1334,8 +2049,16 @@ class SettingsCenterPanel(QWidget):
         self._ffmpeg_input.setText(config.tool_paths.get("ffmpeg", ""))
         self._mpv_input.setText(config.tool_paths.get("mpv", ""))
 
-        eng_idx = self._asr_engine_combo.findData(config.asr.default_engine)
-        self._asr_engine_combo.setCurrentIndex(eng_idx if eng_idx >= 0 else 0)
+        # Network & proxy fields
+        self._proxy_url_input.blockSignals(True)
+        self._proxy_url_input.setText(config.network.proxy_url)
+        self._proxy_url_input.blockSignals(False)
+        self._no_proxy_input.setText(config.network.no_proxy)
+        self.set_proxy_mode(config.network.proxy_mode)
+        self._refresh_connectivity_target_hint()
+
+        # Dynamic ASR model selector + parameters
+        self._rebuild_asr_model_combo(config)
         self._asr_language_combo.setCurrentText(config.asr.language)
         self._asr_vad_check.setChecked(bool(config.asr.vad_enabled))
         self._asr_threads_spin.setValue(int(config.asr.num_threads))
@@ -1420,16 +2143,15 @@ class SettingsCenterPanel(QWidget):
         self._view_notices_btn.blockSignals(False)
 
     def save_settings(self) -> bool:
-        """Validate and atomically persist directory, download source, and ASR defaults."""
-        raw_engine = self._asr_engine_combo.currentData()
-        engine: AsrEngineName
-        if raw_engine == "paraformer":
-            engine = "paraformer"
-        elif raw_engine == "whisper":
-            engine = "whisper"
-        else:
-            engine = "sensevoice"
+        """Validate and atomically persist directory, network proxy, download source, and ASR defaults."""
+        proxy_mode = self._selected_proxy_mode
+        proxy_err = self._validate_proxy_url_live(show_empty_error=(proxy_mode == "custom"))
+        if proxy_err is not None:
+            self._set_feedback(f"配置校验失败：{proxy_err}", error=True)
+            return False
 
+        selected_model_id = self.selected_asr_model_id()
+        selected_engine = self.selected_asr_engine()
         follow_accent = (
             self._follow_accent_check.isChecked() if config_supports_follow_system_accent(self._config) else None
         )
@@ -1442,7 +2164,11 @@ class SettingsCenterPanel(QWidget):
                 custom_hf_endpoint=self._hf_endpoint_input.text(),
                 ffmpeg_path=self._ffmpeg_input.text(),
                 mpv_path=self._mpv_input.text(),
-                asr_engine=engine,
+                network_proxy_mode=proxy_mode,
+                network_proxy_url=self._proxy_url_input.text(),
+                network_no_proxy=self._no_proxy_input.text(),
+                asr_engine=selected_engine,
+                asr_model_id=selected_model_id or None,
                 asr_language=self._asr_language_combo.currentText(),
                 asr_vad_enabled=self._asr_vad_check.isChecked(),
                 asr_num_threads=self._asr_threads_spin.value(),
@@ -1470,9 +2196,13 @@ class SettingsCenterPanel(QWidget):
 
 
 __all__ = [
+    "ASR_ENGINE_ROLE",
+    "ASR_MODEL_ID_ROLE",
+    "ConnectivityTester",
     "DirPicker",
     "DirectoryOpener",
     "FilePicker",
     "SettingsCenterPanel",
+    "SystemProxyDetector",
     "ThemeSwitchCallback",
 ]

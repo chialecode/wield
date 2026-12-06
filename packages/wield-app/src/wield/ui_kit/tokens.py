@@ -159,6 +159,8 @@ class WieldColorTokens:
     text_muted: str
     border_hairline: str
     border_strong: str
+    border_hairline_solid: str
+    border_strong_solid: str
     status_ok: str
     status_warn: str
     status_err: str
@@ -195,6 +197,8 @@ class WieldColorTokens:
             "text.muted": self.text_muted,
             "border.hairline": self.border_hairline,
             "border.strong": self.border_strong,
+            "border.hairlineSolid": self.border_hairline_solid,
+            "border.strongSolid": self.border_strong_solid,
             "status.ok": self.status_ok,
             "status.warn": self.status_warn,
             "status.err": self.status_err,
@@ -265,6 +269,8 @@ def build_color_tokens(
         surface_selected = "rgba(255, 255, 255, 0.10)"
         border_hairline = "#FFFFFF" if high_contrast else "rgba(255, 255, 255, 0.06)"
         border_strong = "#FFFFFF" if high_contrast else "rgba(255, 255, 255, 0.13)"
+        border_hairline_solid = "#FFFFFF" if high_contrast else "#252529"
+        border_strong_solid = "#FFFFFF" if high_contrast else "#3A3A40"
         status_err = "#D48A8A"
         offline_lock = "#2DD4BF"
         return WieldColorTokens(
@@ -286,6 +292,8 @@ def build_color_tokens(
             text_muted="#82828E",
             border_hairline=border_hairline,
             border_strong=border_strong,
+            border_hairline_solid=border_hairline_solid,
+            border_strong_solid=border_strong_solid,
             status_ok="#6CCB5F",
             status_warn="#E5B84B",
             status_err=status_err,
@@ -316,6 +324,8 @@ def build_color_tokens(
     surface_selected = "rgba(0, 0, 0, 0.075)"
     border_hairline = "#1A1A1A" if high_contrast else "rgba(0, 0, 0, 0.06)"
     border_strong = "#1A1A1A" if high_contrast else "rgba(0, 0, 0, 0.13)"
+    border_hairline_solid = "#111111" if high_contrast else "#EBEBEF"
+    border_strong_solid = "#111111" if high_contrast else "#D6D6DE"
     status_err = "#B35656"
     offline_lock = "#0F766E"
     return WieldColorTokens(
@@ -337,6 +347,8 @@ def build_color_tokens(
         text_muted="#767676",
         border_hairline=border_hairline,
         border_strong=border_strong,
+        border_hairline_solid=border_hairline_solid,
+        border_strong_solid=border_strong_solid,
         status_ok="#107C10",
         status_warn="#9D5D00",
         status_err=status_err,
@@ -383,7 +395,7 @@ QWidget#WieldRootSurface[windowActive="false"] QLabel#WieldModuleTitle {{
 /* ---- 40px Custom Frameless Titlebar (minimal, border-light) ---- */
 QFrame#WieldTitleBar {{
     background-color: {t.surface_titlebar};
-    border-bottom: 1px solid {t.border_hairline};
+    border-bottom: 1px solid {t.border_hairline_solid};
 }}
 
 QFrame#WieldTitleBar[privacyLock="true"] {{
@@ -505,7 +517,7 @@ QPushButton#WieldCloseButton:hover {{
 /* ---- Region 1: 52px Left Icon Activity Rail (neutral monochrome pill) ---- */
 QFrame#WieldActivityRail {{
     background-color: {t.surface_rail};
-    border-right: 1px solid {t.border_hairline};
+    border-right: 1px solid {t.border_hairline_solid};
 }}
 
 QFrame#WieldRailDivider {{
@@ -531,23 +543,29 @@ QPushButton#WieldRailButton:checked {{
 }}
 
 /* ---- Regions 2, 3, 4, 5: Sidebars, Main Panel, Bottom Bar ---- */
+QWidget#WieldBodyRow,
+QWidget#WieldCenterContainer,
+QSplitter#WieldMainSplitter {{
+    background-color: {t.surface_canvas};
+}}
+
 QSplitter#WieldMainSplitter::handle {{
-    background-color: {t.border_hairline};
+    background-color: {t.border_hairline_solid};
     width: 1px;
 }}
 
 QSplitter#WieldMainSplitter::handle:hover {{
-    background-color: {t.border_strong};
+    background-color: {t.border_strong_solid};
 }}
 
 QFrame#WieldLeftSidebar {{
     background-color: {t.surface_sidebar};
-    border-right: 1px solid {t.border_hairline};
+    border: none;
 }}
 
 QFrame#WieldRightSidebar {{
     background-color: {t.surface_sidebar};
-    border-left: 1px solid {t.border_hairline};
+    border: none;
 }}
 
 QFrame#WieldMainPanel {{
@@ -556,7 +574,7 @@ QFrame#WieldMainPanel {{
 
 QFrame#WieldBottomBar {{
     background-color: {t.surface_canvas};
-    border-top: 1px solid {t.border_hairline};
+    border-top: 1px solid {t.border_hairline_solid};
 }}
 
 QFrame#WieldPaneHeader {{
@@ -648,7 +666,7 @@ QPushButton#WieldSubtleButton:disabled {{
 /* ---- 28px Global Status Bar (quiet, borderless) ---- */
 QFrame#WieldStatusBar {{
     background-color: {t.surface_statusbar};
-    border-top: 1px solid {t.border_hairline};
+    border-top: 1px solid {t.border_hairline_solid};
 }}
 
 QFrame#WieldStatusBar[privacyLock="true"] {{
@@ -822,6 +840,12 @@ QMenu::item {{
 QMenu::item:selected {{
     background-color: {t.surface_selected};
     color: {t.text_primary};
+}}
+
+QMenu::separator {{
+    height: 1px;
+    background-color: {t.border_hairline_solid};
+    margin: 4px 8px;
 }}
 
 QToolTip {{

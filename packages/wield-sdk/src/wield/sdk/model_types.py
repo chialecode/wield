@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -93,6 +93,7 @@ class ManagedAssetSpec:
     relative_target: str = ""
     description: str = ""
     default_recommended: bool = False
+    hf_repo_id: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -108,6 +109,7 @@ class ManagedAssetSpec:
             "relative_target": self.relative_target,
             "description": self.description,
             "default_recommended": self.default_recommended,
+            "hf_repo_id": self.hf_repo_id,
         }
 
     @classmethod
@@ -125,6 +127,93 @@ class ManagedAssetSpec:
             relative_target=str(payload.get("relative_target", "")),
             description=str(payload.get("description", "")),
             default_recommended=_coerce_bool(payload.get("default_recommended"), False),
+            hf_repo_id=str(payload.get("hf_repo_id", "")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class HfRepoFileEntry:
+    """Single verified file entry inside a Hugging Face model repository tree."""
+
+    path: str
+    size_bytes: int = 0
+    sha256: str = ""
+    lfs: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "path": self.path,
+            "size_bytes": self.size_bytes,
+            "sha256": self.sha256,
+            "lfs": self.lfs,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> HfRepoFileEntry:
+        return cls(
+            path=str(payload.get("path", "")),
+            size_bytes=_coerce_int(payload.get("size_bytes"), 0),
+            sha256=str(payload.get("sha256", "")),
+            lfs=_coerce_bool(payload.get("lfs"), False),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class HfSearchModelSummary:
+    """Normalized summary of a Hugging Face model repository returned by search or lookup."""
+
+    repo_id: str
+    author: str = ""
+    downloads: int = 0
+    likes: int = 0
+    license_spdx: str = ""
+    last_modified: str = ""
+    tags: tuple[str, ...] = ()
+    detected_engine: str = ""
+    estimated_size_bytes: int = 0
+    files: tuple[HfRepoFileEntry, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "repo_id": self.repo_id,
+            "author": self.author,
+            "downloads": self.downloads,
+            "likes": self.likes,
+            "license_spdx": self.license_spdx,
+            "last_modified": self.last_modified,
+            "tags": list(self.tags),
+            "detected_engine": self.detected_engine,
+            "estimated_size_bytes": self.estimated_size_bytes,
+            "files": [entry.to_dict() for entry in self.files],
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> HfSearchModelSummary:
+        raw_tags = payload.get("tags", ())
+        parsed_tags: list[str] = []
+        if isinstance(raw_tags, Sequence) and not isinstance(raw_tags, str | bytes):
+            parsed_tags = [str(tag) for tag in raw_tags]
+
+        raw_files = payload.get("files", ())
+        parsed_files: list[HfRepoFileEntry] = []
+        if isinstance(raw_files, Sequence) and not isinstance(raw_files, str | bytes):
+            for item in raw_files:
+                if isinstance(item, HfRepoFileEntry):
+                    parsed_files.append(item)
+                elif isinstance(item, Mapping):
+                    parsed_files.append(HfRepoFileEntry.from_dict(item))
+
+        return cls(
+            repo_id=str(payload.get("repo_id", "")),
+            author=str(payload.get("author", "")),
+            downloads=_coerce_int(payload.get("downloads"), 0),
+            likes=_coerce_int(payload.get("likes"), 0),
+            license_spdx=str(payload.get("license_spdx", "")),
+            last_modified=str(payload.get("last_modified", "")),
+            tags=tuple(parsed_tags),
+            detected_engine=str(payload.get("detected_engine", "")),
+            estimated_size_bytes=_coerce_int(payload.get("estimated_size_bytes"), 0),
+            files=tuple(parsed_files),
         )
 
 

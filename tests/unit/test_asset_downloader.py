@@ -210,7 +210,12 @@ def test_curated_asset_catalog_uses_official_sources_checksums_and_clean_env() -
         "mpv-win64",
         "silero-vad-v5",
         "sensevoice-small-int8",
+        "firered-asr2-ctc-int8",
+        "firered-asr2-aed-int8",
+        "funasr-nano-int8",
+        "qwen3-asr-0.6b-int8",
         "paraformer-zh-int8",
+        "whisper-large-v3-turbo-int8",
         "asr-env-cpu",
     }.issubset(ids)
 
@@ -220,12 +225,25 @@ def test_curated_asset_catalog_uses_official_sources_checksums_and_clean_env() -
         assert "hf-mirror" not in spec.official_url.lower()
         assert "tsinghua" not in spec.official_url.lower()
         assert "aliyun" not in spec.official_url.lower()
-        if spec.kind != AssetKind.COMPONENT_ENV:
+        recipe = ASSET_INSTALL_RECIPES[spec.asset_id]
+        if recipe.archive_format == "hf_repo":
+            assert spec.official_url.startswith("https://huggingface.co/")
+            assert spec.hf_repo_id
+            assert recipe.hf_files, f"{spec.asset_id} must declare verified hf_files"
+            assert sum(f.size_bytes for f in recipe.hf_files) == spec.size_bytes
+            for hf_file in recipe.hf_files:
+                assert sha_re.match(hf_file.sha256), (
+                    f"{spec.asset_id}/{hf_file.rel_path} must carry a verified 64-hex SHA-256"
+                )
+        elif spec.kind != AssetKind.COMPONENT_ENV:
             assert sha_re.match(spec.sha256), f"{spec.asset_id} must carry a verified 64-hex SHA-256"
 
     assert get_asset_spec("sensevoice-small-int8").default_recommended is True
+    assert get_asset_spec("firered-asr2-ctc-int8").default_recommended is True
     assert get_asset_spec("silero-vad-v5").default_recommended is True
+    assert get_asset_spec("silero-vad-v5").official_url.startswith("https://huggingface.co/csukuangfj/vad/")
     assert len(list_assets(AssetKind.BINARY_TOOL)) == 2
+    assert len(list_assets(AssetKind.ASR_MODEL)) == 7
 
     asr_env_recipe = ASSET_INSTALL_RECIPES["asr-env-cpu"]
     assert any(pkg.startswith("sherpa-onnx") for pkg in asr_env_recipe.env_packages)

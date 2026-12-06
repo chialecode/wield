@@ -43,6 +43,7 @@ Locked runtime dependencies in `uv.lock` (MVP-1 thin-core workspace):
 - `psutil` 7.2.2 — BSD-3-Clause (https://github.com/giampaolo/psutil)
 - `pydantic` 2.14.4 — MIT
 - `pydantic-core` 2.50.5 — MIT
+- `socksio` 1.0.0 — MIT (https://github.com/sethmlarson/socksio)
 - `starlette` 1.10.0 — BSD-3-Clause
 - `tomlkit` 0.15.3 — MIT (https://github.com/python-poetry/tomlkit)
 - `typing-extensions` 4.16.0 — PSF-2.0

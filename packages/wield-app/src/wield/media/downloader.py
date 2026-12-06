@@ -4,9 +4,12 @@ Enforces:
 - Hard Offline Privacy Lock via `OfflineGuardedTransport` (`httpx` transport layer + `trust_env=False`
   for loopback/offline safety, blocking non-loopback requests and redirect hops with zero bytes sent
   and zero external DNS resolution).
-- Chunked streaming to `<target>.wield.part` with HTTP `Range` resume, mid-transfer cancellation
-  preserving `.part`, progress emission (`AssetDownloadProgress`), and mandatory SHA-256 verification
-  before atomic `os.replace` or path-traversal-proof extraction (`.zip`, `.tar.bz2`/`.tar.gz`, `.7z`).
+- Explicit outbound proxy routing (`NetworkConfig` `system`/`direct`/`custom`, supporting HTTP/HTTPS/
+  SOCKS5/SOCKS5h via MIT `socksio`) strictly subordinate to Offline Privacy Lock and loopback bypass.
+- Chunked streaming to `.wield.part` with HTTP `Range` resume, mid-transfer cancellation preserving
+  `.part`, progress emission (`AssetDownloadProgress`), and mandatory SHA-256 verification before
+  atomic `os.replace`, path-traversal-proof archive extraction (`.zip`, `.tar.*`, `.7z`), or atomic
+  multi-file Hugging Face repository swap (`archive_format == "hf_repo"`).
 - Safe asset status inspection (`not_installed` / `installed` / `corrupted`), manual binary path
   overrides, read-only external directory protection (`readonly=True` mounts are never deleted), and
   active path resolution from `WieldPaths`.
@@ -20,13 +23,11 @@ import contextlib
 from datetime import UTC, datetime
 import hashlib
 import hmac
-import ipaddress
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
-import socket
 import stat
 import subprocess
 import sys
@@ -39,17 +40,35 @@ import zipfile
 
 import httpx
 
+from wield.core.config import NetworkConfig
 from wield.core.paths import WieldPaths, atomic_write_text
 from wield.media.asset_catalog import (
     FORBIDDEN_COMPONENT_PACKAGES,
     MANAGED_ASSETS,
+    AssetFileEntry,
     AssetInstallRecipe,
+    build_hf_file_url,
     get_install_recipe,
+    infer_archive_format_from_url,
     resolve_asset_target_path,
     resolve_download_url,
     validate_http_url,
 )
-from wield.sdk.model_types import AssetDownloadProgress, AssetInstallStatus, AssetKind, ManagedAssetSpec
+from wield.media.network import (
+    AssetDownloadError,
+    OfflineGuardedTransport,
+    OfflinePrivacyBlockedError,
+    assert_url_allowed_by_privacy_lock,
+    build_subprocess_proxy_env,
+    is_loopback_host,
+)
+from wield.sdk.model_types import (
+    AssetDownloadProgress,
+    AssetInstallStatus,
+    AssetKind,
+    HfRepoFileEntry,
+    ManagedAssetSpec,
+)
 
 ProgressCallback = Callable[[AssetDownloadProgress], None]
 
@@ -62,14 +81,6 @@ _PEP508_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _NORMALIZE_PKG_RE = re.compile(r"[-_.]+")
 
 
-class AssetDownloadError(RuntimeError):
-    """Base error for managed asset download, verification, or installation failures."""
-
-
-class OfflinePrivacyBlockedError(AssetDownloadError):
-    """Raised when Offline Privacy Lock blocks a non-loopback network transfer."""
-
-
 class AssetDownloadCancelledError(AssetDownloadError):
     """Raised when an active download is cancelled via its cancel event."""
 
@@ -79,7 +90,7 @@ class AssetChecksumError(AssetDownloadError):
 
 
 class UnsafeArchiveError(AssetDownloadError):
-    """Raised when an archive contains path traversal, symlinks, absolute paths, or NUL bytes."""
+    """Raised when an archive or repo file path contains traversal, symlinks, absolute paths, or NUL bytes."""
 
 
 class ReadOnlyAssetError(AssetDownloadError):
@@ -98,95 +109,6 @@ def _normalize_pkg_name(spec: str) -> str:
     return _NORMALIZE_PKG_RE.sub("-", raw.strip()).lower()
 
 
-def is_loopback_host(host: str) -> bool:
-    """Return True iff `host` is a literal loopback IP or `localhost` resolving strictly to loopback.
-
-    Never performs DNS resolution for arbitrary external hostnames (prevents DNS rebinding/exfiltration).
-    """
-    cleaned = host.strip()
-    if not cleaned:
-        return False
-    if cleaned.startswith("[") and cleaned.endswith("]"):
-        cleaned = cleaned[1:-1]
-    if "%" in cleaned:
-        cleaned = cleaned.split("%", 1)[0]
-
-    try:
-        return ipaddress.ip_address(cleaned).is_loopback
-    except ValueError:
-        pass
-
-    if cleaned.lower() == "localhost":
-        try:
-            infos = socket.getaddrinfo("localhost", None)
-        except OSError:
-            return False
-        if not infos:
-            return False
-        for info in infos:
-            addr_raw = str(info[4][0])
-            if "%" in addr_raw:
-                addr_raw = addr_raw.split("%", 1)[0]
-            try:
-                if not ipaddress.ip_address(addr_raw).is_loopback:
-                    return False
-            except ValueError:
-                return False
-        return True
-
-    return False
-
-
-def assert_url_allowed_by_privacy_lock(
-    url: str,
-    *,
-    privacy_lock: bool,
-    allowed_lan_hosts: Collection[str] = (),
-) -> None:
-    """Block any non-loopback URL immediately when `privacy_lock` is enabled."""
-    validated = validate_http_url(url)
-    if not privacy_lock:
-        return
-    host = urlsplit(validated).hostname or ""
-    allowed_lower = {item.strip().lower() for item in allowed_lan_hosts if item.strip()}
-    if is_loopback_host(host) or host.lower() in allowed_lower:
-        return
-    raise OfflinePrivacyBlockedError(
-        f"Offline Privacy Lock is active and blocked outbound request to {host!r}; "
-        "disable Offline Privacy Lock or configure a local binary/model path."
-    )
-
-
-class OfflineGuardedTransport(httpx.BaseTransport):
-    """`httpx` transport physically enforcing Wield's Offline Privacy Lock on every request & redirect."""
-
-    def __init__(
-        self,
-        *,
-        privacy_lock_getter: Callable[[], bool],
-        inner_transport: httpx.BaseTransport | None = None,
-        allowed_lan_hosts: Collection[str] = (),
-        trust_env: bool = False,
-    ) -> None:
-        self._privacy_lock_getter = privacy_lock_getter
-        self._allowed_lan_hosts = frozenset(item.strip().lower() for item in allowed_lan_hosts if item.strip())
-        self._owns_inner = inner_transport is None
-        self._inner = inner_transport if inner_transport is not None else httpx.HTTPTransport(trust_env=trust_env)
-
-    def handle_request(self, request: httpx.Request) -> httpx.Response:
-        if self._privacy_lock_getter():
-            host = request.url.host or ""
-            if not is_loopback_host(host) and host.lower() not in self._allowed_lan_hosts:
-                raise OfflinePrivacyBlockedError(
-                    f"Offline Privacy Lock blocked outbound HTTP request to {host!r}; zero bytes transmitted."
-                )
-        return self._inner.handle_request(request)
-
-    def close(self) -> None:
-        if self._owns_inner:
-            self._inner.close()
-
-
 def compute_file_sha256(path: Path, *, chunk_size: int = HASH_CHUNK_SIZE) -> str:
     """Compute lowercase SHA-256 hex digest of a file using bounded streaming reads."""
     hasher = hashlib.sha256()
@@ -200,7 +122,7 @@ def compute_file_sha256(path: Path, *, chunk_size: int = HASH_CHUNK_SIZE) -> str
 
 
 def validate_archive_member_path(raw_name: str) -> PurePosixPath:
-    """Validate an archive entry path against NUL bytes, traversal (`..`), absolute, and drive paths."""
+    """Validate an archive or repo entry path against NUL bytes, traversal (`..`), absolute, and drive paths."""
     if not raw_name or "\x00" in raw_name:
         raise UnsafeArchiveError(f"Unsafe empty or NUL-containing archive entry: {raw_name!r}")
 
@@ -495,16 +417,47 @@ def _parse_content_range(header_value: str | None) -> tuple[int | None, int | No
     return start, end, total
 
 
-def _write_asset_marker(target_dir: Path, *, spec: ManagedAssetSpec, source_url: str, sha256: str) -> None:
-    payload = {
-        "asset_id": spec.asset_id,
-        "version": spec.version,
-        "engine": spec.engine,
+def _write_asset_marker(
+    target_dir: Path,
+    *,
+    asset_id: str,
+    version: str,
+    engine: str,
+    source_url: str,
+    sha256: str = "",
+    hf_repo_id: str = "",
+    file_hashes: Mapping[str, str] | None = None,
+) -> None:
+    payload: dict[str, object] = {
+        "asset_id": asset_id,
+        "version": version,
+        "engine": engine,
         "sha256": sha256,
         "source_url": source_url,
         "installed_at": datetime.now(tz=UTC).isoformat(),
     }
+    if hf_repo_id:
+        payload["hf_repo_id"] = hf_repo_id
+    if file_hashes:
+        payload["files"] = dict(file_hashes)
     atomic_write_text(target_dir / ASSET_MARKER_FILENAME, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+
+
+def _normalize_hf_file_entry(item: HfRepoFileEntry | AssetFileEntry) -> tuple[str, int, str]:
+    if isinstance(item, AssetFileEntry):
+        return item.rel_path, max(0, int(item.size_bytes)), item.sha256.strip().lower()
+    return item.path, max(0, int(item.size_bytes)), item.sha256.strip().lower()
+
+
+def _staging_dir_bytes(staging_dir: Path) -> int:
+    if not staging_dir.is_dir():
+        return 0
+    total = 0
+    for path in staging_dir.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            with contextlib.suppress(OSError):
+                total += max(0, int(path.stat().st_size))
+    return total
 
 
 class AssetDownloader:
@@ -521,9 +474,11 @@ class AssetDownloader:
         readonly_mounts: Sequence[Path] = (),
         catalog: Sequence[ManagedAssetSpec] = MANAGED_ASSETS,
         allowed_lan_hosts: Collection[str] = (),
+        network_config_getter: Callable[[], NetworkConfig] | None = None,
         trust_env: bool = False,
         timeout_sec: float = 30.0,
     ) -> None:
+        del trust_env  # Hard invariant: all httpx transports force trust_env=False; proxy routing is explicit.
         self._paths = paths
         self._privacy_lock = bool(privacy_lock)
         self._custom_download_urls: dict[str, str] = {
@@ -538,7 +493,7 @@ class AssetDownloader:
         self._readonly_mounts: list[Path] = [Path(p).expanduser().resolve() for p in readonly_mounts]
         self._catalog: dict[str, ManagedAssetSpec] = {spec.asset_id: spec for spec in catalog}
         self._allowed_lan_hosts = frozenset(item.strip().lower() for item in allowed_lan_hosts if item.strip())
-        self._trust_env = bool(trust_env)
+        self._network_config_getter = network_config_getter
         self._timeout_sec = float(timeout_sec)
 
     @property
@@ -596,6 +551,10 @@ class AssetDownloader:
         target = self.target_path_for(asset_or_id)
         return target.with_name(f"{target.name}.wield.part")
 
+    def staging_dir_for(self, asset_or_id: ManagedAssetSpec | str) -> Path:
+        target = self.target_path_for(asset_or_id)
+        return target.parent / f"{target.name}.wield-staging"
+
     def resolve_url_for(self, asset_or_id: ManagedAssetSpec | str, *, url_override: str | None = None) -> str:
         spec = self.get_spec(asset_or_id)
         if url_override and url_override.strip():
@@ -615,17 +574,15 @@ class AssetDownloader:
         )
 
     def _build_client(self, *, url: str, privacy_lock_getter: Callable[[], bool]) -> httpx.Client:
-        host = urlsplit(url).hostname or ""
-        # Always force trust_env=False for loopback addresses and whenever Offline Privacy Lock is active.
-        effective_trust_env = False if (privacy_lock_getter() or is_loopback_host(host)) else self._trust_env
+        del url  # Routing & loopback bypass are evaluated per-request (including redirects) in transport.
         transport = OfflineGuardedTransport(
             privacy_lock_getter=privacy_lock_getter,
+            network_config_getter=self._network_config_getter,
             allowed_lan_hosts=self._allowed_lan_hosts,
-            trust_env=effective_trust_env,
         )
         return httpx.Client(
             transport=transport,
-            trust_env=effective_trust_env,
+            trust_env=False,
             follow_redirects=True,
             timeout=httpx.Timeout(
                 connect=self._timeout_sec, read=self._timeout_sec, write=self._timeout_sec, pool=10.0
@@ -693,6 +650,53 @@ class AssetDownloader:
             )
 
         url = self.resolve_url_for(spec, url_override=url_override)
+
+        # For hf_repo assets, transparently support either multi-file HF repo download OR
+        # user-supplied custom archive URLs (.tar.bz2 / .zip / .7z / .tar.gz / .tar).
+        effective_recipe = recipe
+        if recipe.archive_format == "hf_repo":
+            override_archive_fmt = infer_archive_format_from_url(url)
+            if override_archive_fmt is not None:
+                effective_recipe = AssetInstallRecipe(
+                    asset_id=recipe.asset_id,
+                    archive_format=override_archive_fmt,
+                    required_rel_paths=recipe.required_rel_paths,
+                    strip_top_dir=True,
+                    flatten_member_names=recipe.flatten_member_names,
+                    env_packages=recipe.env_packages,
+                    hf_files=recipe.hf_files,
+                )
+            else:
+                if not recipe.hf_files:
+                    err = AssetDownloadError(
+                        f"Asset {spec.asset_id!r} uses hf_repo format without static hf_files; "
+                        "use download_hf_repo_files() with fetched repository tree entries."
+                    )
+                    self._emit_progress(
+                        progress_callback,
+                        AssetDownloadProgress(
+                            asset_id=spec.asset_id,
+                            status=AssetInstallStatus.ERROR,
+                            message=str(err),
+                        ),
+                    )
+                    raise err
+                return self.download_hf_repo_files(
+                    spec.hf_repo_id,
+                    recipe.hf_files,
+                    target_path,
+                    asset_id=spec.asset_id,
+                    hf_endpoint=self._custom_hf_endpoint,
+                    base_override_url=url,
+                    engine=spec.engine,
+                    version=spec.version,
+                    required_rel_paths=recipe.required_rel_paths,
+                    progress_cb=progress_callback,
+                    cancel_event=cancel_event,
+                    privacy_lock=privacy_lock,
+                    chunk_size=chunk_size,
+                )
+
         try:
             assert_url_allowed_by_privacy_lock(
                 url,
@@ -744,7 +748,8 @@ class AssetDownloader:
             raise AssetDownloadCancelledError(f"Download cancelled for {spec.asset_id!r}")
 
         downloaded_bytes, total_bytes = self._stream_to_part(
-            spec=spec,
+            asset_id=spec.asset_id,
+            expected_size=spec.size_bytes,
             url=url,
             part_path=part_path,
             privacy_lock_getter=_lock_getter,
@@ -784,7 +789,7 @@ class AssetDownloader:
         try:
             self._install_verified_part(
                 spec=spec,
-                recipe=recipe,
+                recipe=effective_recipe,
                 part_path=part_path,
                 target_path=target_path,
                 source_url=url,
@@ -817,10 +822,255 @@ class AssetDownloader:
             ),
         )
 
+    def download_hf_repo_files(
+        self,
+        repo_id: str,
+        files: Sequence[HfRepoFileEntry | AssetFileEntry],
+        target_dir: Path,
+        *,
+        asset_id: str,
+        hf_endpoint: str = "",
+        base_override_url: str = "",
+        engine: str = "",
+        version: str = "hf",
+        required_rel_paths: Sequence[str] = (),
+        progress_cb: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+        privacy_lock: bool | None = None,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+    ) -> AssetDownloadProgress:
+        """Download multiple files from a Hugging Face repo with Range resume, SHA-256 verify, and atomic swap."""
+        if not files:
+            err = AssetDownloadError(f"No files specified for Hugging Face repository {repo_id!r}")
+            self._emit_progress(
+                progress_cb,
+                AssetDownloadProgress(asset_id=asset_id, status=AssetInstallStatus.ERROR, message=str(err)),
+            )
+            raise err
+
+        def _lock_getter() -> bool:
+            if privacy_lock is None:
+                return self._privacy_lock
+            return bool(privacy_lock)
+
+        effective_lock = _lock_getter()
+        target_resolved = target_dir.expanduser().resolve()
+        if self.is_readonly_path(target_resolved):
+            err = ReadOnlyAssetError(f"Refusing to overwrite read-only asset location: {target_resolved}")
+            self._emit_progress(
+                progress_cb,
+                AssetDownloadProgress(asset_id=asset_id, status=AssetInstallStatus.ERROR, message=str(err)),
+            )
+            raise err
+
+        effective_hf = hf_endpoint.strip() or self._custom_hf_endpoint
+        staging_dir = target_resolved.parent / f"{target_resolved.name}.wield-staging"
+        staging_resolved = staging_dir.resolve()
+
+        # Validate EVERY file path and enforce Offline Privacy Lock BEFORE touching disk or network.
+        plan: list[tuple[str, int, str, str, Path, Path]] = []
+        total_expected = 0
+        for raw_entry in files:
+            raw_rel, size_bytes, expected_sha = _normalize_hf_file_entry(raw_entry)
+            rel_posix = validate_archive_member_path(raw_rel)
+            if not rel_posix.parts:
+                raise UnsafeArchiveError(f"Empty Hugging Face file entry in {repo_id!r}: {raw_rel!r}")
+            rel_str = rel_posix.as_posix()
+            staged_path = staging_resolved.joinpath(*rel_posix.parts).resolve()
+            if not staged_path.is_relative_to(staging_resolved):
+                raise UnsafeArchiveError(f"Hugging Face file entry escapes staging directory: {raw_rel!r}")
+            part_path = staged_path.with_name(f"{staged_path.name}.wield.part")
+            file_url = build_hf_file_url(
+                repo_id,
+                rel_str,
+                hf_endpoint=effective_hf,
+                base_override_url=base_override_url,
+            )
+            try:
+                assert_url_allowed_by_privacy_lock(
+                    file_url,
+                    privacy_lock=effective_lock,
+                    allowed_lan_hosts=self._allowed_lan_hosts,
+                )
+            except OfflinePrivacyBlockedError as exc:
+                self._emit_progress(
+                    progress_cb,
+                    AssetDownloadProgress(
+                        asset_id=asset_id,
+                        status=AssetInstallStatus.ERROR,
+                        total_bytes=total_expected,
+                        message=str(exc),
+                    ),
+                )
+                raise
+            total_expected += size_bytes
+            plan.append((rel_str, size_bytes, expected_sha, file_url, staged_path, part_path))
+
+        if cancel_event is not None and cancel_event.is_set():
+            existing_staged = _staging_dir_bytes(staging_resolved)
+            self._emit_progress(
+                progress_cb,
+                AssetDownloadProgress(
+                    asset_id=asset_id,
+                    status=AssetInstallStatus.CANCELLED,
+                    downloaded_bytes=existing_staged,
+                    total_bytes=total_expected,
+                    message="Download cancelled before start",
+                ),
+            )
+            raise AssetDownloadCancelledError(f"Download cancelled for {asset_id!r}")
+
+        staging_resolved.mkdir(parents=True, exist_ok=True)
+
+        # Resume awareness: skip files already completed & valid inside <target>.wield-staging/.
+        completed_bytes = 0
+        verified_hashes: dict[str, str] = {}
+        pending: list[tuple[str, int, str, str, Path, Path]] = []
+
+        for item in plan:
+            rel_str, expected_size, expected_sha, _url, staged_path, _part_path = item
+            if staged_path.is_file() and staged_path.stat().st_size > 0:
+                actual_sha = compute_file_sha256(staged_path)
+                size_on_disk = staged_path.stat().st_size
+                if expected_sha and hmac.compare_digest(actual_sha, expected_sha):
+                    completed_bytes += size_on_disk
+                    verified_hashes[rel_str] = actual_sha
+                    continue
+                if not expected_sha and (expected_size <= 0 or size_on_disk == expected_size):
+                    completed_bytes += size_on_disk
+                    verified_hashes[rel_str] = actual_sha
+                    continue
+                staged_path.unlink(missing_ok=True)
+            pending.append(item)
+
+        total_files = len(plan)
+        done_count = total_files - len(pending)
+
+        for offset_idx, (rel_str, expected_size, expected_sha, file_url, staged_path, part_path) in enumerate(
+            pending,
+            start=1,
+        ):
+            file_num = done_count + offset_idx
+            if cancel_event is not None and cancel_event.is_set():
+                existing_part = part_path.stat().st_size if part_path.is_file() else 0
+                self._emit_progress(
+                    progress_cb,
+                    AssetDownloadProgress(
+                        asset_id=asset_id,
+                        status=AssetInstallStatus.CANCELLED,
+                        downloaded_bytes=completed_bytes + existing_part,
+                        total_bytes=max(total_expected, completed_bytes + existing_part),
+                        message="Download cancelled",
+                    ),
+                )
+                raise AssetDownloadCancelledError(f"Download cancelled for {asset_id!r}")
+
+            staged_path.parent.mkdir(parents=True, exist_ok=True)
+            base_completed = completed_bytes
+
+            def _per_file_progress(
+                prog: AssetDownloadProgress,
+                *,
+                _base: int = base_completed,
+                _rel: str = rel_str,
+                _num: int = file_num,
+            ) -> None:
+                agg_downloaded = _base + prog.downloaded_bytes
+                agg_total = max(total_expected, _base + prog.total_bytes, agg_downloaded)
+                if prog.status == AssetInstallStatus.DOWNLOADING:
+                    msg = f"Downloading {_rel} ({_num}/{total_files})"
+                elif prog.status == AssetInstallStatus.CANCELLED:
+                    msg = f"Cancelled while downloading {_rel}"
+                else:
+                    msg = prog.message
+                self._emit_progress(
+                    progress_cb,
+                    AssetDownloadProgress(
+                        asset_id=asset_id,
+                        status=prog.status,
+                        downloaded_bytes=agg_downloaded,
+                        total_bytes=agg_total,
+                        speed_bps=prog.speed_bps,
+                        message=msg,
+                    ),
+                )
+
+            file_downloaded, _file_total = self._stream_to_part(
+                asset_id=asset_id,
+                expected_size=expected_size,
+                url=file_url,
+                part_path=part_path,
+                privacy_lock_getter=_lock_getter,
+                chunk_size=max(1024, int(chunk_size)),
+                progress_callback=_per_file_progress,
+                cancel_event=cancel_event,
+            )
+
+            self._emit_progress(
+                progress_cb,
+                AssetDownloadProgress(
+                    asset_id=asset_id,
+                    status=AssetInstallStatus.VERIFYING,
+                    downloaded_bytes=completed_bytes + file_downloaded,
+                    total_bytes=max(total_expected, completed_bytes + file_downloaded),
+                    message=f"Verifying {rel_str} ({file_num}/{total_files})",
+                ),
+            )
+            actual_sha = compute_file_sha256(part_path)
+            if expected_sha and not hmac.compare_digest(actual_sha, expected_sha):
+                part_path.unlink(missing_ok=True)
+                msg = f"SHA-256 mismatch for {asset_id!r} ({rel_str}): expected {expected_sha}, got {actual_sha}"
+                self._emit_progress(
+                    progress_cb,
+                    AssetDownloadProgress(
+                        asset_id=asset_id,
+                        status=AssetInstallStatus.CORRUPTED,
+                        downloaded_bytes=completed_bytes,
+                        total_bytes=max(total_expected, completed_bytes),
+                        message=msg,
+                    ),
+                )
+                raise AssetChecksumError(msg)
+
+            os.replace(part_path, staged_path)
+            completed_bytes += staged_path.stat().st_size
+            verified_hashes[rel_str] = actual_sha
+
+        _verify_required_rel_paths(staging_resolved, required_rel_paths)
+        source_url = (
+            validate_http_url(base_override_url)
+            if base_override_url.strip()
+            else f"{(validate_http_url(effective_hf.rstrip('/')) if effective_hf else 'https://huggingface.co')}/{repo_id}"
+        )
+        _write_asset_marker(
+            staging_resolved,
+            asset_id=asset_id,
+            version=version,
+            engine=engine,
+            source_url=source_url,
+            hf_repo_id=repo_id,
+            file_hashes=verified_hashes,
+        )
+        _atomic_swap_directory(staging_resolved, target_resolved)
+
+        return self._emit_progress(
+            progress_cb,
+            AssetDownloadProgress(
+                asset_id=asset_id,
+                status=AssetInstallStatus.INSTALLED,
+                downloaded_bytes=completed_bytes,
+                total_bytes=max(total_expected, completed_bytes),
+                speed_bps=0.0,
+                message="Installed and verified",
+                local_path=str(target_resolved),
+            ),
+        )
+
     def _stream_to_part(
         self,
         *,
-        spec: ManagedAssetSpec,
+        asset_id: str,
+        expected_size: int,
         url: str,
         part_path: Path,
         privacy_lock_getter: Callable[[], bool],
@@ -842,17 +1092,17 @@ class AssetDownloader:
                             _, _, range_total = _parse_content_range(response.headers.get("Content-Range"))
                             if range_total is not None and range_total == existing_size:
                                 return existing_size, range_total
-                            if range_total is None and spec.size_bytes > 0 and existing_size == spec.size_bytes:
+                            if range_total is None and expected_size > 0 and existing_size == expected_size:
                                 return existing_size, existing_size
                             part_path.unlink(missing_ok=True)
                             continue
 
                         if status not in {200, 206}:
-                            raise AssetDownloadError(f"HTTP {status} downloading {spec.asset_id!r} from {url}")
+                            raise AssetDownloadError(f"HTTP {status} downloading {asset_id!r} from {url}")
 
                         open_mode = "wb"
                         downloaded = 0
-                        total_bytes = spec.size_bytes
+                        total_bytes = expected_size
 
                         if status == 206 and existing_size > 0:
                             range_start, _, range_total = _parse_content_range(response.headers.get("Content-Range"))
@@ -880,7 +1130,7 @@ class AssetDownloader:
                         self._emit_progress(
                             progress_callback,
                             AssetDownloadProgress(
-                                asset_id=spec.asset_id,
+                                asset_id=asset_id,
                                 status=AssetInstallStatus.DOWNLOADING,
                                 downloaded_bytes=downloaded,
                                 total_bytes=total_bytes,
@@ -897,7 +1147,7 @@ class AssetDownloader:
                                     self._emit_progress(
                                         progress_callback,
                                         AssetDownloadProgress(
-                                            asset_id=spec.asset_id,
+                                            asset_id=asset_id,
                                             status=AssetInstallStatus.CANCELLED,
                                             downloaded_bytes=downloaded,
                                             total_bytes=total_bytes,
@@ -905,7 +1155,7 @@ class AssetDownloader:
                                             message="Download cancelled",
                                         ),
                                     )
-                                    raise AssetDownloadCancelledError(f"Download cancelled for {spec.asset_id!r}")
+                                    raise AssetDownloadCancelledError(f"Download cancelled for {asset_id!r}")
                                 if not chunk:
                                     continue
                                 sink.write(chunk)
@@ -916,7 +1166,7 @@ class AssetDownloader:
                                 self._emit_progress(
                                     progress_callback,
                                     AssetDownloadProgress(
-                                        asset_id=spec.asset_id,
+                                        asset_id=asset_id,
                                         status=AssetInstallStatus.DOWNLOADING,
                                         downloaded_bytes=downloaded,
                                         total_bytes=max(total_bytes, downloaded) if total_bytes > 0 else 0,
@@ -932,7 +1182,7 @@ class AssetDownloader:
                     self._emit_progress(
                         progress_callback,
                         AssetDownloadProgress(
-                            asset_id=spec.asset_id,
+                            asset_id=asset_id,
                             status=AssetInstallStatus.ERROR,
                             message=str(exc),
                         ),
@@ -941,18 +1191,18 @@ class AssetDownloader:
                 except (AssetDownloadCancelledError, AssetDownloadError):
                     raise
                 except httpx.HTTPError as exc:
-                    msg = f"Network error downloading {spec.asset_id!r}: {exc}"
+                    msg = f"Network error downloading {asset_id!r}: {exc}"
                     self._emit_progress(
                         progress_callback,
                         AssetDownloadProgress(
-                            asset_id=spec.asset_id,
+                            asset_id=asset_id,
                             status=AssetInstallStatus.ERROR,
                             message=msg,
                         ),
                     )
                     raise AssetDownloadError(msg) from exc
 
-        raise AssetDownloadError(f"Failed to download {spec.asset_id!r} after range retry")
+        raise AssetDownloadError(f"Failed to download {asset_id!r} after range retry")
 
     def _install_verified_part(
         self,
@@ -996,7 +1246,15 @@ class AssetDownloader:
                 )
             else:
                 raise AssetDownloadError(f"Unsupported archive format {fmt!r} for {spec.asset_id!r}")
-            _write_asset_marker(target_path, spec=spec, source_url=source_url, sha256=sha256)
+            _write_asset_marker(
+                target_path,
+                asset_id=spec.asset_id,
+                version=spec.version,
+                engine=spec.engine,
+                source_url=source_url,
+                sha256=sha256,
+                hf_repo_id=spec.hf_repo_id,
+            )
         finally:
             part_path.unlink(missing_ok=True)
 
@@ -1064,20 +1322,20 @@ class AssetDownloader:
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
         index_host = urlsplit(index_url).hostname or ""
-        strip_proxies = privacy_lock or is_loopback_host(index_host)
-        sub_env = dict(os.environ)
-        if strip_proxies:
-            for var in (
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "NO_PROXY",
-                "http_proxy",
-                "https_proxy",
-                "all_proxy",
-                "no_proxy",
-            ):
-                sub_env.pop(var, None)
+        if privacy_lock or is_loopback_host(index_host):
+            # Loopback or offline-locked install: strip all proxy env vars so traffic stays strictly local.
+            sub_env = build_subprocess_proxy_env(
+                os.environ,
+                NetworkConfig(proxy_mode="direct"),
+                privacy_lock=False,
+            )
+        else:
+            net_cfg = (
+                self._network_config_getter()
+                if self._network_config_getter is not None
+                else NetworkConfig(proxy_mode="direct")
+            )
+            sub_env = build_subprocess_proxy_env(os.environ, net_cfg, privacy_lock=False)
 
         venv_cmd = [uv_exe, "venv", "--python", "3.12"]
         if privacy_lock:
@@ -1131,7 +1389,14 @@ class AssetDownloader:
                 )
                 raise AssetDownloadError(f"uv pip install failed for {spec.asset_id!r}: {detail}")
 
-        _write_asset_marker(target_path, spec=spec, source_url=index_url, sha256="")
+        _write_asset_marker(
+            target_path,
+            asset_id=spec.asset_id,
+            version=spec.version,
+            engine=spec.engine,
+            source_url=index_url,
+            sha256="",
+        )
         return self._emit_progress(
             progress_callback,
             AssetDownloadProgress(
@@ -1231,7 +1496,10 @@ class AssetDownloader:
 
         target_path = self.target_path_for(spec)
         part_path = self.part_path_for(spec)
+        staging_dir = self.staging_dir_for(spec)
         part_size = part_path.stat().st_size if part_path.is_file() else 0
+        if part_size == 0 and staging_dir.is_dir():
+            part_size = _staging_dir_bytes(staging_dir)
 
         if not target_path.exists():
             return AssetDownloadProgress(
@@ -1294,7 +1562,7 @@ class AssetDownloader:
                 local_path=str(target_path),
             )
 
-        # Directory-based asset (binary tool archive, model directory, or component venv).
+        # Directory-based asset (binary tool archive, model directory, hf_repo, or component venv).
         if not target_path.is_dir():
             return AssetDownloadProgress(
                 asset_id=spec.asset_id,
@@ -1322,6 +1590,26 @@ class AssetDownloader:
                     message=f"Missing or empty required file: {rel_file}",
                     local_path=str(target_path),
                 )
+
+        if verify_integrity and recipe.archive_format == "hf_repo" and recipe.hf_files:
+            for hf_entry in recipe.hf_files:
+                candidate = target_path / hf_entry.rel_path
+                if not candidate.is_file():
+                    return AssetDownloadProgress(
+                        asset_id=spec.asset_id,
+                        status=AssetInstallStatus.CORRUPTED,
+                        message=f"Missing Hugging Face model file: {hf_entry.rel_path}",
+                        local_path=str(target_path),
+                    )
+                if hf_entry.sha256:
+                    actual = compute_file_sha256(candidate)
+                    if not hmac.compare_digest(actual, hf_entry.sha256.lower()):
+                        return AssetDownloadProgress(
+                            asset_id=spec.asset_id,
+                            status=AssetInstallStatus.CORRUPTED,
+                            message=f"SHA-256 verification failed for {hf_entry.rel_path}",
+                            local_path=str(target_path),
+                        )
 
         if not recipe.required_rel_paths and not any(target_path.iterdir()):
             return AssetDownloadProgress(
@@ -1352,6 +1640,7 @@ class AssetDownloader:
         spec = self.get_spec(asset_or_id)
         target_path = self.target_path_for(spec)
         part_path = self.part_path_for(spec)
+        staging_dir = self.staging_dir_for(spec)
 
         if self.is_readonly_path(target_path):
             raise ReadOnlyAssetError(f"Refusing to delete asset inside read-only external directory: {target_path}")
@@ -1361,6 +1650,10 @@ class AssetDownloader:
         removed = False
         if part_path.is_file():
             part_path.unlink()
+            removed = True
+
+        if staging_dir.is_dir():
+            shutil.rmtree(staging_dir)
             removed = True
 
         if target_path.is_symlink() or target_path.is_file():

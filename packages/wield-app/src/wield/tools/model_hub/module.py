@@ -1,8 +1,9 @@
 """Qt Signal bridge and `MainDockWindow` registration facade for `model_hub` (`dock_only`).
 
-Marshals background worker updates from pure-Python `ModelHubController` onto the Qt main
-thread via `ModelHubQtBridge` signals and wires `left_sidebar`, `main_panel`, and
-`right_sidebar` into `MainDockWindow`.
+Marshals background worker updates (asset downloads, Hugging Face search, repo tree inspection,
+and multi-file HF downloads) from pure-Python `ModelHubController` onto the Qt main thread via
+`ModelHubQtBridge` signals and wires `left_sidebar`, `main_panel`, and `right_sidebar` into
+`MainDockWindow`.
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ from wield.sdk.events import GatewayEvent
 from wield.sdk.model_types import AssetDownloadProgress
 from wield.tools.model_hub.controller import (
     AssetCategory,
+    HfRepoInspectState,
+    HfSearchState,
     ModelHubController,
     ModelHubListener,
 )
@@ -52,6 +55,9 @@ class ModelHubQtBridge(QObject):
     config_changed = Signal(object)
     privacy_lock_changed = Signal(bool)
     error_occurred = Signal(str, str)
+    hf_search_updated = Signal(object)
+    hf_inspect_updated = Signal(object)
+    hf_download_progress_updated = Signal(str, object)
 
     def __init__(self, controller: ModelHubController, *, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -64,6 +70,9 @@ class ModelHubQtBridge(QObject):
             on_config_changed=self._on_config_changed,
             on_privacy_lock_changed=self._on_privacy_lock_changed,
             on_error=self._on_error,
+            on_hf_search_updated=self._on_hf_search_updated,
+            on_hf_inspect_updated=self._on_hf_inspect_updated,
+            on_hf_download_progress=self._on_hf_download_progress,
         )
         self._unsubscribe = controller.add_listener(self._listener)
 
@@ -98,6 +107,18 @@ class ModelHubQtBridge(QObject):
         if self._can_emit():
             self.error_occurred.emit(asset_id, message)
 
+    def _on_hf_search_updated(self, state: HfSearchState) -> None:
+        if self._can_emit():
+            self.hf_search_updated.emit(state)
+
+    def _on_hf_inspect_updated(self, state: HfRepoInspectState) -> None:
+        if self._can_emit():
+            self.hf_inspect_updated.emit(state)
+
+    def _on_hf_download_progress(self, repo_id: str, progress: AssetDownloadProgress) -> None:
+        if self._can_emit():
+            self.hf_download_progress_updated.emit(repo_id, progress)
+
 
 class ModelHubModule(QObject):
     """Workbench module facade hosting `model_hub`'s 3 panes and `ModelHubController`."""
@@ -129,6 +150,7 @@ class ModelHubModule(QObject):
         self._delete_confirmer = delete_confirmer
         self._active_category: AssetCategory = "all"
         self._selected_asset_id: str | None = self._controller.catalog[0].asset_id if self._controller.catalog else None
+        self._selected_hf_repo_id: str | None = None
 
         self._left_sidebar = ModelHubLeftSidebar(theme=theme)
         self._main_panel = ModelHubMainPanel(theme=theme)
@@ -161,6 +183,10 @@ class ModelHubModule(QObject):
     @property
     def selected_asset_id(self) -> str | None:
         return self._selected_asset_id
+
+    @property
+    def selected_hf_repo_id(self) -> str | None:
+        return self._selected_hf_repo_id
 
     def register_on(self, main_dock: MainDockWindow) -> ModuleRegistration:
         """Register `model_hub` (`dock_only`) onto `MainDockWindow` and bind Privacy Lock."""
@@ -205,7 +231,7 @@ class ModelHubModule(QObject):
         self._left_sidebar.cancel_bundle_requested.connect(self._controller.cancel_bundle)
         self._left_sidebar.refresh_requested.connect(self._on_refresh_requested)
 
-        # Main panel
+        # Main panel (catalog)
         self._main_panel.asset_selected.connect(self._on_asset_selected)
         self._main_panel.download_requested.connect(self._on_download_requested)
         self._main_panel.cancel_requested.connect(self._on_cancel_requested)
@@ -215,6 +241,13 @@ class ModelHubModule(QObject):
         self._main_panel.delete_requested.connect(self._on_delete_requested)
         self._main_panel.refresh_requested.connect(self._on_refresh_requested)
 
+        # Main panel (Hugging Face search)
+        self._main_panel.hf_search_requested.connect(self._on_hf_search_requested)
+        self._main_panel.hf_repo_selected.connect(self._on_hf_repo_selected)
+        self._main_panel.hf_repo_inspect_requested.connect(self._on_hf_repo_inspect_requested)
+        self._main_panel.hf_repo_download_requested.connect(self._on_hf_repo_download_requested)
+        self._main_panel.hf_repo_cancel_requested.connect(self._on_hf_repo_cancel_requested)
+
         # Right sidebar
         self._right_sidebar.custom_url_saved.connect(self._on_custom_url_saved)
         self._right_sidebar.custom_url_reset.connect(self._on_custom_url_reset)
@@ -222,6 +255,8 @@ class ModelHubModule(QObject):
         self._right_sidebar.change_models_dir_requested.connect(self._on_change_models_dir)
         self._right_sidebar.reset_models_dir_requested.connect(self._on_reset_models_dir)
         self._right_sidebar.open_models_dir_requested.connect(self._on_open_models_dir)
+        self._right_sidebar.hf_download_requested.connect(self._on_hf_repo_download_requested)
+        self._right_sidebar.hf_cancel_requested.connect(self._on_hf_repo_cancel_requested)
 
         # Qt main-thread bridge signals
         self._bridge.progress_updated.connect(self._on_bridge_progress)
@@ -229,15 +264,32 @@ class ModelHubModule(QObject):
         self._bridge.asset_changed.connect(self.asset_changed.emit)
         self._bridge.config_changed.connect(self.config_changed.emit)
         self._bridge.privacy_lock_changed.connect(self._on_bridge_privacy_changed)
+        self._bridge.hf_search_updated.connect(self._on_bridge_hf_search_updated)
+        self._bridge.hf_inspect_updated.connect(self._on_bridge_hf_inspect_updated)
+        self._bridge.hf_download_progress_updated.connect(self._on_bridge_hf_download_progress)
 
     def _sync_all_views(self) -> None:
+        self._main_panel.set_privacy_lock_banner(self._controller.privacy_lock)
+        self._left_sidebar.update_summary(self._controller.summary())
+        self._right_sidebar.set_models_dir(
+            self._controller.effective_paths.models,
+            has_custom_override=bool(self._controller.config.models_dir.strip()),
+        )
+
+        if self._active_category == "hf_search":
+            self._main_panel.set_view_mode("hf_search")
+            self._right_sidebar.set_inspector_mode("hf_search")
+            self._sync_hf_views()
+            return
+
+        self._main_panel.set_view_mode("catalog")
+        self._right_sidebar.set_inspector_mode("asset")
+
         states = self._controller.list_states(self._active_category)
         if self._selected_asset_id is None and states:
             self._selected_asset_id = states[0].spec.asset_id
 
-        self._main_panel.set_privacy_lock_banner(self._controller.privacy_lock)
         self._main_panel.set_assets(states, selected_asset_id=self._selected_asset_id)
-        self._left_sidebar.update_summary(self._controller.summary())
 
         selected_state = None
         if self._selected_asset_id is not None:
@@ -247,9 +299,34 @@ class ModelHubModule(QObject):
                 selected_state = states[0] if states else None
                 self._selected_asset_id = selected_state.spec.asset_id if selected_state else None
         self._right_sidebar.set_asset(selected_state)
-        self._right_sidebar.set_models_dir(
-            self._controller.effective_paths.models,
-            has_custom_override=bool(self._controller.config.models_dir.strip()),
+
+    def _sync_hf_views(self) -> None:
+        installed = self._controller.installed_hf_repos()
+        downloads = self._controller.active_hf_downloads()
+        search_state = self._controller.hf_search_state
+
+        self._main_panel.set_hf_search_state(
+            search_state,
+            installed_repos=installed,
+            active_downloads=downloads,
+            selected_repo_id=self._selected_hf_repo_id,
+        )
+
+        inspect_state: HfRepoInspectState | None = None
+        if self._selected_hf_repo_id:
+            current_inspect = self._controller.hf_inspect_state
+            if current_inspect.repo_id == self._selected_hf_repo_id:
+                inspect_state = current_inspect
+            else:
+                inspect_state = self._controller.get_cached_hf_inspect(self._selected_hf_repo_id)
+
+        dl_prog = downloads.get(self._selected_hf_repo_id) if self._selected_hf_repo_id else None
+        is_inst = (self._selected_hf_repo_id or "").lower() in installed
+        self._right_sidebar.set_hf_inspect_state(
+            inspect_state,
+            download_progress=dl_prog,
+            is_installed=is_inst,
+            privacy_lock=self._controller.privacy_lock,
         )
 
     def _on_bridge_progress(self, progress: object) -> None:
@@ -260,15 +337,81 @@ class ModelHubModule(QObject):
         except KeyError:
             return
         self._main_panel.update_single_asset(state)
-        if self._selected_asset_id == progress.asset_id:
+        if self._selected_asset_id == progress.asset_id and self._active_category != "hf_search":
             self._right_sidebar.set_asset(state)
 
     def _on_bridge_privacy_changed(self, enabled: bool) -> None:
         self._main_panel.set_privacy_lock_banner(enabled)
         self._sync_all_views()
 
+    def _on_bridge_hf_search_updated(self, state_obj: object) -> None:
+        if not isinstance(state_obj, HfSearchState):
+            return
+        installed = self._controller.installed_hf_repos()
+        downloads = self._controller.active_hf_downloads()
+        result_ids = [item.repo_id for item in state_obj.results]
+        auto_inspect_repo: str | None = None
+        if result_ids and (self._selected_hf_repo_id not in result_ids):
+            self._selected_hf_repo_id = result_ids[0]
+            auto_inspect_repo = result_ids[0]
+        elif not result_ids:
+            self._selected_hf_repo_id = None
+
+        self._main_panel.set_hf_search_state(
+            state_obj,
+            installed_repos=installed,
+            active_downloads=downloads,
+            selected_repo_id=self._selected_hf_repo_id,
+        )
+        if auto_inspect_repo is not None:
+            self._controller.start_hf_inspect(auto_inspect_repo)
+        elif self._selected_hf_repo_id is None:
+            self._right_sidebar.set_hf_inspect_state(None, privacy_lock=self._controller.privacy_lock)
+
+    def _on_bridge_hf_inspect_updated(self, state_obj: object) -> None:
+        if not isinstance(state_obj, HfRepoInspectState):
+            return
+        if self._selected_hf_repo_id is None or self._selected_hf_repo_id == state_obj.repo_id:
+            self._selected_hf_repo_id = state_obj.repo_id
+            installed = self._controller.installed_hf_repos()
+            dl_prog = self._controller.get_hf_download_progress(state_obj.repo_id)
+            self._right_sidebar.set_hf_inspect_state(
+                state_obj,
+                download_progress=dl_prog,
+                is_installed=state_obj.repo_id.lower() in installed,
+                privacy_lock=self._controller.privacy_lock,
+            )
+        # Keep card badges/sizes in sync after file tree reveals exact runtime size & engine.
+        if state_obj.summary is not None and not state_obj.loading:
+            installed = self._controller.installed_hf_repos()
+            downloads = self._controller.active_hf_downloads()
+            self._main_panel.set_hf_search_state(
+                self._controller.hf_search_state,
+                installed_repos=installed,
+                active_downloads=downloads,
+                selected_repo_id=self._selected_hf_repo_id,
+            )
+
+    def _on_bridge_hf_download_progress(self, repo_id: str, prog_obj: object) -> None:
+        if not isinstance(prog_obj, AssetDownloadProgress):
+            return
+        installed = self._controller.installed_hf_repos()
+        is_inst = repo_id.lower() in installed
+        self._main_panel.update_hf_download_progress(repo_id, prog_obj, is_installed=is_inst)
+        if self._selected_hf_repo_id == repo_id:
+            inspect_state = self._controller.get_cached_hf_inspect(repo_id) or self._controller.hf_inspect_state
+            has_files = bool(inspect_state.files) if inspect_state.repo_id == repo_id else True
+            loading_tree = bool(inspect_state.loading) if inspect_state.repo_id == repo_id else False
+            self._right_sidebar.update_hf_download_progress(
+                prog_obj,
+                is_installed=is_inst,
+                privacy_lock=self._controller.privacy_lock,
+                loading_tree=loading_tree,
+                has_files=has_files,
+            )
+
     def _on_category_changed(self, category: str) -> None:
-        if category in ("all", "asr_model", "vad_model", "binary_tool", "component_env"):
+        if category in ("all", "asr_model", "vad_model", "binary_tool", "component_env", "hf_search"):
             self._active_category = category
         else:
             self._active_category = "all"
@@ -281,6 +424,26 @@ class ModelHubModule(QObject):
             self._right_sidebar.set_asset(self._controller.get_state(asset_id))
         except KeyError:
             self._right_sidebar.set_asset(None)
+
+    def _on_hf_search_requested(self, query: str, sort: str) -> None:
+        self._controller.start_hf_search(query, sort=sort)
+
+    def _on_hf_repo_selected(self, repo_id: str) -> None:
+        self._selected_hf_repo_id = repo_id
+        self._main_panel.set_selected_hf_repo(repo_id)
+        self._controller.start_hf_inspect(repo_id, force_refresh=False)
+
+    def _on_hf_repo_inspect_requested(self, repo_id: str) -> None:
+        self._selected_hf_repo_id = repo_id
+        self._main_panel.set_selected_hf_repo(repo_id)
+        self._controller.start_hf_inspect(repo_id, force_refresh=True)
+
+    def _on_hf_repo_download_requested(self, repo_id: str) -> None:
+        self._selected_hf_repo_id = repo_id
+        self._controller.start_hf_repo_download(repo_id)
+
+    def _on_hf_repo_cancel_requested(self, repo_id: str) -> None:
+        self._controller.cancel_hf_repo_download(repo_id)
 
     def _on_refresh_requested(self) -> None:
         self._controller.refresh_all()
@@ -328,7 +491,7 @@ class ModelHubModule(QObject):
         state = self._controller.get_state(asset_id)
         if not state.is_deletable:
             return
-        managed_path = self._controller.downloader.target_path_for(asset_id)
+        managed_path = self._controller.downloader.target_path_for(state.spec)
         title = "确认删除本地资产"
         body = f"确定要删除「{state.spec.display_name}」的本地文件吗？\n\n路径：{managed_path}"
         if self._delete_confirmer is not None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import httpx
 from PySide6.QtCore import QObject, Signal
 
 from wield.core.config import ConfigManager, WieldConfig
@@ -9,10 +10,12 @@ from wield.core.paths import WieldPaths
 from wield.tools.settings_center import LegalDocuments, SettingsCategoryId, parse_settings_category
 from wield.tools.settings_center.left_sidebar import SettingsCenterLeftSidebar
 from wield.tools.settings_center.panel import (
+    ConnectivityTester,
     DirectoryOpener,
     DirPicker,
     FilePicker,
     SettingsCenterPanel,
+    SystemProxyDetector,
     ThemeSwitchCallback,
 )
 from wield.ui_kit.theme import WieldTheme
@@ -38,6 +41,9 @@ class SettingsCenterModule(QObject):
         file_picker: FilePicker | None = None,
         dir_picker: DirPicker | None = None,
         directory_opener: DirectoryOpener | None = None,
+        system_proxy_detector: SystemProxyDetector | None = None,
+        connectivity_tester: ConnectivityTester | None = None,
+        connectivity_transport: httpx.BaseTransport | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -52,6 +58,9 @@ class SettingsCenterModule(QObject):
             file_picker=file_picker,
             dir_picker=dir_picker,
             directory_opener=directory_opener,
+            system_proxy_detector=system_proxy_detector,
+            connectivity_tester=connectivity_tester,
+            connectivity_transport=connectivity_transport,
         )
         self._left_sidebar.category_selected.connect(self._on_sidebar_category_selected)
         self._panel.category_changed.connect(self._on_panel_category_changed)
@@ -71,6 +80,10 @@ class SettingsCenterModule(QObject):
         self._left_sidebar.set_category(category_id, emit_signal=False)
         self._panel.set_category(category_id)
 
+    def set_privacy_lock(self, enabled: bool) -> None:
+        """Synchronize live Offline Privacy Lock status into the Network & Proxy banner."""
+        self._panel.set_privacy_lock(enabled)
+
     def reload_config(self, config: WieldConfig | None = None) -> None:
         if config is not None:
             self._panel.load_from_config(config)
@@ -79,7 +92,7 @@ class SettingsCenterModule(QObject):
 
     def register_on(self, main_dock: MainDockWindow) -> ModuleRegistration:
         """Register `settings_center` (`dock_only`, bottom rail slot) with categorized `left_sidebar`."""
-        return main_dock.register_module(
+        reg = main_dock.register_module(
             "settings_center",
             "设置",
             "settings_center",
@@ -89,6 +102,12 @@ class SettingsCenterModule(QObject):
             bottom_bar=None,
             position="bottom",
         )
+        main_dock.privacy_lock_toggled.connect(self.set_privacy_lock)
+        if self._panel.privacy_lock and not main_dock.is_privacy_lock_enabled():
+            main_dock.set_privacy_lock(True, emit_signal=False)
+        elif main_dock.is_privacy_lock_enabled() and not self._panel.privacy_lock:
+            self.set_privacy_lock(True)
+        return reg
 
     def _on_sidebar_category_selected(self, category_id: str) -> None:
         self._panel.set_category(category_id)

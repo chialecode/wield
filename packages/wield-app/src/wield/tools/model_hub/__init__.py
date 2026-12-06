@@ -11,14 +11,22 @@ from typing import TYPE_CHECKING
 from wield.tools.model_hub.controller import (
     CATEGORY_ENTRIES,
     ESSENTIAL_SUBTITLE_BUNDLE_IDS,
+    HF_PRIVACY_LOCK_NOTICE,
+    HF_SEARCH_PRESETS,
     PRIVACY_LOCK_BANNER_TEXT,
     AssetCategory,
     AssetItemState,
+    HfRepoInspectState,
+    HfSearchState,
     HubSummary,
     ModelHubController,
     ModelHubListener,
     StatusTone,
+    asset_capability_zh,
+    custom_hf_asset_id,
+    engine_display_name,
     format_bytes,
+    format_count,
     format_speed,
     license_pill_text,
     status_label_zh,
@@ -30,6 +38,7 @@ if TYPE_CHECKING:
     from wield.tools.model_hub.left_sidebar import ModelHubLeftSidebar as ModelHubLeftSidebar
     from wield.tools.model_hub.main_panel import (
         AssetCardWidget as AssetCardWidget,
+        HfSearchResultCard as HfSearchResultCard,
         ModelHubMainPanel as ModelHubMainPanel,
     )
     from wield.tools.model_hub.module import ModelHubModule as ModelHubModule, ModelHubQtBridge as ModelHubQtBridge
@@ -41,7 +50,7 @@ def __getattr__(name: str) -> object:
         from wield.tools.model_hub.left_sidebar import ModelHubLeftSidebar
 
         return ModelHubLeftSidebar
-    if name in {"AssetCardWidget", "ModelHubMainPanel"}:
+    if name in {"AssetCardWidget", "HfSearchResultCard", "ModelHubMainPanel"}:
         from wield.tools.model_hub import main_panel
 
         return getattr(main_panel, name)
@@ -62,6 +71,11 @@ __all__ = [
     "AssetItemState",
     "CATEGORY_ENTRIES",
     "ESSENTIAL_SUBTITLE_BUNDLE_IDS",
+    "HF_PRIVACY_LOCK_NOTICE",
+    "HF_SEARCH_PRESETS",
+    "HfRepoInspectState",
+    "HfSearchResultCard",
+    "HfSearchState",
     "HubSummary",
     "ModelHubController",
     "ModelHubLeftSidebar",
@@ -72,7 +86,11 @@ __all__ = [
     "ModelHubRightSidebar",
     "PRIVACY_LOCK_BANNER_TEXT",
     "StatusTone",
+    "asset_capability_zh",
+    "custom_hf_asset_id",
+    "engine_display_name",
     "format_bytes",
+    "format_count",
     "format_speed",
     "license_pill_text",
     "status_label_zh",

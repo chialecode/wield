@@ -41,8 +41,10 @@ from wield.platform.protocols import (
     SWP_FRAMECHANGED,
     SWP_NOACTIVATE,
     SWP_NOMOVE,
+    SWP_NOOWNERZORDER,
     SWP_NOSIZE,
     SWP_NOZORDER,
+    SWP_SHOWWINDOW,
     WS_CAPTION,
     WS_MAXIMIZEBOX,
     WS_MINIMIZEBOX,
@@ -154,6 +156,8 @@ class _Win32Bindings:
         self.user32.IsWindow.restype = wintypes.BOOL
         self.user32.IsWindowVisible.argtypes = [wintypes.HWND]
         self.user32.IsWindowVisible.restype = wintypes.BOOL
+        self.user32.IsChild.argtypes = [wintypes.HWND, wintypes.HWND]
+        self.user32.IsChild.restype = wintypes.BOOL
         self.user32.IsZoomed.argtypes = [wintypes.HWND]
         self.user32.IsZoomed.restype = wintypes.BOOL
         winfunctype_ctor: Any = getattr(ctypes, "WINFUNCTYPE", None)
@@ -182,6 +186,8 @@ class _Win32Bindings:
             wintypes.UINT,
         ]
         self.user32.SetWindowPos.restype = wintypes.BOOL
+        self.user32.UpdateWindow.argtypes = [wintypes.HWND]
+        self.user32.UpdateWindow.restype = wintypes.BOOL
         self.user32.SystemParametersInfoW.argtypes = [
             wintypes.UINT,
             wintypes.UINT,
@@ -546,6 +552,33 @@ class WindowsChromeBackend:
         cb = b.ENUM_CHILD_PROC(_enum_cb)
         b.user32.EnumChildWindows(hwnd, cb, 0)
         return children
+
+    def set_child_window_rect(
+        self,
+        parent_hwnd: int,
+        child_hwnd: int,
+        left: int,
+        top: int,
+        width: int,
+        height: int,
+    ) -> bool:
+        if self._bindings is None or parent_hwnd <= 0 or child_hwnd <= 0 or parent_hwnd == child_hwnd:
+            return False
+        if width <= 0 or height <= 0:
+            return False
+        if not self.is_valid_window(parent_hwnd) or not self.is_valid_window(child_hwnd):
+            return False
+        b = self._bindings
+        try:
+            if not b.user32.IsChild(parent_hwnd, child_hwnd):
+                return False
+            flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW
+            ok = bool(b.user32.SetWindowPos(child_hwnd, 0, int(left), int(top), int(width), int(height), flags))
+            if ok:
+                b.user32.UpdateWindow(child_hwnd)
+            return ok
+        except (OSError, ctypes.ArgumentError):
+            return False
 
 
 def create_window_chrome_backend() -> WindowChromeBackend:

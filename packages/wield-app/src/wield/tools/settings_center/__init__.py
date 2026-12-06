@@ -1,20 +1,30 @@
 """Native Settings & About Center (`settings_center`, `dock_only`).
 
-Pure-Python configuration helpers, category metadata, and `LICENSE` / `THIRD-PARTY-NOTICES.txt`
-loaders live here with zero `PySide6` imports so headless Linux CI runs them without Qt GUI
-dependencies. Qt widgets are loaded lazily via PEP 562 `__getattr__`.
+Pure-Python configuration helpers, category metadata, network proxy validation,
+dynamic ASR model option builders, and `LICENSE` / `THIRD-PARTY-NOTICES.txt`
+loaders live here with zero `PySide6` imports so headless Linux CI runs them
+without Qt GUI dependencies. Qt widgets are loaded lazily via PEP 562 `__getattr__`.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from wield.core.config import AsrEngineName, ConfigManager, ThemeMode, WieldConfig
+from wield.core.config import (
+    AsrEngineName,
+    ConfigManager,
+    CustomAsrModelEntry,
+    ProxyMode,
+    ThemeMode,
+    WieldConfig,
+)
 from wield.core.lifecycle import resolve_launcher_exe, resolve_runtime_version
 from wield.core.paths import WieldPaths
-from wield.media.asset_catalog import MANAGED_ASSETS, validate_http_url
+from wield.media.asset_catalog import MANAGED_ASSETS, OFFICIAL_HUGGINGFACE_BASE, validate_http_url
+from wield.media.network import validate_proxy_url
 from wield.sdk.model_types import AssetKind
 
 if TYPE_CHECKING:
@@ -24,13 +34,14 @@ if TYPE_CHECKING:
     from wield.tools.settings_center.module import SettingsCenterModule as SettingsCenterModule
     from wield.tools.settings_center.panel import SettingsCenterPanel as SettingsCenterPanel
 
-SettingsCategoryId = Literal["appearance", "storage", "sources", "asr", "about"]
+SettingsCategoryId = Literal["appearance", "storage", "network", "sources", "asr", "about"]
 
 SETTINGS_CATEGORIES: tuple[tuple[SettingsCategoryId, str, str], ...] = (
     ("appearance", "外观与界面", "切换浅色、深色或跟随系统外观，并按需控制强调色风格"),
     ("storage", "存储与路径", "查看通道数据与用户导出目录，或将模型权重迁移至非系统盘"),
+    ("network", "网络与代理", "配置出站代理模式、绕过规则与连通性探测，严格服从纯离线隐私锁"),
     ("sources", "下载源与工具", "官方源直连策略、自定义端点覆写与本机外部工具路径"),
-    ("asr", "语音识别（ASR）", "配置字幕工坊离线语音识别的默认引擎、语言、静音检测与线程数"),
+    ("asr", "语音识别（ASR）", "配置字幕工坊离线语音识别的默认模型、语言、静音检测与线程数"),
     ("about", "关于与许可", "查看版本通道摘要、MIT 许可证与第三方开源软件声明"),
 )
 
@@ -43,10 +54,20 @@ THEME_MODE_OPTIONS: tuple[tuple[ThemeMode, str], ...] = (
     ("dark", "深色"),
 )
 
+PROXY_MODE_OPTIONS: tuple[tuple[ProxyMode, str], ...] = (
+    ("system", "跟随系统代理（推荐）"),
+    ("direct", "不使用代理（直连）"),
+    ("custom", "手动配置代理"),
+)
+
 ASR_ENGINE_OPTIONS: tuple[tuple[AsrEngineName, str], ...] = (
-    ("sensevoice", "SenseVoiceSmall（默认普通话 · 推荐）"),
-    ("paraformer", "Paraformer-zh（中文高精度）"),
-    ("whisper", "Whisper（多语种可选）"),
+    ("sensevoice", "SenseVoiceSmall INT8（默认普通话 · 推荐）"),
+    ("firered_asr2_ctc", "FireRedASR2-CTC INT8（普通话 + 中英 SOTA）"),
+    ("firered_asr2_aed", "FireRedASR2-AED INT8（高精度编解码）"),
+    ("funasr_nano", "Fun-ASR-Nano INT8（方言与口语 LLM-ASR）"),
+    ("qwen3_asr", "Qwen3-ASR 0.6B INT8（多语种与高速语流）"),
+    ("paraformer", "Paraformer-zh INT8（中文长播稳健）"),
+    ("whisper", "Whisper Large-v3-Turbo INT8（多语种可选）"),
 )
 
 ASR_LANGUAGE_PRESETS: tuple[str, ...] = ("zh", "auto", "en", "ja", "ko", "yue")
@@ -75,12 +96,26 @@ class LegalDocuments:
     notices_path: Path | None
 
 
+@dataclass(frozen=True, slots=True)
+class AsrModelOption:
+    """Selectable ASR model entry for Settings Center (curated or user-downloaded HF)."""
+
+    model_id: str
+    engine: AsrEngineName
+    display_name: str
+    label: str
+    is_custom: bool = False
+    hf_repo_id: str = ""
+
+
 def parse_settings_category(category_id: str) -> SettingsCategoryId:
     """Validate and narrow a settings category identifier string to `SettingsCategoryId`."""
     if category_id == "appearance":
         return "appearance"
     if category_id == "storage":
         return "storage"
+    if category_id == "network":
+        return "network"
     if category_id == "sources":
         return "sources"
     if category_id == "asr":
@@ -88,6 +123,90 @@ def parse_settings_category(category_id: str) -> SettingsCategoryId:
     if category_id == "about":
         return "about"
     raise KeyError(f"Unknown settings category: {category_id!r}")
+
+
+def parse_proxy_mode(mode: str) -> ProxyMode:
+    """Validate and narrow a proxy mode string to `ProxyMode`."""
+    cleaned = mode.strip().lower()
+    if cleaned == "system":
+        return "system"
+    if cleaned == "direct":
+        return "direct"
+    if cleaned == "custom":
+        return "custom"
+    raise ValueError(f"不支持的代理模式：{mode!r}")
+
+
+def parse_asr_engine(engine: str) -> AsrEngineName | None:
+    """Narrow a raw engine string to `AsrEngineName`, returning `None` if unsupported."""
+    cleaned = engine.strip().lower()
+    if cleaned == "sensevoice":
+        return "sensevoice"
+    if cleaned == "paraformer":
+        return "paraformer"
+    if cleaned == "firered_asr2_ctc":
+        return "firered_asr2_ctc"
+    if cleaned == "firered_asr2_aed":
+        return "firered_asr2_aed"
+    if cleaned == "funasr_nano":
+        return "funasr_nano"
+    if cleaned == "qwen3_asr":
+        return "qwen3_asr"
+    if cleaned == "whisper":
+        return "whisper"
+    if cleaned == "transducer":
+        return "transducer"
+    if cleaned == "cohere_transcribe":
+        return "cohere_transcribe"
+    return None
+
+
+def format_proxy_url_error_zh(exc: ValueError) -> str:
+    """Translate `validate_proxy_url` errors into concise, actionable Chinese messages."""
+    raw = str(exc)
+    lower = raw.lower()
+    if "credentials" in lower:
+        return "禁止在代理地址中内嵌账号密码（user:pass@），系统不会向 config.toml 写入明文凭据。"
+    if "unsupported proxy url scheme" in lower:
+        return "不支持的代理协议，仅支持 http://、https://、socks5:// 或 socks5h://。"
+    if "missing hostname" in lower:
+        return "代理地址缺少主机名（例如 http://127.0.0.1:8080 或 socks5://127.0.0.1:1080）。"
+    if "whitespace or control characters" in lower:
+        return "代理地址不能包含空格或控制字符。"
+    if "invalid proxy url port" in lower:
+        return "代理地址端口无效，请填写合法端口（1–65535）。"
+    if "must not be empty" in lower:
+        return "手动代理模式下请填写有效的代理地址（例如 http://127.0.0.1:8080 或 socks5://127.0.0.1:1080）。"
+    return f"代理地址格式无效：{raw}"
+
+
+def validate_proxy_url_input(
+    proxy_url: str,
+    *,
+    required: bool = False,
+) -> tuple[str, str | None]:
+    """Validate draft `proxy_url` input and return `(normalized_url, chinese_error_or_none)`."""
+    cleaned = proxy_url.strip()
+    if not cleaned:
+        if required:
+            return (
+                "",
+                "手动代理模式下请填写有效的代理地址（例如 http://127.0.0.1:8080 或 socks5://127.0.0.1:1080）。",
+            )
+        return "", None
+    try:
+        validated = validate_proxy_url(cleaned)
+    except ValueError as exc:
+        return "", format_proxy_url_error_zh(exc)
+    return validated, None
+
+
+def resolve_connectivity_probe_url(custom_hf_endpoint: str) -> str:
+    """Resolve the active Hugging Face endpoint URL to probe (defaults to official source)."""
+    cleaned = custom_hf_endpoint.strip().rstrip("/")
+    if not cleaned:
+        return OFFICIAL_HUGGINGFACE_BASE
+    return validate_http_url(cleaned)
 
 
 _FOLLOW_SYSTEM_ACCENT_FIELD = "follow_system_accent"
@@ -188,8 +307,60 @@ def load_legal_documents(
     )
 
 
-def default_model_id_for_engine(engine: AsrEngineName) -> str:
-    """Return the canonical curated ASR `asset_id` matching `engine`, or `""` if none exists."""
+def list_asr_model_options(config: WieldConfig | None = None) -> tuple[AsrModelOption, ...]:
+    """Build the ordered list of selectable ASR models (all curated models + user HF models)."""
+    options: list[AsrModelOption] = []
+    seen_ids: set[str] = set()
+
+    for spec in MANAGED_ASSETS:
+        if spec.kind != AssetKind.ASR_MODEL:
+            continue
+        engine = parse_asr_engine(spec.engine)
+        if engine is None or spec.asset_id in seen_ids:
+            continue
+        seen_ids.add(spec.asset_id)
+        suffix = " · 推荐" if spec.default_recommended else ""
+        options.append(
+            AsrModelOption(
+                model_id=spec.asset_id,
+                engine=engine,
+                display_name=spec.display_name,
+                label=f"{spec.display_name}{suffix}",
+                is_custom=False,
+                hf_repo_id=spec.hf_repo_id,
+            )
+        )
+
+    custom_entries: Sequence[CustomAsrModelEntry] = config.custom_asr_models if config is not None else ()
+    for entry in custom_entries:
+        asset_id = entry.asset_id.strip()
+        if not asset_id or asset_id in seen_ids:
+            continue
+        engine = parse_asr_engine(entry.engine)
+        if engine is None:
+            continue
+        seen_ids.add(asset_id)
+        repo_tag = f" · {entry.hf_repo_id}" if entry.hf_repo_id.strip() else ""
+        options.append(
+            AsrModelOption(
+                model_id=asset_id,
+                engine=engine,
+                display_name=entry.display_name,
+                label=f"{entry.display_name}（自定义 HF{repo_tag}）",
+                is_custom=True,
+                hf_repo_id=entry.hf_repo_id,
+            )
+        )
+
+    return tuple(options)
+
+
+def default_model_id_for_engine(
+    engine: AsrEngineName,
+    *,
+    custom_models: Sequence[CustomAsrModelEntry] = (),
+) -> str:
+    """Return the canonical ASR `asset_id` matching `engine`, preferring curated models."""
     engine_lower = engine.strip().lower()
     matching = [
         spec
@@ -199,19 +370,41 @@ def default_model_id_for_engine(engine: AsrEngineName) -> str:
     for spec in matching:
         if spec.default_recommended:
             return spec.asset_id
-    return matching[0].asset_id if matching else ""
+    if matching:
+        return matching[0].asset_id
+    for entry in custom_models:
+        if entry.engine.strip().lower() == engine_lower and entry.asset_id.strip():
+            return entry.asset_id.strip()
+    return ""
 
 
-def engine_matches_model_id(engine: AsrEngineName, model_id: str) -> bool:
-    """Return True iff `model_id` is a curated ASR asset whose engine matches `engine`."""
+def resolve_engine_for_model_id(
+    model_id: str,
+    *,
+    custom_models: Sequence[CustomAsrModelEntry] = (),
+) -> AsrEngineName | None:
+    """Resolve the `AsrEngineName` corresponding to a curated or custom HF ASR `model_id`."""
     cleaned = model_id.strip()
     if not cleaned:
-        return False
-    engine_lower = engine.strip().lower()
+        return None
     for spec in MANAGED_ASSETS:
         if spec.asset_id == cleaned and spec.kind == AssetKind.ASR_MODEL:
-            return spec.engine.strip().lower() == engine_lower
-    return False
+            return parse_asr_engine(spec.engine)
+    for entry in custom_models:
+        if entry.asset_id.strip() == cleaned:
+            return parse_asr_engine(entry.engine)
+    return None
+
+
+def engine_matches_model_id(
+    engine: AsrEngineName,
+    model_id: str,
+    *,
+    custom_models: Sequence[CustomAsrModelEntry] = (),
+) -> bool:
+    """Return True iff `model_id` is a curated or custom ASR model whose engine matches `engine`."""
+    resolved = resolve_engine_for_model_id(model_id, custom_models=custom_models)
+    return resolved == engine
 
 
 def apply_settings_update(
@@ -223,7 +416,11 @@ def apply_settings_update(
     custom_hf_endpoint: str | None = None,
     ffmpeg_path: str | None = None,
     mpv_path: str | None = None,
+    network_proxy_mode: ProxyMode | None = None,
+    network_proxy_url: str | None = None,
+    network_no_proxy: str | None = None,
     asr_engine: AsrEngineName | None = None,
+    asr_model_id: str | None = None,
     asr_language: str | None = None,
     asr_vad_enabled: bool | None = None,
     asr_num_threads: int | None = None,
@@ -238,6 +435,19 @@ def apply_settings_update(
     if models_dir is not None:
         cleaned_models = models_dir.strip()
         normalized_models = str(Path(cleaned_models).expanduser().resolve()) if cleaned_models else ""
+
+    validated_proxy_mode: ProxyMode | None = None
+    if network_proxy_mode is not None:
+        validated_proxy_mode = parse_proxy_mode(network_proxy_mode)
+
+    validated_proxy_url: str | None = None
+    if network_proxy_url is not None:
+        validated_proxy_url, proxy_err = validate_proxy_url_input(
+            network_proxy_url,
+            required=(validated_proxy_mode == "custom"),
+        )
+        if proxy_err is not None:
+            raise ValueError(proxy_err)
 
     def _apply(cfg: WieldConfig) -> WieldConfig:
         if theme is not None:
@@ -263,10 +473,47 @@ def apply_settings_update(
                 else:
                     next_tools.pop("mpv", None)
             cfg.tool_paths = next_tools
-        if asr_engine is not None:
+
+        if validated_proxy_mode is not None or validated_proxy_url is not None or network_no_proxy is not None:
+            next_mode = validated_proxy_mode if validated_proxy_mode is not None else cfg.network.proxy_mode
+            next_url = validated_proxy_url if validated_proxy_url is not None else cfg.network.proxy_url
+            if next_mode == "custom":
+                _, custom_err = validate_proxy_url_input(next_url, required=True)
+                if custom_err is not None:
+                    raise ValueError(custom_err)
+            cfg.network.proxy_mode = next_mode
+            if validated_proxy_url is not None:
+                cfg.network.proxy_url = validated_proxy_url
+            if network_no_proxy is not None:
+                cfg.network.no_proxy = network_no_proxy.strip()
+
+        if asr_model_id is not None:
+            cleaned_mid = asr_model_id.strip()
+            inferred_engine = resolve_engine_for_model_id(cleaned_mid, custom_models=cfg.custom_asr_models)
+            if cleaned_mid:
+                cfg.asr.default_model_id = cleaned_mid
+                if inferred_engine is not None:
+                    cfg.asr.default_engine = inferred_engine
+                elif asr_engine is not None:
+                    cfg.asr.default_engine = asr_engine
+            elif asr_engine is not None:
+                cfg.asr.default_engine = asr_engine
+                cfg.asr.default_model_id = default_model_id_for_engine(
+                    asr_engine,
+                    custom_models=cfg.custom_asr_models,
+                )
+        elif asr_engine is not None:
             cfg.asr.default_engine = asr_engine
-            if not engine_matches_model_id(asr_engine, cfg.asr.default_model_id):
-                cfg.asr.default_model_id = default_model_id_for_engine(asr_engine)
+            if not engine_matches_model_id(
+                asr_engine,
+                cfg.asr.default_model_id,
+                custom_models=cfg.custom_asr_models,
+            ):
+                cfg.asr.default_model_id = default_model_id_for_engine(
+                    asr_engine,
+                    custom_models=cfg.custom_asr_models,
+                )
+
         if asr_language is not None:
             cfg.asr.language = asr_language.strip() or "zh"
         if asr_vad_enabled is not None:
@@ -297,7 +544,9 @@ def __getattr__(name: str) -> object:
 __all__ = [
     "ASR_ENGINE_OPTIONS",
     "ASR_LANGUAGE_PRESETS",
+    "AsrModelOption",
     "LegalDocuments",
+    "PROXY_MODE_OPTIONS",
     "PYSIDE6_REPO_URL",
     "QT_LGPL_SOURCE_URL",
     "SETTINGS_CATEGORIES",
@@ -310,11 +559,18 @@ __all__ = [
     "config_supports_follow_system_accent",
     "default_model_id_for_engine",
     "engine_matches_model_id",
+    "format_proxy_url_error_zh",
     "get_follow_system_accent",
+    "list_asr_model_options",
     "load_legal_documents",
     "locate_legal_file",
+    "parse_asr_engine",
+    "parse_proxy_mode",
     "parse_settings_category",
+    "resolve_connectivity_probe_url",
     "resolve_documents_dir",
     "resolve_effective_models_dir",
+    "resolve_engine_for_model_id",
     "resolve_runtime_version",
+    "validate_proxy_url_input",
 ]

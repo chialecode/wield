@@ -15,6 +15,8 @@ from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import threading
 import time
 from typing import Literal, Protocol, runtime_checkable
@@ -35,9 +37,15 @@ from wield.core.media_store import (
     find_segment_in_list,
 )
 from wield.core.paths import WieldPaths, atomic_write_text
+from wield.media.asset_catalog import (
+    MANAGED_ASSETS,
+    make_custom_hf_asset_spec,
+    resolve_asset_target_path,
+    sanitize_hf_repo_slug,
+)
 from wield.media.downloader import AssetDownloader
 from wield.media.mpv_backend import MpvSubprocessPlayer
-from wield.media.player_protocol import MediaPlayerBackend, MediaPlayerError
+from wield.media.player_protocol import MediaPlayerBackend, MediaPlayerError, MockMediaPlayerBackend
 from wield.sdk.events import (
     AsrJobCompletedEvent,
     AsrJobFailedEvent,
@@ -68,12 +76,75 @@ from wield.sdk.model_types import AssetInstallStatus
 
 SPEED_PRESETS: tuple[float, ...] = (0.75, 1.0, 1.25, 1.5, 2.0, 3.0)
 DEFAULT_STEP_MS = 5_000
+SEEK_GUARD_WINDOW_SEC = 0.65
+SEEK_GUARD_TOLERANCE_MS = 1_500
 
 DEFAULT_MODEL_ID_BY_ENGINE: dict[AsrEngineKind, str] = {
     AsrEngineKind.SENSEVOICE: "sensevoice-small-int8",
     AsrEngineKind.PARAFORMER: "paraformer-zh-int8",
-    AsrEngineKind.WHISPER: "whisper-large-v3-turbo",
+    AsrEngineKind.FIRERED_ASR2_CTC: "firered-asr2-ctc-int8",
+    AsrEngineKind.FIRERED_ASR2_AED: "firered-asr2-aed-int8",
+    AsrEngineKind.FUNASR_NANO: "funasr-nano-int8",
+    AsrEngineKind.QWEN3_ASR: "qwen3-asr-0.6b-int8",
+    AsrEngineKind.WHISPER: "whisper-large-v3-turbo-int8",
+    AsrEngineKind.TRANSDUCER: "",
+    AsrEngineKind.COHERE_TRANSCRIBE: "",
 }
+
+ASR_ENGINE_DISPLAY_NAMES: dict[str, str] = {
+    AsrEngineKind.SENSEVOICE.value: "SenseVoice",
+    AsrEngineKind.PARAFORMER.value: "Paraformer",
+    AsrEngineKind.FIRERED_ASR2_CTC.value: "FireRedASR2-CTC",
+    AsrEngineKind.FIRERED_ASR2_AED.value: "FireRedASR2-AED",
+    AsrEngineKind.FUNASR_NANO.value: "Fun-ASR-Nano",
+    AsrEngineKind.QWEN3_ASR.value: "Qwen3-ASR",
+    AsrEngineKind.WHISPER.value: "Whisper",
+    AsrEngineKind.TRANSDUCER.value: "Transducer",
+    AsrEngineKind.COHERE_TRANSCRIBE.value: "Cohere Transcribe",
+}
+
+_CURATED_SHORT_ASR_LABELS: dict[str, str] = {
+    "sensevoice-small-int8": "SenseVoiceSmall INT8",
+    "firered-asr2-ctc-int8": "FireRedASR2-CTC INT8",
+    "firered-asr2-aed-int8": "FireRedASR2-AED INT8",
+    "funasr-nano-int8": "Fun-ASR-Nano INT8",
+    "qwen3-asr-0.6b-int8": "Qwen3-ASR 0.6B INT8",
+    "paraformer-zh-int8": "Paraformer-zh INT8",
+    "whisper-large-v3-turbo-int8": "Whisper Turbo INT8",
+}
+
+
+def asr_engine_display_name(engine: AsrEngineKind | str) -> str:
+    """Return concise human-readable label for any of the 9 supported offline ASR engines."""
+    key = engine.value if isinstance(engine, AsrEngineKind) else str(engine).strip().lower()
+    return ASR_ENGINE_DISPLAY_NAMES.get(key, key or "ASR")
+
+
+def describe_active_asr_model(config: WieldConfig) -> tuple[str, str, str]:
+    """Return `(model_id, display_name, engine_label)` for the active ASR configuration."""
+    try:
+        engine_kind = AsrEngineKind(config.asr.default_engine)
+    except ValueError:
+        engine_kind = AsrEngineKind.SENSEVOICE
+
+    model_id = config.asr.default_model_id.strip() or DEFAULT_MODEL_ID_BY_ENGINE.get(engine_kind, "")
+    engine_label = asr_engine_display_name(engine_kind)
+
+    short_curated = _CURATED_SHORT_ASR_LABELS.get(model_id)
+    if short_curated:
+        return model_id, short_curated, engine_label
+
+    for entry in config.custom_asr_models:
+        if entry.asset_id == model_id or entry.hf_repo_id == model_id:
+            entry_engine = asr_engine_display_name(entry.engine) if entry.engine else engine_label
+            return model_id, entry.display_name, entry_engine
+
+    for spec in MANAGED_ASSETS:
+        if spec.asset_id == model_id:
+            return model_id, spec.display_name, engine_label
+
+    return model_id, (model_id or engine_label), engine_label
+
 
 ExportFormat = Literal["srt", "txt"]
 
@@ -206,6 +277,53 @@ def default_export_dir(paths: WieldPaths | None) -> Path:
     return Path.cwd() / "exports"
 
 
+def reveal_path_in_file_manager(
+    path: Path | str,
+    *,
+    platform: str | None = None,
+    runner: Callable[[list[str]], object] | None = None,
+    open_dir_fallback: Callable[[Path], bool] | None = None,
+) -> bool:
+    """Reveal and select `path` in the OS file manager (Windows Explorer `/select,<path>`).
+
+    Always spawns `explorer.exe` via an argv list (`shell=False`) with zero shell interpolation
+    or manual quote-wrapping. Falls back to opening the parent folder on non-Windows hosts or
+    when the target file no longer exists on disk.
+    """
+    raw = str(path).strip()
+    if not raw or "\x00" in raw:
+        return False
+    target = Path(raw).expanduser()
+    target_platform = platform if platform is not None else sys.platform
+
+    if target_platform == "win32" and target.is_file():
+        norm = os.path.normpath(str(target))
+        argv = ["explorer.exe", f"/select,{norm}"]
+        if runner is not None:
+            runner(argv)
+            return True
+        if os.environ.get("WIELD_QUIET", "").strip() == "1":
+            return False
+        try:
+            subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+            return True
+        except OSError:
+            pass
+
+    folder = target if target.is_dir() else target.parent
+    if not folder.exists():
+        return False
+    if open_dir_fallback is not None:
+        return bool(open_dir_fallback(folder))
+    return False
+
+
 def resolve_media_store_db_path(store: MediaStore) -> Path | None:
     """Return the on-disk SQLite path for `store`, or `None` if backed by an in-memory DB."""
     try:
@@ -307,6 +425,9 @@ class DependencyReadiness:
     asr_env_python: Path | None = None
     missing_for_playback: tuple[str, ...] = ()
     missing_for_asr: tuple[str, ...] = ()
+    active_asr_engine: str = ""
+    active_asr_model_id: str = ""
+    active_asr_display_name: str = ""
 
     @property
     def is_playback_ready(self) -> bool:
@@ -317,44 +438,278 @@ class DependencyReadiness:
         return len(self.missing_for_asr) == 0
 
 
+def _iter_model_search_dirs(model_dir: Path) -> Iterator[Path]:
+    if not model_dir.is_dir():
+        return
+    yield model_dir
+    try:
+        children = sorted(model_dir.iterdir())
+    except OSError:
+        return
+    for child in children:
+        if child.is_dir():
+            yield child
+
+
+def _is_nonempty_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _has_onnx_file(
+    directory: Path,
+    *,
+    exact_candidates: Sequence[str] = (),
+    glob_patterns: Sequence[str] = (),
+    exclude_prefixes: Sequence[str] = (),
+) -> bool:
+    for name in exact_candidates:
+        if _is_nonempty_file(directory / name):
+            return True
+    excluded = tuple(prefix.lower() for prefix in exclude_prefixes)
+    for pattern in glob_patterns:
+        for candidate in directory.glob(pattern):
+            lower = candidate.name.lower()
+            if not lower.endswith(".onnx"):
+                continue
+            if excluded and any(lower.startswith(prefix) for prefix in excluded):
+                continue
+            if _is_nonempty_file(candidate):
+                return True
+    return False
+
+
+def _has_tokens_file(directory: Path) -> bool:
+    if _is_nonempty_file(directory / "tokens.txt"):
+        return True
+    return any(_is_nonempty_file(p) for p in directory.glob("*tokens*.txt"))
+
+
+def _is_valid_tokenizer_dir(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    return _is_nonempty_file(directory / "tokenizer.json") or _is_nonempty_file(directory / "vocab.json")
+
+
+def _has_tokenizer_dir(directory: Path) -> bool:
+    for preferred in ("tokenizer", "Qwen3-0.6B"):
+        if _is_valid_tokenizer_dir(directory / preferred):
+            return True
+    try:
+        children = sorted(directory.iterdir())
+    except OSError:
+        children = []
+    for child in children:
+        if child.is_dir() and _is_valid_tokenizer_dir(child):
+            return True
+    return _is_valid_tokenizer_dir(directory)
+
+
+def validate_asr_model_dir(model_dir: Path, engine: AsrEngineKind | str) -> bool:
+    """Validate that `model_dir` contains the required runtime weight layout for `engine`."""
+    if not model_dir.is_dir():
+        return False
+    eng = engine.value if isinstance(engine, AsrEngineKind) else str(engine).strip().lower()
+    if eng == "firered":
+        eng = AsrEngineKind.FIRERED_ASR2_CTC.value
+    elif eng == "funasr-nano":
+        eng = AsrEngineKind.FUNASR_NANO.value
+    elif eng == "qwen3-asr":
+        eng = AsrEngineKind.QWEN3_ASR.value
+
+    for directory in _iter_model_search_dirs(model_dir):
+        if eng in {
+            AsrEngineKind.SENSEVOICE.value,
+            AsrEngineKind.PARAFORMER.value,
+            AsrEngineKind.FIRERED_ASR2_CTC.value,
+        }:
+            if _has_onnx_file(
+                directory,
+                exact_candidates=("model.int8.onnx", "model.onnx"),
+                glob_patterns=("*model*.onnx",),
+            ) and _has_tokens_file(directory):
+                return True
+        elif eng in {
+            AsrEngineKind.FIRERED_ASR2_AED.value,
+            AsrEngineKind.WHISPER.value,
+            AsrEngineKind.COHERE_TRANSCRIBE.value,
+        }:
+            has_enc = _has_onnx_file(
+                directory,
+                exact_candidates=("encoder.int8.onnx", "encoder.onnx"),
+                glob_patterns=("*encoder*.onnx",),
+                exclude_prefixes=("encoder_adaptor",),
+            )
+            has_dec = _has_onnx_file(
+                directory,
+                exact_candidates=("decoder.int8.onnx", "decoder.onnx"),
+                glob_patterns=("*decoder*.onnx",),
+            )
+            if has_enc and has_dec and _has_tokens_file(directory):
+                return True
+        elif eng == AsrEngineKind.FUNASR_NANO.value:
+            has_adaptor = _has_onnx_file(
+                directory,
+                exact_candidates=("encoder_adaptor.int8.onnx", "encoder_adaptor.onnx"),
+                glob_patterns=("*encoder_adaptor*.onnx",),
+            )
+            has_llm = _has_onnx_file(
+                directory,
+                exact_candidates=("llm.int8.onnx", "llm.onnx"),
+                glob_patterns=("*llm*.onnx",),
+            )
+            has_emb = _has_onnx_file(
+                directory,
+                exact_candidates=("embedding.int8.onnx", "embedding.onnx"),
+                glob_patterns=("*embedding*.onnx",),
+            )
+            if has_adaptor and has_llm and has_emb and _has_tokenizer_dir(directory):
+                return True
+        elif eng == AsrEngineKind.QWEN3_ASR.value:
+            has_cf = _has_onnx_file(
+                directory,
+                exact_candidates=("conv_frontend.int8.onnx", "conv_frontend.onnx"),
+                glob_patterns=("*conv_frontend*.onnx",),
+            )
+            has_enc = _has_onnx_file(
+                directory,
+                exact_candidates=("encoder.int8.onnx", "encoder.onnx"),
+                glob_patterns=("*encoder*.onnx",),
+                exclude_prefixes=("encoder_adaptor",),
+            )
+            has_dec = _has_onnx_file(
+                directory,
+                exact_candidates=("decoder.int8.onnx", "decoder.onnx"),
+                glob_patterns=("*decoder*.onnx",),
+            )
+            if has_cf and has_enc and has_dec and _has_tokenizer_dir(directory):
+                return True
+        elif eng == AsrEngineKind.TRANSDUCER.value:
+            has_enc = _has_onnx_file(
+                directory,
+                exact_candidates=("encoder.int8.onnx", "encoder.onnx"),
+                glob_patterns=("*encoder*.onnx",),
+                exclude_prefixes=("encoder_adaptor",),
+            )
+            has_dec = _has_onnx_file(
+                directory,
+                exact_candidates=("decoder.int8.onnx", "decoder.onnx"),
+                glob_patterns=("*decoder*.onnx",),
+            )
+            has_joiner = _has_onnx_file(
+                directory,
+                exact_candidates=("joiner.int8.onnx", "joiner.onnx"),
+                glob_patterns=("*joiner*.onnx",),
+            )
+            if has_enc and has_dec and has_joiner and _has_tokens_file(directory):
+                return True
+    return False
+
+
+def _resolve_asr_model_candidate_dir(
+    paths: WieldPaths,
+    config: WieldConfig,
+    model_id: str,
+) -> tuple[Path | None, str]:
+    """Resolve candidate directory & effective engine for a curated or custom HF ASR model."""
+    cleaned_id = model_id.strip()
+    if not cleaned_id:
+        return None, config.asr.default_engine
+
+    # 1. User-registered custom Hugging Face ASR models in config.toml
+    for entry in config.custom_asr_models:
+        if entry.asset_id == cleaned_id or entry.hf_repo_id == cleaned_id:
+            try:
+                spec = make_custom_hf_asset_spec(entry)
+                return resolve_asset_target_path(spec, paths), entry.engine or config.asr.default_engine
+            except ValueError:
+                pass
+
+    # 2. Curated catalog entries
+    for spec in MANAGED_ASSETS:
+        if spec.asset_id == cleaned_id:
+            return resolve_asset_target_path(spec, paths), spec.engine or config.asr.default_engine
+
+    # 3. Direct HF slug (`hf/<slug>` or `owner/repo`) or local folder under `models/asr/`
+    normalized = cleaned_id.replace("\\", "/").strip("/")
+    asr_root = paths.models / "asr"
+    hf_root = asr_root / "hf"
+    if normalized.startswith("hf/"):
+        tail = normalized[len("hf/") :]
+        if "/" in tail:
+            with contextlib.suppress(ValueError):
+                tail = sanitize_hf_repo_slug(tail)
+        return hf_root / tail, config.asr.default_engine
+    if "/" in normalized:
+        try:
+            slug = sanitize_hf_repo_slug(normalized)
+            return hf_root / slug, config.asr.default_engine
+        except ValueError:
+            return None, config.asr.default_engine
+
+    direct = asr_root / normalized
+    if direct.is_dir():
+        return direct, config.asr.default_engine
+    hf_direct = hf_root / normalized
+    if hf_direct.is_dir():
+        return hf_direct, config.asr.default_engine
+    return direct, config.asr.default_engine
+
+
 def inspect_studio_dependencies(
     paths: WieldPaths | None,
     config: WieldConfig,
     *,
     search_system_path: bool = False,
 ) -> DependencyReadiness:
-    """Inspect local availability of `mpv`, `ffmpeg`, VAD, ASR model, and isolated `asr-env-cpu`."""
+    """Inspect local availability of `mpv`, `ffmpeg`, VAD, configured ASR model (all 9 engines), and `asr-env-cpu`."""
+    model_id, display_name, engine_label = describe_active_asr_model(config)
+    missing_model_label = model_id or f"{config.asr.default_engine}-model"
+
     if paths is None:
         return DependencyReadiness(
             missing_for_playback=("mpv-win64",),
-            missing_for_asr=("ffmpeg-essentials", "silero-vad-v5", "sensevoice-small-int8", "asr-env-cpu"),
+            missing_for_asr=("ffmpeg-essentials", "silero-vad-v5", missing_model_label, "asr-env-cpu"),
+            active_asr_engine=engine_label,
+            active_asr_model_id=model_id,
+            active_asr_display_name=display_name,
         )
 
+    effective_paths = paths
+    raw_models_dir = config.models_dir.strip()
+    if raw_models_dir:
+        resolved_models = Path(raw_models_dir).expanduser().resolve()
+        if resolved_models != paths.models.resolve():
+            effective_paths = replace(paths, models=resolved_models)
+
     downloader = AssetDownloader(
-        paths,
+        effective_paths,
         privacy_lock=config.privacy_lock,
         custom_download_urls=config.custom_download_urls,
         custom_hf_endpoint=config.custom_hf_endpoint,
         tool_paths=config.tool_paths,
+        network_config_getter=lambda: config.network,
     )
     mpv_path = downloader.resolve_mpv_path(search_system_path=search_system_path)
     ffmpeg_path = downloader.resolve_ffmpeg_path(search_system_path=search_system_path)
     ffprobe_path = downloader.resolve_ffprobe_path(search_system_path=search_system_path)
     vad_path = downloader.resolve_vad_model_path("silero-vad-v5")
 
-    model_id = config.asr.default_model_id or DEFAULT_MODEL_ID_BY_ENGINE.get(
-        AsrEngineKind(config.asr.default_engine),
-        "sensevoice-small-int8",
-    )
     asr_model_dir: Path | None = None
-    try:
-        model_status = downloader.inspect_asset(model_id)
-        if model_status.status == AssetInstallStatus.INSTALLED and model_status.local_path:
-            asr_model_dir = Path(model_status.local_path)
-    except KeyError:
-        candidate = paths.models / "asr" / model_id
-        if candidate.is_dir():
-            asr_model_dir = candidate
+    candidate_dir, candidate_engine = _resolve_asr_model_candidate_dir(effective_paths, config, model_id)
+    if candidate_dir is not None and validate_asr_model_dir(candidate_dir, candidate_engine):
+        asr_model_dir = candidate_dir
+    elif model_id:
+        try:
+            model_status = downloader.inspect_asset(model_id)
+            if model_status.status == AssetInstallStatus.INSTALLED and model_status.local_path:
+                inspected_dir = Path(model_status.local_path)
+                if validate_asr_model_dir(inspected_dir, candidate_engine):
+                    asr_model_dir = inspected_dir
+        except KeyError:
+            pass
 
     asr_env_python = downloader.resolve_component_env_python("asr-env-cpu")
 
@@ -368,7 +723,7 @@ def inspect_studio_dependencies(
     if config.asr.vad_enabled and vad_path is None:
         missing_asr.append("silero-vad-v5")
     if asr_model_dir is None:
-        missing_asr.append(model_id)
+        missing_asr.append(missing_model_label)
     if asr_env_python is None:
         missing_asr.append("asr-env-cpu")
 
@@ -381,6 +736,9 @@ def inspect_studio_dependencies(
         asr_env_python=asr_env_python,
         missing_for_playback=tuple(missing_playback),
         missing_for_asr=tuple(missing_asr),
+        active_asr_engine=engine_label,
+        active_asr_model_id=model_id,
+        active_asr_display_name=display_name,
     )
 
 
@@ -632,6 +990,10 @@ class SubtitleStudioController:
         self._current_segments: list[TranscriptSegment] = []
         self._active_segment_index: int = -1
         self._playback_snapshot: PlaybackSnapshot = self._player.snapshot
+        self._pending_seek_target_ms: int | None = None
+        self._pending_seek_deadline: float = 0.0
+        self._in_seek_dispatch: int = 0
+        self._seek_dispatch_notified: bool = False
 
         self._active_asr_job_id: str | None = None
         self._active_asr_media_key: str | None = None
@@ -817,6 +1179,10 @@ class SubtitleStudioController:
             return self._readiness_checker()
         return inspect_studio_dependencies(self._paths, self._config)
 
+    def active_asr_summary(self) -> tuple[str, str, str]:
+        """Return `(model_id, display_name, engine_label)` for the active configured ASR model."""
+        return describe_active_asr_model(self._config)
+
     def _default_engine(self) -> AsrEngineKind:
         try:
             return AsrEngineKind(self._config.asr.default_engine)
@@ -824,8 +1190,8 @@ class SubtitleStudioController:
             return AsrEngineKind.SENSEVOICE
 
     def _default_model_id(self, engine: AsrEngineKind) -> str:
-        if engine.value == self._config.asr.default_engine and self._config.asr.default_model_id:
-            return self._config.asr.default_model_id
+        if engine.value == self._config.asr.default_engine and self._config.asr.default_model_id.strip():
+            return self._config.asr.default_model_id.strip()
         return DEFAULT_MODEL_ID_BY_ENGINE.get(engine, "sensevoice-small-int8")
 
     def _persist_config(self) -> None:
@@ -961,6 +1327,24 @@ class SubtitleStudioController:
             return False
         return True
 
+    def _arm_seek_guard_locked(self, target_ms: int) -> None:
+        self._pending_seek_target_ms = max(0, int(target_ms))
+        self._pending_seek_deadline = time.monotonic() + SEEK_GUARD_WINDOW_SEC
+
+    def _clear_seek_guard_locked(self) -> None:
+        self._pending_seek_target_ms = None
+        self._pending_seek_deadline = 0.0
+
+    def _find_segment_index_for_segment_locked(self, segment: TranscriptSegment, target_ms: int) -> int:
+        if 0 <= segment.index < len(self._current_segments):
+            cand = self._current_segments[segment.index]
+            if cand.index == segment.index and cand.start_ms == segment.start_ms:
+                return segment.index
+        for pos, candidate in enumerate(self._current_segments):
+            if candidate.index == segment.index and candidate.start_ms == segment.start_ms:
+                return pos
+        return find_active_segment_index(self._current_segments, target_ms)
+
     def open_media(
         self,
         media_key: str,
@@ -985,6 +1369,11 @@ class SubtitleStudioController:
             self._current_media_path = media_path
             self._current_segments = list(segments)
             self._active_segment_index = initial_active_idx
+            if seek_ms is not None:
+                self._arm_seek_guard_locked(target_pos)
+                self._playback_snapshot = replace(self._playback_snapshot, position_ms=target_pos)
+            else:
+                self._clear_seek_guard_locked()
 
         for cb in list(self._media_loaded_listeners):
             cb(entry, media_path, list(segments))
@@ -998,10 +1387,24 @@ class SubtitleStudioController:
                 try:
                     if wid is not None and not self._player.is_running:
                         self._player.start(wid=wid)
+                    if seek_ms is not None:
+                        with self._lock:
+                            self._arm_seek_guard_locked(target_pos)
+                            self._playback_snapshot = replace(self._playback_snapshot, position_ms=target_pos)
                     self._player.load_file(media_path, autoplay=autoplay)
                     if seek_ms is not None:
-                        self._player.seek_ms(target_pos, exact=True)
+                        with self._lock:
+                            self._arm_seek_guard_locked(target_pos)
+                            self._playback_snapshot = replace(self._playback_snapshot, position_ms=target_pos)
+                            self._in_seek_dispatch += 1
+                        try:
+                            self._player.seek_ms(target_pos, exact=True)
+                        finally:
+                            with self._lock:
+                                self._in_seek_dispatch = max(0, self._in_seek_dispatch - 1)
                 except (FileNotFoundError, MediaPlayerError, OSError) as exc:
+                    with self._lock:
+                        self._clear_seek_guard_locked()
                     self._emit_error(str(exc))
 
         # Ensure listeners observe the active segment immediately after load/seek.
@@ -1016,8 +1419,41 @@ class SubtitleStudioController:
 
     def _on_player_snapshot(self, snapshot: PlaybackSnapshot) -> None:
         with self._lock:
-            self._playback_snapshot = snapshot
-            active_idx = find_active_segment_index(self._current_segments, snapshot.position_ms)
+            if self._in_seek_dispatch > 0:
+                self._seek_dispatch_notified = True
+            effective_snapshot = snapshot
+            if self._pending_seek_target_ms is not None:
+                target_ms = self._pending_seek_target_ms
+                is_sync_optimistic_echo = self._in_seek_dispatch > 0 and not isinstance(
+                    self._player, MockMediaPlayerBackend
+                )
+                player_still_guarding = bool(getattr(self._player, "has_active_seek_guard", False))
+                if snapshot.state in {PlaybackState.IDLE, PlaybackState.ENDED, PlaybackState.ERROR}:
+                    self._clear_seek_guard_locked()
+                elif (
+                    not is_sync_optimistic_echo
+                    and not player_still_guarding
+                    and (
+                        abs(snapshot.position_ms - target_ms) <= SEEK_GUARD_TOLERANCE_MS
+                        or time.monotonic() >= self._pending_seek_deadline
+                    )
+                ):
+                    self._clear_seek_guard_locked()
+                elif abs(snapshot.position_ms - target_ms) > SEEK_GUARD_TOLERANCE_MS:
+                    # Stale in-flight pre-seek `time-pos` from async backend: preserve target position
+                    # while accepting non-position updates (state/duration/volume/speed/muted).
+                    effective_snapshot = replace(snapshot, position_ms=target_ms)
+
+            self._playback_snapshot = effective_snapshot
+            active_idx = find_active_segment_index(self._current_segments, effective_snapshot.position_ms)
+            if (
+                self._pending_seek_target_ms is not None
+                and effective_snapshot.position_ms == self._pending_seek_target_ms
+                and 0 <= self._active_segment_index < len(self._current_segments)
+            ):
+                pinned = self._current_segments[self._active_segment_index]
+                if pinned.start_ms <= effective_snapshot.position_ms <= pinned.end_ms:
+                    active_idx = self._active_segment_index
             self._active_segment_index = active_idx
             active_seg = self._current_segments[active_idx] if 0 <= active_idx < len(self._current_segments) else None
             media_key = self._current_media_key
@@ -1026,53 +1462,78 @@ class SubtitleStudioController:
         if (
             media_key is not None
             and current_entry is not None
-            and snapshot.duration_ms > 0
-            and current_entry.duration_ms != snapshot.duration_ms
+            and effective_snapshot.duration_ms > 0
+            and current_entry.duration_ms != effective_snapshot.duration_ms
         ):
             persisted = False
             try:
                 with self._borrow_media_store() as store:
-                    store.update_media_duration(media_key, snapshot.duration_ms)
+                    store.update_media_duration(media_key, effective_snapshot.duration_ms)
                 persisted = True
             except Exception:
                 persisted = False
             if persisted:
                 with self._lock:
                     if self._current_media_key == media_key and self._current_media is not None:
-                        self._current_media = replace(self._current_media, duration_ms=snapshot.duration_ms)
+                        self._current_media = replace(self._current_media, duration_ms=effective_snapshot.duration_ms)
 
         for cb in list(self._playback_listeners):
-            cb(snapshot, active_idx, active_seg)
+            cb(effective_snapshot, active_idx, active_seg)
 
     def jump_to_segment(self, segment: TranscriptSegment, *, autoplay: bool = True) -> None:
         """Seek accurately to `segment.start_ms` (`exact=True`) and start/resume playback."""
-        target_ms = max(0, int(segment.start_ms))
+        with self._lock:
+            target_ms = max(0, int(segment.start_ms))
+            if self._playback_snapshot.duration_ms > 0:
+                target_ms = min(target_ms, self._playback_snapshot.duration_ms)
+            idx = self._find_segment_index_for_segment_locked(segment, target_ms)
+            self._arm_seek_guard_locked(target_ms)
+            next_state = (
+                PlaybackState.PLAYING
+                if autoplay and self._playback_snapshot.media_path
+                else self._playback_snapshot.state
+            )
+            self._playback_snapshot = replace(
+                self._playback_snapshot,
+                position_ms=target_ms,
+                state=next_state,
+            )
+            self._active_segment_index = idx
+            optimistic_seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else segment
+            self._in_seek_dispatch += 1
+
         try:
             self._player.seek_ms(target_ms, exact=True)
             if autoplay and self._player.snapshot.state != PlaybackState.PLAYING:
                 self._player.play()
         except (FileNotFoundError, MediaPlayerError, OSError) as exc:
+            with self._lock:
+                self._clear_seek_guard_locked()
             self._emit_error(str(exc))
+        finally:
+            with self._lock:
+                self._in_seek_dispatch = max(0, self._in_seek_dispatch - 1)
 
         with self._lock:
-            idx = find_active_segment_index(self._current_segments, target_ms)
-            if idx < 0:
-                for pos, candidate in enumerate(self._current_segments):
-                    if candidate.index == segment.index and candidate.start_ms == segment.start_ms:
-                        idx = pos
-                        break
             self._active_segment_index = idx
             snap = self._playback_snapshot
-            active_seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else segment
+            active_seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else optimistic_seg
         for cb in list(self._playback_listeners):
             cb(snap, idx, active_seg)
 
-    def jump_to_search_hit(self, hit: SubtitleSearchHit, *, autoplay: bool = True) -> bool:
+    def jump_to_search_hit(
+        self,
+        hit: SubtitleSearchHit,
+        *,
+        autoplay: bool = True,
+        wid: int | None = None,
+    ) -> bool:
         """Load the hit's recording (if needed) and seek straight to `hit.start_ms` (`exact=True`)."""
+        target_ms = max(0, int(hit.start_ms))
         with self._lock:
             same_file = self._current_media_key == hit.media_key
         if not same_file:
-            loaded = self.open_media(hit.media_key, autoplay=autoplay, seek_ms=hit.start_ms)
+            loaded = self.open_media(hit.media_key, autoplay=autoplay, seek_ms=target_ms, wid=wid)
             if loaded is None:
                 return False
             # Ensure highlight pins cleanly to the exact segment index of the hit.
@@ -1086,16 +1547,39 @@ class SubtitleStudioController:
                 cb(snap, idx, seg)
             return True
 
+        with self._lock:
+            if self._playback_snapshot.duration_ms > 0:
+                target_ms = min(target_ms, self._playback_snapshot.duration_ms)
+            idx = self._find_segment_index_for_hit(hit)
+            self._arm_seek_guard_locked(target_ms)
+            next_state = (
+                PlaybackState.PLAYING
+                if autoplay and self._playback_snapshot.media_path
+                else self._playback_snapshot.state
+            )
+            self._playback_snapshot = replace(
+                self._playback_snapshot,
+                position_ms=target_ms,
+                state=next_state,
+            )
+            if idx >= 0:
+                self._active_segment_index = idx
+            self._in_seek_dispatch += 1
+
         try:
-            self._player.seek_ms(hit.start_ms, exact=True)
+            self._player.seek_ms(target_ms, exact=True)
             if autoplay and self._player.snapshot.state != PlaybackState.PLAYING:
                 self._player.play()
         except (FileNotFoundError, MediaPlayerError, OSError) as exc:
+            with self._lock:
+                self._clear_seek_guard_locked()
             self._emit_error(str(exc))
             return False
+        finally:
+            with self._lock:
+                self._in_seek_dispatch = max(0, self._in_seek_dispatch - 1)
 
         with self._lock:
-            idx = self._find_segment_index_for_hit(hit)
             if idx >= 0:
                 self._active_segment_index = idx
             snap = self._playback_snapshot
@@ -1134,12 +1618,66 @@ class SubtitleStudioController:
             self._player.toggle_pause()
 
     def seek_ms(self, position_ms: int, *, exact: bool = True) -> None:
-        with contextlib.suppress(FileNotFoundError, MediaPlayerError, OSError):
-            self._player.seek_ms(max(0, int(position_ms)), exact=exact)
+        with self._lock:
+            target_ms = max(0, int(position_ms))
+            if self._playback_snapshot.duration_ms > 0:
+                target_ms = min(target_ms, self._playback_snapshot.duration_ms)
+            self._arm_seek_guard_locked(target_ms)
+            self._playback_snapshot = replace(self._playback_snapshot, position_ms=target_ms)
+            idx = find_active_segment_index(self._current_segments, target_ms)
+            self._active_segment_index = idx
+            optimistic_snap = self._playback_snapshot
+            optimistic_seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else None
+            self._in_seek_dispatch += 1
+            self._seek_dispatch_notified = False
+
+        player_notified = False
+        try:
+            self._player.seek_ms(target_ms, exact=exact)
+        except (FileNotFoundError, MediaPlayerError, OSError):
+            with self._lock:
+                self._clear_seek_guard_locked()
+        else:
+            with self._lock:
+                player_notified = self._seek_dispatch_notified
+        finally:
+            with self._lock:
+                self._in_seek_dispatch = max(0, self._in_seek_dispatch - 1)
+
+        if not player_notified:
+            for cb in list(self._playback_listeners):
+                cb(optimistic_snap, idx, optimistic_seg)
 
     def step_ms(self, delta_ms: int) -> None:
-        with contextlib.suppress(FileNotFoundError, MediaPlayerError, OSError):
+        with self._lock:
+            target_ms = max(0, self._playback_snapshot.position_ms + int(delta_ms))
+            if self._playback_snapshot.duration_ms > 0:
+                target_ms = min(target_ms, self._playback_snapshot.duration_ms)
+            self._arm_seek_guard_locked(target_ms)
+            self._playback_snapshot = replace(self._playback_snapshot, position_ms=target_ms)
+            idx = find_active_segment_index(self._current_segments, target_ms)
+            self._active_segment_index = idx
+            optimistic_snap = self._playback_snapshot
+            optimistic_seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else None
+            self._in_seek_dispatch += 1
+            self._seek_dispatch_notified = False
+
+        player_notified = False
+        try:
             self._player.step_ms(int(delta_ms))
+        except (FileNotFoundError, MediaPlayerError, OSError):
+            with self._lock:
+                self._clear_seek_guard_locked()
+        else:
+            with self._lock:
+                player_notified = self._seek_dispatch_notified
+        finally:
+            with self._lock:
+                self._in_seek_dispatch = max(0, self._in_seek_dispatch - 1)
+
+        if not player_notified:
+            for cb in list(self._playback_listeners):
+                cb(optimistic_snap, idx, optimistic_seg)
 
     def set_speed(self, speed: float) -> None:
         clamped = float(speed)
@@ -1470,7 +2008,7 @@ class SubtitleStudioController:
                     processed_ms=0,
                     total_ms=payload.total_ms,
                     queue_length=len(self._asr_queue),
-                    status_text=f"正在识别（{payload.engine.value}）...",
+                    status_text=f"正在识别（{asr_engine_display_name(payload.engine)}）...",
                 )
             self._emit_asr_state()
             return
@@ -1595,6 +2133,8 @@ class SubtitleStudioController:
         if self._closed:
             return
         self._closed = True
+        with self._lock:
+            self._clear_seek_guard_locked()
         self._sse_stop.set()
         if self._gateway_client is not None and not self._injected_gateway:
             with contextlib.suppress(Exception):
@@ -1608,6 +2148,7 @@ class SubtitleStudioController:
 
 
 __all__ = [
+    "ASR_ENGINE_DISPLAY_NAMES",
     "AsrGatewayClient",
     "AsrStateSnapshot",
     "DEFAULT_MODEL_ID_BY_ENGINE",
@@ -1615,9 +2156,13 @@ __all__ = [
     "DependencyReadiness",
     "ExportFormat",
     "HttpAsrGatewayClient",
+    "SEEK_GUARD_TOLERANCE_MS",
+    "SEEK_GUARD_WINDOW_SEC",
     "SPEED_PRESETS",
     "SubtitleStudioController",
+    "asr_engine_display_name",
     "default_export_dir",
+    "describe_active_asr_model",
     "discover_gateway_base_url",
     "find_active_segment_index",
     "find_adjacent_segment",
@@ -1627,8 +2172,10 @@ __all__ = [
     "inspect_studio_dependencies",
     "parse_sse_lines",
     "resolve_media_store_db_path",
+    "reveal_path_in_file_manager",
     "scan_filesystem_media_records",
     "status_display_label",
     "status_symbol_glyph",
     "step_speed",
+    "validate_asr_model_dir",
 ]

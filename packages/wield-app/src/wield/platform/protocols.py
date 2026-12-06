@@ -49,6 +49,8 @@ SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
+SWP_NOOWNERZORDER = 0x0200
 
 SM_CXSIZEFRAME = 32
 SM_CYSIZEFRAME = 33
@@ -379,6 +381,18 @@ class WindowChromeBackend(Protocol):
         """Return visible native child `(child_hwnd, PhysicalRect)` pairs belonging to `hwnd`."""
         ...
 
+    def set_child_window_rect(
+        self,
+        parent_hwnd: int,
+        child_hwnd: int,
+        left: int,
+        top: int,
+        width: int,
+        height: int,
+    ) -> bool:
+        """Position and resize native child `child_hwnd` relative to `parent_hwnd` in physical pixels."""
+        ...
+
 
 class NullWindowChromeBackend:
     """Safe no-op `WindowChromeBackend` for non-Windows OSes, Linux CI, and offscreen tests."""
@@ -448,3 +462,14 @@ class NullWindowChromeBackend:
 
     def list_child_window_rects(self, hwnd: int) -> list[tuple[int, PhysicalRect]]:
         return []
+
+    def set_child_window_rect(
+        self,
+        parent_hwnd: int,
+        child_hwnd: int,
+        left: int,
+        top: int,
+        width: int,
+        height: int,
+    ) -> bool:
+        return False
