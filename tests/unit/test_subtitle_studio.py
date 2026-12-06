@@ -1,0 +1,885 @@
+"""Pure-Python & offscreen Qt widget tests for Wield Subtitle Studio (Issue #24).
+
+Pure-Python controller, SSE client, 10,000-row indexing, FTS5 search jump, SRT/TXT export,
+and static architecture guard tests run with zero `PySide6` import (full Ubuntu CI coverage).
+`@pytest.mark.gui` tests run offscreen on Windows (and skip cleanly on headless Linux runners
+missing `libEGL.so.1`, matching `tests/unit/test_ui_shell.py`).
+"""
+
+from __future__ import annotations
+
+import ast
+from collections.abc import Iterator
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import threading
+import time
+from typing import cast
+
+import httpx
+import pytest
+
+from wield.core.config import ConfigManager, WieldConfig
+from wield.core.media_store import (
+    MediaStore,
+    ScannedMediaRecord,
+    compute_media_key,
+)
+from wield.core.paths import resolve_paths
+from wield.media.player_protocol import MockMediaPlayerBackend
+from wield.platform import NullWindowChromeBackend
+from wield.sdk.events import (
+    AsrJobCompletedEvent,
+    AsrJobFailedEvent,
+    AsrJobStartedEvent,
+    AsrSegmentReadyEvent,
+    GatewayEvent,
+    GatewayEventKind,
+)
+from wield.sdk.media_types import (
+    AsrEngineKind,
+    AsrJobProgress,
+    AsrJobRequest,
+    PlaybackState,
+    TranscriptSegment,
+    TranscriptStatus,
+)
+from wield.tools.subtitle_studio.controller import (
+    SPEED_PRESETS,
+    DependencyReadiness,
+    HttpAsrGatewayClient,
+    SubtitleStudioController,
+    default_export_dir,
+    find_active_segment_index,
+    find_adjacent_segment,
+    format_duration_compact,
+    format_file_size,
+    format_time_hms,
+    inspect_studio_dependencies,
+    parse_sse_lines,
+    status_display_label,
+    status_symbol_glyph,
+    step_speed,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+STUDIO_PKG_DIR = REPO_ROOT / "packages" / "wield-app" / "src" / "wield" / "tools" / "subtitle_studio"
+HEX_COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}\b")
+
+
+class _FakeAsrGatewayClient:
+    """Deterministic in-memory `AsrGatewayClient` double for offline unit & GUI tests."""
+
+    def __init__(self, *, events: list[GatewayEvent] | None = None) -> None:
+        self.submitted: list[tuple[AsrJobRequest, str]] = []
+        self.cancelled: list[str] = []
+        self._events = list(events or [])
+        self.closed = False
+
+    def submit_asr_job(self, request: AsrJobRequest, *, media_key: str = "") -> AsrJobProgress:
+        self.submitted.append((request, media_key))
+        return AsrJobProgress(
+            job_id=request.job_id,
+            status=TranscriptStatus.QUEUED,
+            progress_ratio=0.0,
+        )
+
+    def cancel_asr_job(self, job_id: str) -> AsrJobProgress | None:
+        self.cancelled.append(job_id)
+        return AsrJobProgress(
+            job_id=job_id,
+            status=TranscriptStatus.CANCELLED,
+            error_message="Cancelled by test",
+        )
+
+    def iter_events(
+        self,
+        *,
+        last_event_id: int | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> Iterator[GatewayEvent]:
+        for ev in self._events:
+            if stop_event is not None and stop_event.is_set():
+                break
+            if last_event_id is not None and ev.sequence <= last_event_id:
+                continue
+            yield ev
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _make_10k_records(root_dir: Path) -> list[ScannedMediaRecord]:
+    exts = (".mp4", ".ts", ".flv")
+    records: list[ScannedMediaRecord] = []
+    for idx in range(10_000):
+        ext = exts[idx % 3]
+        folder = f"2026-12/day-{(idx % 30) + 1:02d}"
+        name = f"录播合集_第{idx:05d}期_普通话专场{ext}"
+        rel_path = f"{folder}/{name}"
+        abs_path = str(root_dir / folder / name)
+        records.append(
+            ScannedMediaRecord(
+                abs_path=abs_path,
+                rel_path=rel_path,
+                display_name=name,
+                ext=ext,
+                size_bytes=50_000_000 + (idx % 200) * 1_000_000,
+                mtime_ns=1_765_000_000_000_000_000 + idx,
+                duration_ms=3_600_000 + (idx % 60) * 10_000,
+            )
+        )
+    return records
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ.setdefault("WIELD_QUIET", "1")
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError as exc:
+        msg = str(exc)
+        if sys.platform.startswith("linux") and ("libEGL.so.1" in msg or "libGL.so.1" in msg):
+            pytest.skip(f"headless Linux runner lacks OpenGL/EGL shared library required by PySide6: {msg}")
+        raise
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return cast(QApplication, app)
+
+
+# =============================================================================
+# Part 1: Pure-Python Compliance, Helpers, Gateway Client & Controller Tests
+# =============================================================================
+
+
+def test_subtitle_studio_architecture_zero_hex_zero_webview_and_pep420_namespace() -> None:
+    # PEP 420 namespace package: tools/__init__.py MUST NOT exist.
+    tools_init = STUDIO_PKG_DIR.parent / "__init__.py"
+    assert not tools_init.exists(), "wield/tools/__init__.py must not exist (PEP 420 namespace isolation)"
+
+    py_files = sorted(STUDIO_PKG_DIR.glob("*.py"))
+    assert len(py_files) == 8
+
+    forbidden_mods = {
+        "qtwebengine",
+        "qtwebenginecore",
+        "qtwebenginewidgets",
+        "qtwebview",
+        "qtmultimedia",
+        "qtmultimediawidgets",
+        "webview2",
+        "pywebview",
+        "pyqt6",
+    }
+
+    for py_file in py_files:
+        text = py_file.read_text(encoding="utf-8")
+        assert HEX_COLOR_RE.findall(text) == [], f"Hardcoded hex color found in {py_file.name}"
+
+        tree = ast.parse(text, filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    segs = {s.lower() for s in alias.name.split(".")}
+                    assert not (segs & forbidden_mods), f"Forbidden import {alias.name} in {py_file.name}"
+                    assert not alias.name.startswith("wield.tools.model_hub")
+                    assert not alias.name.startswith("wield.tools.settings_center")
+                    if py_file.name in {"controller.py", "__init__.py"}:
+                        assert alias.name.split(".")[0].lower() != "pyside6"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                segs = {s.lower() for s in node.module.split(".")}
+                assert not (segs & forbidden_mods), f"Forbidden import {node.module} in {py_file.name}"
+                if node.module.startswith("wield.tools."):
+                    assert node.module.startswith("wield.tools.subtitle_studio")
+                if py_file.name in {"controller.py", "__init__.py"}:
+                    assert node.module.split(".")[0].lower() != "pyside6"
+
+
+def test_formatting_speed_stepping_and_segment_binary_search() -> None:
+    assert format_time_hms(0) == "00:00:00"
+    assert format_time_hms(3_723_450) == "01:02:03"
+    assert format_time_hms(-500) == "00:00:00"
+
+    assert format_duration_compact(None) == "--:--"
+    assert format_duration_compact(125_000) == "02:05"
+    assert format_duration_compact(3_661_000) == "01:01:01"
+
+    assert format_file_size(512) == "512 B"
+    assert format_file_size(2_048) == "2 KB"
+    assert format_file_size(12_582_912) == "12.0 MB"
+    assert format_file_size(2_147_483_648) == "2.00 GB"
+
+    assert status_display_label(TranscriptStatus.COMPLETED, 42) == "已转写 · 42 条"
+    assert status_display_label(TranscriptStatus.RUNNING) == "转写中"
+    assert status_display_label(TranscriptStatus.UNTRANSCRIBED) == "未转写"
+    assert status_symbol_glyph(TranscriptStatus.COMPLETED) != status_symbol_glyph(TranscriptStatus.FAILED)
+
+    assert step_speed(1.0, 1) == 1.25
+    assert step_speed(1.0, -1) == 0.75
+    assert step_speed(3.0, 1) == SPEED_PRESETS[-1]
+    assert step_speed(0.75, -1) == SPEED_PRESETS[0]
+
+    segs = [
+        TranscriptSegment(index=0, start_ms=1_000, end_ms=3_000, text="欢迎来到直播间"),
+        TranscriptSegment(index=1, start_ms=5_000, end_ms=8_000, text="今天聊本地 AI 网关"),
+        TranscriptSegment(index=2, start_ms=8_000, end_ms=12_000, text="显存单核仲裁非常关键"),
+    ]
+    assert find_active_segment_index(segs, 500) == -1
+    assert find_active_segment_index(segs, 1_500) == 0
+    assert find_active_segment_index(segs, 4_000) == -1
+    assert find_active_segment_index(segs, 8_000) == 2
+
+    assert find_adjacent_segment(segs, 6_000, -1) == segs[0]
+    assert find_adjacent_segment(segs, 6_000, 1) == segs[2]
+    assert find_adjacent_segment(segs, 4_000, -1) == segs[0]
+    assert find_adjacent_segment(segs, 4_000, 1) == segs[1]
+
+
+def test_http_asr_gateway_client_and_sse_parser_enforce_trust_env_false() -> None:
+    sse_payload = (
+        ": keepalive\n\n"
+        "id: 1\n"
+        "event: asr.segment.ready\n"
+        'data: {"event_type":"asr.segment.ready","timestamp_utc":"2026-12-06T12:00:00Z","sequence":1,'
+        '"channel":"wield-dev","payload":{"timestamp_utc":"2026-12-06T12:00:00Z","job_id":"job-9",'
+        '"segment":{"index":0,"start_ms":1000,"end_ms":3500,"text":"大家好，今天演示字幕工坊"},'
+        '"progress_ratio":0.5,"processed_ms":3500,"total_ms":7000}}\n\n'
+        "id: 2\n"
+        "event: asr.job.completed\n"
+        'data: {"event_type":"asr.job.completed","timestamp_utc":"2026-12-06T12:00:02Z","sequence":2,'
+        '"channel":"wield-dev","payload":{"timestamp_utc":"2026-12-06T12:00:02Z","job_id":"job-9",'
+        '"media_key":"k1","segment_count":1,"duration_ms":7000}}\n\n'
+    )
+    parsed = list(parse_sse_lines(sse_payload.splitlines()))
+    assert len(parsed) == 2
+    assert parsed[0].event_type == GatewayEventKind.ASR_SEGMENT_READY
+    assert isinstance(parsed[0].payload, AsrSegmentReadyEvent)
+    assert parsed[0].payload.segment.text == "大家好，今天演示字幕工坊"
+    assert parsed[1].event_type == GatewayEventKind.ASR_JOB_COMPLETED
+
+    seen_requests: list[tuple[str, str]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append((request.method, request.url.path))
+        if request.method == "POST" and request.url.path == "/internal/asr/jobs":
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(202, json={"job_id": body["job_id"], "status": "queued", "progress_ratio": 0.0})
+        if request.method == "DELETE" and request.url.path.startswith("/internal/asr/jobs/"):
+            jid = request.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(200, json={"job_id": jid, "status": "cancelled"})
+        if request.method == "GET" and request.url.path == "/internal/events":
+            return httpx.Response(200, text=sse_payload, headers={"content-type": "text/event-stream"})
+        return httpx.Response(404)
+
+    client = HttpAsrGatewayClient("http://127.0.0.1:11480", transport=httpx.MockTransport(_handler))
+    try:
+        assert client._client._trust_env is False
+        prog = client.submit_asr_job(
+            AsrJobRequest(job_id="job-9", media_path="sample.ts", engine=AsrEngineKind.SENSEVOICE),
+            media_key="k1",
+        )
+        assert prog.job_id == "job-9"
+        assert prog.status == TranscriptStatus.QUEUED
+
+        events = list(client.iter_events())
+        assert len(events) == 2
+
+        cancelled = client.cancel_asr_job("job-9")
+        assert cancelled is not None and cancelled.status == TranscriptStatus.CANCELLED
+        assert ("POST", "/internal/asr/jobs") in seen_requests
+        assert ("GET", "/internal/events") in seen_requests
+        assert ("DELETE", "/internal/asr/jobs/job-9") in seen_requests
+    finally:
+        client.close()
+
+
+def test_controller_batch_asr_sse_streaming_fts5_jump_and_export(tmp_path: Path) -> None:
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    cfg_mgr = ConfigManager(paths.config / "config.toml")
+    media_root = tmp_path / "recordings"
+    media_root.mkdir()
+    rec1 = media_root / "2026-12-01_主讲录播.ts"
+    rec2 = media_root / "2026-12-02_答疑复盘.mp4"
+    rec1.write_bytes(b"ts-data")
+    rec2.write_bytes(b"mp4-data")
+
+    store = MediaStore(paths.workspace / "workspace.db")
+    player = MockMediaPlayerBackend(default_duration_ms=120_000)
+    fake_gw = _FakeAsrGatewayClient()
+    ctrl = SubtitleStudioController(
+        media_store=store,
+        config_manager=cfg_mgr,
+        paths=paths,
+        player=player,
+        gateway_client=fake_gw,
+    )
+    try:
+        # Readiness check detects missing local tools/models cleanly
+        readiness = ctrl.check_readiness()
+        assert readiness.is_playback_ready is False
+        assert "mpv-win64" in readiness.missing_for_playback
+        assert readiness.is_asr_ready is False
+        assert "ffmpeg-essentials" in readiness.missing_for_asr
+
+        root = ctrl.add_library_root(media_root)
+        assert root.root_path in cfg_mgr.load().subtitle_studio.library_roots
+        scan = ctrl.scan_root_sync(media_root)
+        assert scan.total_found == 2
+
+        key1 = compute_media_key(rec1)
+        key2 = compute_media_key(rec2)
+        ctrl.open_media(key1, autoplay=False)
+        assert ctrl.current_media_key == key1
+
+        # Serial batch queue: enqueue rec1 and rec2 -> rec1 starts immediately
+        queued = ctrl.enqueue_batch_transcription([key1, key2], start_sse=False)
+        assert queued == 2
+        assert len(fake_gw.submitted) == 1
+        job1_id = fake_gw.submitted[0][0].job_id
+
+        # Deliver live SSE events for job 1
+        seg0 = TranscriptSegment(index=0, start_ms=2_500, end_ms=6_000, text="欢迎收看普通话录播测试")
+        seg1 = TranscriptSegment(index=1, start_ms=12_300, end_ms=16_800, text="这里重点介绍显存单核仲裁机制")
+        ctrl.handle_gateway_event(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_JOB_STARTED,
+                timestamp_utc="2026-12-06T12:00:00Z",
+                sequence=1,
+                payload=AsrJobStartedEvent(
+                    timestamp_utc="2026-12-06T12:00:00Z",
+                    job_id=job1_id,
+                    media_path=str(rec1),
+                ),
+            )
+        )
+        ctrl.handle_gateway_event(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_SEGMENT_READY,
+                timestamp_utc="2026-12-06T12:00:01Z",
+                sequence=2,
+                payload=AsrSegmentReadyEvent(
+                    timestamp_utc="2026-12-06T12:00:01Z",
+                    job_id=job1_id,
+                    segment=seg0,
+                    progress_ratio=0.4,
+                    processed_ms=6_000,
+                    total_ms=16_800,
+                ),
+            )
+        )
+        ctrl.handle_gateway_event(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_SEGMENT_READY,
+                timestamp_utc="2026-12-06T12:00:02Z",
+                sequence=3,
+                payload=AsrSegmentReadyEvent(
+                    timestamp_utc="2026-12-06T12:00:02Z",
+                    job_id=job1_id,
+                    segment=seg1,
+                    progress_ratio=0.9,
+                    processed_ms=16_800,
+                    total_ms=16_800,
+                ),
+            )
+        )
+        assert len(ctrl.current_segments) == 2
+        assert len(store.get_segments(key1)) == 2
+
+        # Completing job 1 automatically advances serial queue to job 2!
+        ctrl.handle_gateway_event(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_JOB_COMPLETED,
+                timestamp_utc="2026-12-06T12:00:03Z",
+                sequence=4,
+                payload=AsrJobCompletedEvent(
+                    timestamp_utc="2026-12-06T12:00:03Z",
+                    job_id=job1_id,
+                    media_key=key1,
+                    segment_count=2,
+                    duration_ms=16_800,
+                ),
+            )
+        )
+        assert len(fake_gw.submitted) == 2
+        job2_id = fake_gw.submitted[1][0].job_id
+        seg_rec2 = TranscriptSegment(index=0, start_ms=45_678, end_ms=51_200, text="答疑环节讲解量子计算入门")
+        ctrl.handle_gateway_event(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_SEGMENT_READY,
+                timestamp_utc="2026-12-06T12:00:04Z",
+                sequence=5,
+                payload=AsrSegmentReadyEvent(
+                    timestamp_utc="2026-12-06T12:00:04Z",
+                    job_id=job2_id,
+                    segment=seg_rec2,
+                    progress_ratio=1.0,
+                    processed_ms=51_200,
+                    total_ms=51_200,
+                ),
+            )
+        )
+        ctrl.handle_gateway_event(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_JOB_COMPLETED,
+                timestamp_utc="2026-12-06T12:00:05Z",
+                sequence=6,
+                payload=AsrJobCompletedEvent(
+                    timestamp_utc="2026-12-06T12:00:05Z",
+                    job_id=job2_id,
+                    media_key=key2,
+                    segment_count=1,
+                    duration_ms=51_200,
+                ),
+            )
+        )
+
+        # Export SRT & TXT to default exports directory
+        srt_path = ctrl.export_current_subtitles(fmt="srt")
+        txt_path = ctrl.export_current_subtitles(fmt="txt", include_timestamps=True)
+        assert srt_path.parent == default_export_dir(paths)
+        assert srt_path.is_file()
+        srt_text = srt_path.read_text(encoding="utf-8")
+        assert "00:00:02,500 --> 00:00:06,000" in srt_text
+        assert "显存单核仲裁机制" in srt_text
+        assert "[00:00:12,300 --> 00:00:16,800] 这里重点介绍显存单核仲裁机制" in txt_path.read_text(encoding="utf-8")
+
+        # Cross-file Mandarin FTS5 search hit jumps from rec1 -> rec2 at exact millisecond
+        hits = ctrl.search_all_subtitles("量子计算")
+        assert len(hits) == 1
+        assert hits[0].media_key == key2
+        assert ctrl.jump_to_search_hit(hits[0], autoplay=True) is True
+        assert ctrl.current_media_key == key2
+        assert ("seek_ms", 45_678, True) in player.commands
+        assert player.snapshot.position_ms == 45_678
+        assert player.snapshot.state == PlaybackState.PLAYING
+
+        # Cancellation path
+        job3 = ctrl.start_transcription(key1, start_sse=False)
+        assert job3 is not None
+        assert ctrl.cancel_active_transcription() is True
+        assert job3 in fake_gw.cancelled
+        entry1 = store.get_media_file(key1)
+        assert entry1 is not None and entry1.transcript_status == TranscriptStatus.CANCELLED
+
+        # Failure event path
+        job4 = ctrl.start_transcription(key1, start_sse=False)
+        assert job4 is not None
+        ctrl.handle_gateway_event(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_JOB_FAILED,
+                timestamp_utc="2026-12-06T12:00:09Z",
+                sequence=7,
+                payload=AsrJobFailedEvent(
+                    timestamp_utc="2026-12-06T12:00:09Z",
+                    job_id=job4,
+                    error_message="synthetic decode error",
+                    cancelled=False,
+                ),
+            )
+        )
+        entry1_failed = store.get_media_file(key1)
+        assert entry1_failed is not None and entry1_failed.transcript_status == TranscriptStatus.FAILED
+    finally:
+        ctrl.close()
+        store.close()
+
+
+def test_dependency_readiness_detects_installed_local_assets(tmp_path: Path) -> None:
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    (paths.bin / "mpv").mkdir(parents=True, exist_ok=True)
+    (paths.bin / "mpv" / "mpv.exe").write_bytes(b"mpv")
+    (paths.bin / "ffmpeg").mkdir(parents=True, exist_ok=True)
+    (paths.bin / "ffmpeg" / "ffmpeg.exe").write_bytes(b"ffmpeg")
+    (paths.bin / "ffmpeg" / "ffprobe.exe").write_bytes(b"ffprobe")
+    (paths.models / "vad").mkdir(parents=True, exist_ok=True)
+    (paths.models / "vad" / "silero_vad_v5.onnx").write_bytes(b"vad")
+    asr_dir = paths.models / "asr" / "sensevoice-small-int8"
+    asr_dir.mkdir(parents=True, exist_ok=True)
+    (asr_dir / "model.int8.onnx").write_bytes(b"model")
+    (asr_dir / "tokens.txt").write_text("zh\n", encoding="utf-8")
+    env_dir = paths.envs / "asr-cpu"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    (env_dir / "pyvenv.cfg").write_text("home = .\n", encoding="utf-8")
+    py_bin = env_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    py_bin.parent.mkdir(parents=True, exist_ok=True)
+    py_bin.write_bytes(b"py")
+
+    ready = inspect_studio_dependencies(paths, WieldConfig())
+    assert ready.is_playback_ready is True
+    assert ready.is_asr_ready is True
+    assert ready.missing_for_playback == ()
+    assert ready.missing_for_asr == ()
+
+
+# =============================================================================
+# Part 2: Offscreen Qt Widget & MainDockWindow Integration Tests
+# =============================================================================
+
+
+@pytest.mark.gui
+def test_virtualized_10000_media_model_filtering_and_background_scan(qapp, tmp_path: Path) -> None:
+    from wield.tools.subtitle_studio.file_model import MediaFileRoles
+    from wield.tools.subtitle_studio.module import SubtitleStudioModule
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench import MainDockWindow
+
+    db_path = tmp_path / "workspace.db"
+    store = MediaStore(db_path)
+    media_root = tmp_path / "livestreams"
+    media_root.mkdir()
+    records = _make_10k_records(media_root)
+    store.sync_scanned_records(media_root, records)
+
+    # Mark 2 files with distinct statuses to verify status filter bar
+    key_done = compute_media_key(records[42].abs_path)
+    store.begin_transcription(key_done, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
+    store.append_segments(key_done, [TranscriptSegment(index=0, start_ms=1000, end_ms=4000, text="第42期录播开场")])
+    store.finish_transcription(key_done, TranscriptStatus.COMPLETED)
+
+    key_fail = compute_media_key(records[100].abs_path)
+    store.begin_transcription(key_fail, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
+    store.finish_transcription(key_fail, TranscriptStatus.FAILED)
+
+    theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+    player = MockMediaPlayerBackend()
+    module = SubtitleStudioModule(
+        media_store=store,
+        theme=theme,
+        player=player,
+        gateway_client=_FakeAsrGatewayClient(),
+    )
+    module.register_on(win)
+    win.show()
+    qapp.processEvents()
+
+    try:
+        model = module.left_sidebar.file_model
+        assert model.rowCount() == 10_000
+        assert module.left_sidebar.list_view.uniformItemSizes() is True
+
+        # Touch first & last row -> LRU keeps bounded page count (virtualized pagination!)
+        first_name = model.data(model.index(0, 0), int(MediaFileRoles.DISPLAY_NAME))
+        last_name = model.data(model.index(9_999, 0), int(MediaFileRoles.DISPLAY_NAME))
+        assert isinstance(first_name, str) and "普通话专场" in first_name
+        assert isinstance(last_name, str) and "普通话专场" in last_name
+        assert model.cached_page_count <= 4
+
+        # Filename filtering
+        assert module.left_sidebar.set_search_query_immediate("第00042期") == 1
+        assert module.left_sidebar.set_search_query_immediate("") == 10_000
+
+        # Status filtering
+        assert module.left_sidebar.set_status_filter(TranscriptStatus.COMPLETED) == 1
+        assert module.left_sidebar.set_status_filter(TranscriptStatus.FAILED) == 1
+        assert module.left_sidebar.set_status_filter(TranscriptStatus.UNTRANSCRIBED) == 9_998
+        assert module.left_sidebar.set_status_filter(None) == 10_000
+
+        # Non-blocking background QThread directory scan on a second real folder
+        scan_dir = tmp_path / "fresh_recordings"
+        scan_dir.mkdir()
+        (scan_dir / "新建录播_A.mp4").write_bytes(b"mp4")
+        (scan_dir / "新建录播_B.ts").write_bytes(b"ts")
+        (scan_dir / "新建录播_C.flv").write_bytes(b"flv")
+        (scan_dir / "ignore.txt").write_text("not media", encoding="utf-8")
+
+        scan_results: list[object] = []
+        module.left_sidebar.scan_finished.connect(scan_results.append)
+        module.left_sidebar.add_and_scan_root(scan_dir)
+
+        deadline = time.monotonic() + 5.0
+        while not scan_results and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+
+        assert len(scan_results) == 1
+        assert module.left_sidebar.file_model.rowCount() == 3
+    finally:
+        module.close()
+        win.close()
+        win.deleteLater()
+        store.close()
+
+
+@pytest.mark.gui
+def test_click_to_seek_streaming_sse_follow_play_sticky_scroll_and_fts5_jump(qapp, tmp_path: Path) -> None:
+    from wield.tools.subtitle_studio.module import SubtitleStudioModule
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench import MainDockWindow
+
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    store = MediaStore(paths.workspace / "workspace.db")
+    media_root = tmp_path / "media"
+    media_root.mkdir()
+    file_a = media_root / "早间直播_01.ts"
+    file_b = media_root / "晚间复盘_02.flv"
+    file_a.write_bytes(b"a")
+    file_b.write_bytes(b"b")
+    store.scan_directory(media_root)
+
+    key_a = compute_media_key(file_a)
+    key_b = compute_media_key(file_b)
+
+    segs_a = [
+        TranscriptSegment(index=i, start_ms=i * 3_000, end_ms=i * 3_000 + 2_500, text=f"第{i}句普通话直播演示台词")
+        for i in range(40)
+    ]
+    store.begin_transcription(key_a, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
+    store.append_segments(key_a, segs_a)
+    store.finish_transcription(key_a, TranscriptStatus.COMPLETED)
+
+    segs_b = [
+        TranscriptSegment(index=0, start_ms=5_000, end_ms=9_000, text="晚间复盘开场介绍"),
+        TranscriptSegment(index=1, start_ms=88_420, end_ms=93_000, text="这里演示跨录播毫秒级精准跳转功能"),
+    ]
+    store.begin_transcription(key_b, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
+    store.append_segments(key_b, segs_b)
+    store.finish_transcription(key_b, TranscriptStatus.COMPLETED)
+
+    player = MockMediaPlayerBackend(default_duration_ms=200_000)
+    fake_gw = _FakeAsrGatewayClient()
+    theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+    module = SubtitleStudioModule(
+        media_store=store,
+        theme=theme,
+        paths=paths,
+        player=player,
+        gateway_client=fake_gw,
+    )
+    module.register_on(win)
+    win.show()
+    qapp.processEvents()
+
+    try:
+        module.open_media(key_a, autoplay=False)
+        qapp.processEvents()
+        assert module.right_sidebar.subtitle_model.rowCount() == 40
+
+        # 1. Click subtitle row #5 -> exact seek_ms(15_000, exact=True) + autoplay + caption update
+        idx_row5 = module.right_sidebar.subtitle_model.index(5, 0)
+        module.right_sidebar.subtitle_list_view.clicked.emit(idx_row5)
+        qapp.processEvents()
+        assert ("seek_ms", 15_000, True) in player.commands
+        assert player.snapshot.state == PlaybackState.PLAYING
+        assert "第5句普通话直播演示台词" in module.main_widget.caption_text_label.text()
+        assert module.right_sidebar.subtitle_model.active_raw_index == 5
+
+        # 2. Follow-play highlight updates as playback advances; sticky-scroll detaches on manual scroll
+        player.simulate_position_ms(30_500)  # segment #10 (30000..32500)
+        qapp.processEvents()
+        assert module.right_sidebar.subtitle_model.active_raw_index == 10
+        assert module.right_sidebar.follow_detached is False
+        assert module.right_sidebar.back_to_current_button.isVisibleTo(module.right_sidebar) is False
+
+        module.right_sidebar.detach_follow_play()
+        qapp.processEvents()
+        assert module.right_sidebar.follow_detached is True
+        assert module.right_sidebar.back_to_current_button.isVisibleTo(module.right_sidebar) is True
+
+        # Clicking "回到当前播放" re-attaches sticky follow-play cleanly
+        module.right_sidebar.back_to_current_button.click()
+        qapp.processEvents()
+        assert module.right_sidebar.follow_detached is False
+        assert module.right_sidebar.back_to_current_button.isVisibleTo(module.right_sidebar) is False
+
+        # 3. Real-time streaming SSE append updates both timeline model and SQLite DB live
+        job_id = module.controller.start_transcription(key_a, start_sse=False)
+        assert job_id is not None
+        qapp.processEvents()
+        assert module.bottom_bar.transcribe_button.text() == "取消识别"
+        assert module.right_sidebar.subtitle_model.rowCount() == 0
+
+        live_seg = TranscriptSegment(index=0, start_ms=1_200, end_ms=4_800, text="流式识别刚刚吐出的第一句字幕")
+        module.controller.handle_gateway_event(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_SEGMENT_READY,
+                timestamp_utc="2026-12-06T12:10:00Z",
+                sequence=10,
+                payload=AsrSegmentReadyEvent(
+                    timestamp_utc="2026-12-06T12:10:00Z",
+                    job_id=job_id,
+                    segment=live_seg,
+                    progress_ratio=0.5,
+                    processed_ms=4_800,
+                    total_ms=9_600,
+                ),
+            )
+        )
+        qapp.processEvents()
+        assert module.right_sidebar.subtitle_model.rowCount() == 1
+        assert module.right_sidebar.subtitle_model.segment_at_row(0) == live_seg
+        assert store.get_segments(key_a) == [live_seg]
+
+        # 4. Cross-file Mandarin FTS5 search hit click loads file_b and seeks straight to 88_420ms
+        module.right_sidebar.tabs.setCurrentIndex(1)
+        module.right_sidebar.search_input.setText("毫秒级精准跳转")
+        module.right_sidebar.trigger_cross_search_immediate()
+        qapp.processEvents()
+        assert module.right_sidebar.search_hit_model.rowCount() == 1
+
+        hit_idx = module.right_sidebar.search_hit_model.index(0, 0)
+        module.right_sidebar.search_hit_view.clicked.emit(hit_idx)
+        qapp.processEvents()
+        assert module.controller.current_media_key == key_b
+        assert ("seek_ms", 88_420, True) in player.commands
+        assert module.right_sidebar.tabs.currentIndex() == 0
+        assert module.right_sidebar.subtitle_model.active_raw_index == 1
+        assert "跨录播毫秒级精准跳转功能" in module.main_widget.caption_text_label.text()
+    finally:
+        module.close()
+        win.close()
+        win.deleteLater()
+        store.close()
+
+
+@pytest.mark.gui
+def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolation(qapp, tmp_path: Path) -> None:
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QAbstractButton, QLabel
+
+    from wield.tools.subtitle_studio.module import SubtitleStudioModule
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench import MainDockWindow
+
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    store = MediaStore(paths.workspace / "workspace.db")
+    media_root = tmp_path / "clips"
+    media_root.mkdir()
+    clip = media_root / "快捷键测试.mp4"
+    clip.write_bytes(b"clip")
+    store.scan_directory(media_root)
+    key = compute_media_key(clip)
+    store.begin_transcription(key, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
+    store.append_segments(
+        key,
+        [
+            TranscriptSegment(index=0, start_ms=1_000, end_ms=4_000, text="第一句字幕"),
+            TranscriptSegment(index=1, start_ms=10_000, end_ms=14_000, text="第二句字幕"),
+        ],
+    )
+    store.finish_transcription(key, TranscriptStatus.COMPLETED)
+
+    theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+    player = MockMediaPlayerBackend(default_duration_ms=60_000)
+    module = SubtitleStudioModule(
+        media_store=store,
+        theme=theme,
+        paths=paths,
+        player=player,
+        gateway_client=_FakeAsrGatewayClient(),
+    )
+    module.register_on(win)
+    win.register_module("model_hub", "模型与组件中心", "model_hub", main_widget=QLabel("模型中心"))
+    win.show()
+    qapp.processEvents()
+
+    try:
+        # Verify CSS rgba(...) semantic token parsing produces translucent (non-black) QColor
+        from wield.tools.subtitle_studio.file_model import parse_theme_color
+
+        rgba_col = parse_theme_color(theme.tokens.accent_subtle)
+        assert rgba_col.isValid() and 0 < rgba_col.alpha() < 255
+        assert (rgba_col.red(), rgba_col.green(), rgba_col.blue()) != (0, 0, 0)
+
+        # Control bar accessibility & >=32x32 hit targets
+        for btn in module.bottom_bar.findChildren(QAbstractButton):
+            assert btn.accessibleName().strip(), f"Missing accessibleName on {btn.objectName()}"
+            assert btn.toolTip().strip(), f"Missing toolTip on {btn.objectName()}"
+            assert btn.minimumWidth() >= 32 or btn.width() >= 32
+            assert btn.minimumHeight() >= 32 or btn.height() >= 32
+
+        module.open_media(key, autoplay=False)
+        qapp.processEvents()
+
+        # Export SRT & TXT through module facade
+        exported_srt = module.export_subtitles(fmt="srt")
+        exported_txt = module.export_subtitles(fmt="txt")
+        assert exported_srt.is_file() and "第一句字幕" in exported_srt.read_text(encoding="utf-8")
+        assert exported_txt.is_file() and "第二句字幕" in exported_txt.read_text(encoding="utf-8")
+
+        # Keyboard shortcuts when player panel has focus
+        module.main_widget.setFocus()
+        qapp.processEvents()
+        QTest.keyClick(module.main_widget, Qt.Key.Key_Space)
+        assert player.snapshot.state == PlaybackState.PLAYING
+
+        QTest.keyClick(module.main_widget, Qt.Key.Key_Right)
+        assert player.snapshot.position_ms == 5_000
+
+        QTest.keyClick(module.main_widget, Qt.Key.Key_Left)
+        assert player.snapshot.position_ms == 0
+
+        QTest.keyClick(module.main_widget, Qt.Key.Key_Down)
+        assert player.snapshot.position_ms == 1_000
+
+        QTest.keyClick(module.main_widget, Qt.Key.Key_Down)
+        assert player.snapshot.position_ms == 10_000
+
+        QTest.keyClick(module.main_widget, Qt.Key.Key_Up)
+        assert player.snapshot.position_ms == 1_000
+
+        QTest.keyClick(module.main_widget, Qt.Key.Key_BracketRight)
+        assert player.snapshot.speed == pytest.approx(1.25)
+
+        QTest.keyClick(module.main_widget, Qt.Key.Key_BracketLeft)
+        assert player.snapshot.speed == pytest.approx(1.0)
+
+        # CJK IME composition guard blocks Space from toggling playback
+        module.main_widget.set_ime_composing(True)
+        before_cmds = len(player.commands)
+        QTest.keyClick(module.main_widget, Qt.Key.Key_Space)
+        assert len(player.commands) == before_cmds
+        module.main_widget.set_ime_composing(False)
+
+        # Typing Space / Left / Right in search boxes MUST NOT trigger playback controls!
+        for line_edit in (
+            module.left_sidebar.search_input,
+            module.right_sidebar.timeline_filter_input,
+            module.right_sidebar.search_input,
+        ):
+            line_edit.setFocus()
+            qapp.processEvents()
+            cmds_before = len(player.commands)
+            QTest.keyClick(line_edit, Qt.Key.Key_A)
+            QTest.keyClick(line_edit, Qt.Key.Key_Space)
+            QTest.keyClick(line_edit, Qt.Key.Key_Left)
+            QTest.keyClick(line_edit, Qt.Key.Key_Right)
+            qapp.processEvents()
+            assert len(player.commands) == cmds_before
+            assert " " in line_edit.text()
+
+        # Missing mpv empty state emits open_module_requested("model_hub") and activates model_hub
+        missing_module = SubtitleStudioModule(
+            media_store=store,
+            theme=theme,
+            paths=paths,
+            player=None,
+            readiness_checker=lambda: DependencyReadiness(
+                missing_for_playback=("mpv-win64",),
+                missing_for_asr=("ffmpeg-essentials",),
+            ),
+        )
+        requested_targets: list[str] = []
+        missing_module.open_module_requested.connect(requested_targets.append)
+        assert missing_module.main_widget.is_missing_mpv_visible is True
+        missing_module.main_widget.missing_mpv_button.click()
+        assert requested_targets == ["model_hub"]
+        missing_module.close()
+    finally:
+        module.close()
+        win.close()
+        win.deleteLater()
+        store.close()
