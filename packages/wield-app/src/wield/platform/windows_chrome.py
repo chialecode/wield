@@ -84,10 +84,14 @@ class _Win32Bindings:
     def __init__(self) -> None:
         from ctypes import wintypes
 
+        windll_ctor: Any = getattr(ctypes, "WinDLL", None)
+        if windll_ctor is None:
+            raise OSError("ctypes.WinDLL is only available on Windows")
+
         self.wintypes = wintypes
-        self.user32: Any = ctypes.WinDLL("user32", use_last_error=True)
-        self.dwmapi: Any = ctypes.WinDLL("dwmapi", use_last_error=True)
-        self.shell32: Any = ctypes.WinDLL("shell32", use_last_error=True)
+        self.user32: Any = windll_ctor("user32", use_last_error=True)
+        self.dwmapi: Any = windll_ctor("dwmapi", use_last_error=True)
+        self.shell32: Any = windll_ctor("shell32", use_last_error=True)
 
         class MARGINS(Structure):
             _fields_ = [
