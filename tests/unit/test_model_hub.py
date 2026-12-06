@@ -1,0 +1,1081 @@
+"""Unit & offscreen GUI tests for `model_hub` and `settings_center` (Issue #25).
+
+Pure-Python controller, compliance, and settings tests have zero top-level `PySide6`
+imports so they execute 100% on headless Ubuntu CI without `libEGL.so.1`.
+`@pytest.mark.gui` tests run offscreen on Windows (and any Linux runner with EGL).
+"""
+
+from __future__ import annotations
+
+import ast
+from collections.abc import Iterator
+import contextlib
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+from typing import cast
+
+import pytest
+
+from wield.core.config import ConfigManager, WieldConfig, config_path_for, load_config
+from wield.core.paths import WieldPaths, resolve_paths
+from wield.media.asset_catalog import MANAGED_ASSETS
+from wield.media.downloader import OfflinePrivacyBlockedError, ReadOnlyAssetError
+from wield.platform import NullWindowChromeBackend
+from wield.sdk.events import (
+    AssetDownloadCompletedEvent,
+    AssetDownloadFailedEvent,
+    AssetDownloadProgressEvent,
+    GatewayEvent,
+    GatewayEventKind,
+    PrivacyLockChangedEvent,
+)
+from wield.sdk.model_types import (
+    AssetDownloadProgress,
+    AssetInstallStatus,
+    AssetKind,
+    ManagedAssetSpec,
+)
+from wield.tools.model_hub.controller import (
+    ESSENTIAL_SUBTITLE_BUNDLE_IDS,
+    PRIVACY_LOCK_BANNER_TEXT,
+    ModelHubController,
+    ModelHubListener,
+    format_bytes,
+    format_speed,
+    license_pill_text,
+    status_label_zh,
+)
+from wield.tools.settings_center import (
+    apply_settings_update,
+    load_legal_documents,
+    resolve_documents_dir,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+HEX_COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}\b")
+
+
+class _LoopbackAssetServer:
+    """In-process `127.0.0.1:0` HTTP/1.1 server supporting Range resume and deterministic throttling."""
+
+    def __init__(
+        self,
+        routes: dict[str, bytes],
+        *,
+        chunk_delay_sec: float = 0.0,
+        chunk_step: int = 4096,
+    ) -> None:
+        self.routes = dict(routes)
+        self.chunk_delay_sec = float(chunk_delay_sec)
+        self.chunk_step = max(256, int(chunk_step))
+        self.requests: list[tuple[str, str | None]] = []
+        self.first_chunk_sent = threading.Event()
+        self.release_gate: threading.Event | None = None
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def base_url(self) -> str:
+        assert self._server is not None
+        host, port = self._server.server_address[:2]
+        host_str = host.decode("ascii") if isinstance(host, bytes) else str(host)
+        return f"http://{host_str}:{port}"
+
+    def start(self) -> None:
+        outer = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+            def do_GET(self) -> None:
+                range_hdr = self.headers.get("Range")
+                outer.requests.append((self.path, range_hdr))
+                payload = outer.routes.get(self.path)
+                if payload is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                total = len(payload)
+                if range_hdr and range_hdr.startswith("bytes="):
+                    spec = range_hdr[len("bytes=") :].strip()
+                    start_s, _, end_s = spec.partition("-")
+                    start = int(start_s) if start_s else 0
+                    end = int(end_s) if end_s else total - 1
+                    if start >= total or start < 0 or end < start:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{total}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    end = min(end, total - 1)
+                    body = payload[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self._stream(body)
+                    return
+
+                self.send_response(200)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(total))
+                self.end_headers()
+                self._stream(payload)
+
+            def _stream(self, body: bytes) -> None:
+                for idx, offset in enumerate(range(0, len(body), outer.chunk_step)):
+                    try:
+                        self.wfile.write(body[offset : offset + outer.chunk_step])
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    if idx == 0:
+                        outer.first_chunk_sent.set()
+                        if outer.release_gate is not None:
+                            outer.release_gate.wait(timeout=5.0)
+                    elif outer.chunk_delay_sec > 0:
+                        time.sleep(outer.chunk_delay_sec)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+
+@contextlib.contextmanager
+def _serve_loopback(
+    routes: dict[str, bytes],
+    *,
+    chunk_delay_sec: float = 0.0,
+    chunk_step: int = 4096,
+) -> Iterator[_LoopbackAssetServer]:
+    srv = _LoopbackAssetServer(routes, chunk_delay_sec=chunk_delay_sec, chunk_step=chunk_step)
+    srv.start()
+    try:
+        yield srv
+    finally:
+        srv.stop()
+
+
+def _make_paths(tmp_path: Path, *, models_dir: Path | None = None) -> WieldPaths:
+    env: dict[str, str] = {"WIELD_HOME": str(tmp_path / "wield_home")}
+    if models_dir is not None:
+        env["WIELD_MODELS_DIR"] = str(models_dir)
+    paths = resolve_paths(channel="wield-dev-test", env=env, source_run=False)
+    paths.ensure_dirs()
+    return paths
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest().lower()
+
+
+def _build_tar_bz2(entries: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:bz2") as tf:
+        for name, data in entries.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+_SKIP_NO_EGL_EXIT_CODE = 77
+
+
+def _create_offscreen_qapp():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ.setdefault("WIELD_QUIET", "1")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return cast(QApplication, app)
+
+
+def _exec_gui_case_in_subprocess(func_name: str, tmp_path: Path) -> None:
+    """Run a real PySide6 offscreen test function in an isolated child Python process.
+
+    Preserves 100% real Qt widget coverage on Windows (and Linux with EGL) while keeping
+    the shared pytest process free of `PySide6` for pure-Python POC import checks.
+    """
+    runner = (
+        "import importlib.util, os, pathlib, sys\n"
+        "os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')\n"
+        "os.environ.setdefault('WIELD_QUIET', '1')\n"
+        "try:\n"
+        "    import PySide6.QtWidgets\n"
+        "except ImportError as exc:\n"
+        "    msg = str(exc)\n"
+        "    if sys.platform.startswith('linux') and ('libEGL.so.1' in msg or 'libGL.so.1' in msg):\n"
+        "        print(f'headless Linux runner lacks OpenGL/EGL shared library required by PySide6: {msg}')\n"
+        f"        raise SystemExit({_SKIP_NO_EGL_EXIT_CODE})\n"
+        "    raise\n"
+        "spec = importlib.util.spec_from_file_location('_wield_model_hub_gui_child', sys.argv[1])\n"
+        "assert spec is not None and spec.loader is not None\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "getattr(mod, sys.argv[2])(pathlib.Path(sys.argv[3]))\n"
+    )
+    env = dict(os.environ)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env["WIELD_QUIET"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONUTF8"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", runner, str(Path(__file__).resolve()), func_name, str(tmp_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+        timeout=60.0,
+        check=False,
+    )
+    if proc.returncode == _SKIP_NO_EGL_EXIT_CODE and sys.platform.startswith("linux"):
+        pytest.skip(proc.stdout.strip() or "headless Linux runner lacks EGL for PySide6")
+    if proc.returncode != 0:
+        detail = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part)
+        pytest.fail(f"Isolated GUI test {func_name} exited with {proc.returncode}:\n{detail}")
+
+
+# =============================================================================
+# 1. Pure-Python Compliance, Controller & Settings Logic Tests (Runs on Linux CI)
+# =============================================================================
+
+
+def test_tools_architecture_zero_hex_zero_ctypes_pep420_and_headless_imports() -> None:
+    tools_dir = REPO_ROOT / "packages" / "wield-app" / "src" / "wield" / "tools"
+    # PEP 420 namespace package: tools/__init__.py MUST NOT exist.
+    assert not (tools_dir / "__init__.py").exists()
+
+    owned_dirs = (tools_dir / "model_hub", tools_dir / "settings_center")
+    for directory in owned_dirs:
+        assert directory.is_dir()
+        for py_file in sorted(directory.glob("*.py")):
+            source = py_file.read_text(encoding="utf-8")
+            assert HEX_COLOR_RE.findall(source) == [], f"Hardcoded hex color found in {py_file.name}"
+
+            tree = ast.parse(source, filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        root = alias.name.split(".")[0].lower()
+                        assert root not in {"ctypes", "winreg"}, f"Direct {root} import in {py_file.name}"
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    root = node.module.split(".")[0].lower()
+                    assert root not in {"ctypes", "winreg"}, f"Direct {root} import in {py_file.name}"
+
+    # Pure-Python controller & settings_center/__init__ must stay strictly free of PySide6 imports.
+    for pure_file in (tools_dir / "model_hub" / "controller.py", tools_dir / "settings_center" / "__init__.py"):
+        tree = ast.parse(pure_file.read_text(encoding="utf-8"), filename=str(pure_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0].lower() != "pyside6"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module.split(".")[0].lower() != "pyside6"
+
+
+def test_controller_refresh_categories_formatting_and_disk_usage(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+    controller = ModelHubController(paths)
+
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(2048) == "2.0 KB"
+    assert format_bytes(158 * 1024 * 1024) == "158 MB"
+    assert format_speed(0.0) == "--"
+    assert format_speed(10.5 * 1024 * 1024) == "10.5 MB/s"
+    assert status_label_zh(AssetInstallStatus.INSTALLED) == "已就绪"
+    assert status_label_zh(AssetInstallStatus.NOT_INSTALLED) == "未安装"
+
+    ffmpeg_spec = next(s for s in MANAGED_ASSETS if s.asset_id == "ffmpeg-essentials")
+    assert "独立进程隔离" in license_pill_text(ffmpeg_spec)
+
+    summary_initial = controller.summary()
+    assert summary_initial.ready_count == 0
+    assert summary_initial.total_count == len(MANAGED_ASSETS)
+    assert summary_initial.missing_essential_ids == ESSENTIAL_SUBTITLE_BUNDLE_IDS
+    assert summary_initial.disk_usage_bytes == 0
+
+    # Category filters match exact AssetKind partitions.
+    assert len(controller.list_states("all")) == len(MANAGED_ASSETS)
+    assert all(st.spec.kind == AssetKind.ASR_MODEL for st in controller.list_states("asr_model"))
+    assert all(st.spec.kind == AssetKind.VAD_MODEL for st in controller.list_states("vad_model"))
+    assert all(st.spec.kind == AssetKind.BINARY_TOOL for st in controller.list_states("binary_tool"))
+    assert all(st.spec.kind == AssetKind.COMPONENT_ENV for st in controller.list_states("component_env"))
+
+    # Populate synthetic FFmpeg binaries on disk and refresh.
+    ffmpeg_dir = paths.bin / "ffmpeg"
+    ffmpeg_dir.mkdir(parents=True, exist_ok=True)
+    (ffmpeg_dir / "ffmpeg.exe").write_bytes(b"F" * 4096)
+    (ffmpeg_dir / "ffprobe.exe").write_bytes(b"P" * 2048)
+    (paths.models / "vad").mkdir(parents=True, exist_ok=True)
+    (paths.models / "vad" / "scratch.bin").write_bytes(b"M" * 1024)
+
+    controller.refresh_all()
+    assert controller.get_state("ffmpeg-essentials").progress.status == AssetInstallStatus.INSTALLED
+    summary_after = controller.summary()
+    assert summary_after.ready_count == 1
+    assert summary_after.bin_bytes == 6144
+    assert summary_after.models_bytes == 1024
+    assert summary_after.disk_usage_bytes == 7168
+    assert "ffmpeg-essentials" not in summary_after.missing_essential_ids
+
+
+def test_controller_loopback_download_cancel_resume_verify_and_corrupt_guard(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+    vad_bytes = b"SILERO-VAD-SYNTHETIC-" * 2048  # ~43 KB
+    vad_sha = _sha256(vad_bytes)
+    bad_bytes = b"CORRUPTED-PAYLOAD-DATA" * 1024
+
+    asr_archive = _build_tar_bz2(
+        {
+            "sensevoice-pkg/model.int8.onnx": b"ONNX-WEIGHTS" * 512,
+            "sensevoice-pkg/tokens.txt": b"<blank> 0\n\xe4\xb8\xad 1\n",
+        }
+    )
+    asr_sha = _sha256(asr_archive)
+
+    with _serve_loopback(
+        {
+            "/silero_vad_v5.onnx": vad_bytes,
+            "/silero_bad.onnx": bad_bytes,
+            "/sensevoice.tar.bz2": asr_archive,
+        },
+        chunk_step=4096,
+    ) as srv:
+        catalog = (
+            ManagedAssetSpec(
+                asset_id="silero-vad-v5",
+                kind=AssetKind.VAD_MODEL,
+                display_name="Silero VAD v5 (Test)",
+                engine="silero-vad",
+                version="v5",
+                license_spdx="MIT",
+                size_bytes=len(vad_bytes),
+                official_url=f"{srv.base_url}/silero_vad_v5.onnx",
+                sha256=vad_sha,
+                relative_target="models/vad/silero_vad_v5.onnx",
+                default_recommended=True,
+            ),
+            ManagedAssetSpec(
+                asset_id="sensevoice-small-int8",
+                kind=AssetKind.ASR_MODEL,
+                display_name="SenseVoiceSmall INT8 (Test)",
+                engine="sensevoice",
+                version="2025-09-09",
+                license_spdx="FunASR Model License",
+                size_bytes=len(asr_archive),
+                official_url=f"{srv.base_url}/sensevoice.tar.bz2",
+                sha256=asr_sha,
+                relative_target="models/asr/sensevoice-small-int8",
+                default_recommended=True,
+            ),
+        )
+        controller = ModelHubController(paths, catalog=catalog, chunk_size=2048)
+
+        progress_log: list[AssetDownloadProgress] = []
+        changed_ids: list[str] = []
+        controller.add_listener(
+            ModelHubListener(
+                on_progress=progress_log.append,
+                on_asset_changed=changed_ids.append,
+            )
+        )
+
+        # 1. Start download, wait until first chunk is written to .wield.part, then cancel cleanly.
+        srv.release_gate = threading.Event()
+        chunk_written = threading.Event()
+
+        def _watch_first_write(prog: AssetDownloadProgress) -> None:
+            if prog.status == AssetInstallStatus.DOWNLOADING and prog.downloaded_bytes > 0:
+                chunk_written.set()
+
+        unsub_watch = controller.add_listener(ModelHubListener(on_progress=_watch_first_write))
+        assert controller.start_download("silero-vad-v5") is True
+        assert chunk_written.wait(timeout=3.0)
+        unsub_watch()
+        assert controller.cancel_download("silero-vad-v5") is True
+        srv.release_gate.set()
+        assert controller.wait_for_idle(timeout=5.0)
+
+        cancelled_state = controller.get_state("silero-vad-v5")
+        assert cancelled_state.progress.status == AssetInstallStatus.CANCELLED
+        assert cancelled_state.has_partial is True
+        assert 0 < cancelled_state.partial_bytes < len(vad_bytes)
+        assert not (paths.models / "vad" / "silero_vad_v5.onnx").exists()
+
+        # 2. Resume download -> server receives HTTP Range header -> verifies SHA-256 -> atomic install!
+        srv.release_gate = None
+        resume_events: list[AssetDownloadProgress] = []
+        unsub = controller.add_listener(ModelHubListener(on_progress=resume_events.append))
+        assert controller.start_download("silero-vad-v5") is True
+        assert controller.wait_for_idle(timeout=5.0)
+        unsub()
+
+        # Confirm HTTP Range resume occurred
+        vad_reqs = [rng for path, rng in srv.requests if path == "/silero_vad_v5.onnx"]
+        assert any(rng is not None and rng.startswith("bytes=") for rng in vad_reqs)
+
+        # Confirm monotonic downloading progress
+        dl_bytes = [p.downloaded_bytes for p in resume_events if p.status == AssetInstallStatus.DOWNLOADING]
+        assert dl_bytes and dl_bytes == sorted(dl_bytes)
+        assert any(p.status == AssetInstallStatus.VERIFYING for p in resume_events)
+
+        installed_state = controller.get_state("silero-vad-v5")
+        assert installed_state.progress.status == AssetInstallStatus.INSTALLED
+        assert installed_state.has_partial is False
+        assert (paths.models / "vad" / "silero_vad_v5.onnx").read_bytes() == vad_bytes
+        assert "silero-vad-v5" in changed_ids
+
+        # 3. Archive download + tar.bz2 extraction + SHA-256 verification.
+        assert controller.start_download("sensevoice-small-int8") is True
+        assert controller.wait_for_idle(timeout=5.0)
+        asr_state = controller.get_state("sensevoice-small-int8")
+        assert asr_state.progress.status == AssetInstallStatus.INSTALLED
+        assert (paths.models / "asr" / "sensevoice-small-int8" / "model.int8.onnx").is_file()
+        assert (paths.models / "asr" / "sensevoice-small-int8" / "tokens.txt").is_file()
+
+        # 4. Corrupted checksum blocks installation and marks CORRUPTED cleanly.
+        assert controller.delete_asset("silero-vad-v5") is True
+        controller.set_custom_download_url("silero-vad-v5", f"{srv.base_url}/silero_bad.onnx")
+        assert controller.start_download("silero-vad-v5") is True
+        assert controller.wait_for_idle(timeout=5.0)
+        corrupt_state = controller.get_state("silero-vad-v5")
+        assert corrupt_state.progress.status == AssetInstallStatus.CORRUPTED
+        assert not (paths.models / "vad" / "silero_vad_v5.onnx").exists()
+
+
+def test_controller_essential_bundle_sequential_install(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+    vad_bytes = b"VAD-BUNDLE-" * 512
+    asr_archive = _build_tar_bz2(
+        {
+            "sv/model.int8.onnx": b"MODEL" * 256,
+            "sv/tokens.txt": b"a 0\n",
+        }
+    )
+
+    with _serve_loopback({"/vad.onnx": vad_bytes, "/sv.tar.bz2": asr_archive}) as srv:
+        catalog = (
+            ManagedAssetSpec(
+                asset_id="silero-vad-v5",
+                kind=AssetKind.VAD_MODEL,
+                display_name="Silero VAD v5",
+                engine="silero-vad",
+                version="v5",
+                license_spdx="MIT",
+                size_bytes=len(vad_bytes),
+                official_url=f"{srv.base_url}/vad.onnx",
+                sha256=_sha256(vad_bytes),
+                relative_target="models/vad/silero_vad_v5.onnx",
+                default_recommended=True,
+            ),
+            ManagedAssetSpec(
+                asset_id="sensevoice-small-int8",
+                kind=AssetKind.ASR_MODEL,
+                display_name="SenseVoiceSmall INT8",
+                engine="sensevoice",
+                version="2025-09-09",
+                license_spdx="FunASR Model License",
+                size_bytes=len(asr_archive),
+                official_url=f"{srv.base_url}/sv.tar.bz2",
+                sha256=_sha256(asr_archive),
+                relative_target="models/asr/sensevoice-small-int8",
+                default_recommended=True,
+            ),
+        )
+        controller = ModelHubController(paths, catalog=catalog)
+        queued = controller.start_essential_bundle()
+        assert queued == ["silero-vad-v5", "sensevoice-small-int8"]
+        assert controller.wait_for_idle(timeout=5.0)
+
+        assert controller.get_state("silero-vad-v5").progress.status == AssetInstallStatus.INSTALLED
+        assert controller.get_state("sensevoice-small-int8").progress.status == AssetInstallStatus.INSTALLED
+        assert controller.summary().missing_essential_ids == ()
+
+
+def test_controller_privacy_lock_blocks_external_downloads_and_ingests_sse_events(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+    controller = ModelHubController(paths)
+    errors: list[tuple[str, str]] = []
+    lock_events: list[bool] = []
+    controller.add_listener(
+        ModelHubListener(
+            on_error=lambda aid, msg: errors.append((aid, msg)),
+            on_privacy_lock_changed=lock_events.append,
+        )
+    )
+
+    controller.set_privacy_lock(True)
+    assert controller.privacy_lock is True
+    assert lock_events == [True]
+    assert controller.get_state("sensevoice-small-int8").is_blocked_by_privacy_lock is True
+
+    # Non-blocking start_download refuses external URL with zero network requests.
+    assert controller.start_download("sensevoice-small-int8") is False
+    assert controller.get_state("sensevoice-small-int8").progress.status == AssetInstallStatus.ERROR
+    assert PRIVACY_LOCK_BANNER_TEXT in controller.get_state("sensevoice-small-int8").progress.message
+    assert errors and errors[-1][0] == "sensevoice-small-int8"
+
+    # Synchronous download raises OfflinePrivacyBlockedError immediately.
+    with pytest.raises(OfflinePrivacyBlockedError):
+        controller.download_asset_sync("silero-vad-v5")
+
+    # Essential bundle refuses to queue external downloads while Privacy Lock is active.
+    assert controller.start_essential_bundle() == []
+
+    # L1 Gateway SSE event sync
+    controller.apply_gateway_event(
+        GatewayEvent(
+            event_type=GatewayEventKind.PRIVACY_LOCK_CHANGED,
+            timestamp_utc="2026-12-06T12:00:00Z",
+            sequence=1,
+            payload=PrivacyLockChangedEvent(timestamp_utc="2026-12-06T12:00:00Z", enabled=False),
+        )
+    )
+    assert controller.privacy_lock is False
+
+    controller.apply_gateway_event(
+        GatewayEvent(
+            event_type=GatewayEventKind.ASSET_DOWNLOAD_PROGRESS,
+            timestamp_utc="2026-12-06T12:00:01Z",
+            sequence=2,
+            payload=AssetDownloadProgressEvent(
+                timestamp_utc="2026-12-06T12:00:01Z",
+                progress=AssetDownloadProgress(
+                    asset_id="silero-vad-v5",
+                    status=AssetInstallStatus.DOWNLOADING,
+                    downloaded_bytes=1024,
+                    total_bytes=4096,
+                    speed_bps=512.0,
+                ),
+            ),
+        )
+    )
+    assert controller.get_state("silero-vad-v5").progress.status == AssetInstallStatus.DOWNLOADING
+    assert controller.get_state("silero-vad-v5").progress.downloaded_bytes == 1024
+
+    controller.apply_gateway_event(
+        GatewayEvent(
+            event_type=GatewayEventKind.ASSET_DOWNLOAD_COMPLETED,
+            timestamp_utc="2026-12-06T12:00:02Z",
+            sequence=3,
+            payload=AssetDownloadCompletedEvent(
+                timestamp_utc="2026-12-06T12:00:02Z",
+                asset_id="silero-vad-v5",
+                local_path=str(paths.models / "vad" / "silero_vad_v5.onnx"),
+                size_bytes=4096,
+            ),
+        )
+    )
+    assert controller.get_state("silero-vad-v5").progress.status == AssetInstallStatus.INSTALLED
+
+    controller.apply_gateway_event(
+        GatewayEvent(
+            event_type=GatewayEventKind.ASSET_DOWNLOAD_FAILED,
+            timestamp_utc="2026-12-06T12:00:03Z",
+            sequence=4,
+            payload=AssetDownloadFailedEvent(
+                timestamp_utc="2026-12-06T12:00:03Z",
+                asset_id="paraformer-zh-int8",
+                error_message="network timeout",
+                cancelled=False,
+            ),
+        )
+    )
+    assert controller.get_state("paraformer-zh-int8").progress.status == AssetInstallStatus.ERROR
+
+
+def test_controller_config_persistence_manual_tool_custom_url_models_dir_and_readonly(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+    cfg_path = config_path_for(paths)
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text('# user custom comment\ntheme = "dark"\n', encoding="utf-8")
+
+    controller = ModelHubController(paths)
+
+    # 1. Set default ASR model -> updates both default_model_id & default_engine, preserves TOML comment!
+    updated = controller.set_default_asr_model("paraformer-zh-int8")
+    assert updated.asr.default_model_id == "paraformer-zh-int8"
+    assert updated.asr.default_engine == "paraformer"
+    assert controller.get_state("paraformer-zh-int8").is_default_asr is True
+    assert controller.get_state("sensevoice-small-int8").is_default_asr is False
+    assert "# user custom comment" in cfg_path.read_text(encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        controller.set_default_asr_model("silero-vad-v5")
+
+    # 2. Manual binary tool path override (never deletes external binary)
+    external_ffmpeg = tmp_path / "external_tools" / "ffmpeg.exe"
+    external_ffmpeg.parent.mkdir(parents=True, exist_ok=True)
+    external_ffmpeg.write_bytes(b"MZ-FAKE-FFMPEG")
+    controller.set_manual_tool_path("ffmpeg-essentials", external_ffmpeg)
+    ff_state = controller.get_state("ffmpeg-essentials")
+    assert ff_state.progress.status == AssetInstallStatus.INSTALLED
+    assert ff_state.is_manual_override is True
+    assert ff_state.is_deletable is False
+    assert load_config(cfg_path).tool_paths["ffmpeg"] == str(external_ffmpeg)
+
+    # Clear manual path override -> external file untouched
+    controller.set_manual_tool_path("ffmpeg-essentials", None)
+    assert external_ffmpeg.is_file()
+    assert "ffmpeg" not in load_config(cfg_path).tool_paths
+
+    # 3. Custom download URL override (blank = official per DEC-019)
+    controller.set_custom_download_url("silero-vad-v5", "http://127.0.0.1:9000/silero.onnx")
+    assert load_config(cfg_path).custom_download_urls["silero-vad-v5"] == "http://127.0.0.1:9000/silero.onnx"
+    assert controller.get_state("silero-vad-v5").effective_url == "http://127.0.0.1:9000/silero.onnx"
+
+    with pytest.raises(ValueError):
+        controller.set_custom_download_url("silero-vad-v5", "ftp://example.invalid/bad")
+    cred_url = "https://" + "demo_user" + ":" + "demo_secret" + "@example.invalid/bad"
+    with pytest.raises(ValueError):
+        controller.set_custom_download_url("silero-vad-v5", cred_url)
+
+    controller.set_custom_download_url("silero-vad-v5", "")
+    assert "silero-vad-v5" not in load_config(cfg_path).custom_download_urls
+
+    # 4. Custom models_dir + readonly external mount deletion protection
+    ext_models = tmp_path / "readonly_models"
+    (ext_models / "vad").mkdir(parents=True, exist_ok=True)
+    vad_spec = next(s for s in MANAGED_ASSETS if s.asset_id == "silero-vad-v5")
+    vad_file = ext_models / "vad" / "silero_vad_v5.onnx"
+    vad_file.write_bytes(b"V" * vad_spec.size_bytes)
+
+    controller.set_models_dir(ext_models)
+    controller.add_readonly_mount(ext_models)
+    assert load_config(cfg_path).models_dir == str(ext_models.resolve())
+    assert controller.effective_paths.models == ext_models.resolve()
+
+    ro_state = controller.get_state("silero-vad-v5")
+    assert ro_state.progress.status == AssetInstallStatus.INSTALLED
+    assert ro_state.is_readonly is True
+    assert ro_state.is_deletable is False
+    with pytest.raises(ReadOnlyAssetError):
+        controller.delete_asset("silero-vad-v5")
+    assert vad_file.is_file()
+
+
+def test_settings_pure_python_legal_documents_and_config_update(tmp_path: Path) -> None:
+    docs = load_legal_documents(repo_root=REPO_ROOT)
+    assert docs.license_path is not None and docs.license_path.name == "LICENSE"
+    assert docs.notices_path is not None and docs.notices_path.name == "THIRD-PARTY-NOTICES.txt"
+    assert "MIT License" in docs.license_text
+    assert "ChialeCode" in docs.license_text
+    assert "PySide6-Essentials" in docs.notices_text
+    assert "LGPL-3.0" in docs.notices_text
+    assert "download.qt.io/official_releases/qt" in docs.notices_text
+
+    paths = _make_paths(tmp_path)
+    assert resolve_documents_dir(paths) == getattr(paths, "documents", paths.workspace)
+
+    mgr = ConfigManager(config_path_for(paths))
+    alt_models = tmp_path / "alt_models"
+    updated = apply_settings_update(
+        mgr,
+        theme="light",
+        models_dir=str(alt_models),
+        custom_hf_endpoint="https://hf.example.test/",
+        ffmpeg_path="/usr/local/bin/ffmpeg",
+        mpv_path="/usr/local/bin/mpv",
+        asr_engine="paraformer",
+        asr_language="zh",
+        asr_vad_enabled=False,
+        asr_num_threads=8,
+    )
+    assert updated.theme == "light"
+    assert updated.models_dir == str(alt_models.resolve())
+    assert updated.custom_hf_endpoint == "https://hf.example.test"
+    assert updated.tool_paths["ffmpeg"] == "/usr/local/bin/ffmpeg"
+    assert updated.tool_paths["mpv"] == "/usr/local/bin/mpv"
+    assert updated.asr.default_engine == "paraformer"
+    assert updated.asr.language == "zh"
+    assert updated.asr.vad_enabled is False
+    assert updated.asr.num_threads == 8
+
+    with pytest.raises(ValueError):
+        apply_settings_update(mgr, custom_hf_endpoint="not-a-valid-url")
+
+
+# =============================================================================
+# 2. Offscreen Qt Widget Tests (`@pytest.mark.gui`, 100% on Windows)
+# =============================================================================
+
+
+def _gui_case_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: Path) -> None:
+    from PySide6.QtWidgets import QAbstractButton
+
+    from wield.tools.model_hub import ModelHubModule
+    from wield.tools.settings_center import SettingsCenterModule
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench import MainDockWindow
+
+    qapp = _create_offscreen_qapp()
+
+    paths = _make_paths(tmp_path)
+    theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    theme.apply_to_application(qapp)
+
+    win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+    hub = ModelHubModule(
+        paths=paths,
+        theme=theme,
+        directory_opener=lambda _p: None,
+        delete_confirmer=lambda _t, _b: True,
+    )
+    settings = SettingsCenterModule(paths=paths, theme=theme)
+    hub.register_on(win)
+    settings.register_on(win)
+    win.activate_module("model_hub")
+    win.show()
+    qapp.processEvents()
+
+    # Fixed Selective Standalone enforcement (Hard Redline #4): both are dock_only
+    assert win.standalone_actions_visible is False
+    assert win.is_left_sidebar_visible() is True
+    assert win.is_right_sidebar_visible() is True
+    assert win.is_bottom_bar_visible() is False
+
+    # All 6 managed assets rendered with badges & pills
+    assert len(hub.main_panel.visible_asset_ids()) == len(MANAGED_ASSETS)
+    sv_card = hub.main_panel.card_for("sensevoice-small-int8")
+    vad_card = hub.main_panel.card_for("silero-vad-v5")
+    ff_card = hub.main_panel.card_for("ffmpeg-essentials")
+    assert sv_card is not None and vad_card is not None and ff_card is not None
+    assert sv_card._recommended_pill.isVisibleTo(sv_card) is True
+    assert vad_card._recommended_pill.isVisibleTo(vad_card) is True
+    assert "未安装" in sv_card.status_pill.text()
+    assert "独立进程隔离" in ff_card._license_pill.text()
+
+    # Category filter buttons filter cards cleanly
+    hub.left_sidebar.category_button("asr_model").click()
+    qapp.processEvents()
+    assert hub.main_panel.visible_asset_ids() == ["sensevoice-small-int8", "paraformer-zh-int8"]
+
+    hub.left_sidebar.category_button("binary_tool").click()
+    qapp.processEvents()
+    assert hub.main_panel.visible_asset_ids() == ["ffmpeg-essentials", "mpv-win64"]
+
+    hub.left_sidebar.category_button("all").click()
+    qapp.processEvents()
+    assert len(hub.main_panel.visible_asset_ids()) == len(MANAGED_ASSETS)
+
+    # Privacy Lock on status bar shows teal banner & blocks external downloads while keeping local picker enabled.
+    assert hub.main_panel.is_privacy_banner_visible() is False
+    win.status_bar.privacy_button.click()
+    qapp.processEvents()
+
+    assert hub.controller.privacy_lock is True
+    assert hub.main_panel.is_privacy_banner_visible() is True
+    assert PRIVACY_LOCK_BANNER_TEXT in hub.main_panel.privacy_banner_text_label.text()
+    sv_card_locked = hub.main_panel.card_for("sensevoice-small-int8")
+    ff_card_locked = hub.main_panel.card_for("ffmpeg-essentials")
+    assert sv_card_locked is not None and ff_card_locked is not None
+    assert sv_card_locked.download_button.isEnabled() is False
+    assert hub.left_sidebar.bundle_button.isEnabled() is False
+    # Manual local binary picker stays available even in Offline Privacy Lock!
+    assert ff_card_locked.locate_button.isEnabled() is True
+
+    # Accessibility & >=32x32 hit-target audit across model_hub panes
+    for pane in (hub.left_sidebar, hub.main_panel, hub.right_sidebar):
+        for btn in pane.findChildren(QAbstractButton):
+            if not btn.isVisibleTo(pane):
+                continue
+            assert btn.accessibleName().strip(), f"Missing accessibleName on {btn.text()!r}"
+            assert btn.toolTip().strip(), f"Missing toolTip on {btn.text()!r}"
+            assert max(btn.width(), btn.minimumWidth()) >= 32, f"Narrow button {btn.text()!r}"
+            assert max(btn.height(), btn.minimumHeight()) >= 32, f"Short button {btn.text()!r}"
+
+    hub.shutdown()
+    win.close()
+    win.deleteLater()
+
+
+def _gui_case_loopback_download_default_asr_manual_path_custom_url_and_readonly(tmp_path: Path) -> None:
+    from wield.tools.model_hub import ModelHubController, ModelHubModule
+    from wield.ui_kit.theme import WieldTheme
+
+    qapp = _create_offscreen_qapp()
+
+    paths = _make_paths(tmp_path)
+    vad_bytes = b"VAD-GUI-STREAM-" * 1024
+    para_archive = _build_tar_bz2(
+        {
+            "paraformer/model.int8.onnx": b"PARA-ONNX" * 256,
+            "paraformer/tokens.txt": b"zh 0\n",
+        }
+    )
+
+    with _serve_loopback({"/vad.onnx": vad_bytes, "/para.tar.bz2": para_archive}, chunk_step=2048) as srv:
+        catalog = (
+            ManagedAssetSpec(
+                asset_id="silero-vad-v5",
+                kind=AssetKind.VAD_MODEL,
+                display_name="Silero VAD v5",
+                engine="silero-vad",
+                version="v5",
+                license_spdx="MIT",
+                size_bytes=len(vad_bytes),
+                official_url=f"{srv.base_url}/vad.onnx",
+                sha256=_sha256(vad_bytes),
+                relative_target="models/vad/silero_vad_v5.onnx",
+                default_recommended=True,
+            ),
+            ManagedAssetSpec(
+                asset_id="paraformer-zh-int8",
+                kind=AssetKind.ASR_MODEL,
+                display_name="Paraformer-zh INT8",
+                engine="paraformer",
+                version="2025-10-07",
+                license_spdx="Apache-2.0",
+                size_bytes=len(para_archive),
+                official_url=f"{srv.base_url}/para.tar.bz2",
+                sha256=_sha256(para_archive),
+                relative_target="models/asr/paraformer-zh-int8",
+                default_recommended=False,
+            ),
+            ManagedAssetSpec(
+                asset_id="mpv-win64",
+                kind=AssetKind.BINARY_TOOL,
+                display_name="mpv Media Player",
+                engine="mpv",
+                version="v0.42.0",
+                license_spdx="GPL-2.0-or-later",
+                size_bytes=1024,
+                official_url="https://example.invalid/mpv.7z",
+                sha256="0" * 64,
+                relative_target="bin/mpv",
+                default_recommended=True,
+            ),
+        )
+        controller = ModelHubController(paths, catalog=catalog, chunk_size=2048)
+        theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+        opened_dirs: list[Path] = []
+        fake_mpv = tmp_path / "user_mpv" / "mpv.exe"
+        fake_mpv.parent.mkdir(parents=True, exist_ok=True)
+        fake_mpv.write_bytes(b"MZ-MPV")
+        picked_models_dir = tmp_path / "non_system_models"
+
+        hub = ModelHubModule(
+            paths=paths,
+            theme=theme,
+            controller=controller,
+            directory_opener=opened_dirs.append,
+            file_picker=lambda _t, _d: str(fake_mpv),
+            dir_picker=lambda _t, _d: str(picked_models_dir),
+            delete_confirmer=lambda _t, _b: True,
+        )
+        asset_changed_events: list[str] = []
+        hub.asset_changed.connect(asset_changed_events.append)
+
+        # 1. Click Download on Paraformer -> finishes via background thread + Qt Signal bridge!
+        para_card = hub.main_panel.card_for("paraformer-zh-int8")
+        assert para_card is not None
+        para_card.download_button.click()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            qapp.processEvents()
+            if controller.get_state("paraformer-zh-int8").progress.status == AssetInstallStatus.INSTALLED:
+                break
+            time.sleep(0.02)
+        qapp.processEvents()
+
+        assert controller.get_state("paraformer-zh-int8").progress.status == AssetInstallStatus.INSTALLED
+        assert "已就绪" in para_card.status_pill.text()
+        assert "paraformer-zh-int8" in asset_changed_events
+
+        # 2. Click "设为默认" -> persists to WieldConfig.asr
+        assert para_card.set_default_button.isEnabled() is True
+        para_card.set_default_button.click()
+        qapp.processEvents()
+        cfg = load_config(config_path_for(paths))
+        assert cfg.asr.default_model_id == "paraformer-zh-int8"
+        assert cfg.asr.default_engine == "paraformer"
+        assert para_card.set_default_button.isEnabled() is False
+
+        # 3. Click "打开目录" -> invokes injected directory_opener cleanly (no OS popup)
+        para_card.open_dir_button.click()
+        qapp.processEvents()
+        assert opened_dirs and opened_dirs[-1] == (paths.models / "asr" / "paraformer-zh-int8").resolve()
+
+        # 4. Click "指定本地路径..." on mpv -> persists tool_paths["mpv"]
+        mpv_card = hub.main_panel.card_for("mpv-win64")
+        assert mpv_card is not None
+        mpv_card.locate_button.click()
+        qapp.processEvents()
+        assert load_config(config_path_for(paths)).tool_paths["mpv"] == str(fake_mpv)
+        assert "已就绪" in mpv_card.status_pill.text()
+        assert mpv_card.delete_button.isEnabled() is False
+
+        # 5. Inspector custom URL override + reset
+        hub.main_panel.asset_selected.emit("silero-vad-v5")
+        qapp.processEvents()
+        hub.right_sidebar.custom_url_input.setText(f"{srv.base_url}/vad.onnx")
+        hub.right_sidebar.save_url_button.click()
+        qapp.processEvents()
+        assert load_config(config_path_for(paths)).custom_download_urls["silero-vad-v5"] == f"{srv.base_url}/vad.onnx"
+
+        hub.right_sidebar.reset_url_button.click()
+        qapp.processEvents()
+        assert "silero-vad-v5" not in load_config(config_path_for(paths)).custom_download_urls
+
+        # 6. Storage root picker saves to WieldConfig.models_dir
+        hub.right_sidebar.change_models_dir_button.click()
+        qapp.processEvents()
+        assert load_config(config_path_for(paths)).models_dir == str(picked_models_dir.resolve())
+        assert hub.right_sidebar.models_dir_field.text() == str(picked_models_dir.resolve())
+
+        # 7. Read-only mount disables Delete button on card
+        controller.add_readonly_mount(picked_models_dir)
+        (picked_models_dir / "vad").mkdir(parents=True, exist_ok=True)
+        (picked_models_dir / "vad" / "silero_vad_v5.onnx").write_bytes(vad_bytes)
+        controller.refresh_all()
+        qapp.processEvents()
+        vad_card = hub.main_panel.card_for("silero-vad-v5")
+        assert vad_card is not None
+        assert "已就绪" in vad_card.status_pill.text()
+        assert vad_card.delete_button.isEnabled() is False
+
+        hub.shutdown()
+
+
+def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp_path: Path) -> None:
+    from wield.tools.settings_center import SettingsCenterModule, load_legal_documents
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench import MainDockWindow
+
+    qapp = _create_offscreen_qapp()
+
+    paths = _make_paths(tmp_path)
+    theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    theme.apply_to_application(qapp)
+
+    theme_callbacks: list[str] = []
+    config_events: list[WieldConfig] = []
+
+    win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+    settings = SettingsCenterModule(
+        paths=paths,
+        theme=theme,
+        version="0.1.0.dev0",
+        legal_documents=load_legal_documents(repo_root=REPO_ROOT),
+        on_theme_changed=theme_callbacks.append,
+    )
+    settings.config_changed.connect(config_events.append)
+    settings.register_on(win)
+    win.activate_module("settings_center")
+    win.show()
+    qapp.processEvents()
+
+    assert win.active_module_id == "settings_center"
+    assert win.standalone_actions_visible is False
+
+    # 1. Live theme switching ("浅色" / "深色") updates WieldTheme & persists WieldConfig.theme
+    light_idx = settings.panel.theme_combo.findData("light")
+    assert light_idx >= 0
+    settings.panel.theme_combo.setCurrentIndex(light_idx)
+    qapp.processEvents()
+    assert theme.resolved_theme == "light"
+    assert theme_callbacks[-1] == "light"
+    assert load_config(config_path_for(paths)).theme == "light"
+
+    dark_idx = settings.panel.theme_combo.findData("dark")
+    settings.panel.theme_combo.setCurrentIndex(dark_idx)
+    qapp.processEvents()
+    assert theme.resolved_theme == "dark"
+    assert load_config(config_path_for(paths)).theme == "dark"
+
+    # 2. Resolved paths & editable fields save cleanly
+    assert settings.panel.documents_field.text() == str(getattr(paths, "documents", paths.workspace))
+    custom_models = tmp_path / "settings_models"
+    settings.panel.models_dir_input.setText(str(custom_models))
+    settings.panel.hf_endpoint_input.setText("https://hf-custom.example.test")
+    settings.panel.ffmpeg_input.setText(str(tmp_path / "bin_ffmpeg"))
+    settings.panel.mpv_input.setText(str(tmp_path / "bin_mpv"))
+    para_idx = settings.panel.asr_engine_combo.findData("paraformer")
+    settings.panel.asr_engine_combo.setCurrentIndex(para_idx)
+    settings.panel.asr_language_combo.setCurrentText("zh")
+    settings.panel.asr_vad_checkbox.setChecked(True)
+    settings.panel.asr_threads_spinbox.setValue(6)
+
+    settings.panel.save_button.click()
+    qapp.processEvents()
+
+    saved = load_config(config_path_for(paths))
+    assert saved.models_dir == str(custom_models.resolve())
+    assert saved.custom_hf_endpoint == "https://hf-custom.example.test"
+    assert saved.tool_paths["ffmpeg"] == str(tmp_path / "bin_ffmpeg")
+    assert saved.tool_paths["mpv"] == str(tmp_path / "bin_mpv")
+    assert saved.asr.default_engine == "paraformer"
+    assert saved.asr.language == "zh"
+    assert saved.asr.vad_enabled is True
+    assert saved.asr.num_threads == 6
+    assert config_events
+
+    # 3. About & Open Source Licenses viewer (DEC-003)
+    assert "0.1.0.dev0" in settings.panel.about_meta_label.text()
+    assert paths.channel in settings.panel.about_meta_label.text()
+    assert settings.panel.license_viewer.isReadOnly() is True
+    assert settings.panel.notices_viewer.isReadOnly() is True
+    assert "MIT License" in settings.panel.license_viewer.toPlainText()
+    assert "PySide6-Essentials" in settings.panel.notices_viewer.toPlainText()
+    assert "LGPL-3.0" in settings.panel.notices_viewer.toPlainText()
+    assert "download.qt.io/official_releases/qt" in settings.panel.notices_viewer.toPlainText()
+
+    # Switching viewer tabs via buttons works cleanly
+    settings.panel._view_notices_btn.click()
+    assert settings.panel.legal_tabs.currentIndex() == 1
+    settings.panel._view_license_btn.click()
+    assert settings.panel.legal_tabs.currentIndex() == 0
+
+    win.close()
+    win.deleteLater()
+
+
+@pytest.mark.gui
+def test_model_hub_ui_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: Path) -> None:
+    _exec_gui_case_in_subprocess("_gui_case_cards_categories_accessibility_and_privacy_lock_banner", tmp_path)
+
+
+@pytest.mark.gui
+def test_model_hub_ui_loopback_download_default_asr_manual_path_custom_url_and_readonly(tmp_path: Path) -> None:
+    _exec_gui_case_in_subprocess(
+        "_gui_case_loopback_download_default_asr_manual_path_custom_url_and_readonly",
+        tmp_path,
+    )
+
+
+@pytest.mark.gui
+def test_settings_center_ui_live_theme_switch_paths_asr_and_license_viewer(tmp_path: Path) -> None:
+    _exec_gui_case_in_subprocess(
+        "_gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer",
+        tmp_path,
+    )

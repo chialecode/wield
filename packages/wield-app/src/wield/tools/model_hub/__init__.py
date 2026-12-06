@@ -1,0 +1,81 @@
+"""Model & Component Download Management Center (`model_hub`, `dock_only`).
+
+Pure-Python `ModelHubController` is exported directly without pulling in `PySide6`;
+Qt widget classes are loaded lazily via PEP 562 `__getattr__`.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from wield.tools.model_hub.controller import (
+    CATEGORY_ENTRIES,
+    ESSENTIAL_SUBTITLE_BUNDLE_IDS,
+    PRIVACY_LOCK_BANNER_TEXT,
+    AssetCategory,
+    AssetItemState,
+    HubSummary,
+    ModelHubController,
+    ModelHubListener,
+    StatusTone,
+    format_bytes,
+    format_speed,
+    license_pill_text,
+    status_label_zh,
+    status_pill_text,
+    status_semantic_tone,
+)
+
+if TYPE_CHECKING:
+    from wield.tools.model_hub.left_sidebar import ModelHubLeftSidebar as ModelHubLeftSidebar
+    from wield.tools.model_hub.main_panel import (
+        AssetCardWidget as AssetCardWidget,
+        ModelHubMainPanel as ModelHubMainPanel,
+    )
+    from wield.tools.model_hub.module import ModelHubModule as ModelHubModule, ModelHubQtBridge as ModelHubQtBridge
+    from wield.tools.model_hub.right_sidebar import ModelHubRightSidebar as ModelHubRightSidebar
+
+
+def __getattr__(name: str) -> object:
+    if name == "ModelHubLeftSidebar":
+        from wield.tools.model_hub.left_sidebar import ModelHubLeftSidebar
+
+        return ModelHubLeftSidebar
+    if name in {"AssetCardWidget", "ModelHubMainPanel"}:
+        from wield.tools.model_hub import main_panel
+
+        return getattr(main_panel, name)
+    if name == "ModelHubRightSidebar":
+        from wield.tools.model_hub.right_sidebar import ModelHubRightSidebar
+
+        return ModelHubRightSidebar
+    if name in {"ModelHubModule", "ModelHubQtBridge"}:
+        from wield.tools.model_hub import module
+
+        return getattr(module, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = [
+    "AssetCardWidget",
+    "AssetCategory",
+    "AssetItemState",
+    "CATEGORY_ENTRIES",
+    "ESSENTIAL_SUBTITLE_BUNDLE_IDS",
+    "HubSummary",
+    "ModelHubController",
+    "ModelHubLeftSidebar",
+    "ModelHubListener",
+    "ModelHubMainPanel",
+    "ModelHubModule",
+    "ModelHubQtBridge",
+    "ModelHubRightSidebar",
+    "PRIVACY_LOCK_BANNER_TEXT",
+    "StatusTone",
+    "format_bytes",
+    "format_speed",
+    "license_pill_text",
+    "status_label_zh",
+    "status_pill_text",
+    "status_semantic_tone",
+]
