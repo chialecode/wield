@@ -1,0 +1,85 @@
+name: CI
+
+# The only required check of the `main-protection` ruleset. Keep the job name
+# `repository-quality` in exact sync with .github/rulesets/main.json
+# (`required_status_checks`: context = "repository-quality", integration_id = 15368).
+# No path filters: documentation-only PRs must produce this check too.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # Cancel superseded PR runs only; never cancel a running main run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  repository-quality:
+    name: repository-quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CI: "true"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      WIELD_QUIET: "1"
+      QT_QPA_PLATFORM: "offscreen"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify DCO Signed-off-by trailers
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python -B - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          def git(*args: str) -> str:
+              return subprocess.check_output(["git", *args], encoding="utf-8")
+
+          event = os.environ.get("EVENT_NAME", "")
+          base = os.environ.get("BASE_SHA", "")
+          head = os.environ.get("HEAD_SHA", "")
+          dco_re = re.compile(r"^Signed-off-by:\s+.+\s+<[^@\s]+@[^@\s]+>\s*$", re.MULTILINE)
+
+          if event == "pull_request" and base and head:
+              revs = git("rev-list", "--no-merges", f"{base}..{head}").splitlines()
+          else:
+              revs = [git("rev-parse", "HEAD").strip()]
+
+          if not revs:
+              print("No commits found to verify DCO.", file=sys.stderr)
+              sys.exit(1)
+
+          missing = [rev for rev in revs if not dco_re.search(git("log", "-1", "--format=%B", rev))]
+          if missing:
+              print("Missing valid DCO Signed-off-by trailer in commit(s):", ", ".join(missing), file=sys.stderr)
+              sys.exit(1)
+
+          print(f"DCO Signed-off-by verified for {len(revs)} commit(s).")
+          PY
+
+      - name: Run repository quality gate
+        run: python -B scripts/check.py --ci

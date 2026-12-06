@@ -1,0 +1,5 @@
+#!/bin/sh
+# Automatically append the committer's DCO Signed-off-by trailer (docs/dev-rules/engineering.md#git-ci-release).
+set -eu
+ident=$(git var GIT_COMMITTER_IDENT | sed 's/ [0-9][0-9]* [-+][0-9][0-9][0-9][0-9]$//')
+exec git interpret-trailers --in-place --if-exists addIfDifferent --trailer "Signed-off-by: $ident" "$1"
