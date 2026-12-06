@@ -8,7 +8,8 @@ Architecture hard rules:
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
@@ -70,6 +71,15 @@ class PrivacyLockUpdateRequest(BaseModel):
     reason: str = ""
 
 
+class ShutdownRequest(BaseModel):
+    """HTTP request schema for `POST /internal/shutdown`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    instance_id: str = ""
+    reason: str = ""
+
+
 class AsrJobCreateRequest(BaseModel):
     """HTTP request schema for `POST /internal/asr/jobs`."""
 
@@ -111,6 +121,7 @@ def create_gateway_app(
     env_manager: ComponentEnvManager | None = None,
     asr_worker_runner: AsrWorkerRunner | None = None,
     event_bus: GatewayEventBus | None = None,
+    on_shutdown_requested: Callable[[], None] | None = None,
 ) -> FastAPI:
     """Create the headless L1 gateway FastAPI application without binding a socket."""
     effective_config = config if config is not None else GatewayConfig()
@@ -188,6 +199,7 @@ def create_gateway_app(
     app.state.env_manager = comp_env_manager
     app.state.asr_service = asr_service
     app.state.guarded_client = guarded_client
+    app.state.on_shutdown_requested = on_shutdown_requested
 
     @app.exception_handler(OfflinePrivacyBlockedError)
     async def _offline_privacy_handler(
@@ -340,6 +352,25 @@ def create_gateway_app(
             "enabled": current_enabled,
             "reason": body.reason,
             "changed": changed,
+        }
+
+    @app.post("/internal/shutdown")
+    async def request_shutdown(body: ShutdownRequest | None = None) -> dict[str, object]:
+        cfg: GatewayConfig = app.state.config
+        req_instance = body.instance_id.strip() if body is not None else ""
+        if cfg.instance_id and req_instance != cfg.instance_id:
+            raise HTTPException(
+                status_code=409,
+                detail=f"instance_id mismatch ({req_instance!r} != {cfg.instance_id!r})",
+            )
+        cb: Callable[[], None] | None = app.state.on_shutdown_requested
+        if cb is not None:
+            asyncio.get_running_loop().call_soon(cb)
+        return {
+            "ok": True,
+            "status": "shutting_down",
+            "instance_id": cfg.instance_id,
+            "pid": os.getpid(),
         }
 
     return app

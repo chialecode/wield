@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection
+from dataclasses import dataclass
 import ipaddress
 import json
 import os
 from pathlib import Path
 import socket
 import threading
+import tomllib
 from typing import Literal
 import uuid
 
@@ -47,12 +49,70 @@ class GatewayConfig(BaseModel):
     envs_dir: Path | None = None
     bin_dir: Path | None = None
     run_dir: Path | None = None
+    config_file: Path | None = None
     ffmpeg_path: Path | None = None
     runtime_python_dir: Path | None = None
     uv_path: Path | None = None
     allowed_lan_ips: tuple[str, ...] = ()
     asr_num_threads: int = Field(default=4, ge=1, le=64)
     asr_slot_vram_estimate_mib: float = Field(default=0.0, ge=0.0)
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeConfigOverrides:
+    """Live overrides lazily parsed from `config.toml` at ASR job start (zero gateway restart)."""
+
+    models_dir: Path | None = None
+    ffmpeg_path: Path | None = None
+    asr_num_threads: int | None = None
+    privacy_lock: bool | None = None
+
+
+def read_runtime_config_overrides(config_file: Path | None) -> RuntimeConfigOverrides:
+    """Safely read dynamic path/ASR overrides from `config.toml` using stdlib `tomllib`."""
+    if config_file is None:
+        return RuntimeConfigOverrides()
+    target = config_file.expanduser()
+    if not target.is_file():
+        return RuntimeConfigOverrides()
+    try:
+        raw_text = target.read_bytes().decode("utf-8-sig")
+        parsed = tomllib.loads(raw_text)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return RuntimeConfigOverrides()
+    if not isinstance(parsed, dict):
+        return RuntimeConfigOverrides()
+
+    models_dir: Path | None = None
+    raw_models = parsed.get("models_dir")
+    if isinstance(raw_models, str) and raw_models.strip():
+        models_dir = Path(raw_models.strip()).expanduser().resolve()
+
+    ffmpeg_path: Path | None = None
+    raw_tools = parsed.get("tool_paths")
+    if isinstance(raw_tools, dict):
+        raw_ffmpeg = raw_tools.get("ffmpeg")
+        if isinstance(raw_ffmpeg, str) and raw_ffmpeg.strip():
+            ffmpeg_path = Path(raw_ffmpeg.strip()).expanduser().resolve()
+
+    asr_num_threads: int | None = None
+    raw_asr = parsed.get("asr")
+    if isinstance(raw_asr, dict):
+        raw_threads = raw_asr.get("num_threads")
+        if isinstance(raw_threads, int) and not isinstance(raw_threads, bool) and 1 <= raw_threads <= 64:
+            asr_num_threads = raw_threads
+
+    privacy_lock: bool | None = None
+    raw_privacy = parsed.get("privacy_lock")
+    if isinstance(raw_privacy, bool):
+        privacy_lock = raw_privacy
+
+    return RuntimeConfigOverrides(
+        models_dir=models_dir,
+        ffmpeg_path=ffmpeg_path,
+        asr_num_threads=asr_num_threads,
+        privacy_lock=privacy_lock,
+    )
 
 
 class OfflinePrivacyBlockedError(RuntimeError):

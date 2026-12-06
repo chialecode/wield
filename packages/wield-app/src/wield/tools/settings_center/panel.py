@@ -11,7 +11,9 @@ Implements three pure-Qt-Widgets Fluent sections styled strictly via `WieldTheme
 from __future__ import annotations
 
 from collections.abc import Callable
+import os
 from pathlib import Path
+import sys
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -34,6 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from wield.core.config import AsrEngineName, ConfigManager, ThemeMode, WieldConfig, config_path_for
+from wield.core.lifecycle import resolve_launcher_exe
 from wield.core.paths import WieldPaths
 from wield.tools.settings_center import (
     ASR_ENGINE_OPTIONS,
@@ -250,7 +253,18 @@ class SettingsCenterPanel(QWidget):
         self._theme = theme
         self._config_manager = config_manager if config_manager is not None else ConfigManager(config_path_for(paths))
         self._version = version if version is not None else resolve_runtime_version()
-        self._legal = legal_documents if legal_documents is not None else load_legal_documents()
+        if legal_documents is not None:
+            self._legal = legal_documents
+        else:
+            launcher = resolve_launcher_exe()
+            inferred_app_root: Path | None = launcher.parent.resolve() if launcher is not None else None
+            if inferred_app_root is None:
+                exe_parents = Path(os.path.abspath(sys.executable)).parents
+                if len(exe_parents) >= 4:
+                    cand_root = exe_parents[3]
+                    if (cand_root / "LICENSE").is_file() or (cand_root / "THIRD-PARTY-NOTICES.txt").is_file():
+                        inferred_app_root = cand_root
+            self._legal = load_legal_documents(app_root=inferred_app_root)
         self._on_theme_changed_cb = on_theme_changed
         self._file_picker = file_picker
         self._dir_picker = dir_picker

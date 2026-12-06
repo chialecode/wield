@@ -28,7 +28,7 @@ import sys
 import time
 from typing import Any
 
-from wield.core.paths import Channel, WieldPaths, atomic_write_text
+from wield.core.paths import Channel, WieldPaths, atomic_write_text, resolve_paths
 from wield.version import __version__
 
 EXIT_OK = 0
@@ -552,12 +552,16 @@ def send_control_frames(
 def request_quit_for_update(
     channel: Channel,
     *,
+    paths: WieldPaths | None = None,
     pipe_name: str | None = None,
     mutex_exists_fn: Callable[[str], bool] | None = None,
     send_fn: Callable[[str, list[Mapping[str, Any]]], list[dict[str, Any]] | None] | None = None,
     max_connect_attempts: int = 8,
 ) -> int:
     """Ask the running primary instance on `channel` to save and quit gracefully.
+
+    When no L0 instance is active (pipe absent and mutex unheld), also gracefully stops any
+    lingering channel L1 Gateway daemon so installers can write-unlock `pythonw.exe` cleanly.
 
     Returns:
         `0` if the instance acknowledged graceful quit or no instance is running;
@@ -567,6 +571,7 @@ def request_quit_for_update(
     target_pipe = pipe_name if pipe_name is not None else control_pipe_name(channel)
     target_mutex = mutex_name_for_channel(channel)
     check_mutex = mutex_exists_fn if mutex_exists_fn is not None else win32_mutex_exists
+    is_mocked = mutex_exists_fn is not None or send_fn is not None
     sender = (
         send_fn
         if send_fn is not None
@@ -580,7 +585,26 @@ def request_quit_for_update(
     }
     replies = sender(target_pipe, [payload])
     if replies is None:
-        return EXIT_PIPE_UNREACHABLE if check_mutex(target_mutex) else EXIT_OK
+        if check_mutex(target_mutex):
+            return EXIT_PIPE_UNREACHABLE
+        effective_paths = paths
+        if effective_paths is None and not is_mocked and not is_quiet_test_mode():
+            launcher = resolve_launcher_exe()
+            app_root = launcher.parent if launcher is not None else None
+            try:
+                effective_paths = resolve_paths(channel=channel, app_root=app_root)
+            except ValueError:
+                effective_paths = None
+        if effective_paths is not None:
+            from wield.core.gateway_boot import GatewayCoordinator
+
+            try:
+                GatewayCoordinator(effective_paths, launcher_exe=resolve_launcher_exe()).shutdown_discovered(
+                    timeout_s=3.0
+                )
+            except Exception:
+                pass
+        return EXIT_OK
 
     reply = replies[0] if replies else {}
     if reply.get("ok") is True and reply.get("status") == "quitting":
@@ -990,7 +1014,7 @@ def run_gui_app(
     app.setWindowIcon(icon)
 
     quitting = False
-    window_holder: dict[str, Any] = {}
+    shell_holder: dict[str, Any] = {}
     tray_holder: dict[str, Any] = {}
     server_holder: dict[str, ControlPipeServer] = {}
 
@@ -1005,7 +1029,29 @@ def run_gui_app(
         except OSError:
             pass
 
-    def _graceful_quit() -> None:
+    def _ensure_shell() -> Any:
+        existing = shell_holder.get("shell")
+        if existing is not None:
+            return existing
+        from wield.workbench.app_shell import WieldDesktopShell
+
+        shell = WieldDesktopShell(
+            paths=paths,
+            version=effective_version,
+            launcher_exe=effective_launcher,
+            icon=icon,
+            hide_on_close=True,
+            on_window_state_change=_record_window_open,
+            auto_start_gateway=True,
+        )
+        shell_holder["shell"] = shell
+        return shell
+
+    def _present_window() -> None:
+        shell = _ensure_shell()
+        shell.present()
+
+    def _graceful_quit(*, for_update: bool = False) -> None:
         nonlocal quitting
         if quitting:
             return
@@ -1013,39 +1059,52 @@ def run_gui_app(
         tray_obj = tray_holder.get("tray")
         if tray_obj is not None:
             tray_obj.hide()
-        win_obj = window_holder.get("window")
-        if win_obj is not None:
-            win_obj.allow_real_close()
-            win_obj.close()
+        shell_obj = shell_holder.get("shell")
+        if shell_obj is not None:
+            shell_obj.close_all(
+                shutdown_gateway=for_update,
+                shutdown_owned_gateway=not for_update,
+            )
+        elif for_update:
+            from wield.core.gateway_boot import GatewayCoordinator
+
+            try:
+                GatewayCoordinator(paths, launcher_exe=effective_launcher).shutdown_discovered(timeout_s=3.0)
+            except Exception:
+                pass
         srv_obj = server_holder.get("server")
         if srv_obj is not None:
             srv_obj.stop()
         clear_runtime_state_on_exit(paths, pid=pid, launcher_pid=launcher_pid)
         app.quit()
 
-    window = create_placeholder_window(
-        paths=paths,
-        version=effective_version,
-        icon=icon,
-        on_window_state_change=_record_window_open,
-        on_request_quit=_graceful_quit,
-    )
-    window_holder["window"] = window
-
     def _on_activate(show_window: bool) -> None:
         if show_window:
-            window.present()
+            _present_window()
 
-    busy_checker = is_busy_fn if is_busy_fn is not None else (lambda: (False, ""))
+    def _combined_is_busy() -> tuple[bool, str]:
+        if is_busy_fn is not None:
+            busy, reason = is_busy_fn()
+            if busy:
+                return True, reason
+        shell_obj = shell_holder.get("shell")
+        if shell_obj is not None:
+            return shell_obj.is_busy()
+        return False, ""
+
+    def _is_window_open() -> bool:
+        shell_obj = shell_holder.get("shell")
+        return bool(shell_obj is not None and shell_obj.is_window_open())
+
     server = ControlPipeServer(
         effective_pipe,
         channel=paths.channel,
         version=effective_version,
         callbacks=ControlServerCallbacks(
             on_activate=_on_activate,
-            on_quit_for_update=_graceful_quit,
-            is_busy=busy_checker,
-            is_window_open=lambda: bool(window.isVisible()),
+            on_quit_for_update=lambda: _graceful_quit(for_update=True),
+            is_busy=_combined_is_busy,
+            is_window_open=_is_window_open,
         ),
     )
     server_holder["server"] = server
@@ -1057,10 +1116,10 @@ def run_gui_app(
         tray.setToolTip(f"{display_name} {effective_version}")
         menu = QMenu()
         open_action = menu.addAction(f"打开 {display_name}")
-        open_action.triggered.connect(window.present)
+        open_action.triggered.connect(_present_window)
         menu.addSeparator()
         quit_action = menu.addAction(f"退出 {display_name}")
-        quit_action.triggered.connect(_graceful_quit)
+        quit_action.triggered.connect(lambda: _graceful_quit(for_update=False))
         tray.setContextMenu(menu)
 
         def _on_tray_activated(reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -1068,7 +1127,7 @@ def run_gui_app(
                 QSystemTrayIcon.ActivationReason.Trigger,
                 QSystemTrayIcon.ActivationReason.DoubleClick,
             ):
-                window.present()
+                _present_window()
 
         tray.activated.connect(_on_tray_activated)
         tray.show()
@@ -1085,12 +1144,15 @@ def run_gui_app(
     _record_window_open(not background)
 
     if not background:
-        window.present()
+        _present_window()
 
     try:
         return int(app.exec())
     finally:
         if not quitting:
+            shell_obj = shell_holder.get("shell")
+            if shell_obj is not None:
+                shell_obj.close_all(shutdown_gateway=False)
             server.stop()
             clear_runtime_state_on_exit(paths, pid=pid, launcher_pid=launcher_pid)
         mutex.release()
