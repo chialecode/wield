@@ -1,0 +1,2171 @@
+"""Thin-core Windows NSIS 3.13 packager, auto-dev-installer, and isolated rehearsal runner.
+
+Zero third-party dependencies (Python 3.12 standard library only). Reuses
+`scripts/fetch_nsis.py` and `scripts/fetch_uv.py`.
+
+Usage:
+    python -B scripts/package.py [--channel wield-dev|wield|wield-dev-test] [--version <ver>]
+    python -B scripts/package.py --install          # build wield-dev & auto-install locally
+    python -B scripts/package.py --install-only     # auto-install already-built dist/wield-dev
+    python -B scripts/package.py --rehearsal        # isolated wield-dev-test AC-07 rehearsal
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Mapping, Sequence
+import ctypes
+from ctypes import wintypes
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from typing import Any
+import uuid
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import fetch_nsis  # noqa: E402
+import fetch_uv  # noqa: E402
+
+if sys.platform == "win32":
+    import winreg
+else:
+    winreg = None  # type: ignore[assignment]
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+THIN_CORE_MAX_MB = 115.0
+THIN_CORE_MAX_BYTES = int(THIN_CORE_MAX_MB * 1024 * 1024)
+
+DEFAULT_DEFER_POLL_SECONDS = 2.0
+DEFAULT_DEFER_TIMEOUT_SECONDS = 600.0  # 10 minutes
+DEFAULT_QUIT_POLL_SECONDS = 0.25
+DEFAULT_QUIT_TIMEOUT_SECONDS = 30.0
+DEFAULT_INSTALLER_TIMEOUT_SECONDS = 600.0  # 10 minutes
+
+_SUBPROCESS_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+_VERSION_CORE_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$")
+_DEV_STAMP_RE = re.compile(r"^dev\.(\d{12})(?:\..+)?$")
+
+# LGPLv3-safe PySide6-Essentials pruning list (verified in POC-4: removes only
+# unused independent Qt modules, dev tools, and non-zh/en translations; NEVER
+# modifies any retained .dll/.pyd binary).
+PYSIDE6_PRUNE_SUBDIRS: tuple[str, ...] = (
+    "qml",
+    "metatypes",
+    "typesystems",
+    "include",
+    "scripts",
+    "glue",
+    "doc",
+    "plugins/designer",
+    "plugins/qmltooling",
+    "plugins/sqldrivers",
+    "plugins/platforminputcontexts",
+    "plugins/vectorimageformats",
+    "plugins/generic",
+)
+
+PYSIDE6_PRUNE_BINARY_PREFIXES: tuple[str, ...] = (
+    "Qt6Quick",
+    "Qt6Qml",
+    "Qt6Labs",
+    "Qt6Lottie",
+    "Qt6Designer",
+    "Qt6Help",
+    "Qt6Sql",
+    "Qt6Test",
+    "Qt6DBus",
+    "Qt6Concurrent",
+    "Qt6UiTools",
+    "Qt6Xml",
+    "Qt6PrintSupport",
+    "Qt6OpenGL",
+    "pyside6qml",
+    "QtQuick",
+    "QtQml",
+    "QtLabs",
+    "QtDesigner",
+    "QtHelp",
+    "QtSql",
+    "QtTest",
+    "QtDBus",
+    "QtConcurrent",
+    "QtUiTools",
+    "QtXml",
+    "QtPrintSupport",
+    "QtOpenGL",
+)
+
+PYSIDE6_KEEP_TRANSLATIONS: frozenset[str] = frozenset(
+    {
+        "qt_en.qm",
+        "qt_zh_CN.qm",
+        "qt_zh_TW.qm",
+        "qtbase_en.qm",
+        "qtbase_zh_CN.qm",
+        "qtbase_zh_TW.qm",
+    }
+)
+
+
+class PackageError(RuntimeError):
+    """Raised when packaging, staging, or rehearsal fails."""
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelSpec:
+    """Immutable lowercase Windows channel specification."""
+
+    channel: str
+    display_name: str
+    uninstall_id: str
+    uninstall_reg_key: str
+    exe_name: str
+    icon_stem: str
+    mutex_name: str
+    register_protocol: bool
+    desktop_on_update: bool
+
+    @property
+    def default_install_rel(self) -> str:
+        return f"%LOCALAPPDATA%\\Programs\\{self.channel}"
+
+    @property
+    def shortcut_name(self) -> str:
+        return f"{self.display_name}.lnk"
+
+
+CHANNEL_SPECS: Mapping[str, ChannelSpec] = {
+    "wield": ChannelSpec(
+        channel="wield",
+        display_name="Wield",
+        uninstall_id="io.github.chialecode.wield",
+        uninstall_reg_key=r"Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.chialecode.wield",
+        exe_name="wield.exe",
+        icon_stem="icon",
+        mutex_name=r"Local\WieldSingleInstance-wield",
+        register_protocol=True,
+        desktop_on_update=False,
+    ),
+    "wield-dev": ChannelSpec(
+        channel="wield-dev",
+        display_name="Wield Dev",
+        uninstall_id="io.github.chialecode.wield-dev",
+        uninstall_reg_key=r"Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.chialecode.wield-dev",
+        exe_name="wield-dev.exe",
+        icon_stem="icon-dev",
+        mutex_name=r"Local\WieldSingleInstance-wield-dev",
+        register_protocol=True,
+        desktop_on_update=True,
+    ),
+    "wield-dev-test": ChannelSpec(
+        channel="wield-dev-test",
+        display_name="Wield Dev Test",
+        uninstall_id="io.github.chialecode.wield-dev-test",
+        uninstall_reg_key=r"Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.chialecode.wield-dev-test",
+        exe_name="wield-dev-test.exe",
+        icon_stem="icon-dev",
+        mutex_name=r"Local\WieldSingleInstance-wield-dev-test",
+        register_protocol=False,
+        desktop_on_update=False,
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class PruneAudit:
+    """LGPLv3-safe PySide6-Essentials pruning audit metrics."""
+
+    before_bytes: int
+    after_bytes: int
+    removed_files: int
+    removed_dirs: int
+    retained_binaries_checked: int
+    modified_retained_binaries: int
+
+
+@dataclass(frozen=True, slots=True)
+class BuildArtifact:
+    """Output summary of a single channel packaging build."""
+
+    channel: str
+    version: str
+    vi_version: str
+    dist_dir: Path
+    setup_exe: Path
+    setup_size_bytes: int
+    setup_size_mb: float
+    prune_audit: PruneAudit
+
+
+@dataclass(slots=True)
+class InstallDevReceipt:
+    """Sanitized camelCase receipt written to `artifacts/package/install-dev.json`."""
+
+    identity: str = "wield-dev"
+    installed: bool = False
+    skipped: bool = False
+    reason: str = ""
+    error: str = ""
+    guidance: str = ""
+    firstInstall: bool = False
+    oldVersion: str | None = None
+    newVersion: str = ""
+    installLocation: str = "%LOCALAPPDATA%\\Programs\\wield-dev"
+    wasRunning: bool = False
+    windowOpen: bool = False
+    deferred: bool = False
+    deferMs: int = 0
+    quitMs: int = 0
+    relaunched: bool = False
+    background: bool = False
+    inJob: bool = False
+    branch: str = ""
+    gitSha: str = ""
+    dirty: bool = False
+    elapsedMs: int = 0
+    at: str = ""
+    releaseUntouched: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers (cross-platform, unit-tested offline)
+# ---------------------------------------------------------------------------
+
+
+def get_channel_spec(channel: str) -> ChannelSpec:
+    if channel not in CHANNEL_SPECS:
+        raise ValueError(f"Unknown channel {channel!r}; expected one of {sorted(CHANNEL_SPECS)}")
+    return CHANNEL_SPECS[channel]
+
+
+def utc_now_iso(now: datetime | None = None) -> str:
+    dt = now if now is not None else datetime.now(UTC)
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def generate_dev_version(now: datetime | None = None) -> str:
+    """Generate the standard Wield dev channel version `0.1.0-dev.<UTCYYYYMMDDHHMM>`."""
+    dt = now if now is not None else datetime.now(UTC)
+    return f"0.1.0-dev.{dt.astimezone(UTC).strftime('%Y%m%d%H%M')}"
+
+
+def resolve_default_version(root: Path, channel: str, *, now: datetime | None = None) -> str:
+    """Resolve the default version string for `channel`."""
+    if channel in {"wield-dev", "wield-dev-test"}:
+        return generate_dev_version(now=now)
+    pyproject = root / "packages" / "wield-app" / "pyproject.toml"
+    if pyproject.is_file():
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        raw = str(data.get("project", {}).get("version", "")).strip()
+        if raw and not raw.endswith(".dev0"):
+            return raw
+    return "0.1.1"
+
+
+def version_to_vi_quad(version: str) -> str:
+    """Convert a Wield version string to a Win32 four-part uint16 `A.B.C.D` quad."""
+    match = _VERSION_CORE_RE.match(version.strip())
+    if not match:
+        raise ValueError(f"Invalid version string {version!r}; expected semantic version like 0.1.0-dev.YYYYMMDDHHMM")
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    suffix = match.group(4) or ""
+    build = 0
+    dev_match = _DEV_STAMP_RE.match(suffix)
+    if dev_match:
+        stamp = dev_match.group(1)
+        month = int(stamp[4:6])
+        day = int(stamp[6:8])
+        hour = int(stamp[8:10])
+        minute = int(stamp[10:12])
+        # Deterministic uint16 build number in 1..65535
+        build = ((month * 31 + day) * 144 + (hour * 60 + minute) // 10) % 65000 + 1
+    elif suffix:
+        build = (int(hashlib.sha256(suffix.encode("utf-8")).hexdigest()[:4], 16) % 65000) + 1
+    for part in (major, minor, patch, build):
+        if not (0 <= part <= 65535):
+            raise ValueError(f"Version component out of Win32 uint16 range: {version!r}")
+    return f"{major}.{minor}.{patch}.{build}"
+
+
+def installer_filename(channel: str, version: str) -> str:
+    """Return canonical installer filename avoiding NSIS warning 9000 (`setup.exe`)."""
+    safe_ver = re.sub(r"[^A-Za-z0-9._-]+", "-", version.strip())
+    return f"{channel}-{safe_ver}-x64-setup.exe"
+
+
+def build_nsis_silent_command(
+    setup_exe: Path | str,
+    *,
+    install_dir: Path | str | None = None,
+    no_desktop: bool = False,
+    relaunch: bool = False,
+) -> str:
+    """Build a raw Windows command string placing unquoted `/D=<dir>` strictly last."""
+    parts = [f'"{setup_exe}"', "/S"]
+    if no_desktop:
+        parts.append("/NODESKTOP")
+    if relaunch:
+        parts.append("/RELAUNCH")
+    if install_dir is not None:
+        raw_dir = str(install_dir).strip().strip('"').rstrip("\\/")
+        parts.append(f"/D={raw_dir}")
+    return " ".join(parts)
+
+
+def sanitize_receipt_path(
+    raw_path: str | Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    repo_root: Path | None = None,
+) -> str:
+    """Replace machine-specific drive/user prefixes with portable env-var tokens."""
+    text = str(raw_path).strip()
+    if not text:
+        return ""
+    effective_env = env if env is not None else os.environ
+    norm_text = text.replace("/", "\\")
+    norm_lower = norm_text.lower()
+
+    replacements: list[tuple[str, str]] = []
+    for var_name in ("LOCALAPPDATA", "APPDATA", "USERPROFILE", "TEMP", "TMP"):
+        val = effective_env.get(var_name, "").strip().replace("/", "\\").rstrip("\\")
+        if val:
+            replacements.append((val, f"%{var_name}%"))
+    if repo_root is not None:
+        replacements.append((str(repo_root).replace("/", "\\").rstrip("\\"), "<repo>"))
+
+    # Longest prefix first so %LOCALAPPDATA% beats %USERPROFILE%
+    replacements.sort(key=lambda item: len(item[0]), reverse=True)
+    for prefix, token in replacements:
+        pref_lower = prefix.lower()
+        if norm_lower == pref_lower:
+            return token
+        if norm_lower.startswith(pref_lower + "\\"):
+            return token + norm_text[len(prefix) :]
+
+    # Redact any remaining drive-letter or Unix home path for public hygiene
+    if re.match(r"^[A-Za-z]:[\\/]", norm_text):
+        leaf = PureWindowsPath(norm_text).name
+        return f"<local-dir>\\{leaf}" if leaf else "<local-dir>"
+    if re.match(r"^/(?:Users|home)/", text):
+        leaf = PurePosixPath(text).name
+        return f"<user-dir>/{leaf}" if leaf else "<user-dir>"
+    return text
+
+
+def sanitize_error_text(
+    text: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    repo_root: Path | None = None,
+) -> str:
+    """Scrub any accidental Windows drive or Unix home paths from receipt error strings."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    effective_env = env if env is not None else os.environ
+    for var_name in ("LOCALAPPDATA", "APPDATA", "USERPROFILE"):
+        val = effective_env.get(var_name, "").strip()
+        if val:
+            cleaned = re.sub(re.escape(val), f"%{var_name}%", cleaned, flags=re.IGNORECASE)
+            cleaned = re.sub(re.escape(val.replace("\\", "/")), f"%{var_name}%", cleaned, flags=re.IGNORECASE)
+    if repo_root is not None:
+        r_str = str(repo_root)
+        cleaned = re.sub(re.escape(r_str), "<repo>", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(re.escape(r_str.replace("\\", "/")), "<repo>", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>]+", "<local-path>", cleaned)
+    cleaned = re.sub(r"(?<![A-Za-z0-9._/-])/(?:Users|home)/[^\s\"'<>]+", "<user-path>", cleaned)
+    return cleaned[:500]
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest().lower()
+
+
+def dir_size_bytes(root: Path) -> int:
+    if not root.exists():
+        return 0
+    if root.is_file():
+        return root.stat().st_size
+    return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+
+
+def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically write UTF-8 LF JSON via same-directory temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    text = json.dumps(dict(payload), ensure_ascii=False, indent=2) + "\n"
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def prune_pyside6_essentials_lgpl_safe(site_packages: Path) -> PruneAudit:
+    """Remove unused independent Qt6 modules/translations without modifying any retained DLL/PYD."""
+    pyside_dir = site_packages / "PySide6"
+    shiboken_dir = site_packages / "shiboken6"
+    if not pyside_dir.is_dir():
+        raise PackageError(f"PySide6 directory missing under {site_packages}")
+
+    before_bytes = dir_size_bytes(pyside_dir) + dir_size_bytes(shiboken_dir)
+    before_hashes: dict[Path, str] = {}
+    for base in (pyside_dir, shiboken_dir):
+        if not base.is_dir():
+            continue
+        for item in base.rglob("*"):
+            if item.is_file() and item.suffix.lower() in {".dll", ".pyd"}:
+                before_hashes[item] = sha256_file(item)
+
+    removed_files = 0
+    removed_dirs = 0
+
+    for rel in PYSIDE6_PRUNE_SUBDIRS:
+        target = pyside_dir / rel
+        if target.is_dir():
+            removed_files += sum(1 for p in target.rglob("*") if p.is_file())
+            shutil.rmtree(target)
+            removed_dirs += 1
+
+    for item in list(pyside_dir.iterdir()):
+        if not item.is_file():
+            continue
+        suffix = item.suffix.lower()
+        should_remove = (
+            suffix in {".exe", ".pyi", ".lib"}
+            or item.name == "opengl32sw.dll"
+            or (suffix in {".dll", ".pyd"} and item.name.startswith(PYSIDE6_PRUNE_BINARY_PREFIXES))
+        )
+        if should_remove:
+            item.unlink()
+            removed_files += 1
+
+    tr_dir = pyside_dir / "translations"
+    if tr_dir.is_dir():
+        for item in list(tr_dir.iterdir()):
+            if item.is_file() and item.name not in PYSIDE6_KEEP_TRANSLATIONS:
+                item.unlink()
+                removed_files += 1
+
+    qpdf_plugin = pyside_dir / "plugins" / "imageformats" / "qpdf.dll"
+    if qpdf_plugin.is_file():
+        qpdf_plugin.unlink()
+        removed_files += 1
+
+    retained_checked = 0
+    modified_retained = 0
+    for base in (pyside_dir, shiboken_dir):
+        if not base.is_dir():
+            continue
+        for item in base.rglob("*"):
+            if item.is_file() and item.suffix.lower() in {".dll", ".pyd"}:
+                retained_checked += 1
+                if before_hashes.get(item) != sha256_file(item):
+                    modified_retained += 1
+
+    after_bytes = dir_size_bytes(pyside_dir) + dir_size_bytes(shiboken_dir)
+    audit = PruneAudit(
+        before_bytes=before_bytes,
+        after_bytes=after_bytes,
+        removed_files=removed_files,
+        removed_dirs=removed_dirs,
+        retained_binaries_checked=retained_checked,
+        modified_retained_binaries=modified_retained,
+    )
+    if audit.modified_retained_binaries != 0:
+        raise PackageError(
+            f"LGPLv3 violation: {audit.modified_retained_binaries} retained Qt binary/binaries changed during pruning"
+        )
+    return audit
+
+
+def should_create_start_menu_shortcut(*, is_update: bool, is_relocation: bool) -> bool:
+    """Return True iff Start Menu shortcut creation is allowed by Wield shortcut discipline."""
+    return (not is_update) or is_relocation
+
+
+# ---------------------------------------------------------------------------
+# Subprocess, Git, and Win32 runtime helpers
+# ---------------------------------------------------------------------------
+
+
+def _run_quiet(
+    cmd: Sequence[str] | str,
+    *,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd if isinstance(cmd, str) else list(cmd),
+        cwd=str(cwd) if cwd is not None else None,
+        env=dict(env) if env is not None else None,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        creationflags=_SUBPROCESS_NO_WINDOW,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _clean_user_app_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build a clean desktop-user environment stripped of test/venv overrides."""
+    env = dict(os.environ)
+    for key in (
+        "WIELD_QUIET",
+        "QT_QPA_PLATFORM",
+        "PYTHONDONTWRITEBYTECODE",
+        "VIRTUAL_ENV",
+        "PYTHONPATH",
+        "PYTHONHOME",
+    ):
+        env.pop(key, None)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def collect_git_metadata(root: Path) -> tuple[str, str, bool]:
+    """Return `(branch, short_sha, dirty)` for the repository at `root`."""
+    git = shutil.which("git")
+    if not git:
+        return "", "", False
+    br = _run_quiet([git, "rev-parse", "--abbrev-ref", "HEAD"], cwd=root, timeout=15)
+    sha = _run_quiet([git, "rev-parse", "--short=12", "HEAD"], cwd=root, timeout=15)
+    st = _run_quiet([git, "status", "--porcelain"], cwd=root, timeout=15)
+    branch = br.stdout.strip() if br.returncode == 0 else ""
+    git_sha = sha.stdout.strip() if sha.returncode == 0 else ""
+    dirty = bool(st.stdout.strip()) if st.returncode == 0 else False
+    return branch, git_sha, dirty
+
+
+def read_hkcu_uninstall_entry(spec: ChannelSpec) -> dict[str, Any] | None:
+    """Read HKCU uninstall registry values for `spec`, or return None when absent."""
+    if sys.platform != "win32" or winreg is None:
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, spec.uninstall_reg_key, 0, winreg.KEY_READ) as key:
+            values: dict[str, Any] = {}
+            idx = 0
+            while True:
+                try:
+                    name, val, _vtype = winreg.EnumValue(key, idx)
+                    values[name] = val
+                    idx += 1
+                except OSError:
+                    break
+            return values
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+
+
+def read_hkcu_protocol_command(channel: str) -> str | None:
+    """Read `HKCU\\Software\\Classes\\<channel>\\shell\\open\\command` default value if present."""
+    if sys.platform != "win32" or winreg is None:
+        return None
+    key_path = rf"Software\Classes\{channel}\shell\open\command"
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, "")
+            return str(val)
+    except OSError:
+        return None
+
+
+def read_exe_product_version(exe_path: Path) -> str | None:
+    """Read Win32 `ProductVersion` string from `exe_path` VERSIONINFO via `version.dll`."""
+    if sys.platform != "win32" or not exe_path.is_file():
+        return None
+    version_dll = ctypes.WinDLL("version", use_last_error=True)
+    get_size = version_dll.GetFileVersionInfoSizeW
+    get_size.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+    get_size.restype = wintypes.DWORD
+
+    get_info = version_dll.GetFileVersionInfoW
+    get_info.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+    get_info.restype = wintypes.BOOL
+
+    ver_query = version_dll.VerQueryValueW
+    ver_query.argtypes = [
+        ctypes.c_void_p,
+        wintypes.LPCWSTR,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint),
+    ]
+    ver_query.restype = wintypes.BOOL
+
+    dummy = wintypes.DWORD(0)
+    size = int(get_size(str(exe_path), ctypes.byref(dummy)))
+    if size <= 0:
+        return None
+    buf = ctypes.create_string_buffer(size)
+    if not get_info(str(exe_path), 0, size, buf):
+        return None
+
+    # Query translation table first, falling back to 040904b0 (en-US Unicode)
+    lang_codepages: list[str] = []
+    trans_ptr = ctypes.c_void_p()
+    trans_len = ctypes.c_uint(0)
+    if ver_query(buf, r"\VarFileInfo\Translation", ctypes.byref(trans_ptr), ctypes.byref(trans_len)):
+        if trans_ptr.value and trans_len.value >= 4:
+            pair = ctypes.cast(trans_ptr, ctypes.POINTER(ctypes.c_uint16))
+            lang_codepages.append(f"{pair[0]:04x}{pair[1]:04x}")
+    if "040904b0" not in lang_codepages:
+        lang_codepages.append("040904b0")
+
+    for lcp in lang_codepages:
+        for field in ("ProductVersion", "FileVersion"):
+            val_ptr = ctypes.c_void_p()
+            val_len = ctypes.c_uint(0)
+            subblock = rf"\StringFileInfo\{lcp}\{field}"
+            if ver_query(buf, subblock, ctypes.byref(val_ptr), ctypes.byref(val_len)):
+                if val_ptr.value and val_len.value > 0:
+                    text = ctypes.wstring_at(val_ptr.value).strip()
+                    if text:
+                        return text
+    return None
+
+
+def win32_mutex_exists(mutex_name: str) -> bool:
+    """Return True if the Windows named mutex `mutex_name` is currently held."""
+    if sys.platform != "win32":
+        return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_mutex = kernel32.OpenMutexW
+    open_mutex.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    open_mutex.restype = ctypes.c_void_p
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [ctypes.c_void_p]
+    close_handle.restype = wintypes.BOOL
+    handle = open_mutex(0x00100000, False, mutex_name)
+    if handle:
+        close_handle(handle)
+        return True
+    return False
+
+
+def win32_pid_alive(pid: int) -> bool:
+    """Return True if process `pid` is currently alive."""
+    if pid <= 0:
+        return False
+    if sys.platform != "win32":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_proc = kernel32.OpenProcess
+    open_proc.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    open_proc.restype = ctypes.c_void_p
+    get_exit = kernel32.GetExitCodeProcess
+    get_exit.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+    get_exit.restype = wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [ctypes.c_void_p]
+    close_handle.restype = wintypes.BOOL
+    handle = open_proc(0x1000, False, int(pid))
+    if not handle:
+        return False
+    try:
+        code = wintypes.DWORD(0)
+        if not get_exit(handle, ctypes.byref(code)):
+            return False
+        return int(code.value) == 259  # STILL_ACTIVE
+    finally:
+        close_handle(handle)
+
+
+def _query_process_image_path(pid: int) -> Path | None:
+    if sys.platform != "win32" or pid <= 0:
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_proc = kernel32.OpenProcess
+    open_proc.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    open_proc.restype = ctypes.c_void_p
+    query_name = kernel32.QueryFullProcessImageNameW
+    query_name.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    query_name.restype = wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [ctypes.c_void_p]
+    close_handle.restype = wintypes.BOOL
+
+    handle = open_proc(0x1000, False, int(pid))
+    if not handle:
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buf))
+        if not query_name(handle, 0, buf, ctypes.byref(size)):
+            return None
+        return Path(buf.value)
+    finally:
+        close_handle(handle)
+
+
+def list_pids_under_install_dir(install_dir: Path) -> list[int]:
+    """Return all live PIDs whose executable image lives inside `install_dir` (Windows)."""
+    if sys.platform != "win32" or not install_dir.exists():
+        return []
+    target_norm = os.path.normcase(str(install_dir.resolve())).rstrip("\\") + "\\"
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return []
+    pids: list[int] = []
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if kernel32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(entry)):
+            while True:
+                pid = int(entry.th32ProcessID)
+                if pid > 0 and pid != os.getpid():
+                    img = _query_process_image_path(pid)
+                    if img is not None:
+                        img_norm = os.path.normcase(str(img))
+                        if img_norm.startswith(target_norm):
+                            pids.append(pid)
+                if not kernel32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(entry)):
+                    break
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(snap))
+    return sorted(pids)
+
+
+def _has_visible_top_level_window_for_pids(target_pids: set[int]) -> bool:
+    """Return True if any PID in `target_pids` owns a visible (or minimized) top-level window."""
+    if sys.platform != "win32" or not target_pids:
+        return False
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    found = False
+    gw_owner = 4
+    gwl_exstyle = -20
+    ws_ex_toolwindow = 0x00000080
+
+    def _callback(hwnd: int, _lparam: int) -> bool:
+        nonlocal found
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if int(pid.value) not in target_pids:
+            return True
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        if user32.GetWindow(hwnd, gw_owner):
+            return True
+        ex_style = int(user32.GetWindowLongW(hwnd, gwl_exstyle))
+        if ex_style & ws_ex_toolwindow:
+            return True
+        is_iconic = bool(user32.IsIconic(hwnd))
+        title_len = int(user32.GetWindowTextLengthW(hwnd))
+        if is_iconic or title_len > 0:
+            found = True
+            return False
+        return True
+
+    user32.EnumWindows(enum_proc_type(_callback), 0)
+    return found
+
+
+def detect_channel_window_open(spec: ChannelSpec, install_dir: Path) -> bool:
+    """Check BOTH Win32 visible/minimized top-level windows and `run/runtime-window.json`."""
+    pids = set(list_pids_under_install_dir(install_dir))
+    if _has_visible_top_level_window_for_pids(pids):
+        return True
+
+    local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_appdata:
+        state_file = Path(local_appdata) / spec.channel / "run" / "runtime-window.json"
+        if state_file.is_file():
+            try:
+                data = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("windowOpen") is True:
+                    state_pid = int(data.get("pid", 0))
+                    if state_pid > 0 and win32_pid_alive(state_pid):
+                        return True
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                pass
+    return False
+
+
+def _current_process_in_job() -> bool:
+    if sys.platform != "win32":
+        return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    is_in_job = kernel32.IsProcessInJob
+    is_in_job.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL)]
+    is_in_job.restype = wintypes.BOOL
+    in_job = wintypes.BOOL(False)
+    if is_in_job(kernel32.GetCurrentProcess(), None, ctypes.byref(in_job)):
+        return bool(in_job.value)
+    return False
+
+
+def _pid_in_current_job(pid: int) -> bool:
+    if sys.platform != "win32" or pid <= 0:
+        return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_proc = kernel32.OpenProcess
+    open_proc.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    open_proc.restype = ctypes.c_void_p
+    is_in_job = kernel32.IsProcessInJob
+    is_in_job.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL)]
+    is_in_job.restype = wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [ctypes.c_void_p]
+    close_handle.restype = wintypes.BOOL
+
+    handle = open_proc(0x1000, False, int(pid))
+    if not handle:
+        return False
+    try:
+        in_job = wintypes.BOOL(False)
+        if is_in_job(handle, None, ctypes.byref(in_job)):
+            return bool(in_job.value)
+        return False
+    finally:
+        close_handle(handle)
+
+
+def _get_parent_pid_windows(pid: int) -> int | None:
+    if sys.platform != "win32" or pid <= 0:
+        return None
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return None
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if kernel32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(entry)):
+            while True:
+                if int(entry.th32ProcessID) == pid:
+                    return int(entry.th32ParentProcessID)
+                if not kernel32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(entry)):
+                    break
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(snap))
+    return None
+
+
+def _try_launch_via_desktop_shell(exe_path: Path, args_str: str) -> bool:
+    """Ask Desktop Shell (`explorer.exe` via ShellWindows.FindWindowSW) to launch `exe_path` outside our Job."""
+    if sys.platform != "win32":
+        return False
+    pwsh = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if not pwsh:
+        return False
+    exe_esc = str(exe_path).replace("'", "''")
+    args_esc = args_str.replace("'", "''")
+    dir_esc = str(exe_path.parent).replace("'", "''")
+    ps_script = (
+        "$shell = New-Object -ComObject Shell.Application; "
+        "$hwnd = 0; "
+        "$desk = $shell.Windows().FindWindowSW(0, $null, 8, [ref]$hwnd, 1); "
+        "if ($null -eq $desk) { exit 2 }; "
+        f"$desk.Document.Application.ShellExecute('{exe_esc}', '{args_esc}', '{dir_esc}', 'open', 0)"
+    )
+    res = _run_quiet(
+        [pwsh, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script],
+        timeout=15.0,
+    )
+    return res.returncode == 0
+
+
+def launch_detached_background(
+    exe_path: Path,
+    *,
+    spec: ChannelSpec,
+    extra_env: Mapping[str, str] | None = None,
+) -> tuple[bool, bool]:
+    """Launch `exe_path --background` detached outside this command's Job Object when possible.
+
+    Returns `(relaunched, in_job)`.
+    """
+    if sys.platform != "win32" or not exe_path.is_file():
+        return False, False
+
+    parent_in_job = _current_process_in_job()
+    install_dir = exe_path.parent
+
+    # 1. When inside a Job Object (and no custom env override required), prefer Desktop Shell explorer.exe
+    if parent_in_job and not extra_env:
+        if _try_launch_via_desktop_shell(exe_path, "--background"):
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                pids = list_pids_under_install_dir(install_dir)
+                if pids:
+                    # Verify launched tree is outside our job (parent is explorer.exe)
+                    system_root = os.environ.get("SystemRoot", "")
+                    explorer_norm = os.path.normcase(str(Path(system_root) / "explorer.exe")) if system_root else ""
+                    escaped = False
+                    for pid in pids:
+                        if not _pid_in_current_job(pid):
+                            escaped = True
+                            break
+                        ppid = _get_parent_pid_windows(pid)
+                        if ppid:
+                            pimg = _query_process_image_path(ppid)
+                            if pimg and explorer_norm and os.path.normcase(str(pimg)) == explorer_norm:
+                                escaped = True
+                                break
+                    return True, (not escaped)
+                if win32_mutex_exists(spec.mutex_name):
+                    return True, False
+                time.sleep(0.15)
+
+    # 2. Fallback: detached CreateProcess (trying CREATE_BREAKAWAY_FROM_JOB first, then standard detached)
+    detached_flags = (
+        getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        | _SUBPROCESS_NO_WINDOW
+    )
+    breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+    child_env = _clean_user_app_env(extra_env)
+
+    proc: subprocess.Popen[bytes] | None = None
+    for flags in (detached_flags | breakaway_flag, detached_flags):
+        try:
+            proc = subprocess.Popen(
+                [str(exe_path), "--background"],
+                cwd=str(install_dir),
+                env=child_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+                close_fds=True,
+            )
+            break
+        except OSError:
+            continue
+
+    if proc is None:
+        return False, parent_in_job
+
+    in_job = _pid_in_current_job(proc.pid)
+    return True, in_job
+
+
+# ---------------------------------------------------------------------------
+# Channel state snapshots (release & dev zero-impact guards)
+# ---------------------------------------------------------------------------
+
+
+def _shortcut_meta(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {"exists": False}
+    st = path.stat()
+    return {"exists": True, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def _dir_top_meta(path: Path) -> dict[str, Any]:
+    if not path.is_dir():
+        return {"exists": False}
+    entries: list[str] = []
+    try:
+        for child in sorted(path.iterdir()):
+            entries.append(f"{'d' if child.is_dir() else 'f'}:{child.name}")
+    except OSError:
+        return {"exists": True, "unreadable": True}
+    return {"exists": True, "entries": entries}
+
+
+def snapshot_channel_state(channel: str) -> dict[str, Any]:
+    """Capture a deterministic snapshot of HKCU registry, shortcuts, install dir, and data roots."""
+    spec = get_channel_spec(channel)
+    appdata = Path(os.environ["APPDATA"]) if os.environ.get("APPDATA") else None
+    local_appdata = Path(os.environ["LOCALAPPDATA"]) if os.environ.get("LOCALAPPDATA") else None
+    userprofile = Path(os.environ["USERPROFILE"]) if os.environ.get("USERPROFILE") else None
+
+    reg_entry = read_hkcu_uninstall_entry(spec)
+    install_dir: Path | None = None
+    if reg_entry and reg_entry.get("InstallLocation"):
+        install_dir = Path(str(reg_entry["InstallLocation"]))
+    elif local_appdata is not None:
+        install_dir = local_appdata / "Programs" / spec.channel
+
+    sm_lnk = (
+        appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / spec.shortcut_name
+        if appdata is not None
+        else None
+    )
+    desk_lnk = userprofile / "Desktop" / spec.shortcut_name if userprofile is not None else None
+
+    return {
+        "channel": spec.channel,
+        "uninstall_reg": reg_entry,
+        "protocol_cmd": read_hkcu_protocol_command(spec.channel),
+        "install_dir": _dir_top_meta(install_dir) if install_dir is not None else {"exists": False},
+        "start_menu_shortcut": _shortcut_meta(sm_lnk) if sm_lnk is not None else {"exists": False},
+        "desktop_shortcut": _shortcut_meta(desk_lnk) if desk_lnk is not None else {"exists": False},
+        "roaming_data": _dir_top_meta(appdata / spec.channel) if appdata is not None else {"exists": False},
+        "local_data": _dir_top_meta(local_appdata / spec.channel) if local_appdata is not None else {"exists": False},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Thin-core staging & NSIS 3.13 build
+# ---------------------------------------------------------------------------
+
+
+def locate_makensis(root: Path) -> Path:
+    """Locate pinned NSIS 3.13 `makensis.exe` (via `WIELD_MAKENSIS` or `fetch_nsis.py`)."""
+    override = os.environ.get("WIELD_MAKENSIS", "").strip()
+    if override:
+        candidate = Path(override).expanduser().resolve()
+        if not candidate.is_file():
+            raise PackageError(f"WIELD_MAKENSIS points to missing file: {candidate.name}")
+    else:
+        candidate = fetch_nsis.fetch(root / ".tools" / f"nsis-{fetch_nsis.NSIS_VERSION}")
+
+    ver_res = _run_quiet([str(candidate), "/VERSION"], timeout=15.0)
+    ver_str = ver_res.stdout.strip()
+    if ver_res.returncode != 0 or ver_str != f"v{fetch_nsis.NSIS_VERSION}":
+        raise PackageError(f"Expected NSIS v{fetch_nsis.NSIS_VERSION}, got {ver_str!r}")
+    return candidate
+
+
+def locate_uv(root: Path) -> Path:
+    """Locate pinned `uv.exe` via `scripts/fetch_uv.py`."""
+    return fetch_uv.fetch(
+        root / ".tools" / f"uv-{fetch_uv.UV_VERSION}-windows-x64",
+        platform_key="windows-x64",
+    )
+
+
+def locate_standalone_python_312(root: Path, uv_exe: Path) -> Path:
+    """Locate or isolate-install python-build-standalone CPython 3.12 (`install_only_stripped`)."""
+    tools_py_root = root / ".tools" / "python-3.12"
+
+    def _find_valid_dir(search_root: Path) -> Path | None:
+        if (
+            (search_root / "python.exe").is_file()
+            and (search_root / "pythonw.exe").is_file()
+            and (search_root / "python312.dll").is_file()
+            and (search_root / "Lib").is_dir()
+        ):
+            return search_root
+        if search_root.is_dir():
+            for child in sorted(search_root.iterdir()):
+                if child.is_dir():
+                    found = _find_valid_dir(child)
+                    if found is not None:
+                        return found
+        return None
+
+    cached = _find_valid_dir(tools_py_root)
+    if cached is not None:
+        return cached
+
+    res = _run_quiet(
+        [str(uv_exe), "python", "list", "--managed-python", "--only-installed", "--output-format", "json"],
+        timeout=30.0,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        for entry in json.loads(res.stdout):
+            ver = str(entry.get("version", ""))
+            raw_path = entry.get("path")
+            if ver.startswith("3.12.") and isinstance(raw_path, str):
+                py_dir = Path(raw_path).resolve().parent
+                valid = _find_valid_dir(py_dir)
+                if valid is not None:
+                    return valid
+
+    # Install standalone CPython 3.12 strictly inside Git-ignored .tools/python-3.12/
+    tools_py_root.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["UV_PYTHON_INSTALL_DIR"] = str(tools_py_root)
+    inst = _run_quiet(
+        [str(uv_exe), "python", "install", "3.12", "--managed-python"],
+        env=env,
+        timeout=300.0,
+    )
+    if inst.returncode != 0:
+        raise PackageError(f"uv python install 3.12 failed: {inst.stderr.strip()[:300]}")
+    found = _find_valid_dir(tools_py_root)
+    if found is None:
+        raise PackageError("Standalone CPython 3.12 runtime missing after uv python install")
+    return found
+
+
+def compile_launcher(
+    *,
+    root: Path,
+    makensis: Path,
+    spec: ChannelSpec,
+    version: str,
+    vi_version: str,
+    out_exe: Path,
+) -> Path:
+    """Compile the thin GUI channel launcher via `packaging/nsis/launcher.nsi` (`makensis -WX`)."""
+    icon_file = root / "packaging" / "assets" / f"{spec.icon_stem}.ico"
+    nsi_file = root / "packaging" / "nsis" / "launcher.nsi"
+    if not icon_file.is_file():
+        raise PackageError(f"Missing channel icon: {icon_file.name}")
+    if not nsi_file.is_file():
+        raise PackageError("Missing packaging/nsis/launcher.nsi")
+
+    cmd = [
+        str(makensis),
+        "-WX",
+        f"-DWIELD_CHANNEL={spec.channel}",
+        f"-DWIELD_DISPLAY_NAME={spec.display_name}",
+        f"-DWIELD_VERSION={version}",
+        f"-DWIELD_VI_VERSION={vi_version}",
+        f"-DWIELD_ICON_FILE={icon_file.resolve()}",
+        f"-DWIELD_OUT_FILE={out_exe.resolve()}",
+        str(nsi_file.resolve()),
+    ]
+    res = _run_quiet(cmd, cwd=root, timeout=180.0)
+    if res.returncode != 0 or not out_exe.is_file():
+        detail = (res.stderr or res.stdout).strip()[-600:]
+        raise PackageError(f"makensis -WX failed for launcher.nsi (rc={res.returncode}): {detail}")
+    return out_exe
+
+
+def compile_installer(
+    *,
+    root: Path,
+    makensis: Path,
+    spec: ChannelSpec,
+    version: str,
+    vi_version: str,
+    staging_dir: Path,
+    out_exe: Path,
+) -> Path:
+    """Compile the Solid LZMA per-user installer via `packaging/nsis/wield.nsi` (`makensis -WX`)."""
+    icon_file = root / "packaging" / "assets" / f"{spec.icon_stem}.ico"
+    license_file = root / "LICENSE"
+    nsi_file = root / "packaging" / "nsis" / "wield.nsi"
+    if not icon_file.is_file():
+        raise PackageError(f"Missing channel icon: {icon_file.name}")
+    if not license_file.is_file():
+        raise PackageError("Missing root LICENSE file")
+    if not nsi_file.is_file():
+        raise PackageError("Missing packaging/nsis/wield.nsi")
+
+    estimated_kb = max(1024, dir_size_bytes(staging_dir) // 1024)
+    cmd = [
+        str(makensis),
+        "-WX",
+        f"-DWIELD_CHANNEL={spec.channel}",
+        f"-DWIELD_DISPLAY_NAME={spec.display_name}",
+        f"-DWIELD_VERSION={version}",
+        f"-DWIELD_VI_VERSION={vi_version}",
+        f"-DWIELD_ICON_FILE={icon_file.resolve()}",
+        f"-DWIELD_STAGING_DIR={staging_dir.resolve()}",
+        f"-DWIELD_LICENSE_FILE={license_file.resolve()}",
+        f"-DWIELD_OUT_FILE={out_exe.resolve()}",
+        f"-DWIELD_REGISTER_PROTOCOL={'1' if spec.register_protocol else '0'}",
+        f"-DWIELD_CREATE_DESKTOP_ON_UPDATE={'1' if spec.desktop_on_update else '0'}",
+        f"-DWIELD_ESTIMATED_KB={estimated_kb}",
+        str(nsi_file.resolve()),
+    ]
+    res = _run_quiet(cmd, cwd=root, timeout=600.0)
+    if res.returncode != 0 or not out_exe.is_file():
+        detail = (res.stderr or res.stdout).strip()[-600:]
+        raise PackageError(f"makensis -WX failed for wield.nsi (rc={res.returncode}): {detail}")
+    return out_exe
+
+
+def stage_thin_core_payload(
+    *,
+    root: Path,
+    uv_exe: Path,
+    standalone_py_dir: Path,
+    staging_dir: Path,
+) -> PruneAudit:
+    """Stage `runtime/python`, `runtime/uv.exe`, locked `app/.venv`, notices, and prune Qt safely."""
+    runtime_py = staging_dir / "runtime" / "python"
+    shutil.copytree(
+        standalone_py_dir,
+        runtime_py,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+    )
+    shutil.copy2(uv_exe, staging_dir / "runtime" / "uv.exe")
+
+    for legal_name in ("LICENSE", "THIRD-PARTY-NOTICES.txt"):
+        src = root / legal_name
+        if not src.is_file():
+            raise PackageError(f"Missing required legal file: {legal_name}")
+        shutil.copy2(src, staging_dir / legal_name)
+
+    app_venv = staging_dir / "app" / ".venv"
+    venv_res = _run_quiet(
+        [str(uv_exe), "venv", "--no-project", "--python", str(runtime_py / "python.exe"), str(app_venv)],
+        cwd=root,
+        timeout=120.0,
+    )
+    if venv_res.returncode != 0:
+        raise PackageError(f"uv venv failed: {venv_res.stderr.strip()[:400]}")
+
+    reqs_file = staging_dir.parent / f"reqs-{uuid.uuid4().hex[:8]}.txt"
+    try:
+        exp_res = _run_quiet(
+            [
+                str(uv_exe),
+                "export",
+                "--frozen",
+                "--all-packages",
+                "--no-dev",
+                "--no-emit-workspace",
+                "--no-hashes",
+                "--format",
+                "requirements-txt",
+                "--output-file",
+                str(reqs_file),
+            ],
+            cwd=root,
+            timeout=120.0,
+        )
+        if exp_res.returncode != 0:
+            raise PackageError(f"uv export failed: {exp_res.stderr.strip()[:400]}")
+
+        venv_py = app_venv / "Scripts" / "python.exe"
+        pip_env = dict(os.environ)
+        pip_env["UV_LINK_MODE"] = "copy"
+
+        inst_deps = _run_quiet(
+            [
+                str(uv_exe),
+                "pip",
+                "install",
+                "--python",
+                str(venv_py),
+                "--no-deps",
+                "--no-progress",
+                "-r",
+                str(reqs_file),
+            ],
+            cwd=root,
+            env=pip_env,
+            timeout=600.0,
+        )
+        if inst_deps.returncode != 0:
+            raise PackageError(f"uv pip install locked deps failed: {inst_deps.stderr.strip()[:400]}")
+
+        inst_pkgs = _run_quiet(
+            [
+                str(uv_exe),
+                "pip",
+                "install",
+                "--python",
+                str(venv_py),
+                "--no-deps",
+                "--no-progress",
+                str(root / "packages" / "wield-sdk"),
+                str(root / "packages" / "wield-gateway"),
+                str(root / "packages" / "wield-app"),
+            ],
+            cwd=root,
+            env=pip_env,
+            timeout=300.0,
+        )
+        if inst_pkgs.returncode != 0:
+            raise PackageError(f"uv pip install workspace packages failed: {inst_pkgs.stderr.strip()[:400]}")
+    finally:
+        reqs_file.unlink(missing_ok=True)
+
+    # Remove bytecode caches before LGPLv3-safe Qt pruning & Solid LZMA compression
+    for cache_dir in list(staging_dir.rglob("__pycache__")):
+        if cache_dir.is_dir():
+            shutil.rmtree(cache_dir, ignore_errors=True)
+
+    site_packages = app_venv / "Lib" / "site-packages"
+    return prune_pyside6_essentials_lgpl_safe(site_packages)
+
+
+def _finalize_channel_overlay(
+    *,
+    root: Path,
+    makensis: Path,
+    spec: ChannelSpec,
+    version: str,
+    vi_version: str,
+    staging_dir: Path,
+) -> None:
+    """Write VERSION.txt, channel icons, and compiled channel launcher into `staging_dir`."""
+    (staging_dir / "VERSION.txt").write_text(f"{version}\n", encoding="utf-8", newline="\n")
+
+    assets_dst = staging_dir / "assets"
+    if assets_dst.exists():
+        shutil.rmtree(assets_dst)
+    assets_dst.mkdir(parents=True, exist_ok=True)
+    for ext in (".ico", ".png"):
+        src = root / "packaging" / "assets" / f"{spec.icon_stem}{ext}"
+        if not src.is_file():
+            raise PackageError(f"Missing channel icon asset: {src.name}")
+        shutil.copy2(src, assets_dst / src.name)
+
+    # Remove any prior channel launcher exe if staging_dir is reused
+    for old_exe in staging_dir.glob("*.exe"):
+        old_exe.unlink(missing_ok=True)
+
+    compile_launcher(
+        root=root,
+        makensis=makensis,
+        spec=spec,
+        version=version,
+        vi_version=vi_version,
+        out_exe=staging_dir / spec.exe_name,
+    )
+
+
+def _publish_dist_atomically(
+    *,
+    root: Path,
+    channel: str,
+    version: str,
+    setup_exe_tmp: Path,
+) -> tuple[Path, Path]:
+    """Assemble `dist/<channel>/` in a staging sibling and swap atomically (single latest copy)."""
+    dist_parent = root / "dist"
+    dist_parent.mkdir(parents=True, exist_ok=True)
+    final_dir = dist_parent / channel
+    staging_out = dist_parent / f".{channel}.staging-{uuid.uuid4().hex[:8]}"
+    staging_out.mkdir(parents=True, exist_ok=True)
+    try:
+        final_setup_name = setup_exe_tmp.name
+        dst_setup = staging_out / final_setup_name
+        shutil.copy2(setup_exe_tmp, dst_setup)
+        shutil.copy2(root / "LICENSE", staging_out / "LICENSE")
+        shutil.copy2(root / "THIRD-PARTY-NOTICES.txt", staging_out / "THIRD-PARTY-NOTICES.txt")
+        (staging_out / "VERSION.txt").write_text(f"{version}\n", encoding="utf-8", newline="\n")
+
+        checksum_lines = [
+            f"{sha256_file(staging_out / name)}  {name}"
+            for name in (final_setup_name, "LICENSE", "THIRD-PARTY-NOTICES.txt", "VERSION.txt")
+        ]
+        (staging_out / "SHA256SUMS.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8", newline="\n")
+
+        backup_dir: Path | None = None
+        if final_dir.exists():
+            backup_dir = dist_parent / f".{channel}.old-{uuid.uuid4().hex[:8]}"
+            os.replace(final_dir, backup_dir)
+        try:
+            os.replace(staging_out, final_dir)
+        except BaseException:
+            if backup_dir is not None and backup_dir.exists() and not final_dir.exists():
+                os.replace(backup_dir, final_dir)
+            raise
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        return final_dir, final_dir / final_setup_name
+    finally:
+        if staging_out.exists():
+            shutil.rmtree(staging_out, ignore_errors=True)
+
+
+def build_package(
+    *,
+    root: Path,
+    channel: str,
+    version: str | None = None,
+) -> BuildArtifact:
+    """Build the thin-core Windows NSIS 3.13 installer into `dist/<channel>/`."""
+    if sys.platform != "win32":
+        raise PackageError("Windows NSIS packaging is only supported on win32")
+    spec = get_channel_spec(channel)
+    effective_version = version if version is not None else resolve_default_version(root, channel)
+    vi_version = version_to_vi_quad(effective_version)
+
+    makensis = locate_makensis(root)
+    uv_exe = locate_uv(root)
+    standalone_py = locate_standalone_python_312(root, uv_exe)
+
+    with tempfile.TemporaryDirectory(prefix=f"wield-stage-{channel}-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        staging_dir = tmp_dir / "payload"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        prune_audit = stage_thin_core_payload(
+            root=root,
+            uv_exe=uv_exe,
+            standalone_py_dir=standalone_py,
+            staging_dir=staging_dir,
+        )
+        _finalize_channel_overlay(
+            root=root,
+            makensis=makensis,
+            spec=spec,
+            version=effective_version,
+            vi_version=vi_version,
+            staging_dir=staging_dir,
+        )
+        setup_tmp = tmp_dir / installer_filename(spec.channel, effective_version)
+        compile_installer(
+            root=root,
+            makensis=makensis,
+            spec=spec,
+            version=effective_version,
+            vi_version=vi_version,
+            staging_dir=staging_dir,
+            out_exe=setup_tmp,
+        )
+        size_bytes = setup_tmp.stat().st_size
+        size_mb = round(size_bytes / (1024 * 1024), 2)
+        if size_bytes > THIN_CORE_MAX_BYTES:
+            raise PackageError(
+                f"Thin-core installer {setup_tmp.name} is {size_mb:.2f} MB, exceeding {THIN_CORE_MAX_MB:.0f} MB budget"
+            )
+        dist_dir, final_setup = _publish_dist_atomically(
+            root=root,
+            channel=spec.channel,
+            version=effective_version,
+            setup_exe_tmp=setup_tmp,
+        )
+
+    return BuildArtifact(
+        channel=spec.channel,
+        version=effective_version,
+        vi_version=vi_version,
+        dist_dir=dist_dir,
+        setup_exe=final_setup,
+        setup_size_bytes=size_bytes,
+        setup_size_mb=size_mb,
+        prune_audit=prune_audit,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Automatic Dev Install State Machine (`--install` / `--install-only`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class DevInstallOps:
+    """Injectable OS/process operations for deterministic offline testing of `run_dev_install`."""
+
+    read_uninstall: Callable[[ChannelSpec], dict[str, Any] | None]
+    snapshot_release: Callable[[], dict[str, Any]]
+    is_running: Callable[[ChannelSpec, Path], bool]
+    is_window_open: Callable[[ChannelSpec, Path], bool]
+    request_quit: Callable[[Path], int]
+    run_installer: Callable[[Path, float], int]
+    read_exe_version: Callable[[Path], str | None]
+    launch_background: Callable[[Path, ChannelSpec], tuple[bool, bool]]
+    git_meta: Callable[[Path], tuple[str, str, bool]]
+    sleep: Callable[[float], None]
+    monotonic: Callable[[], float]
+    now_iso: Callable[[], str]
+
+
+def _default_dev_install_ops() -> DevInstallOps:
+    def _is_running(spec: ChannelSpec, install_dir: Path) -> bool:
+        return win32_mutex_exists(spec.mutex_name) or bool(list_pids_under_install_dir(install_dir))
+
+    def _request_quit(exe_path: Path) -> int:
+        if not exe_path.is_file():
+            return 5
+        res = _run_quiet([str(exe_path), "--quit-for-update"], env=_clean_user_app_env(), timeout=20.0)
+        return res.returncode
+
+    def _run_installer(setup_exe: Path, timeout_sec: float) -> int:
+        cmd = build_nsis_silent_command(setup_exe)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(setup_exe.parent),
+            env=_clean_user_app_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=_SUBPROCESS_NO_WINDOW,
+        )
+        try:
+            return int(proc.wait(timeout=timeout_sec))
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
+            return 124
+
+    return DevInstallOps(
+        read_uninstall=read_hkcu_uninstall_entry,
+        snapshot_release=lambda: snapshot_channel_state("wield"),
+        is_running=_is_running,
+        is_window_open=detect_channel_window_open,
+        request_quit=_request_quit,
+        run_installer=_run_installer,
+        read_exe_version=read_exe_product_version,
+        launch_background=lambda exe, spec: launch_detached_background(exe, spec=spec),
+        git_meta=collect_git_metadata,
+        sleep=time.sleep,
+        monotonic=time.monotonic,
+        now_iso=utc_now_iso,
+    )
+
+
+def find_built_dist_installer(root: Path, channel: str) -> tuple[Path, str] | None:
+    """Locate the latest setup `.exe` and `VERSION.txt` inside `dist/<channel>/`."""
+    dist_dir = root / "dist" / channel
+    ver_file = dist_dir / "VERSION.txt"
+    if not dist_dir.is_dir() or not ver_file.is_file():
+        return None
+    version = ver_file.read_text(encoding="utf-8").splitlines()[0].strip()
+    exes = sorted(dist_dir.glob(f"{channel}-*-setup.exe"))
+    if not version or not exes:
+        return None
+    return exes[-1], version
+
+
+def run_dev_install(
+    *,
+    root: Path,
+    setup_exe: Path | None,
+    new_version: str,
+    env: Mapping[str, str] | None = None,
+    ops: DevInstallOps | None = None,
+    defer_poll_seconds: float = DEFAULT_DEFER_POLL_SECONDS,
+    defer_timeout_seconds: float = DEFAULT_DEFER_TIMEOUT_SECONDS,
+    quit_poll_seconds: float = DEFAULT_QUIT_POLL_SECONDS,
+    quit_timeout_seconds: float = DEFAULT_QUIT_TIMEOUT_SECONDS,
+    installer_timeout_seconds: float = DEFAULT_INSTALLER_TIMEOUT_SECONDS,
+    receipt_path: Path | None = None,
+) -> tuple[int, InstallDevReceipt]:
+    """Execute the `wield-dev` automatic installation protocol and write `install-dev.json`."""
+    effective_env = env if env is not None else os.environ
+    io_ops = ops if ops is not None else _default_dev_install_ops()
+    spec = get_channel_spec("wield-dev")
+    t_start = io_ops.monotonic()
+    branch, git_sha, dirty = io_ops.git_meta(root)
+    target_receipt = receipt_path if receipt_path is not None else (root / "artifacts" / "package" / "install-dev.json")
+
+    receipt = InstallDevReceipt(
+        identity=spec.channel,
+        newVersion=new_version,
+        branch=branch,
+        gitSha=git_sha,
+        dirty=dirty,
+        installLocation=spec.default_install_rel,
+    )
+
+    def _finish(exit_code: int) -> tuple[int, InstallDevReceipt]:
+        receipt.elapsedMs = max(0, int(round((io_ops.monotonic() - t_start) * 1000.0)))
+        receipt.at = io_ops.now_iso()
+        receipt.error = sanitize_error_text(receipt.error, env=effective_env, repo_root=root)
+        atomic_write_json(target_receipt, receipt.to_dict())
+        return exit_code, receipt
+
+    # 1. Skip when explicitly disabled or running inside CI
+    if effective_env.get("WIELD_DEV_AUTO_INSTALL", "").strip() == "0":
+        receipt.skipped = True
+        receipt.reason = "env_disabled"
+        receipt.guidance = "Unset WIELD_DEV_AUTO_INSTALL=0 to enable automatic local wield-dev installation."
+        return _finish(0)
+    if (
+        effective_env.get("CI", "").strip().lower() == "true"
+        or effective_env.get("GITHUB_ACTIONS", "").strip().lower() == "true"
+    ):
+        receipt.skipped = True
+        receipt.reason = "ci"
+        receipt.guidance = "Automatic local wield-dev install is disabled in CI environments."
+        return _finish(0)
+
+    if setup_exe is None or not setup_exe.is_file():
+        receipt.reason = "missing_installer"
+        receipt.error = "No built wield-dev installer found in dist/wield-dev/"
+        receipt.guidance = "Run `python -B scripts/package.py --install` to build and install wield-dev."
+        return _finish(1)
+
+    # 2. Snapshot real `wield` release channel before touching anything
+    release_before = io_ops.snapshot_release()
+
+    def _verify_release_untouched() -> bool:
+        release_after = io_ops.snapshot_release()
+        untouched = release_after == release_before
+        receipt.releaseUntouched = untouched
+        if not untouched:
+            receipt.installed = False
+            receipt.reason = "release_changed"
+            receipt.error = "Detected unexpected modification to production 'wield' release channel during dev install."
+            receipt.guidance = "Inspect production 'wield' installation and verify wield-dev channel isolation."
+        return untouched
+
+    # 3. Inspect existing HKCU uninstall entry for `wield-dev`
+    existing = io_ops.read_uninstall(spec)
+    local_appdata = effective_env.get("LOCALAPPDATA", "").strip()
+    default_dir = Path(local_appdata) / "Programs" / spec.channel if local_appdata else Path("Programs") / spec.channel
+
+    if existing is None:
+        receipt.firstInstall = True
+        receipt.oldVersion = None
+        install_dir = default_dir
+    else:
+        receipt.firstInstall = False
+        old_ver = str(existing.get("DisplayVersion", "")).strip()
+        receipt.oldVersion = old_ver or None
+        raw_loc = str(existing.get("InstallLocation", "")).strip()
+        install_dir = Path(raw_loc) if raw_loc else default_dir
+
+    receipt.installLocation = sanitize_receipt_path(install_dir, env=effective_env, repo_root=root)
+
+    # 4. Window-open defer loop (poll every 2s up to 10 min; timeout skips with exit 0)
+    if not receipt.firstInstall:
+        receipt.wasRunning = io_ops.is_running(spec, install_dir)
+        win_open = io_ops.is_window_open(spec, install_dir)
+        if win_open:
+            receipt.wasRunning = True
+            receipt.windowOpen = True
+            receipt.deferred = True
+            defer_start = io_ops.monotonic()
+            deadline = defer_start + defer_timeout_seconds
+            while win_open and io_ops.monotonic() < deadline:
+                io_ops.sleep(defer_poll_seconds)
+                win_open = io_ops.is_window_open(spec, install_dir)
+            receipt.deferMs = max(0, int(round((io_ops.monotonic() - defer_start) * 1000.0)))
+            receipt.windowOpen = win_open
+            if win_open:
+                receipt.skipped = True
+                receipt.reason = "window_open"
+                receipt.guidance = (
+                    "Close the Wield Dev window or hide it to the tray, then re-run "
+                    "`python -B scripts/package.py --install-only`."
+                )
+                _verify_release_untouched()
+                return _finish(0 if receipt.releaseUntouched else 1)
+
+        # 5. Graceful quit when running in tray (poll up to 30s; NEVER force-kill!)
+        if io_ops.is_running(spec, install_dir):
+            receipt.wasRunning = True
+            quit_start = io_ops.monotonic()
+            installed_exe = install_dir / spec.exe_name
+            quit_rc = io_ops.request_quit(installed_exe)
+            if quit_rc == 3:
+                receipt.quitMs = max(0, int(round((io_ops.monotonic() - quit_start) * 1000.0)))
+                receipt.reason = "quit_busy"
+                receipt.error = "Wield Dev reported busy during --quit-for-update (exit 3)."
+                receipt.guidance = "Wait for active tasks in Wield Dev to finish and retry installation."
+                _verify_release_untouched()
+                return _finish(1)
+            if quit_rc not in (0,):
+                receipt.quitMs = max(0, int(round((io_ops.monotonic() - quit_start) * 1000.0)))
+                receipt.reason = "quit_unreachable"
+                receipt.error = f"Unable to signal Wield Dev control pipe for graceful quit (exit {quit_rc})."
+                receipt.guidance = "Quit Wield Dev manually from the system tray and retry."
+                _verify_release_untouched()
+                return _finish(1)
+
+            quit_deadline = quit_start + quit_timeout_seconds
+            while io_ops.is_running(spec, install_dir) and io_ops.monotonic() < quit_deadline:
+                io_ops.sleep(quit_poll_seconds)
+            receipt.quitMs = max(0, int(round((io_ops.monotonic() - quit_start) * 1000.0)))
+            if io_ops.is_running(spec, install_dir):
+                receipt.reason = "quit_timeout"
+                receipt.error = "Wield Dev did not finish exiting within 30 seconds (never force-killed)."
+                receipt.guidance = "Close Wield Dev manually and re-run `python -B scripts/package.py --install-only`."
+                _verify_release_untouched()
+                return _finish(1)
+
+    # 6. Run NSIS silent installer `/S` (10 min timeout)
+    inst_rc = io_ops.run_installer(setup_exe, installer_timeout_seconds)
+    if inst_rc != 0:
+        reason_map = {
+            3: "installer_busy",
+            4: "installer_locked_timeout",
+            5: "installer_quit_unreachable",
+            7: "foreign_uninstaller",
+            8: "installer_write_failed",
+            124: "installer_timeout",
+        }
+        receipt.reason = reason_map.get(inst_rc, f"installer_exit_{inst_rc}")
+        receipt.error = f"NSIS silent installer exited with code {inst_rc}."
+        receipt.guidance = "Resolve the locking process or directory conflict and re-run installation."
+        _verify_release_untouched()
+        return _finish(1)
+
+    # 7. Double-check BOTH HKCU DisplayVersion AND installed executable PE VERSIONINFO
+    post_reg = io_ops.read_uninstall(spec)
+    post_dir_raw = str(post_reg.get("InstallLocation", "")).strip() if post_reg else ""
+    post_dir = Path(post_dir_raw) if post_dir_raw else install_dir
+    receipt.installLocation = sanitize_receipt_path(post_dir, env=effective_env, repo_root=root)
+
+    reg_ver = str(post_reg.get("DisplayVersion", "")).strip() if post_reg else ""
+    exe_ver = io_ops.read_exe_version(post_dir / spec.exe_name) or ""
+    if reg_ver != new_version or exe_ver != new_version:
+        receipt.reason = "version_mismatch"
+        receipt.error = (
+            f"Installed version double-check failed: expected {new_version!r}, "
+            f"HKCU DisplayVersion={reg_ver!r}, EXE VERSIONINFO={exe_ver!r}."
+        )
+        receipt.guidance = "Re-run `python -B scripts/package.py --install` and verify no antivirus lock interfered."
+        _verify_release_untouched()
+        return _finish(1)
+
+    if not _verify_release_untouched():
+        return _finish(1)
+
+    # 8. Always relaunch quietly into tray (`--background`) outside Job Object when possible
+    receipt.installed = True
+    relaunched, in_job = io_ops.launch_background(post_dir / spec.exe_name, spec)
+    receipt.relaunched = relaunched
+    receipt.background = relaunched
+    receipt.inJob = in_job
+    return _finish(0)
+
+
+# ---------------------------------------------------------------------------
+# Isolated Windows Rehearsal (`--rehearsal`, AC-07)
+# ---------------------------------------------------------------------------
+
+
+def _wait_until(predicate: Callable[[], bool], *, timeout_sec: float, poll_sec: float = 0.2) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(poll_sec)
+    return predicate()
+
+
+def run_rehearsal(*, root: Path) -> dict[str, Any]:
+    """Run full isolated `wield-dev-test` install/tray/upgrade/exit-7/uninstall rehearsal (AC-07)."""
+    if sys.platform != "win32":
+        raise PackageError("--rehearsal is Windows-only")
+
+    spec = get_channel_spec("wield-dev-test")
+    makensis = locate_makensis(root)
+    uv_exe = locate_uv(root)
+    standalone_py = locate_standalone_python_312(root, uv_exe)
+
+    # Snapshot real `wield` and `wield-dev` before touching anything
+    real_wield_before = snapshot_channel_state("wield")
+    real_dev_before = snapshot_channel_state("wield-dev")
+
+    appdata = Path(os.environ["APPDATA"])
+    userprofile = Path(os.environ["USERPROFILE"])
+    sm_shortcut = appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / spec.shortcut_name
+    desk_shortcut = userprofile / "Desktop" / spec.shortcut_name
+
+    # Clean up any leftover rehearsal registration from an interrupted prior run
+    stale_reg = read_hkcu_uninstall_entry(spec)
+    if stale_reg and stale_reg.get("InstallLocation"):
+        stale_dir = Path(str(stale_reg["InstallLocation"]))
+        stale_uninst = stale_dir / "Uninstall.exe"
+        if stale_uninst.is_file():
+            _run_quiet(f'"{stale_uninst}" /S _?={stale_dir}', timeout=60.0)
+
+    now = datetime.now(UTC)
+    v1 = f"0.1.0-dev.{now.strftime('%Y%m%d%H%M')}"
+    # Guarantee v2 differs strictly from v1
+    next_min = (now.minute + 1) % 60
+    v2 = f"0.1.0-dev.{now.strftime('%Y%m%d%H')}{next_min:02d}"
+    if v2 == v1:
+        v2 = f"0.1.0-dev.{now.strftime('%Y%m%d')}2359"
+
+    summary: dict[str, Any] = {
+        "channel": spec.channel,
+        "v1": v1,
+        "v2": v2,
+        "status": "failed",
+        "checks": {},
+    }
+
+    with tempfile.TemporaryDirectory(prefix="wield-rehearsal-") as tmp_str:
+        tmp_root = Path(tmp_str)
+        staging_dir = tmp_root / "staging"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        # Include space in install dir path to verify unquoted `/D=<dir>` handling!
+        install_dir = tmp_root / "install target" / "wield-dev-test"
+        user_home = tmp_root / "user-home"
+        models_dir = tmp_root / "models"
+        foreign_dir = tmp_root / "foreign-target"
+        foreign_dir.mkdir(parents=True, exist_ok=True)
+
+        tray_proc: subprocess.Popen[bytes] | None = None
+        try:
+            # Stage shared thin-core payload once and verify LGPLv3 zero-modification audit
+            prune_audit = stage_thin_core_payload(
+                root=root,
+                uv_exe=uv_exe,
+                standalone_py_dir=standalone_py,
+                staging_dir=staging_dir,
+            )
+            summary["lgplv3_prune"] = {
+                "before_mb": round(prune_audit.before_bytes / (1024 * 1024), 2),
+                "after_mb": round(prune_audit.after_bytes / (1024 * 1024), 2),
+                "removed_files": prune_audit.removed_files,
+                "removed_dirs": prune_audit.removed_dirs,
+                "retained_binaries_checked": prune_audit.retained_binaries_checked,
+                "modified_retained_binaries": prune_audit.modified_retained_binaries,
+            }
+
+            # Compile v1 installer
+            _finalize_channel_overlay(
+                root=root,
+                makensis=makensis,
+                spec=spec,
+                version=v1,
+                vi_version=version_to_vi_quad(v1),
+                staging_dir=staging_dir,
+            )
+            v1_setup = tmp_root / installer_filename(spec.channel, v1)
+            compile_installer(
+                root=root,
+                makensis=makensis,
+                spec=spec,
+                version=v1,
+                vi_version=version_to_vi_quad(v1),
+                staging_dir=staging_dir,
+                out_exe=v1_setup,
+            )
+            v1_size = v1_setup.stat().st_size
+            v1_mb = round(v1_size / (1024 * 1024), 2)
+            summary["v1_setup_mb"] = v1_mb
+            if v1_size > THIN_CORE_MAX_BYTES:
+                raise PackageError(f"Rehearsal v1 installer {v1_mb} MB exceeds {THIN_CORE_MAX_MB} MB limit")
+
+            # Compile v2 installer (reusing staged runtime + app/.venv)
+            _finalize_channel_overlay(
+                root=root,
+                makensis=makensis,
+                spec=spec,
+                version=v2,
+                vi_version=version_to_vi_quad(v2),
+                staging_dir=staging_dir,
+            )
+            v2_setup = tmp_root / installer_filename(spec.channel, v2)
+            compile_installer(
+                root=root,
+                makensis=makensis,
+                spec=spec,
+                version=v2,
+                vi_version=version_to_vi_quad(v2),
+                staging_dir=staging_dir,
+                out_exe=v2_setup,
+            )
+            summary["v2_setup_mb"] = round(v2_setup.stat().st_size / (1024 * 1024), 2)
+
+            # Step 1: First silent install into temp dir with spaces (`/S /NODESKTOP /D=<dir>` last & unquoted)
+            cmd_v1 = build_nsis_silent_command(v1_setup, install_dir=install_dir, no_desktop=True)
+            res_v1 = _run_quiet(cmd_v1, env=_clean_user_app_env(), timeout=DEFAULT_INSTALLER_TIMEOUT_SECONDS)
+            if res_v1.returncode != 0:
+                raise PackageError(f"v1 silent install failed with rc={res_v1.returncode}")
+
+            pyvenv_cfg = install_dir / "app" / ".venv" / "pyvenv.cfg"
+            if not pyvenv_cfg.is_file():
+                raise PackageError("Missing installed app/.venv/pyvenv.cfg after v1 install")
+            expected_home = f"home = {install_dir}\\runtime\\python"
+            cfg_lines = [line.strip() for line in pyvenv_cfg.read_text(encoding="utf-8").splitlines()]
+            if expected_home not in cfg_lines:
+                raise PackageError(f"pyvenv.cfg home mismatch after v1 install: lines={cfg_lines[:5]}")
+
+            if not sm_shortcut.is_file():
+                raise PackageError("Start Menu shortcut was not created on first install")
+            if desk_shortcut.exists():
+                raise PackageError("Desktop shortcut was unexpectedly created despite /NODESKTOP")
+
+            reg_v1 = read_hkcu_uninstall_entry(spec)
+            exe_v1 = read_exe_product_version(install_dir / spec.exe_name)
+            if not reg_v1 or reg_v1.get("DisplayVersion") != v1 or exe_v1 != v1:
+                raise PackageError(f"v1 version double-check failed: reg={reg_v1}, exe={exe_v1}")
+            summary["checks"]["first_install_v1"] = "passed"
+
+            # Step 2: Launch installed wield-dev-test.exe --background in tray (isolated WIELD_HOME & WIELD_MODELS_DIR)
+            run_env = _clean_user_app_env(
+                {
+                    "WIELD_HOME": str(user_home),
+                    "WIELD_MODELS_DIR": str(models_dir),
+                }
+            )
+            tray_proc = subprocess.Popen(
+                [str(install_dir / spec.exe_name), "--background"],
+                cwd=str(install_dir),
+                env=run_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=_SUBPROCESS_NO_WINDOW,
+            )
+
+            win_state_file = user_home / "run" / "runtime-window.json"
+            inst_state_file = user_home / "run" / "running-instance.json"
+            ready = _wait_until(
+                lambda: win32_mutex_exists(spec.mutex_name) and win_state_file.is_file() and inst_state_file.is_file(),
+                timeout_sec=25.0,
+                poll_sec=0.2,
+            )
+            if not ready:
+                raise PackageError(
+                    f"wield-dev-test --background did not initialize tray/mutex within 25s (poll={tray_proc.poll()})"
+                )
+            win_state = json.loads(win_state_file.read_text(encoding="utf-8"))
+            inst_state = json.loads(inst_state_file.read_text(encoding="utf-8"))
+            if win_state.get("windowOpen") is not False:
+                raise PackageError(f"Expected windowOpen=false in --background mode, got {win_state}")
+            if inst_state.get("version") != v1 or inst_state.get("channel") != spec.channel:
+                raise PackageError(f"Unexpected running-instance.json: {inst_state}")
+            summary["checks"]["background_tray_v1"] = "passed"
+
+            # Step 3: Delete Start Menu shortcut, then run v2 silent upgrade over LIVE running v1 instance!
+            sm_shortcut.unlink()
+            if sm_shortcut.exists():
+                raise PackageError("Failed to delete Start Menu shortcut before v2 upgrade")
+
+            cmd_v2 = build_nsis_silent_command(v2_setup, no_desktop=True)
+            res_v2 = _run_quiet(cmd_v2, env=_clean_user_app_env(), timeout=DEFAULT_INSTALLER_TIMEOUT_SECONDS)
+            if res_v2.returncode != 0:
+                raise PackageError(f"v2 silent over-install failed with rc={res_v2.returncode}")
+
+            # Verify v1 exited gracefully via --quit-for-update (never force-killed)
+            exited_ok = _wait_until(lambda: tray_proc.poll() is not None, timeout_sec=10.0)
+            if not exited_ok:
+                raise PackageError("v1 tray process still running after v2 upgrade completed")
+            if sm_shortcut.exists():
+                raise PackageError("Silent over-install violated Start Menu discipline by recreating deleted shortcut!")
+
+            reg_v2 = read_hkcu_uninstall_entry(spec)
+            exe_v2 = read_exe_product_version(install_dir / spec.exe_name)
+            if not reg_v2 or reg_v2.get("DisplayVersion") != v2 or exe_v2 != v2:
+                raise PackageError(f"v2 version double-check failed: reg={reg_v2}, exe={exe_v2}")
+            cfg_lines_v2 = [line.strip() for line in pyvenv_cfg.read_text(encoding="utf-8").splitlines()]
+            if expected_home not in cfg_lines_v2:
+                raise PackageError("pyvenv.cfg home mismatch after v2 upgrade")
+            summary["checks"]["silent_upgrade_v2_and_shortcut_preserved"] = "passed"
+
+            # Step 4: Test foreign Uninstall.exe rejection -> exact exit code 7
+            foreign_uninst = foreign_dir / "Uninstall.exe"
+            foreign_uninst.write_bytes(b"FOREIGN-UNINSTALLER-SENTINEL")
+            cmd_foreign = build_nsis_silent_command(v2_setup, install_dir=foreign_dir, no_desktop=True)
+            res_foreign = _run_quiet(cmd_foreign, env=_clean_user_app_env(), timeout=120.0)
+            if res_foreign.returncode != 7:
+                raise PackageError(f"Expected exit code 7 for foreign Uninstall.exe, got {res_foreign.returncode}")
+            if foreign_uninst.read_bytes() != b"FOREIGN-UNINSTALLER-SENTINEL":
+                raise PackageError("Foreign Uninstall.exe was modified despite exit code 7")
+            summary["checks"]["foreign_uninstaller_exit_7"] = "passed"
+
+            # Step 5: Write user-data & models sentinel files, then run full Uninstall.exe /S
+            user_sentinel = user_home / "config" / "sentinel.txt"
+            user_sentinel.parent.mkdir(parents=True, exist_ok=True)
+            user_sentinel.write_text("preserve-me-user-data\n", encoding="utf-8", newline="\n")
+            model_sentinel = models_dir / "sentinel.bin"
+            model_sentinel.parent.mkdir(parents=True, exist_ok=True)
+            model_sentinel.write_bytes(b"PRESERVE-MODELS-SENTINEL")
+
+            uninst_exe = install_dir / "Uninstall.exe"
+            if not uninst_exe.is_file():
+                raise PackageError("Missing Uninstall.exe before uninstall rehearsal step")
+            res_uninst = _run_quiet(f'"{uninst_exe}" /S', env=_clean_user_app_env(), timeout=120.0)
+            if res_uninst.returncode != 0:
+                raise PackageError(f"Uninstall.exe /S failed with rc={res_uninst.returncode}")
+
+            cleaned = _wait_until(
+                lambda: (
+                    read_hkcu_uninstall_entry(spec) is None
+                    and not (install_dir / spec.exe_name).exists()
+                    and not (install_dir / "Uninstall.exe").exists()
+                ),
+                timeout_sec=30.0,
+                poll_sec=0.2,
+            )
+            if not cleaned:
+                raise PackageError("Uninstall.exe /S did not remove registry key and executable within 30s")
+            if sm_shortcut.exists() or desk_shortcut.exists():
+                raise PackageError("Shortcuts remained after full uninstall")
+            if not user_sentinel.is_file() or user_sentinel.read_text(encoding="utf-8") != "preserve-me-user-data\n":
+                raise PackageError("User data sentinel was damaged or removed during uninstall!")
+            if not model_sentinel.is_file() or model_sentinel.read_bytes() != b"PRESERVE-MODELS-SENTINEL":
+                raise PackageError("Models directory sentinel was damaged or removed during uninstall!")
+            summary["checks"]["full_uninstall_preserves_data_and_models"] = "passed"
+
+            # Step 6: Verify ZERO changes to real `wield` and `wield-dev` snapshots
+            real_wield_after = snapshot_channel_state("wield")
+            real_dev_after = snapshot_channel_state("wield-dev")
+            if real_wield_after != real_wield_before:
+                raise PackageError("Rehearsal modified real 'wield' release channel state!")
+            if real_dev_after != real_dev_before:
+                raise PackageError("Rehearsal modified real 'wield-dev' channel state!")
+            summary["checks"]["real_channels_zero_impact"] = "passed"
+            summary["status"] = "passed"
+            summary["at"] = utc_now_iso()
+
+            atomic_write_json(root / "artifacts" / "package" / "rehearsal.json", summary)
+            return summary
+        finally:
+            if tray_proc is not None and tray_proc.poll() is None:
+                # Request graceful exit first on error cleanup
+                exe_candidate = install_dir / spec.exe_name
+                if exe_candidate.is_file():
+                    _run_quiet([str(exe_candidate), "--quit-for-update"], env=_clean_user_app_env(), timeout=15.0)
+                _wait_until(lambda: tray_proc.poll() is not None, timeout_sec=10.0)
+            # Ensure rehearsal uninstall entry & shortcuts never leak if an assertion failed mid-run
+            leftover = read_hkcu_uninstall_entry(spec)
+            if leftover and leftover.get("InstallLocation"):
+                ldir = Path(str(leftover["InstallLocation"]))
+                lun = ldir / "Uninstall.exe"
+                if lun.is_file():
+                    _run_quiet(f'"{lun}" /S _?={ldir}', env=_clean_user_app_env(), timeout=60.0)
+            for lnk in (sm_shortcut, desk_shortcut):
+                try:
+                    lnk.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint
+# ---------------------------------------------------------------------------
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--channel",
+        choices=sorted(CHANNEL_SPECS),
+        default="wield-dev",
+        help="Target lowercase channel identity (default: wield-dev).",
+    )
+    parser.add_argument(
+        "--version",
+        type=str,
+        default=None,
+        help="Override package version string (default: 0.1.0-dev.<UTCYYYYMMDDHHMM> for dev channels).",
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--install",
+        action="store_true",
+        help="Build `wield-dev` installer and run automatic local dev installation.",
+    )
+    mode_group.add_argument(
+        "--install-only",
+        action="store_true",
+        help="Install already-built `dist/wield-dev/` without rebuilding.",
+    )
+    mode_group.add_argument(
+        "--rehearsal",
+        action="store_true",
+        help="Run isolated `wield-dev-test` install/tray/upgrade/exit-7/uninstall rehearsal (AC-07).",
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=REPO_ROOT,
+        help="Repository root directory.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    root = args.root.resolve()
+
+    try:
+        if args.rehearsal:
+            summary = run_rehearsal(root=root)
+            print(
+                f"package: rehearsal PASSED (v1={summary['v1']} {summary['v1_setup_mb']} MB -> "
+                f"v2={summary['v2']} {summary['v2_setup_mb']} MB, "
+                f"retained Qt binaries={summary['lgplv3_prune']['retained_binaries_checked']} "
+                f"modified={summary['lgplv3_prune']['modified_retained_binaries']})"
+            )
+            return 0
+
+        if args.install or args.install_only:
+            if args.channel != "wield-dev":
+                print("package: --install / --install-only only supports channel 'wield-dev'", file=sys.stderr)
+                return 2
+            # Respect env/CI skip BEFORE spending time building
+            if (
+                os.environ.get("WIELD_DEV_AUTO_INSTALL", "").strip() == "0"
+                or os.environ.get("CI", "").strip().lower() == "true"
+                or os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true"
+            ):
+                rc, receipt = run_dev_install(
+                    root=root,
+                    setup_exe=None,
+                    new_version=args.version or resolve_default_version(root, "wield-dev"),
+                )
+                print(f"package: wield-dev auto-install skipped ({receipt.reason})")
+                return rc
+
+            if args.install_only:
+                found = find_built_dist_installer(root, "wield-dev")
+                setup_exe = found[0] if found else None
+                ver = found[1] if found else (args.version or "")
+            else:
+                built = build_package(root=root, channel="wield-dev", version=args.version)
+                setup_exe = built.setup_exe
+                ver = built.version
+
+            rc, receipt = run_dev_install(root=root, setup_exe=setup_exe, new_version=ver)
+            status = "installed" if receipt.installed else ("skipped" if receipt.skipped else "failed")
+            print(
+                f"package: wield-dev {status} (version={receipt.newVersion}, "
+                f"firstInstall={receipt.firstInstall}, relaunched={receipt.relaunched}, "
+                f"inJob={receipt.inJob}, reason={receipt.reason or 'none'})"
+            )
+            if rc != 0 and receipt.error:
+                print(f"package: {receipt.error}", file=sys.stderr)
+            return rc
+
+        built = build_package(root=root, channel=args.channel, version=args.version)
+        print(
+            f"package: built {built.channel} {built.version} -> "
+            f"dist/{built.channel}/{built.setup_exe.name} ({built.setup_size_mb:.2f} MB)"
+        )
+        return 0
+    except (PackageError, ValueError, fetch_nsis.FetchError, fetch_uv.FetchError) as exc:
+        print(f"package: error: {sanitize_error_text(str(exc), repo_root=root)}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

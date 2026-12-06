@@ -9,8 +9,8 @@
 
 | 层级 | 组件与锁定基线 | 工程约束 | 当前状态 |
 | :--- | :--- | :--- | :--- |
-| **仓库治理与门禁脚本** | CPython `3.12` 标准库（根目录 `.python-version` 锁定 `3.12`；`scripts/{check_docs,check,deps,fetch_nsis,fetch_uv}.py` 与 `scripts/test_*.py`） | **严格零第三方依赖**，无需激活项目 `.venv` 即可在任何标准 Python 3.12 环境与 CI 直接运行 | **已实现（M1 / MVP-1）** |
-| **Windows 安装器编译器** | **NSIS `3.13`**（`makensis.exe`，`zlib/libpng` 许可），经 `scripts/fetch_nsis.py` 按固定 SHA-256 下载解压至 Git 忽略的 `.tools/nsis-3.13/` | `makensis -WX` 警告即错误；脚本层以 `!if "${NSIS_VERSION}" != "v3.13"` 拒绝非锁定版本；仅构建期使用 | **下载校验脚本已实现（M1）；`wield.nsi` 打包待实现（MVP-2）** |
+| **仓库治理与门禁脚本** | CPython `3.12` 标准库（根目录 `.python-version` 锁定 `3.12`；`scripts/{check_docs,check,deps,fetch_nsis,fetch_uv,generate_icons,package}.py` 与 `scripts/test_*.py`） | **严格零第三方依赖**，无需激活项目 `.venv` 即可在任何标准 Python 3.12 环境与 CI 直接运行 | **已实现（M1 / MVP-1）** |
+| **Windows 安装器编译器** | **NSIS `3.13`**（`makensis.exe`，`zlib/libpng` 许可），经 `scripts/fetch_nsis.py` 按固定 SHA-256 下载解压至 Git 忽略的 `.tools/nsis-3.13/` | `makensis -WX` 警告即错误；脚本层以 `!if "${NSIS_VERSION}" != "v3.13"` 拒绝非锁定版本；仅构建期使用 | **已实现（下载校验 + `packaging/nsis/{launcher,wield}.nsi` + `scripts/package.py`）** |
 | **三包 `uv` Monorepo 工作区** | 顶层 `pyproject.toml`（`[tool.uv] package = false`）+ 唯一 `uv.lock` + `packages/{wield-sdk,wield-gateway,wield-app}`；静态工具 `ruff` + `pyright` + `pytest` | 默认直连官方 PyPI 源（[DEC-019](../decisions.md#dec-019)）；所有依赖须通过 MIT 兼容与包名黑名单检查 | **已实现（MVP-1 骨架）** |
 | **零 WebView 原生 GUI 与瘦核心打包** | `python-build-standalone`（CPython 3.12 `install_only_stripped`）+ 随包 `uv.exe` + `PySide6-Essentials >= 6.8.3`（推荐 `6.12.x`）+ 隔离 Component Venvs | 物理禁用 `QtWebEngine`/`WebView2`/`PyQt6`/`PySide6-Fluent-Widgets`/`PySide6-Addons`；按需独立 `ffmpeg`、`mpv` 与 `llama-server` | **本阶段（MVP-1 / MVP-2 / V1）** |
 
@@ -38,11 +38,12 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
 | `git diff --check HEAD` | 检查受跟踪文件的尾随空白、行尾符与冲突标记 | **已实现** |
 | `python -B scripts/check.py --quick` | 日常快速门禁（预算 `<= 5–10` 分钟）：并行跑 `check_docs.py`、`git diff --check`、单进程 `unittest discover`（跳过重复活仓扫描）、`deps.py --offline`、`uv run --frozen --no-sync ruff check`/`format --check`、`pyright`（优先直调 `.venv` 内置 `node` 入口）、合并单次 `pytest -m "not slow and not integration and not hardware" tests/unit tests/compliance` | **已实现** |
 | `python -B scripts/check.py --ci [--docs-only\|--include-slow]` | CI 作业 `repository-quality`（`--ci` 跑 `-m "not slow and not hardware"`；纯文档 PR 走 `--ci --docs-only` 跳过 Python 工作区工具链）与每周 Windows 演练（`--ci --include-slow` 跑全量 `-m "not hardware"`）的确定性门禁入口 | **已实现** |
-| `python -B scripts/check.py` | 完整阶段门禁：在并行基础上执行全量 `pytest -m "not hardware"`、`scripts/deps.py --audit`（并行网络审计），以及（Windows MVP-2 起）NSIS 打包与 `wield-dev-test` 升级演练 | **已实现（打包演练段待 MVP-2 接入）** |
+| `python -B scripts/check.py` | 完整阶段门禁：在并行基础上执行全量 `pytest -m "not hardware"`、`scripts/deps.py --audit`（并行网络审计），以及（Windows）NSIS `3.13` 打包与 `wield-dev-test` 升级演练 | **已实现** |
 | `python -B scripts/deps.py [--audit]` | 核对 7 天依赖冷却期、OSV 漏洞（例外表 [scripts/deps-exceptions.json](../../scripts/deps-exceptions.json)）与 `.github/workflows/*.yml` 40 位 Action SHA 白名单一致性（无 `uv.lock` 时跳过锁文件但仍严格校验 workflow SHA） | **已实现** |
 | `python -B scripts/fetch_nsis.py` | 从官方源按固定 SHA-256 下载并校验 NSIS `3.13` 便携包，安全解压至 `.tools/nsis-3.13/` | **已实现** |
 | `python -B scripts/fetch_uv.py [--github-path]` | 从官方 GitHub Releases 按固定 SHA-256 下载并校验锁定版本 `uv`（`0.13.7`），安全解压至 `.tools/uv-0.13.7-<platform>/` 并支持写入 `GITHUB_PATH`（零第三方 CI Action） | **已实现** |
-| `python -B scripts/package.py [--channel wield-dev\|wield] [--version <ver>] [--install] [--rehearsal]` | Windows 瘦核心组装与 NSIS `3.13` 打包、`wield-dev` 自动安装与 `wield-dev-test` 隔离安装/升级/卸载演练 | **待实现（MVP-2）** |
+| `python -B scripts/generate_icons.py [--check]` | 零第三方依赖生成并校验 `packaging/assets/` 双通道矢量/多分辨率 `.svg`/`.png`/`.ico` 图标资产 | **已实现** |
+| `python -B scripts/package.py [--channel wield-dev\|wield\|wield-dev-test] [--version <ver>] [--install\|--install-only\|--rehearsal]` | Windows 瘦核心组装与 NSIS `3.13` 打包、`wield-dev` 自动安装与 `wield-dev-test` 隔离安装/升级/卸载演练（`AC-07`） | **已实现** |
 
 <a id="channels"></a>
 ## 3. 全小写双通道隔离与 Local-First 数据根目录
@@ -62,7 +63,7 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
 
 <a id="packaging"></a>
 <a id="dev-install"></a>
-## 4. NSIS `3.13` 打包铁律与开发版自动安装（MVP-2 起生效）
+## 4. NSIS `3.13` 打包铁律与开发版自动安装
 
 ### 4.1 NSIS `3.13` 固定校验和与安装器硬契约（[DEC-004](../decisions.md#dec-004)、[DEC-020](../decisions.md#dec-020)）
 
