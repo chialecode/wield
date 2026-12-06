@@ -2,7 +2,7 @@
 # - Triggers ONLY on Monday 00:00 UTC schedule and bare workflow_dispatch (no inputs).
 # - Runs ONLY from refs/heads/main with top-level `permissions: {}` and per-job `contents: read`.
 # - Never creates Git tags or publishes GitHub Releases.
-# - M1 framework stage validates Linux/Windows Python 3.12 gates and stages a placeholder
+# - Validates Linux/Windows Python 3.12 + locked uv workspace gates and stages a placeholder
 #   compliance bundle; MVP-2 expands the Windows job to build and rehearse NSIS 3.13 installers.
 
 name: Release Build Check
@@ -34,6 +34,7 @@ jobs:
       PYTHONIOENCODING: "utf-8"
       WIELD_QUIET: "1"
       QT_QPA_PLATFORM: "offscreen"
+      UV_CACHE_DIR: ".uv-cache"
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,6 +45,18 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      - name: Cache pinned uv binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/uv-0.13.7-linux-x64
+          key: uv-bin-0.13.7-linux-x64
+
+      - name: Fetch and verify pinned uv
+        run: python -B scripts/fetch_uv.py --github-path
+
+      - name: Sync locked uv workspace
+        run: uv sync --locked --no-progress
 
       - name: Run repository quality gate
         run: python -B scripts/check.py --ci
@@ -63,6 +76,7 @@ jobs:
       PYTHONIOENCODING: "utf-8"
       WIELD_QUIET: "1"
       QT_QPA_PLATFORM: "offscreen"
+      UV_CACHE_DIR: ".uv-cache"
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,16 +88,31 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run Windows quality gate and script checks
+      - name: Cache pinned uv binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/uv-0.13.7-windows-x64
+          key: uv-bin-0.13.7-windows-x64
+
+      - name: Fetch and verify pinned uv
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B scripts/fetch_uv.py --github-path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Sync locked uv workspace and run Windows quality gate
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           python --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv sync --locked --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/check.py --ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Stage M1 release check placeholder bundle
+      - name: Stage release check placeholder bundle
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -107,7 +136,7 @@ jobs:
 
           build_info = {
               "schemaVersion": 1,
-              "stage": "M1-framework-placeholder",
+              "stage": "MVP-1-skeleton-placeholder",
               "channel": "wield",
               "plannedFirstRelease": "0.1.1",
               "commit": commit,

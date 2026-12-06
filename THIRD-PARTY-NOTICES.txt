@@ -9,12 +9,11 @@ copyright notices.
 Maintenance & generation policy:
 - Repository governance scripts under `scripts/` use the Python 3.12 standard
   library only (zero third-party runtime dependencies).
-- Once the Python `uv` workspace (`pyproject.toml` and `uv.lock`) is populated
-  starting in MVP-1, CI compliance checks (`uv run pip-licenses` plus the
-  explicit forbidden-package blacklist in `tests/compliance/`) verify every
-  locked direct and transitive package across `app/.venv` and isolated `envs/*`
-  and keep this notice file synchronized with the exact locked versions,
-  copyright lines, and upstream Apache-2.0 NOTICE texts.
+- The Python `uv` workspace (`pyproject.toml` and `uv.lock`) is guarded on every
+  PR by `tests/compliance/test_licenses.py` (explicit forbidden-package blacklist
+  plus `uv.lock` + `importlib.metadata` license audit) and
+  `tests/compliance/test_import_dag.py`. This file tracks locked runtime
+  dependencies and preserves upstream Apache-2.0 / MPL-2.0 / LGPL notices.
 - Starting in MVP-2, Windows packaging distributes `LICENSE` and
   `THIRD-PARTY-NOTICES.txt` alongside the application and exposes them in
   Settings -> About -> "查看第三方开源许可".
@@ -25,15 +24,31 @@ Maintenance & generation policy:
 1. MIT, BSD, ISC, PSF-2.0, AND UNLICENSE PERMISSIVE COMPONENTS
 ===============================================================================
 
-The following permissive runtime and core libraries are planned in the Wield
-architecture baseline (exact locked versions and verbatim copyright notices
-will be populated here automatically when locked in `uv.lock`):
+Locked runtime dependencies in `uv.lock` (MVP-1 skeleton):
+
+- `annotated-doc` 0.0.7 — MIT
+- `annotated-types` 0.8.0 — MIT
+- `anyio` 4.16.0 — MIT
+- `click` 8.5.1 — BSD-3-Clause
+- `fastapi` 0.165.2 — MIT
+- `h11` 0.16.0 — MIT
+- `httpcore` 1.0.9 — BSD-3-Clause
+- `httpx` 0.29.0 — BSD-3-Clause
+- `idna` 3.21 — BSD-3-Clause
+- `platformdirs` 4.14.9 — MIT
+- `pydantic` 2.14.4 — MIT
+- `pydantic-core` 2.50.5 — MIT
+- `starlette` 1.10.0 — BSD-3-Clause
+- `typing-extensions` 4.16.0 — PSF-2.0
+- `typing-inspection` 0.4.5 — MIT
+- `uvicorn` 0.55.0 — BSD-3-Clause
+
+Planned permissive runtime and core libraries in later MVP-1 / MVP-2 / V1
+stages (exact locked versions will be added here as they enter `uv.lock`):
 
 - CPython 3.12 (`python-build-standalone`, `install_only_stripped`) — PSF-2.0
   Upstream: https://github.com/astral-sh/python-build-standalone
-- `FastAPI` / `Starlette` / `Uvicorn` / `HTTPX` / `httpx-sse` / `Pydantic` —
-  MIT / BSD-3-Clause
-- `tomlkit` / `keyring` / `platformdirs` / `filelock` / `watchfiles` / `psutil`
+- `httpx-sse` / `tomlkit` / `keyring` / `filelock` / `watchfiles` / `psutil`
   / `aiosqlite` — MIT / BSD-3-Clause / Unlicense
 - `markdown-it-py` / `mdit-py-plugins` / `Pygments` / `ziamath` / `latex2mathml`
   / `Lucide Icons` — MIT / BSD-2-Clause / ISC
@@ -46,13 +61,17 @@ will be populated here automatically when locked in `uv.lock`):
 2. APACHE-2.0 LICENSED COMPONENTS
 ===============================================================================
 
-The following Apache License, Version 2.0 components are planned in the Wield
-architecture baseline (full verbatim Apache License 2.0 text is reproduced in
-Section 7 below; any upstream NOTICE files distributed by locked packages will
-be included verbatim when locked):
+Locked runtime & build-toolchain Apache-2.0 components (full verbatim Apache
+License 2.0 text is reproduced in Section 7 below):
 
-- `uv` (Astral package & environment manager) — Apache-2.0 OR MIT
+- `opentelemetry-api` 1.46.1 — Apache-2.0 (transitive runtime dependency of
+  `fastapi` / `starlette` / `uvicorn`)
+- `uv` 0.13.7 (Astral package & environment manager, pinned in
+  `scripts/fetch_uv.py`) — Apache-2.0 OR MIT
   Upstream: https://github.com/astral-sh/uv
+
+Planned Apache-2.0 components in later MVP-1 / MVP-2 / V1 stages:
+
 - `cryptography` (AES-256-GCM envelope encryption) — Apache-2.0 OR BSD-3-Clause
   Upstream: https://github.com/pyca/cryptography
 - `huggingface_hub` / `onnxruntime*` / `rapidocr` / `pypdfium2` / `sherpa-onnx`
@@ -93,6 +112,15 @@ obligations (LGPLv3 Sections 4(d) and 4(e); LGPLv2.1 Section 6):
 ===============================================================================
 4. MPL-2.0 FILE-LEVEL WEAK COPYLEFT COMPONENTS
 ===============================================================================
+
+Locked runtime MPL-2.0 components in `uv.lock`:
+
+- `certifi` 2026.11.20 (CA certificate bundle, transitive dependency of `httpx`)
+  License: MPL-2.0
+  Upstream: https://github.com/certifi/python-certifi
+  Used unmodified via standard Python import.
+
+Planned optional MPL-2.0 components in later stages:
 
 - `pikepdf` (V1 searchable PDF lossless overlay, optional isolated environment)
   License: MPL-2.0 (underlying QPDF library is Apache-2.0)

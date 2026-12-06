@@ -235,9 +235,7 @@ class ReferenceNameTests(FixtureCase):
             ((self.workspace / name) / ".git").mkdir(parents=True)
         self.write(
             "docs/guide.md",
-            GOOD_GUIDE
-            + "\n[a](https://example.org/zeta-quill/docs)\n"
-            + "[b](https://example.org/other/offset)\n",
+            GOOD_GUIDE + "\n[a](https://example.org/zeta-quill/docs)\n" + "[b](https://example.org/other/offset)\n",
         )
         self.assertEqual(self.run_check(), [])
 
@@ -252,9 +250,7 @@ class ReferenceNameTests(FixtureCase):
     def test_reference_index_names(self) -> None:
         ref_dir = self.workspace / "ref-index"
         ref_dir.mkdir()
-        (ref_dir / "README.md").write_text(
-            "# Index\n\n### someorg/alphalib\n", encoding="utf-8", newline="\n"
-        )
+        (ref_dir / "README.md").write_text("# Index\n\n### someorg/alphalib\n", encoding="utf-8", newline="\n")
         self.write("docs/guide.md", GOOD_GUIDE + "\nInspired by alphalib.\n")
         self.assertFlags("(alphalib)", self.run_check(ref_dir=str(ref_dir)))
 
@@ -336,7 +332,9 @@ class ReferenceNameTests(FixtureCase):
         # for single plain-alpha buckets while keeping unpacked third-party refs strict.
         ((self.workspace / "offset") / ".git").mkdir(parents=True)
         (self.workspace / "reference" / "offset").mkdir(parents=True)
-        (self.workspace / "reference" / "offset" / "PROPOSALS.md").write_text("# Proposals\n", encoding="utf-8", newline="\n")
+        (self.workspace / "reference" / "offset" / "PROPOSALS.md").write_text(
+            "# Proposals\n", encoding="utf-8", newline="\n"
+        )
         (self.workspace / "reference" / "quartz").mkdir(parents=True)  # empty placeholder bucket
         unpacked = self.workspace / "reference" / "cipher"
         (unpacked / "src").mkdir(parents=True)
