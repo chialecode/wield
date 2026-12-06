@@ -1,0 +1,133 @@
+# 工程规则：工具链、双通道隔离、NSIS 打包、门禁与发布
+
+本页定义 Wield 纯 Python 3.12 + `uv` 三包 Monorepo + NSIS `3.13` 的工具链锁定、零 WebView 与单向 DAG 守卫、全小写双通道数据隔离、Windows 安装与开发版自动安装契约、两级质量门禁、安静回环测试铁律，以及 Git / CI / 只读发布演练规范。系统架构详见[系统架构](../design/architecture.md#packaging)，开发流程详见[开发流程](workflow.md#change-loop)。
+
+<a id="toolchain"></a>
+## 1. 工具链锁定、零 WebView 与三包单向 DAG
+
+本节严格区分**已实现基线（M1）**与**后续阶段规划基线（MVP-1 / MVP-2）**，不将尚未初始化的目录或依赖写成已存在：
+
+| 层级 | 组件与锁定基线 | 工程约束 | 当前状态 |
+| :--- | :--- | :--- | :--- |
+| **仓库治理与门禁脚本** | CPython `3.12` 标准库（根目录 `.python-version` 锁定 `3.12`；`scripts/{check_docs,check,deps,fetch_nsis}.py` 与 `scripts/test_*.py`） | **严格零第三方依赖**，无需激活项目 `.venv` 即可在任何标准 Python 3.12 环境与 CI 直接运行 | **已实现（M1）** |
+| **Windows 安装器编译器** | **NSIS `3.13`**（`makensis.exe`，`zlib/libpng` 许可），经 `scripts/fetch_nsis.py` 按固定 SHA-256 下载解压至 Git 忽略的 `.tools/nsis-3.13/` | `makensis -WX` 警告即错误；脚本层以 `!if "${NSIS_VERSION}" != "v3.13"` 拒绝非锁定版本；仅构建期使用 | **下载校验脚本已实现（M1）；`wield.nsi` 打包待实现（MVP-2）** |
+| **三包 `uv` Monorepo 工作区** | 顶层 `pyproject.toml`（`[tool.uv] package = false`）+ 唯一 `uv.lock` + `packages/{wield-sdk,wield-gateway,wield-app}`；静态工具 `ruff` + `pyright` + `pytest` | 默认直连官方 PyPI 源（[DEC-019](../decisions.md#dec-019)）；所有依赖须通过 MIT 兼容与包名黑名单检查 | **待初始化（MVP-1）** |
+| **零 WebView 原生 GUI 与瘦核心打包** | `python-build-standalone`（CPython 3.12 `install_only_stripped`）+ 随包 `uv.exe` + `PySide6-Essentials >= 6.8.3`（推荐 `6.12.x`）+ 隔离 Component Venvs | 物理禁用 `QtWebEngine`/`WebView2`/`PyQt6`/`PySide6-Fluent-Widgets`；按需独立 `ffmpeg` 与 `llama-server` | **待实现（MVP-1 / MVP-2 / V1）** |
+
+### 1.1 零 WebView 与三包单向依赖 DAG（CI 硬守卫）
+
+自 MVP-1 初始化三包工作区起，由 `tests/compliance/test_import_dag.py` 与 `tests/compliance/test_licenses.py` 强制守护以下依赖方向与禁止清单，违规直接阻断合并：
+
+```text
+wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 FastAPI、零 AI 重库)
+   ▲
+   ├── wield-gateway  (L1 无头网关 / 显存仲裁 / Worker 池 —— 严禁 import PySide6 与任何 GUI 库，控制面严禁 import torch/onnxruntime)
+   └── wield-app      (L0/L2 原生桌面与工具舱 —— 严禁 import QtWebEngine*/WebView2；tools/* 各子工具目录之间严禁直接互导)
+```
+
+<a id="commands"></a>
+## 2. 标准命令入口
+
+从仓库根目录执行：
+
+| 命令 | 作用 | 状态 |
+| :--- | :--- | :--- |
+| `git config --local core.hooksPath .githooks` | 每个新克隆执行一次，启用 [`.githooks/pre-push`](../../.githooks/pre-push)（推送前运行快速门禁）与 [`.githooks/prepare-commit-msg`](../../.githooks/prepare-commit-msg)（自动补签 DCO `Signed-off-by:`） | **已实现** |
+| `python -B scripts/check_docs.py` | 零依赖检查必需文档布局、文件名 `kebab-case`、`CLAUDE.md` 单行引用、无 YAML 头、内联相对链接与显式/标题锚点可达、禁止引用式链接、UTF-8 无 BOM + LF 行尾，以及公开卫生拦截（本机绝对路径、凭据、参考项目名与同级仓库名） | **已实现** |
+| `python -B -m unittest discover -s scripts -p "test_*.py" -v` | 运行全部治理脚本离线单元测试（`test_check_docs.py`、`test_check.py`、`test_workflows.py` 等），全部在隔离临时目录执行、零写工作区 | **已实现** |
+| `git diff --check HEAD` | 检查受跟踪文件的尾随空白、行尾符与冲突标记 | **已实现** |
+| `python -B scripts/check.py --quick` | 日常快速门禁（预算 `<= 5–10` 分钟）：跑 `check_docs.py`、`git diff --check`、`scripts/test_*.py`；当 `pyproject.toml` 落盘后自动接管 `uv run ruff check`、`ruff format --check`、`pyright`、`pytest tests/unit tests/compliance` | **已实现** |
+| `python -B scripts/check.py --ci` | Linux CI 作业 `repository-quality` 执行的确定性门禁子集 | **已实现** |
+| `python -B scripts/check.py` | 完整阶段门禁：在 `--quick` 基础上追加 `scripts/deps.py --audit`、集成测试及（Windows MVP-2 起）NSIS 打包与 `wield-dev-test` 升级演练 | **已实现（打包演练段待 MVP-2 接入）** |
+| `python -B scripts/deps.py [--audit]` | 核对 7 天依赖冷却期、OSV 漏洞（例外表 [scripts/deps-exceptions.json](../../scripts/deps-exceptions.json)）与 `.github/workflows/*.yml` 40 位 Action SHA 白名单一致性（无 `uv.lock` 时跳过锁文件但仍严格校验 workflow SHA） | **已实现** |
+| `python -B scripts/fetch_nsis.py` | 从官方源按固定 SHA-256 下载并校验 NSIS `3.13` 便携包，安全解压至 `.tools/nsis-3.13/` | **已实现** |
+| `python -B scripts/package.py [--channel wield-dev\|wield] [--version <ver>] [--install] [--rehearsal]` | Windows 瘦核心组装与 NSIS `3.13` 打包、`wield-dev` 自动安装与 `wield-dev-test` 隔离安装/升级/卸载演练 | **待实现（MVP-2）** |
+
+<a id="channels"></a>
+## 3. 全小写双通道隔离与 Local-First 数据根目录
+
+所有机器侧标识——安装目录、卸载注册表键、可执行名、命名管道前缀、单实例互斥量、OS 密钥库命名空间、CLI/配置通道标识——统一使用全小写 **`wield`**（正式通道）、**`wield-dev`**（开发通道）与 **`wield-dev-test`**（安装演练测试身份）；界面标题可保留 `Wield` / `Wield Dev`。双通道与测试身份物理隔离，**绝不共享配置、数据库、凭据、运行态发现文件或单实例锁**。
+
+| 运行形态 / 通道 | 安装目录（Windows） | 卸载注册表项（`HKCU`） | 数据、运行态与隔离边界 |
+| :--- | :--- | :--- | :--- |
+| **正式通道（`wield`）** | `%LOCALAPPDATA%\Programs\wield` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.chialecode.wield` | 配置/密钥/工作区位于 `%APPDATA%\wield\`，运行时与缓存位于 `%LOCALAPPDATA%\wield\{bin,envs,run,logs}`；模型默认引导至非系统盘 `<WIELD_MODELS_DIR>`（支持共享与外部只读挂载） |
+| **开发通道（`wield-dev`）** | `%LOCALAPPDATA%\Programs\wield-dev` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.chialecode.wield-dev` | 配置/密钥/工作区位于 `%APPDATA%\wield-dev\`，运行时与缓存位于 `%LOCALAPPDATA%\wield-dev\{bin,envs,run,logs}`；绝不触碰正式通道 `wield` |
+| **源码运行（未安装）** | 不适用 | 不适用 | 默认隔离在 Git 忽略的 `<repoRoot>/.local/wield-dev/`（仓库外回退 `<systemTemp>/wield-source-dev/`）；禁止源码运行直接读写已安装的正式版 `wield` 数据与凭据 |
+| **绿色便携（`.wield-portable`）** | 任意解压目录 | 不写入注册表 | 全部四分数据域收敛至 `<root>\data\{config,secrets,workspace,models,cache,bin,envs,run,logs}` |
+| **安装演练（`wield-dev-test`）** | 系统临时目录 | `HKCU\...\Uninstall\io.github.chialecode.wield-dev-test`（演练完毕自动卸载清理） | 全部数据与快捷方式隔离在临时目录，演练前后须做真实 `wield`/`wield-dev` 注册表与数据快照零变化比对 |
+
+- 目录解析优先级严格遵循：**`WIELD_HOME` 环境变量 > 同级 `.wield-portable` 标记 > 通道对应标准系统目录**。
+- 所有非 SQLite 配置与运行发现文件（`config.toml`、`run/gateway.json`、`models_manifest.json`）强制使用**同目录临时文件 → `flush` → `os.replace`**原子写入，杜绝半截损坏文件。
+
+<a id="packaging"></a>
+<a id="dev-install"></a>
+## 4. NSIS `3.13` 打包铁律与开发版自动安装（MVP-2 起生效）
+
+### 4.1 NSIS `3.13` 固定校验和与安装器硬契约（[DEC-004](../decisions.md#dec-004)、[DEC-020](../decisions.md#dec-020)）
+
+1. **工具链固定校验和**：`scripts/fetch_nsis.py` 锁定官方 `nsis-3.13.zip` SHA-256 `ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8` 并校验后解压至 `.tools/nsis-3.13/`（也允许经 `WIELD_MAKENSIS` 指向同版本 `makensis.exe`）。`packaging/nsis/wield.nsi` 顶部用 `!if "${NSIS_VERSION}" != "v3.13"` 拒绝非锁定版本，编译命令固定启用 `makensis -WX`（任何警告即构建失败）。
+2. **按用户免管理员与瘦核心组装**：声明 `RequestExecutionLevel user`、`SetCompressor /SOLID lzma`（瘦核心安装包控制在 `~90–115MB`）；随包必含 [LICENSE](../../LICENSE) 与 [THIRD-PARTY-NOTICES.txt](../../THIRD-PARTY-NOTICES.txt)；落盘阶段原子写入 `app/.venv/pyvenv.cfg` 的 `home = $INSTDIR\runtime\python`（不修改任何保留的 LGPLv3 Qt DLL 二进制）。
+3. **命令行与目录防撞**：
+   - `/S` 静默安装；`/D=<目录>` 必须放在命令行**最后且绝不加引号**（即便路径含空格，调用脚本须拼完整命令行字符串而非转义参数列表）；`/RELAUNCH` 静默更新后重拉；`/NODESKTOP` 跳过桌面快捷方式（演练专用）。
+   - 首次交互安装可选目录与非系统盘 `<WIELD_MODELS_DIR>`；已安装更新沿用卸载项中的 `InstallLocation`；`/D=` 换目录时先完整卸载旧副本再装新位置，保证同通道单安装单卸载项；目标目录若存在不属于本通道的 `Uninstall.exe`，静默安装以退出码 **`7`** 拒绝覆盖。
+4. **运行实例优雅退出与文件解锁等待**：
+   - 检测到通道单实例互斥量时，通过 `<身份> --quit-for-update` 经本用户控制面管道请实例保存后退出（最多等 30 秒，绝不强杀）；忙碌、超时或无法请求分别以退出码 **`3`（忙碌）**、**`4`（超时）**、**`5`（无法请求）**中止。
+   - **必须等到可执行映像真实可写解锁**：互斥量释放早于进程句柄关闭，安装器在同一 30 秒窗口内须进一步确认目标 `.exe` 能以写方式打开，否则同样以退出码 `4` 结束。
+5. **安全覆写、退出码 `8` 与快捷方式纪律**：
+   - 覆盖升级先以 `/S /UPDATE` 调用旧卸载器清除旧清单文件再写入新文件，避免废文件残留；完整卸载清理程序文件、快捷方式、卸载项与 `Uninstall.exe`，**默认保留全部用户数据目录与 `<WIELD_MODELS_DIR>` 模型目录**。
+   - 静默写入如遇任一文件写失败（被占用或无权限），安装器必须在写后检测并以退出码 **`8`** 中止，不写新卸载器与新卸载项，保持旧卸载项完好以便解除占用后重试。
+   - **开始菜单快捷方式铁律**：仅在首次安装（及 `/D=` 换目录重装）时创建；**静默覆盖重装绝不创建、覆写或触碰开始菜单快捷方式**（尊重用户删除或自定义）。
+
+### 4.2 开发版自动安装协议（`scripts/package.py --install`）
+
+凡需用户审核或实机测试的 PR（尤其是 `risk:high` 或界面/行为/安装改动），先在干净 PR 分支执行 `python -B scripts/package.py --install` 并记录回执；合并进 `main` 后再同步执行一次（设 `WIELD_DEV_AUTO_INSTALL=0` 或 `CI=true` 时跳过）：
+
+1. **只碰 `wield-dev` 且首次自动安装**：读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.chialecode.wield-dev`；无卸载项即静默完成首次安装；支持干净 PR 分支与 `main`，绝不触碰 `wield` 与测试身份。
+2. **窗口开着时推迟**：已安装的 `wield-dev` 存在可见顶层窗口（最小化也算，隐藏至托盘不算）时，每 2 秒轮询等待关窗或进托盘，最多等 10 分钟；超时则跳过（不算失败）并在回执记 `reason=window_open`。
+3. **优雅退出 + 静默安装 + 双核对 + 后台回托盘**：仅在托盘运行时经控制管道请求 `--quit-for-update`（最多 30 秒且等进程彻底退出，绝不强杀）→ `/S` 安装（10 分钟超时终止安装器）→ 核对卸载项 `DisplayVersion` 与可执行文件版本资源均等于新包 → 成功后**总是以 `--background` 静默拉起至托盘**（不弹主窗不抢焦点；处于 Agent 作业对象内时优先借桌面外壳 `explorer.exe` 启动或 `CREATE_BREAKAWAY_FROM_JOB` 防随沙箱结束）。
+4. **camelCase 回执**：写入 `artifacts/package/install-dev.json`，统一字段含 `identity`、`installed`、`skipped`、`reason`、`error`、`firstInstall`、`oldVersion`、`newVersion`、`installLocation`、`wasRunning`、`windowOpen`、`deferred`、`deferMs`、`quitMs`、`relaunched`、`background`、`inJob`、`branch`、`gitSha`、`dirty`、`elapsedMs`、`at`。
+
+<a id="gates"></a>
+## 5. 两级质量门禁与安静回环测试铁律
+
+### 5.1 两级门禁（Two-Tier Gate）
+
+1. **快速门禁（`python -B scripts/check.py --quick`，单轮预算 `<= 5–10` 分钟）**：
+   - M1 现行项：`scripts/check_docs.py` → `git diff --check HEAD` → `scripts/test_*.py` 离线回归（含 workflow 与 Ruleset 一致性校验）；
+   - 自 MVP-1 存在 `pyproject.toml` 起自动追加：`uv run ruff check`、`uv run ruff format --check`、`uv run pyright`、`uv run pytest tests/unit tests/compliance`（含 `test_import_dag.py` 零 WebView 与三包 DAG 校验、`test_licenses.py` MIT 许可与包名黑名单校验）。
+2. **完整门禁（`python -B scripts/check.py`，发布前及高风险打包/更新/依赖改动必跑）**：
+   - 在 `--quick` 之上追加 `python -B scripts/deps.py --audit`、回环集成测试，以及（Windows MVP-2 起）`wield-dev` / `wield` 双通道 NSIS 打包与 `wield-dev-test` 升级演练。
+3. **诚实状态记录**：结果严格区分 `passed`、`failed`、`blocked`、`not-run`；缺少平台工具或真机硬件时如实记 `not-run`，严禁靠删测、跳过或弱化断言凑绿。
+
+<a id="quiet-tests"></a>
+### 5.2 安静回环测试铁律
+
+所有自动化测试、组件渲染与进程冒烟不得干扰开发者前台桌面与 GPU 使用：
+
+- **无头零弹窗、零抢焦点**：Qt 测试固定设置 **`WIELD_QUIET=1`** 与 **`QT_QPA_PLATFORM=offscreen`**；桌面冒烟不显示前台置顶窗、不调用激活聚焦 API、不弹系统通知或文件对话框。
+- **仅本机随机回环端口 + 禁走系统代理**：L1 网关、模拟上游 LLM、模拟 SSE/MCP 端点测试一律绑定 **`127.0.0.1:0`** 随机空闲端口，且全部测试客户端硬设 **`trust_env=False`**（屏蔽本机 `HTTP_PROXY`/`ALL_PROXY`），阻断一切公网外发与系统防火墙弹窗。
+- **子进程静默与 UTF-8 编码**：Windows 下所有测试与脚本拉起的子进程必须带 **`CREATE_NO_WINDOW`**（无黑框闪现）且显式指定 `encoding="utf-8", errors="replace"`；写文本文件一律 `newline="\n"` 或 `write_bytes` 保持 LF。
+- **零全局系统状态与显存污染**：自动化测试**严禁注册系统全局热键**、**严禁写入或破坏系统剪贴板**、**严禁创建真实 CUDA Context 占用用户前台独显显存**（硬件探针与显存仲裁单测使用注入桩，真机 CUDA/NVENC 验证作为显式独立探针执行）；全部目录、SQLite 库与密钥桩重定向至临时目录，绝不触碰真实 `wield` 或 `wield-dev` 数据。
+
+<a id="git-ci-release"></a>
+## 6. Git、远端保护、CI、只读发布演练与版本号
+
+- **本地 Git 配置与不可改写根提交**：
+  - 默认分支 `main`，远端 `https://github.com/chialecode/wield`；
+  - 每个克隆必须设置 `core.autocrlf=false`、`pull.ff=only`、`fetch.prune=true`、`core.hooksPath=.githooks`；
+  - 初始根提交 **`cca2a60f192dcebed5e4e5d115163e0b53230fe8`**（0 字节 `README.md` + DCO 签名）**永久不可改写**；
+  - 严禁 `--all`、`--mirror`、强推 `main` 或长挂轮询命令（如 `gh pr checks --watch`）。
+- **远端 `main-protection` 规则集与配置镜像**：
+  - 远端激活无绕过豁免的 `main-protection` Ruleset（ID `28843023`）：禁止删分支与强推、强制线性历史、仅允许 Squash 合并（提交标题取 PR 标题、正文取 PR 正文、合并后自动删分支）、所有评审线程必须解决、唯一必需状态检查 **`repository-quality`**（GitHub Actions `integration_id: 15368`）；
+  - 远端开启 Issues（`collaborators_only`）与 Discussions、关闭 Wiki 与 Projects、PR 仅限协作者、网页提交强制 DCO；
+  - 远端策略镜像保存在 [`.github/repository-settings.json`](../../.github/repository-settings.json)、[`.github/rulesets/main.json`](../../.github/rulesets/main.json) 与 [`.github/actions-policy.json`](../../.github/actions-policy.json)，修改远端设置时须同步回读并更新镜像。
+- **CI（`ci.yml`）、只读每周构建演练（`release.yml`）与零第三方 Action 白名单**：
+  - [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)：唯一必需 job 名严格为 **`repository-quality`**，**绝不设 `paths` 过滤**（确保纯文档 PR 也稳定产出检查）；运行于 `ubuntu-24.04`（超时 15 分钟），顶层 `permissions: { contents: read }`，`actions/checkout` 必设 `persist-credentials: false`；内嵌 PR 提交 DCO `Signed-off-by:` 校验步 + `python -B scripts/check.py --ci`。
+  - [`.github/workflows/release.yml`](../../.github/workflows/release.yml)（`Release Build Check`，[DEC-005](../decisions.md#dec-005)）：仅由每周一 `00:00 UTC` 定时与无参数 `workflow_dispatch` 触发，顶层 `permissions: {}`，全部作业仅 `permissions: { contents: read }` 且守卫 `github.ref == 'refs/heads/main'`，在 `windows-2025` 执行验证（MVP-2 起执行 NSIS 3.13 正式通道打包与隔离演练）并经 `actions/upload-artifact` 保留 7 天产物，**绝不自动打 Tag 或发布 GitHub Release**。
+  - **零第三方 GitHub Action**：远端开启 `allowed_actions=selected`、`sha_pinning_required=true`、`github_owned_allowed=false`、`verified_allowed=false`，仅放行 40 位完整提交 SHA 锁定的 4 个官方动作（`actions/checkout`、`actions/setup-python`、`actions/cache`、`actions/upload-artifact`），由 `scripts/test_workflows.py` 离线强制校验；外部 Fork PR 须维护者批准后方可执行工作流。
+
+<a id="outputs"></a>
+### 6.1 版本号与生成物目录约定
+
+- **版本号规则**：严禁创建 `M1`、`MVP-1` 等阶段 Git Tag；首个正式发行版从 **`v0.1.1`** 起递增，正式版发布说明唯一对应 [CHANGELOG](../../CHANGELOG.md) 同名二级标题小节；开发包统一使用 `0.1.0-dev.<UTC年月日时分>`，正式通道与开发通道互不跨通道检查更新。
+- **生成物目录与单份留新**：构建缓存与运行输出仅写入 `.gitignore` 忽略目录（`.venv/`、`.tools/`、`build/`、`tmp/`、`__pycache__/`）；`dist/<通道>/` 与 `artifacts/<类别>/`（`package`、`audit`、`smoke`、`review`）每次写入临时目录校验后原子替换，每类只保留最新一份；`.local/` 专供本机开发沙盒，不清理、不入库。

@@ -1,0 +1,56 @@
+# Local data, secrets, vaults, and databases
+.local/
+/tmp/
+/artifacts/
+/reference/
+.env
+.env.*
+.env*
+!.env.example
+*.local
+*.pem
+*.key
+*.p12
+*.pfx
+vault.enc
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.db
+*.db-*
+*.db-wal
+*.db-shm
+*.log
+
+# Python & uv
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+.coverage
+htmlcov/
+.uv-cache/
+
+# Distribution, packaging, and pinned build tools
+build/
+dist/
+# Pinned build tools fetched by scripts/fetch_nsis.py (NSIS 3.13)
+/.tools/
+coverage/
+target/
+
+# Editor, AI agent, and OS files
+.idea/
+.vscode/
+.claude/
+.codex/
+.worktrees/
+.DS_Store
+Thumbs.db
