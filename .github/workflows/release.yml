@@ -1,0 +1,139 @@
+# Read-only weekly Release Build Check workflow for Wield.
+# - Triggers ONLY on Monday 00:00 UTC schedule and bare workflow_dispatch (no inputs).
+# - Runs ONLY from refs/heads/main with top-level `permissions: {}` and per-job `contents: read`.
+# - Never creates Git tags or publishes GitHub Releases.
+# - M1 framework stage validates Linux/Windows Python 3.12 gates and stages a placeholder
+#   compliance bundle; MVP-2 expands the Windows job to build and rehearse NSIS 3.13 installers.
+
+name: Release Build Check
+
+on:
+  schedule:
+    # Monday 00:00 UTC (08:00 CST)
+    - cron: "0 0 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-build-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-24.04
+    if: github.ref == 'refs/heads/main'
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CI: "true"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      WIELD_QUIET: "1"
+      QT_QPA_PLATFORM: "offscreen"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run repository quality gate
+        run: python -B scripts/check.py --ci
+
+  build:
+    name: build
+    runs-on: windows-2025
+    needs: [check]
+    if: github.ref == 'refs/heads/main'
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CI: "true"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      WIELD_QUIET: "1"
+      QT_QPA_PLATFORM: "offscreen"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run Windows quality gate and script checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/check.py --ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage M1 release check placeholder bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import hashlib
+          import json
+          import shutil
+          import subprocess
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          root = Path.cwd()
+          out_dir = root / "dist" / "wield"
+          if out_dir.exists():
+              shutil.rmtree(out_dir)
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          commit = subprocess.check_output(["git", "rev-parse", "HEAD"], encoding="utf-8").strip()
+          shutil.copy2(root / "LICENSE", out_dir / "LICENSE")
+          shutil.copy2(root / "THIRD-PARTY-NOTICES.txt", out_dir / "THIRD-PARTY-NOTICES.txt")
+
+          build_info = {
+              "schemaVersion": 1,
+              "stage": "M1-framework-placeholder",
+              "channel": "wield",
+              "plannedFirstRelease": "0.1.1",
+              "commit": commit,
+              "builtAtUtc": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+              "nsisPackaging": "pending-mvp-2",
+          }
+          (out_dir / "build-info.json").write_text(
+              json.dumps(build_info, indent=2) + "\n", encoding="utf-8", newline="\n"
+          )
+
+          checksum_lines = []
+          for item in sorted(out_dir.iterdir()):
+              if item.is_file() and item.name != "SHA256SUMS.txt":
+                  digest = hashlib.sha256(item.read_bytes()).hexdigest()
+                  checksum_lines.append(f"{digest}  {item.name}")
+          (out_dir / "SHA256SUMS.txt").write_text(
+              "\n".join(checksum_lines) + "\n", encoding="utf-8", newline="\n"
+          )
+          '@ | python -B -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload release check placeholder artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wield-release-check
+          path: dist/wield/*
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
