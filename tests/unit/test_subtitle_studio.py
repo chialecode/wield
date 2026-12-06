@@ -46,11 +46,13 @@ from wield.sdk.media_types import (
     AsrEngineKind,
     AsrJobProgress,
     AsrJobRequest,
+    PlaybackSnapshot,
     PlaybackState,
     TranscriptSegment,
     TranscriptStatus,
 )
 from wield.tools.subtitle_studio.controller import (
+    SEEK_GUARD_WINDOW_SEC,
     SPEED_PRESETS,
     DependencyReadiness,
     HttpAsrGatewayClient,
@@ -946,6 +948,160 @@ def test_multithreaded_sse_streaming_and_background_player_snapshot_on_disk_db(
         store.close()
 
 
+def test_seek_guard_blocks_stale_mpv_time_pos_and_auto_recovers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #50: stale in-flight mpv time-pos after seek_ms/jump_to_segment never reverts position or active row."""
+
+    class _AsyncSeekPlayerBackend(MockMediaPlayerBackend):
+        """Simulates real async mpv IPC where seek_ms/play do not emit updated time-pos synchronously."""
+
+        def seek_ms(self, position_ms: int, *, exact: bool = True) -> None:
+            clamped = max(0, int(position_ms))
+            if self._snapshot.duration_ms > 0:
+                clamped = min(clamped, self._snapshot.duration_ms)
+            self.commands.append(("seek_ms", clamped, exact))
+
+        def play(self) -> None:
+            self.commands.append(("play",))
+
+    fake_now = [1_000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: fake_now[0])
+
+    store = MediaStore(":memory:")
+    media_root = tmp_path / "long_rec"
+    media_root.mkdir()
+    rec = media_root / "2026-12-07_一小时直播录播.ts"
+    rec.write_bytes(b"ts-data")
+    store.scan_directory(media_root)
+    key = compute_media_key(rec)
+
+    segments = [
+        TranscriptSegment(
+            index=i,
+            start_ms=i * 6_000,
+            end_ms=i * 6_000 + 5_000,
+            text=f"第{i}句测试普通话字幕内容",
+        )
+        for i in range(450)
+    ]
+    store.begin_transcription(key, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
+    store.append_segments(key, segments)
+    store.finish_transcription(key, TranscriptStatus.COMPLETED)
+
+    player = _AsyncSeekPlayerBackend(default_duration_ms=3_600_000)
+    ctrl = SubtitleStudioController(
+        media_store=store,
+        player=player,
+        gateway_client=_FakeAsrGatewayClient(),
+    )
+    observed: list[tuple[int, int]] = []
+    ctrl.add_playback_listener(lambda snap, idx, _seg: observed.append((snap.position_ms, idx)))
+
+    try:
+        ctrl.open_media(key, autoplay=False)
+        # Start playing around minute 25 (segment #250: 1_500_000..1_505_000 ms)
+        player._emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PLAYING,
+                media_path=str(rec),
+                position_ms=25 * 60 * 1_000,
+                duration_ms=3_600_000,
+            )
+        )
+        assert ctrl.active_segment_index == 250
+        assert ctrl.playback_snapshot.position_ms == 25 * 60 * 1_000
+
+        # 1. jump_to_segment to minute 26 (segment #260: 1_560_000 ms) -> optimistic update immediately!
+        observed.clear()
+        ctrl.jump_to_segment(segments[260], autoplay=True)
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl.active_segment_index == 260
+        assert observed[-1] == (26 * 60 * 1_000, 260)
+
+        # Stale in-flight pre-seek time-pos from minute 25 arrives within the guard window:
+        # position_ms & active_segment_index MUST NOT revert, while speed/volume/state still update!
+        fake_now[0] += 0.10
+        player._emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PLAYING,
+                media_path=str(rec),
+                position_ms=25 * 60 * 1_000 + 400,
+                duration_ms=3_600_000,
+                speed=1.5,
+                volume=72.0,
+            )
+        )
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000
+        assert ctrl.active_segment_index == 260
+        assert ctrl.playback_snapshot.speed == pytest.approx(1.5)
+        assert ctrl.playback_snapshot.volume == pytest.approx(72.0)
+
+        # Landed post-seek snapshot near minute 26 clears the guard and resumes normal tracking
+        fake_now[0] += 0.10
+        player._emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PLAYING,
+                media_path=str(rec),
+                position_ms=26 * 60 * 1_000 + 250,
+                duration_ms=3_600_000,
+                speed=1.5,
+                volume=72.0,
+            )
+        )
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000 + 250
+        assert ctrl.active_segment_index == 260
+
+        # Normal playback progression after guard clears
+        fake_now[0] += 0.10
+        player._emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PLAYING,
+                media_path=str(rec),
+                position_ms=26 * 60 * 1_000 + 12_500,
+                duration_ms=3_600_000,
+                speed=1.5,
+                volume=72.0,
+            )
+        )
+        assert ctrl.active_segment_index == 262
+        assert ctrl.playback_snapshot.position_ms == 26 * 60 * 1_000 + 12_500
+
+        # 2. seek_ms to minute 35 (2_100_000 ms, segment #350) blocks stale minute 26 snapshots
+        ctrl.seek_ms(35 * 60 * 1_000, exact=True)
+        assert ctrl.playback_snapshot.position_ms == 35 * 60 * 1_000
+        assert ctrl.active_segment_index == 350
+
+        fake_now[0] += 0.20
+        player._emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PLAYING,
+                media_path=str(rec),
+                position_ms=26 * 60 * 1_000 + 13_000,
+                duration_ms=3_600_000,
+            )
+        )
+        assert ctrl.playback_snapshot.position_ms == 35 * 60 * 1_000
+        assert ctrl.active_segment_index == 350
+
+        # 3. Guard auto-expires cleanly once SEEK_GUARD_WINDOW_SEC elapses
+        fake_now[0] += SEEK_GUARD_WINDOW_SEC + 0.05
+        player._emit(
+            PlaybackSnapshot(
+                state=PlaybackState.PLAYING,
+                media_path=str(rec),
+                position_ms=30 * 60 * 1_000,
+                duration_ms=3_600_000,
+            )
+        )
+        assert ctrl.playback_snapshot.position_ms == 30 * 60 * 1_000
+        assert ctrl.active_segment_index == 300
+    finally:
+        ctrl.close()
+        store.close()
+
+
 # =============================================================================
 # Part 2: Offscreen Qt Widget & MainDockWindow Integration Tests
 # =============================================================================
@@ -1456,6 +1612,191 @@ def test_file_list_right_click_context_menu_selects_row_and_wires_actions(
         assert copied_paths == [os.path.normpath(str(clip_b.resolve()))]
         assert len(fake_gw.submitted) == 1
         assert Path(fake_gw.submitted[0][0].media_path).resolve() == clip_b.resolve()
+    finally:
+        module.close()
+        win.close()
+        win.deleteLater()
+        store.close()
+
+
+@pytest.mark.gui
+def test_long_subtitle_timeline_click_and_seek_zero_upward_jump(qapp, tmp_path: Path) -> None:
+    """Issue #50: 450 wrapped Chinese subtitle rows stay anchored on click and re-attach on progress seek."""
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QAbstractItemView, QListView, QStyleOptionViewItem
+
+    from wield.tools.subtitle_studio.module import SubtitleStudioModule
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench import MainDockWindow
+
+    class _DelayedSeekPlayer(MockMediaPlayerBackend):
+        """Async mpv-like test double: seek_ms/play do not emit updated time-pos synchronously."""
+
+        def seek_ms(self, position_ms: int, *, exact: bool = True) -> None:
+            clamped = max(0, int(position_ms))
+            if self._snapshot.duration_ms > 0:
+                clamped = min(clamped, self._snapshot.duration_ms)
+            self.commands.append(("seek_ms", clamped, exact))
+
+        def play(self) -> None:
+            self.commands.append(("play",))
+
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    store = MediaStore(paths.workspace / "workspace.db")
+    media_root = tmp_path / "long_recordings"
+    media_root.mkdir()
+    rec = media_root / "2026-12-07_45分钟深度技术录播.mp4"
+    rec.write_bytes(b"mp4-long")
+    store.scan_directory(media_root)
+    key = compute_media_key(rec)
+
+    # 450 variable-length wrapped Chinese segments (> old batchSize=120), 6s per cue (45 minutes total)
+    long_phrases = (
+        "短句开场。",
+        "这一段会展开介绍本地离线语音识别与显存单核仲裁在长录播场景下的流式处理细节，确保自动换行达到两到三行高度。",
+        "中段说明：字幕时间轴支持毫秒级精准跳转与全文检索，点击任意字幕条目应稳定停留在当前视口位置而不会向上回跳。",
+        "超长技术复盘片段：当录播包含数百条不等高多行中文字幕时，列表视图必须使用精确单次布局并结合真实视口宽度计算换行高度，否则在第120条之后点击高亮会触发累计高度重算从而导致剧烈向上跳动。",
+    )
+    segments = [
+        TranscriptSegment(
+            index=i,
+            start_ms=i * 6_000,
+            end_ms=i * 6_000 + 5_000,
+            text=f"第{i:03d}条：{long_phrases[i % len(long_phrases)]}",
+        )
+        for i in range(450)
+    ]
+    store.begin_transcription(key, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
+    store.append_segments(key, segments)
+    store.finish_transcription(key, TranscriptStatus.COMPLETED)
+
+    player = _DelayedSeekPlayer(default_duration_ms=3_600_000)
+    theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+    module = SubtitleStudioModule(
+        media_store=store,
+        theme=theme,
+        paths=paths,
+        player=player,
+        gateway_client=_FakeAsrGatewayClient(),
+    )
+    module.register_on(win)
+    win.resize(1280, 800)
+    win.show()
+    qapp.processEvents()
+
+    try:
+        module.open_media(key, autoplay=False)
+        qapp.processEvents()
+        qapp.processEvents()
+
+        # Simulate active playback currently sitting around minute 25 (#250)
+        player.simulate_position_ms(25 * 60 * 1_000)
+        qapp.processEvents()
+
+        sidebar = module.right_sidebar
+        view = sidebar.subtitle_list_view
+        model = sidebar.subtitle_model
+        vp = view.viewport()
+        assert vp is not None
+
+        assert model.rowCount() == 450
+        assert model.active_raw_index == 250
+        assert view.layoutMode() == QListView.LayoutMode.SinglePass
+
+        # Verify delegate sizeHint reads real viewport width (even when option.rect is empty)
+        opt = QStyleOptionViewItem()
+        opt.font = view.font()
+        idx_3 = model.index(3, 0)
+        hint_3 = view.itemDelegate().sizeHint(opt, idx_3)
+        expected_avail_w = max(140, vp.width() - 32) if vp.width() > 40 else 260
+        assert hint_3.width() == expected_avail_w + 32
+        assert hint_3.height() > 54  # multi-line wrapped Chinese cue
+
+        # Scroll down past old batchSize=120 to segment #260 (minute 26: 1_560_000 ms) and detach follow-play
+        idx_260 = model.index(260, 0)
+        view.scrollTo(idx_260, QAbstractItemView.ScrollHint.PositionAtCenter)
+        qapp.processEvents()
+        sidebar.detach_follow_play()
+        qapp.processEvents()
+        assert sidebar.follow_detached is True
+        assert sidebar.back_to_current_button.isVisibleTo(sidebar) is True
+
+        vp_rect = vp.rect()
+        before_rect = view.visualRect(idx_260)
+        assert not before_rect.isEmpty() and vp_rect.contains(before_rect)
+
+        # Real mouse click on segment #260 -> MUST fire single seek, re-attach follow-play, and NOT jump upward!
+        player.commands.clear()
+        QTest.mouseClick(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, before_rect.center())
+        qapp.processEvents()
+        qapp.processEvents()
+
+        seek_cmds = [cmd for cmd in player.commands if cmd[0] == "seek_ms"]
+        assert seek_cmds == [("seek_ms", 260 * 6_000, True)]
+        assert model.active_raw_index == 260
+        assert sidebar.follow_detached is False
+        assert sidebar.back_to_current_button.isVisibleTo(sidebar) is False
+        assert module.bottom_bar.time_label.text().startswith("00:26:00")
+
+        # Stale in-flight mpv time-pos from minute 25 arrives right after click -> MUST NOT snap list back!
+        player.simulate_position_ms(25 * 60 * 1_000 + 300)
+        qapp.processEvents()
+        assert model.active_raw_index == 260
+        assert module.bottom_bar.time_label.text().startswith("00:26:00")
+
+        after_rect = view.visualRect(idx_260)
+        assert not after_rect.isEmpty()
+        assert vp_rect.contains(after_rect), (
+            f"Clicked row #260 jumped out of viewport! before={before_rect}, after={after_rect}, vp={vp_rect}"
+        )
+        assert abs(after_rect.top() - before_rect.top()) <= 4
+
+        # Landed post-seek snapshot clears guard
+        player.simulate_position_ms(260 * 6_000 + 150)
+        qapp.processEvents()
+        assert model.active_raw_index == 260
+
+        # Manual wheel scroll still detaches cleanly without fighting the user
+        wheel_ev = QWheelEvent(
+            QPointF(vp_rect.center()),
+            QPointF(vp.mapToGlobal(vp_rect.center())),
+            QPoint(0, 0),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        qapp.sendEvent(vp, wheel_ev)
+        qapp.processEvents()
+        assert sidebar.follow_detached is True
+        assert sidebar.back_to_current_button.isVisibleTo(sidebar) is True
+
+        # Seeking via bottom progress bar to minute 35 (segment #350: 2_100_000 ms) re-attaches & centers #350!
+        module.bottom_bar.seek_ms_requested.emit(35 * 60 * 1_000)
+        qapp.processEvents()
+        qapp.processEvents()
+
+        idx_350 = model.index(350, 0)
+        rect_350 = view.visualRect(idx_350)
+        assert model.active_raw_index == 350
+        assert sidebar.follow_detached is False
+        assert sidebar.back_to_current_button.isVisibleTo(sidebar) is False
+        assert not rect_350.isEmpty() and vp.rect().intersects(rect_350), (
+            f"Progress bar seek to minute 35 did not scroll row #350 into viewport: {rect_350} vs {vp.rect()}"
+        )
+
+        # Seeking into a silent gap (between #350 and #351: 2_105_500 ms) still keeps list anchored at minute 35
+        sidebar.detach_follow_play()
+        assert sidebar.follow_detached is True
+        module.bottom_bar.seek_ms_requested.emit(35 * 60 * 1_000 + 5_500)
+        qapp.processEvents()
+        assert sidebar.follow_detached is False
+        assert vp.rect().intersects(view.visualRect(idx_350))
     finally:
         module.close()
         win.close()

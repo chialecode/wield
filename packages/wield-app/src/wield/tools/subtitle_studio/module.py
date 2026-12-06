@@ -614,7 +614,7 @@ class SubtitleStudioModule(QObject):
         self._control_bar.prev_segment_clicked.connect(lambda: self._controller.step_subtitle(-1))
         self._control_bar.next_segment_clicked.connect(lambda: self._controller.step_subtitle(1))
         self._control_bar.step_ms_clicked.connect(self._controller.step_ms)
-        self._control_bar.seek_ms_requested.connect(lambda ms: self._controller.seek_ms(ms, exact=True))
+        self._control_bar.seek_ms_requested.connect(self._on_control_bar_seek_requested)
         self._control_bar.speed_changed.connect(self._controller.set_speed)
         self._control_bar.volume_changed.connect(self._controller.set_volume)
         self._control_bar.mute_toggled.connect(self._controller.set_muted)
@@ -846,6 +846,12 @@ class SubtitleStudioModule(QObject):
                 self._player_panel.clear_notice()
                 self._controller.enqueue_batch_transcription(keys)
 
+    def _on_control_bar_seek_requested(self, ms: int) -> None:
+        self._right_sidebar.reattach_follow_play(scroll=False)
+        self._controller.seek_ms(ms, exact=True)
+        if self._controller.active_segment_index < 0:
+            self._right_sidebar.scroll_to_timestamp_ms(ms)
+
     def _on_subtitle_segment_clicked(self, seg_obj: object) -> None:
         if isinstance(seg_obj, TranscriptSegment):
             self._controller.jump_to_segment(seg_obj, autoplay=True)
@@ -858,11 +864,17 @@ class SubtitleStudioModule(QObject):
         if not isinstance(hit_obj, SubtitleSearchHit):
             return
         self._player_panel.clear_notice()
-        if self._controller.jump_to_search_hit(hit_obj, autoplay=True):
+        wid: int | None = None
+        if not self._controller.uses_injected_player and self._controller.check_readiness().is_playback_ready:
+            wid = self._player_panel.native_wid_if_valid()
+        if self._controller.jump_to_search_hit(hit_obj, autoplay=True, wid=wid):
             self._right_sidebar.tabs.setCurrentIndex(0)
+            self._right_sidebar.reattach_follow_play(scroll=False)
             active_idx = self._controller.active_segment_index
             if active_idx >= 0:
                 self._right_sidebar.set_active_segment_index(active_idx, force_scroll=True)
+            else:
+                self._right_sidebar.scroll_to_timestamp_ms(hit_obj.start_ms)
             self.media_changed.emit(hit_obj.media_key)
 
     def close(self) -> None:

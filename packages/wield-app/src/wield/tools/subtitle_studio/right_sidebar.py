@@ -20,7 +20,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QGuiApplication, QPainter
+from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QGuiApplication, QKeyEvent, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFrame,
@@ -184,10 +184,10 @@ class SubtitleListModel(QAbstractListModel):
         new_vis = self.visible_row_for_raw_index(normalized)
         if old_vis >= 0:
             old_idx = self.index(old_vis, 0)
-            self.dataChanged.emit(old_idx, old_idx)
+            self.dataChanged.emit(old_idx, old_idx, [int(SubtitleRoles.IS_ACTIVE)])
         if new_vis >= 0:
             new_idx = self.index(new_vis, 0)
-            self.dataChanged.emit(new_idx, new_idx)
+            self.dataChanged.emit(new_idx, new_idx, [int(SubtitleRoles.IS_ACTIVE)])
         return new_vis
 
     def rowCount(self, parent: QModelIndex | QPersistentModelIndex = QModelIndex()) -> int:  # noqa: B008
@@ -225,9 +225,44 @@ class SubtitleListModel(QAbstractListModel):
 class SubtitleItemDelegate(QStyledItemDelegate):
     """Fluent delegate drawing monospace `[HH:MM:SS]` + wrapped Mandarin text via `WieldTheme` tokens."""
 
-    def __init__(self, theme: WieldTheme, *, parent: QObject | None = None) -> None:
+    _MAX_CACHE_ENTRIES = 8_192
+
+    def __init__(
+        self,
+        theme: WieldTheme,
+        *,
+        view: QListView | None = None,
+        parent: QObject | None = None,
+    ) -> None:
         super().__init__(parent)
         self._theme = theme
+        self._view: QAbstractItemView | None = view
+        self._size_cache: dict[tuple[str, int], QSize] = {}
+        self._cached_font_key: str = ""
+        self._cached_fm: QFontMetrics | None = None
+
+    def set_view(self, view: QAbstractItemView | None) -> None:
+        self._view = view
+        self.invalidate_size_cache()
+
+    def invalidate_size_cache(self) -> None:
+        self._size_cache.clear()
+        self._cached_font_key = ""
+        self._cached_fm = None
+
+    def _viewport_width(self, option: QStyleOptionViewItem) -> int:
+        view = self._view
+        if view is None and isinstance(option.widget, QAbstractItemView):
+            view = option.widget
+        if view is not None:
+            vp = view.viewport()
+            if vp is not None:
+                vp_w = vp.width()
+                if vp_w > 40:
+                    return vp_w
+        if option.rect.width() > 40:
+            return option.rect.width()
+        return 0
 
     def _mono_font(self, base: QFont) -> QFont:
         f = QFont(base)
@@ -244,11 +279,27 @@ class SubtitleItemDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex) -> QSize:
         text = str(index.data(int(SubtitleRoles.SUBTITLE_TEXT)) or "")
-        avail_w = max(140, option.rect.width() - 32) if option.rect.width() > 40 else 260
-        fm = QFontMetrics(self._text_font(option.font, True))
-        bounds = fm.boundingRect(QRect(0, 0, avail_w, 1000), Qt.TextFlag.TextWordWrap, text)
+        vp_w = self._viewport_width(option)
+        avail_w = max(140, vp_w - 32) if vp_w > 40 else 260
+
+        font_key = option.font.key()
+        if font_key != self._cached_font_key or self._cached_fm is None:
+            self._size_cache.clear()
+            self._cached_font_key = font_key
+            self._cached_fm = QFontMetrics(self._text_font(option.font, True))
+
+        cache_key = (text, avail_w)
+        cached = self._size_cache.get(cache_key)
+        if cached is not None:
+            return QSize(cached)
+
+        bounds = self._cached_fm.boundingRect(QRect(0, 0, avail_w, 10_000), Qt.TextFlag.TextWordWrap, text)
         height = max(SUBTITLE_ROW_MIN_HEIGHT, bounds.height() + 38)
-        return QSize(avail_w + 32, height)
+        result = QSize(avail_w + 32, height)
+        if len(self._size_cache) >= self._MAX_CACHE_ENTRIES:
+            self._size_cache.clear()
+        self._size_cache[cache_key] = result
+        return QSize(result)
 
     def paint(
         self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex
@@ -468,6 +519,7 @@ class SubtitleRightSidebar(QWidget):
 
         self._auto_follow_enabled = True
         self._follow_detached = False
+        self._force_next_scroll = False
         self._programmatic_scroll = False
 
         self._cross_search_timer = QTimer(self)
@@ -582,13 +634,14 @@ class SubtitleRightSidebar(QWidget):
         prog_layout.addWidget(self._progress_bar)
         t1_layout.addWidget(self._progress_box)
 
-        # Virtualized streaming subtitle QListView
+        # Virtualized streaming subtitle QListView (SinglePass + cached exact viewport width eliminates
+        # mid-list height recalculation jumps on >120 wrapped rows)
         self._subtitle_view = QListView(tab1)
         self._subtitle_view.setObjectName("SubtitleTimelineListView")
         self._subtitle_view.setModel(self._subtitle_model)
+        self._subtitle_delegate.set_view(self._subtitle_view)
         self._subtitle_view.setItemDelegate(self._subtitle_delegate)
-        self._subtitle_view.setLayoutMode(QListView.LayoutMode.Batched)
-        self._subtitle_view.setBatchSize(120)
+        self._subtitle_view.setLayoutMode(QListView.LayoutMode.SinglePass)
         self._subtitle_view.setResizeMode(QListView.ResizeMode.Adjust)
         self._subtitle_view.setWordWrap(True)
         self._subtitle_view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
@@ -635,9 +688,9 @@ class SubtitleRightSidebar(QWidget):
     def _wire_signals(self) -> None:
         self._timeline_filter.textChanged.connect(self._on_timeline_filter_changed)
         self._subtitle_view.clicked.connect(self._on_subtitle_row_clicked)
-        self._subtitle_view.activated.connect(self._on_subtitle_row_clicked)
         self._subtitle_view.customContextMenuRequested.connect(self._on_subtitle_context_menu)
-        self._back_to_current_btn.clicked.connect(self.reattach_follow_play)
+        self._subtitle_view.installEventFilter(self)
+        self._back_to_current_btn.clicked.connect(lambda _checked=False: self.reattach_follow_play(scroll=True))
 
         vbar = self._subtitle_view.verticalScrollBar()
         if vbar is not None:
@@ -650,15 +703,33 @@ class SubtitleRightSidebar(QWidget):
         self._cross_search_input.textChanged.connect(self._on_cross_search_text_changed)
         self._cross_search_input.returnPressed.connect(self.trigger_cross_search_immediate)
         self._search_view.clicked.connect(self._on_search_hit_clicked)
-        self._search_view.activated.connect(self._on_search_hit_clicked)
+        self._search_view.installEventFilter(self)
         self._theme.theme_changed.connect(self._on_theme_changed)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if watched is self._subtitle_view.viewport() and event.type() == QEvent.Type.Wheel:
+        ev_type = event.type()
+        if watched is self._subtitle_view.viewport() and ev_type == QEvent.Type.Wheel:
             self.detach_follow_play()
+        elif watched is self._subtitle_view:
+            if ev_type == QEvent.Type.FontChange:
+                self._subtitle_delegate.invalidate_size_cache()
+            elif ev_type == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+                if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter}:
+                    cur = self._subtitle_view.currentIndex()
+                    if cur.isValid():
+                        self._on_subtitle_row_clicked(cur)
+                        return True
+        elif watched is self._search_view and ev_type == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+            if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter}:
+                cur = self._search_view.currentIndex()
+                if cur.isValid():
+                    self._on_search_hit_clicked(cur)
+                    return True
         return super().eventFilter(watched, event)
 
     def _on_theme_changed(self, _resolved: str) -> None:
+        self._subtitle_delegate.invalidate_size_cache()
+        self._subtitle_view.scheduleDelayedItemsLayout()
         for view in (self._subtitle_view, self._search_view):
             vp = view.viewport()
             if vp is not None:
@@ -670,7 +741,9 @@ class SubtitleRightSidebar(QWidget):
 
     def set_segments(self, segments: Sequence[TranscriptSegment]) -> None:
         self._follow_detached = False
+        self._force_next_scroll = False
         self._back_to_current_btn.setVisible(False)
+        self._subtitle_delegate.invalidate_size_cache()
         self._subtitle_model.set_segments(segments)
         self._update_segment_count_label()
 
@@ -681,21 +754,67 @@ class SubtitleRightSidebar(QWidget):
 
     def set_active_segment_index(self, raw_index: int, *, force_scroll: bool = False) -> None:
         """Highlight the active segment and smoothly follow-scroll unless detached by user."""
+        prev_active = self._subtitle_model.active_raw_index
         vis_row = self._subtitle_model.set_active_raw_index(raw_index)
         if vis_row < 0:
             return
-        if force_scroll or (self._auto_follow_enabled and not self._follow_detached):
-            self._scroll_to_visible_row(vis_row)
+        should_force = force_scroll or self._force_next_scroll
+        self._force_next_scroll = False
+        if should_force:
+            self._scroll_to_visible_row(vis_row, hint=QAbstractItemView.ScrollHint.PositionAtCenter)
+            return
+        if self._auto_follow_enabled and not self._follow_detached and raw_index != prev_active:
+            self._scroll_to_visible_row(vis_row, hint=QAbstractItemView.ScrollHint.PositionAtCenter)
 
-    def _scroll_to_visible_row(self, vis_row: int) -> None:
+    def _scroll_to_visible_row(
+        self,
+        vis_row: int,
+        *,
+        hint: QAbstractItemView.ScrollHint = QAbstractItemView.ScrollHint.PositionAtCenter,
+    ) -> None:
         idx = self._subtitle_model.index(vis_row, 0)
         if not idx.isValid():
             return
         self._programmatic_scroll = True
         try:
-            self._subtitle_view.scrollTo(idx, QAbstractItemView.ScrollHint.PositionAtCenter)
+            self._subtitle_view.scrollTo(idx, hint)
         finally:
             self._programmatic_scroll = False
+
+    def _ensure_row_anchored_without_jump(self, vis_row: int) -> None:
+        """Keep a clicked row stable in place when already fully visible; otherwise nudge it into view."""
+        idx = self._subtitle_model.index(vis_row, 0)
+        if not idx.isValid():
+            return
+        vp = self._subtitle_view.viewport()
+        if vp is None:
+            return
+        vp_rect = vp.rect()
+        row_rect = self._subtitle_view.visualRect(idx)
+        if not row_rect.isEmpty() and vp_rect.contains(row_rect):
+            return
+        self._scroll_to_visible_row(vis_row, hint=QAbstractItemView.ScrollHint.EnsureVisible)
+
+    def scroll_to_timestamp_ms(self, position_ms: int) -> None:
+        """Center the visible subtitle cue nearest to `position_ms` (handles seeks into silent gaps)."""
+        self._force_next_scroll = False
+        count = self._subtitle_model.rowCount()
+        if count <= 0:
+            return
+        pos = max(0, int(position_ms))
+        lo, hi = 0, count - 1
+        best = 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            seg = self._subtitle_model.segment_at_row(mid)
+            if seg is None:
+                break
+            if seg.start_ms <= pos:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        self._scroll_to_visible_row(best, hint=QAbstractItemView.ScrollHint.PositionAtCenter)
 
     def detach_follow_play(self) -> None:
         """Pause automatic follow-scroll when the user manually inspects earlier/later subtitles."""
@@ -703,19 +822,24 @@ class SubtitleRightSidebar(QWidget):
             return
         if self._subtitle_model.total_segment_count == 0:
             return
+        self._force_next_scroll = False
         if not self._follow_detached:
             self._follow_detached = True
             self._back_to_current_btn.setVisible(True)
 
-    def reattach_follow_play(self) -> None:
-        """Re-enable sticky follow-play and immediately scroll back to the active subtitle cue."""
+    def reattach_follow_play(self, *, scroll: bool = True) -> None:
+        """Re-enable sticky follow-play and optionally center the active subtitle cue."""
         self._follow_detached = False
         self._back_to_current_btn.setVisible(False)
+        if not scroll:
+            self._force_next_scroll = True
+            return
+        self._force_next_scroll = False
         raw_idx = self._subtitle_model.active_raw_index
         if raw_idx >= 0:
             vis_row = self._subtitle_model.visible_row_for_raw_index(raw_idx)
             if vis_row >= 0:
-                self._scroll_to_visible_row(vis_row)
+                self._scroll_to_visible_row(vis_row, hint=QAbstractItemView.ScrollHint.PositionAtCenter)
 
     def _on_scrollbar_action_triggered(self, _action: int) -> None:
         if not self._programmatic_scroll:
@@ -746,8 +870,20 @@ class SubtitleRightSidebar(QWidget):
         if not index.isValid():
             return
         seg = index.data(int(SubtitleRoles.SEGMENT))
-        if isinstance(seg, TranscriptSegment):
-            self.segment_clicked.emit(seg)
+        if not isinstance(seg, TranscriptSegment):
+            return
+        raw_idx_obj = index.data(int(SubtitleRoles.RAW_INDEX))
+        raw_idx = (
+            raw_idx_obj if isinstance(raw_idx_obj, int) else self._subtitle_model.raw_index_for_visible_row(index.row())
+        )
+        self._follow_detached = False
+        self._force_next_scroll = False
+        self._back_to_current_btn.setVisible(False)
+        if raw_idx >= 0:
+            vis_row = self._subtitle_model.set_active_raw_index(raw_idx)
+            if vis_row >= 0:
+                self._ensure_row_anchored_without_jump(vis_row)
+        self.segment_clicked.emit(seg)
 
     def _on_subtitle_context_menu(self, pos: QPoint) -> None:
         index = self._subtitle_view.indexAt(pos)
@@ -756,21 +892,33 @@ class SubtitleRightSidebar(QWidget):
         seg = index.data(int(SubtitleRoles.SEGMENT))
         if not isinstance(seg, TranscriptSegment):
             return
+        pidx = QPersistentModelIndex(index)
         menu = QMenu(self)
-        act_jump = QAction("跳转到此处播放", menu)
-        act_jump.triggered.connect(lambda: self.segment_clicked.emit(seg))
-        act_copy_text = QAction("复制字幕文本", menu)
-        act_copy_text.triggered.connect(lambda: self._copy_to_clipboard(seg.text))
-        act_copy_ts = QAction("复制 [HH:MM:SS] 字幕", menu)
-        act_copy_ts.triggered.connect(lambda: self._copy_to_clipboard(f"[{format_time_hms(seg.start_ms)}] {seg.text}"))
-        menu.addAction(act_jump)
-        menu.addSeparator()
-        menu.addAction(act_copy_text)
-        menu.addAction(act_copy_ts)
-        viewport = self._subtitle_view.viewport()
-        if viewport is not None:
-            with contextlib.suppress(RuntimeError):
-                menu.exec(viewport.mapToGlobal(pos))
+        try:
+            act_jump = QAction("跳转到此处播放", menu)
+            act_jump.triggered.connect(
+                lambda _checked=False, target=pidx: (
+                    self._on_subtitle_row_clicked(self._subtitle_model.index(target.row(), target.column()))
+                    if target.isValid()
+                    else None
+                )
+            )
+            act_copy_text = QAction("复制字幕文本", menu)
+            act_copy_text.triggered.connect(lambda _checked=False, s=seg: self._copy_to_clipboard(s.text))
+            act_copy_ts = QAction("复制 [HH:MM:SS] 字幕", menu)
+            act_copy_ts.triggered.connect(
+                lambda _checked=False, s=seg: self._copy_to_clipboard(f"[{format_time_hms(s.start_ms)}] {s.text}")
+            )
+            menu.addAction(act_jump)
+            menu.addSeparator()
+            menu.addAction(act_copy_text)
+            menu.addAction(act_copy_ts)
+            viewport = self._subtitle_view.viewport()
+            if viewport is not None:
+                with contextlib.suppress(RuntimeError):
+                    menu.exec(viewport.mapToGlobal(pos))
+        finally:
+            menu.deleteLater()
 
     @staticmethod
     def _copy_to_clipboard(text: str) -> None:

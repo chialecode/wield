@@ -76,6 +76,8 @@ from wield.sdk.model_types import AssetInstallStatus
 
 SPEED_PRESETS: tuple[float, ...] = (0.75, 1.0, 1.25, 1.5, 2.0, 3.0)
 DEFAULT_STEP_MS = 5_000
+SEEK_GUARD_WINDOW_SEC = 0.65
+SEEK_GUARD_TOLERANCE_MS = 1_500
 
 DEFAULT_MODEL_ID_BY_ENGINE: dict[AsrEngineKind, str] = {
     AsrEngineKind.SENSEVOICE: "sensevoice-small-int8",
@@ -988,6 +990,8 @@ class SubtitleStudioController:
         self._current_segments: list[TranscriptSegment] = []
         self._active_segment_index: int = -1
         self._playback_snapshot: PlaybackSnapshot = self._player.snapshot
+        self._pending_seek_target_ms: int | None = None
+        self._pending_seek_deadline: float = 0.0
 
         self._active_asr_job_id: str | None = None
         self._active_asr_media_key: str | None = None
@@ -1321,6 +1325,24 @@ class SubtitleStudioController:
             return False
         return True
 
+    def _arm_seek_guard_locked(self, target_ms: int) -> None:
+        self._pending_seek_target_ms = max(0, int(target_ms))
+        self._pending_seek_deadline = time.monotonic() + SEEK_GUARD_WINDOW_SEC
+
+    def _clear_seek_guard_locked(self) -> None:
+        self._pending_seek_target_ms = None
+        self._pending_seek_deadline = 0.0
+
+    def _find_segment_index_for_segment_locked(self, segment: TranscriptSegment, target_ms: int) -> int:
+        if 0 <= segment.index < len(self._current_segments):
+            cand = self._current_segments[segment.index]
+            if cand.index == segment.index and cand.start_ms == segment.start_ms:
+                return segment.index
+        for pos, candidate in enumerate(self._current_segments):
+            if candidate.index == segment.index and candidate.start_ms == segment.start_ms:
+                return pos
+        return find_active_segment_index(self._current_segments, target_ms)
+
     def open_media(
         self,
         media_key: str,
@@ -1345,6 +1367,11 @@ class SubtitleStudioController:
             self._current_media_path = media_path
             self._current_segments = list(segments)
             self._active_segment_index = initial_active_idx
+            if seek_ms is not None:
+                self._arm_seek_guard_locked(target_pos)
+                self._playback_snapshot = replace(self._playback_snapshot, position_ms=target_pos)
+            else:
+                self._clear_seek_guard_locked()
 
         for cb in list(self._media_loaded_listeners):
             cb(entry, media_path, list(segments))
@@ -1358,10 +1385,19 @@ class SubtitleStudioController:
                 try:
                     if wid is not None and not self._player.is_running:
                         self._player.start(wid=wid)
+                    if seek_ms is not None:
+                        with self._lock:
+                            self._arm_seek_guard_locked(target_pos)
+                            self._playback_snapshot = replace(self._playback_snapshot, position_ms=target_pos)
                     self._player.load_file(media_path, autoplay=autoplay)
                     if seek_ms is not None:
+                        with self._lock:
+                            self._arm_seek_guard_locked(target_pos)
+                            self._playback_snapshot = replace(self._playback_snapshot, position_ms=target_pos)
                         self._player.seek_ms(target_pos, exact=True)
                 except (FileNotFoundError, MediaPlayerError, OSError) as exc:
+                    with self._lock:
+                        self._clear_seek_guard_locked()
                     self._emit_error(str(exc))
 
         # Ensure listeners observe the active segment immediately after load/seek.
@@ -1376,8 +1412,30 @@ class SubtitleStudioController:
 
     def _on_player_snapshot(self, snapshot: PlaybackSnapshot) -> None:
         with self._lock:
-            self._playback_snapshot = snapshot
-            active_idx = find_active_segment_index(self._current_segments, snapshot.position_ms)
+            effective_snapshot = snapshot
+            if self._pending_seek_target_ms is not None:
+                target_ms = self._pending_seek_target_ms
+                if (
+                    snapshot.state in {PlaybackState.IDLE, PlaybackState.ERROR}
+                    or abs(snapshot.position_ms - target_ms) <= SEEK_GUARD_TOLERANCE_MS
+                    or time.monotonic() >= self._pending_seek_deadline
+                ):
+                    self._clear_seek_guard_locked()
+                else:
+                    # Stale in-flight pre-seek `time-pos` from mpv: preserve target position
+                    # while accepting non-position updates (state/duration/volume/speed/muted).
+                    effective_snapshot = replace(snapshot, position_ms=target_ms)
+
+            self._playback_snapshot = effective_snapshot
+            active_idx = find_active_segment_index(self._current_segments, effective_snapshot.position_ms)
+            if (
+                self._pending_seek_target_ms is not None
+                and effective_snapshot.position_ms == self._pending_seek_target_ms
+                and 0 <= self._active_segment_index < len(self._current_segments)
+            ):
+                pinned = self._current_segments[self._active_segment_index]
+                if pinned.start_ms <= effective_snapshot.position_ms <= pinned.end_ms:
+                    active_idx = self._active_segment_index
             self._active_segment_index = active_idx
             active_seg = self._current_segments[active_idx] if 0 <= active_idx < len(self._current_segments) else None
             media_key = self._current_media_key
@@ -1386,53 +1444,74 @@ class SubtitleStudioController:
         if (
             media_key is not None
             and current_entry is not None
-            and snapshot.duration_ms > 0
-            and current_entry.duration_ms != snapshot.duration_ms
+            and effective_snapshot.duration_ms > 0
+            and current_entry.duration_ms != effective_snapshot.duration_ms
         ):
             persisted = False
             try:
                 with self._borrow_media_store() as store:
-                    store.update_media_duration(media_key, snapshot.duration_ms)
+                    store.update_media_duration(media_key, effective_snapshot.duration_ms)
                 persisted = True
             except Exception:
                 persisted = False
             if persisted:
                 with self._lock:
                     if self._current_media_key == media_key and self._current_media is not None:
-                        self._current_media = replace(self._current_media, duration_ms=snapshot.duration_ms)
+                        self._current_media = replace(self._current_media, duration_ms=effective_snapshot.duration_ms)
 
         for cb in list(self._playback_listeners):
-            cb(snapshot, active_idx, active_seg)
+            cb(effective_snapshot, active_idx, active_seg)
 
     def jump_to_segment(self, segment: TranscriptSegment, *, autoplay: bool = True) -> None:
         """Seek accurately to `segment.start_ms` (`exact=True`) and start/resume playback."""
-        target_ms = max(0, int(segment.start_ms))
+        with self._lock:
+            target_ms = max(0, int(segment.start_ms))
+            if self._playback_snapshot.duration_ms > 0:
+                target_ms = min(target_ms, self._playback_snapshot.duration_ms)
+            idx = self._find_segment_index_for_segment_locked(segment, target_ms)
+            self._arm_seek_guard_locked(target_ms)
+            next_state = (
+                PlaybackState.PLAYING
+                if autoplay and self._playback_snapshot.media_path
+                else self._playback_snapshot.state
+            )
+            self._playback_snapshot = replace(
+                self._playback_snapshot,
+                position_ms=target_ms,
+                state=next_state,
+            )
+            self._active_segment_index = idx
+            optimistic_seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else segment
+
         try:
             self._player.seek_ms(target_ms, exact=True)
             if autoplay and self._player.snapshot.state != PlaybackState.PLAYING:
                 self._player.play()
         except (FileNotFoundError, MediaPlayerError, OSError) as exc:
+            with self._lock:
+                self._clear_seek_guard_locked()
             self._emit_error(str(exc))
 
         with self._lock:
-            idx = find_active_segment_index(self._current_segments, target_ms)
-            if idx < 0:
-                for pos, candidate in enumerate(self._current_segments):
-                    if candidate.index == segment.index and candidate.start_ms == segment.start_ms:
-                        idx = pos
-                        break
             self._active_segment_index = idx
             snap = self._playback_snapshot
-            active_seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else segment
+            active_seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else optimistic_seg
         for cb in list(self._playback_listeners):
             cb(snap, idx, active_seg)
 
-    def jump_to_search_hit(self, hit: SubtitleSearchHit, *, autoplay: bool = True) -> bool:
+    def jump_to_search_hit(
+        self,
+        hit: SubtitleSearchHit,
+        *,
+        autoplay: bool = True,
+        wid: int | None = None,
+    ) -> bool:
         """Load the hit's recording (if needed) and seek straight to `hit.start_ms` (`exact=True`)."""
+        target_ms = max(0, int(hit.start_ms))
         with self._lock:
             same_file = self._current_media_key == hit.media_key
         if not same_file:
-            loaded = self.open_media(hit.media_key, autoplay=autoplay, seek_ms=hit.start_ms)
+            loaded = self.open_media(hit.media_key, autoplay=autoplay, seek_ms=target_ms, wid=wid)
             if loaded is None:
                 return False
             # Ensure highlight pins cleanly to the exact segment index of the hit.
@@ -1446,16 +1525,35 @@ class SubtitleStudioController:
                 cb(snap, idx, seg)
             return True
 
+        with self._lock:
+            if self._playback_snapshot.duration_ms > 0:
+                target_ms = min(target_ms, self._playback_snapshot.duration_ms)
+            idx = self._find_segment_index_for_hit(hit)
+            self._arm_seek_guard_locked(target_ms)
+            next_state = (
+                PlaybackState.PLAYING
+                if autoplay and self._playback_snapshot.media_path
+                else self._playback_snapshot.state
+            )
+            self._playback_snapshot = replace(
+                self._playback_snapshot,
+                position_ms=target_ms,
+                state=next_state,
+            )
+            if idx >= 0:
+                self._active_segment_index = idx
+
         try:
-            self._player.seek_ms(hit.start_ms, exact=True)
+            self._player.seek_ms(target_ms, exact=True)
             if autoplay and self._player.snapshot.state != PlaybackState.PLAYING:
                 self._player.play()
         except (FileNotFoundError, MediaPlayerError, OSError) as exc:
+            with self._lock:
+                self._clear_seek_guard_locked()
             self._emit_error(str(exc))
             return False
 
         with self._lock:
-            idx = self._find_segment_index_for_hit(hit)
             if idx >= 0:
                 self._active_segment_index = idx
             snap = self._playback_snapshot
@@ -1494,12 +1592,56 @@ class SubtitleStudioController:
             self._player.toggle_pause()
 
     def seek_ms(self, position_ms: int, *, exact: bool = True) -> None:
-        with contextlib.suppress(FileNotFoundError, MediaPlayerError, OSError):
-            self._player.seek_ms(max(0, int(position_ms)), exact=exact)
+        with self._lock:
+            target_ms = max(0, int(position_ms))
+            if self._playback_snapshot.duration_ms > 0:
+                target_ms = min(target_ms, self._playback_snapshot.duration_ms)
+            self._arm_seek_guard_locked(target_ms)
+            self._playback_snapshot = replace(self._playback_snapshot, position_ms=target_ms)
+            idx = find_active_segment_index(self._current_segments, target_ms)
+            self._active_segment_index = idx
+            optimistic_snap = self._playback_snapshot
+            optimistic_seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else None
+
+        player_notified = False
+        try:
+            self._player.seek_ms(target_ms, exact=exact)
+        except (FileNotFoundError, MediaPlayerError, OSError):
+            with self._lock:
+                self._clear_seek_guard_locked()
+        else:
+            with self._lock:
+                player_notified = self._pending_seek_target_ms is None
+
+        if not player_notified:
+            for cb in list(self._playback_listeners):
+                cb(optimistic_snap, idx, optimistic_seg)
 
     def step_ms(self, delta_ms: int) -> None:
-        with contextlib.suppress(FileNotFoundError, MediaPlayerError, OSError):
+        with self._lock:
+            target_ms = max(0, self._playback_snapshot.position_ms + int(delta_ms))
+            if self._playback_snapshot.duration_ms > 0:
+                target_ms = min(target_ms, self._playback_snapshot.duration_ms)
+            self._arm_seek_guard_locked(target_ms)
+            self._playback_snapshot = replace(self._playback_snapshot, position_ms=target_ms)
+            idx = find_active_segment_index(self._current_segments, target_ms)
+            self._active_segment_index = idx
+            optimistic_snap = self._playback_snapshot
+            optimistic_seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else None
+
+        player_notified = False
+        try:
             self._player.step_ms(int(delta_ms))
+        except (FileNotFoundError, MediaPlayerError, OSError):
+            with self._lock:
+                self._clear_seek_guard_locked()
+        else:
+            with self._lock:
+                player_notified = self._pending_seek_target_ms is None
+
+        if not player_notified:
+            for cb in list(self._playback_listeners):
+                cb(optimistic_snap, idx, optimistic_seg)
 
     def set_speed(self, speed: float) -> None:
         clamped = float(speed)
@@ -1955,6 +2097,8 @@ class SubtitleStudioController:
         if self._closed:
             return
         self._closed = True
+        with self._lock:
+            self._clear_seek_guard_locked()
         self._sse_stop.set()
         if self._gateway_client is not None and not self._injected_gateway:
             with contextlib.suppress(Exception):
@@ -1976,6 +2120,8 @@ __all__ = [
     "DependencyReadiness",
     "ExportFormat",
     "HttpAsrGatewayClient",
+    "SEEK_GUARD_TOLERANCE_MS",
+    "SEEK_GUARD_WINDOW_SEC",
     "SPEED_PRESETS",
     "SubtitleStudioController",
     "asr_engine_display_name",

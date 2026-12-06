@@ -571,8 +571,11 @@ class SubtitleLeftSidebar(QWidget):
         return menu
 
     def _exec_context_menu(self, menu: QMenu, global_pos: QPoint) -> None:
-        with contextlib.suppress(RuntimeError):
-            menu.exec(global_pos)
+        try:
+            with contextlib.suppress(RuntimeError):
+                menu.exec(global_pos)
+        finally:
+            menu.deleteLater()
 
     def _on_context_menu(self, pos: QPoint) -> None:
         index = self._list_view.indexAt(pos)
