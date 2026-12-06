@@ -12,7 +12,7 @@ import threading
 from typing import Protocol
 import uuid
 
-from wield.gateway.config import GatewayConfig
+from wield.gateway.config import GatewayConfig, RuntimeConfigOverrides, read_runtime_config_overrides
 from wield.gateway.env_manager import ComponentEnvManager
 from wield.gateway.events_sse import GatewayEventBus
 from wield.gateway.telemetry import utc_now_iso
@@ -133,11 +133,17 @@ class SubprocessAsrWorkerRunner:
         self._ffmpeg_override = ffmpeg_override
         self._line_timeout_sec = line_timeout_sec
 
-    def _resolve_ffmpeg(self) -> Path:
+    def _load_runtime_overrides(self) -> RuntimeConfigOverrides:
+        return read_runtime_config_overrides(self._config.config_file)
+
+    def _resolve_ffmpeg(self, overrides: RuntimeConfigOverrides | None = None) -> Path:
         if self._ffmpeg_override is not None:
             return self._ffmpeg_override
         if self._config.ffmpeg_path is not None:
             return self._config.ffmpeg_path
+        effective_overrides = overrides if overrides is not None else self._load_runtime_overrides()
+        if effective_overrides.ffmpeg_path is not None and effective_overrides.ffmpeg_path.is_file():
+            return effective_overrides.ffmpeg_path
         bin_dir = self._config.bin_dir or (self._config.data_dir / "bin" if self._config.data_dir else None)
         if bin_dir is not None:
             for rel in ("ffmpeg/ffmpeg.exe", "ffmpeg/ffmpeg", "ffmpeg.exe", "ffmpeg"):
@@ -149,34 +155,41 @@ class SubprocessAsrWorkerRunner:
             return Path(found)
         raise FileNotFoundError("ffmpeg executable not found; install FFmpeg via Model Hub or configure tool_paths.")
 
-    def _resolve_models_root(self) -> Path:
+    def _resolve_models_root(self, overrides: RuntimeConfigOverrides | None = None) -> Path:
+        effective_overrides = overrides if overrides is not None else self._load_runtime_overrides()
+        if effective_overrides.models_dir is not None:
+            return effective_overrides.models_dir
         if self._config.models_dir is not None:
             return self._config.models_dir
         if self._config.data_dir is not None:
             return self._config.data_dir / "models"
         return Path(".local") / self._config.channel / "models"
 
-    def _resolve_vad_model(self) -> Path:
+    def _resolve_vad_model(self, overrides: RuntimeConfigOverrides | None = None) -> Path:
         if self._vad_model_override is not None:
             return self._vad_model_override
-        vad_dir = self._resolve_models_root() / "vad"
+        vad_dir = self._resolve_models_root(overrides) / "vad"
         for name in ("silero_vad_v5.onnx", "silero_vad.onnx"):
             candidate = vad_dir / name
             if candidate.is_file():
                 return candidate
         return vad_dir
 
-    def _resolve_model_dir(self, request: AsrJobRequest) -> Path:
+    def _resolve_model_dir(self, request: AsrJobRequest, overrides: RuntimeConfigOverrides | None = None) -> Path:
         if self._model_dir_override is not None:
             return self._model_dir_override
         model_id = request.model_id or DEFAULT_MODEL_ID_BY_ENGINE.get(request.engine, "sensevoice-small-int8")
-        return self._resolve_models_root() / "asr" / model_id
+        return self._resolve_models_root(overrides) / "asr" / model_id
 
     def build_command(self, request: AsrJobRequest) -> tuple[list[str], dict[str, str]]:
         """Build isolated `python -I -X utf8 asr_worker.py ...` command and sanitized env."""
-        ffmpeg_path = self._resolve_ffmpeg()
-        model_dir = self._resolve_model_dir(request)
+        overrides = self._load_runtime_overrides()
+        ffmpeg_path = self._resolve_ffmpeg(overrides)
+        model_dir = self._resolve_model_dir(request, overrides)
         model_id = request.model_id or DEFAULT_MODEL_ID_BY_ENGINE.get(request.engine, "sensevoice-small-int8")
+        num_threads = (
+            overrides.asr_num_threads if overrides.asr_num_threads is not None else self._config.asr_num_threads
+        )
 
         worker_args: list[str] = [
             "--media",
@@ -192,19 +205,25 @@ class SubprocessAsrWorkerRunner:
             "--language",
             request.language or "zh",
             "--num-threads",
-            str(self._config.asr_num_threads),
+            str(num_threads),
         ]
         if request.vad_enabled:
-            worker_args.extend(["--vad-model", str(self._resolve_vad_model())])
+            worker_args.extend(["--vad-model", str(self._resolve_vad_model(overrides))])
         else:
             worker_args.append("--no-vad")
 
-        return self._env_manager.build_worker_command(
+        argv, env = self._env_manager.build_worker_command(
             self._env_name,
             self._worker_script,
             worker_args,
             python_override=self._python_override,
         )
+        if self._python_override is None and not Path(argv[0]).is_file():
+            raise FileNotFoundError(
+                f"Isolated ASR runtime environment not installed ({argv[0]}); "
+                "install 'asr-env-cpu' in Model Hub before running offline transcription."
+            )
+        return argv, env
 
     async def run(
         self,
