@@ -442,8 +442,10 @@ def extract_7z_safe(
         creationflags=_subprocess_creationflags(),
         check=False,
     )
-    verbose_lines = verbose_res.stdout.splitlines() if verbose_res.returncode == 0 else []
-    validate_7z_listing(list_res.stdout.splitlines(), verbose_lines=verbose_lines)
+    if verbose_res.returncode != 0:
+        detail = verbose_res.stderr.strip() or verbose_res.stdout.strip() or f"exit code {verbose_res.returncode}"
+        raise AssetDownloadError(f"Failed verbose listing 7z archive members: {detail}")
+    validate_7z_listing(list_res.stdout.splitlines(), verbose_lines=verbose_res.stdout.splitlines())
 
     target_resolved = target_dir.resolve()
     target_resolved.parent.mkdir(parents=True, exist_ok=True)
@@ -612,12 +614,12 @@ class AssetDownloader:
             self._paths.cache.resolve(),
         )
 
-    def _build_client(self, *, url: str, privacy_lock: bool) -> httpx.Client:
+    def _build_client(self, *, url: str, privacy_lock_getter: Callable[[], bool]) -> httpx.Client:
         host = urlsplit(url).hostname or ""
         # Always force trust_env=False for loopback addresses and whenever Offline Privacy Lock is active.
-        effective_trust_env = False if (privacy_lock or is_loopback_host(host)) else self._trust_env
+        effective_trust_env = False if (privacy_lock_getter() or is_loopback_host(host)) else self._trust_env
         transport = OfflineGuardedTransport(
-            privacy_lock_getter=lambda: privacy_lock,
+            privacy_lock_getter=privacy_lock_getter,
             allowed_lan_hosts=self._allowed_lan_hosts,
             trust_env=effective_trust_env,
         )
@@ -657,7 +659,13 @@ class AssetDownloader:
         """Download, verify SHA-256, and atomically install a managed asset."""
         spec = self.get_spec(asset_or_id)
         recipe = get_install_recipe(spec)
-        effective_lock = self._privacy_lock if privacy_lock is None else bool(privacy_lock)
+
+        def _lock_getter() -> bool:
+            if privacy_lock is None:
+                return self._privacy_lock
+            return bool(privacy_lock)
+
+        effective_lock = _lock_getter()
         target_path = self.target_path_for(spec)
 
         if self.is_readonly_path(target_path):
@@ -739,7 +747,7 @@ class AssetDownloader:
             spec=spec,
             url=url,
             part_path=part_path,
-            privacy_lock=effective_lock,
+            privacy_lock_getter=_lock_getter,
             chunk_size=max(1024, int(chunk_size)),
             progress_callback=progress_callback,
             cancel_event=cancel_event,
@@ -815,12 +823,12 @@ class AssetDownloader:
         spec: ManagedAssetSpec,
         url: str,
         part_path: Path,
-        privacy_lock: bool,
+        privacy_lock_getter: Callable[[], bool],
         chunk_size: int,
         progress_callback: ProgressCallback | None,
         cancel_event: threading.Event | None,
     ) -> tuple[int, int]:
-        with self._build_client(url=url, privacy_lock=privacy_lock) as client:
+        with self._build_client(url=url, privacy_lock_getter=privacy_lock_getter) as client:
             for attempt in range(2):
                 existing_size = part_path.stat().st_size if part_path.is_file() else 0
                 headers: dict[str, str] = {}
@@ -1055,8 +1063,30 @@ class AssetDownloader:
         )
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
+        index_host = urlsplit(index_url).hostname or ""
+        strip_proxies = privacy_lock or is_loopback_host(index_host)
+        sub_env = dict(os.environ)
+        if strip_proxies:
+            for var in (
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "NO_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "no_proxy",
+            ):
+                sub_env.pop(var, None)
+
+        venv_cmd = [uv_exe, "venv", "--python", "3.12"]
+        if privacy_lock:
+            venv_cmd.append("--no-python-downloads")
+        venv_cmd.append(str(target_path))
+
         venv_res = subprocess.run(
-            [uv_exe, "venv", "--python", "3.12", str(target_path)],
+            venv_cmd,
+            env=sub_env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1086,6 +1116,7 @@ class AssetDownloader:
             ]
             install_res = subprocess.run(
                 install_cmd,
+                env=sub_env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

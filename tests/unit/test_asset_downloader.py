@@ -15,6 +15,7 @@ import io
 from pathlib import Path
 import re
 import socket
+import subprocess
 import tarfile
 import threading
 from typing import Any
@@ -37,10 +38,12 @@ from wield.media.downloader import (
     AssetChecksumError,
     AssetDownloadCancelledError,
     AssetDownloader,
+    AssetDownloadError,
     OfflinePrivacyBlockedError,
     ReadOnlyAssetError,
     UnsafeArchiveError,
     compute_file_sha256,
+    extract_7z_safe,
     extract_tar_safe,
     extract_zip_safe,
     is_loopback_host,
@@ -536,6 +539,31 @@ def test_archive_extractors_reject_path_traversal_absolute_drive_and_symlinks(tm
     assert len(validate_7z_listing(["mpv.exe", "mpv/fonts.conf"])) == 2
 
 
+def test_extract_7z_safe_fails_closed_when_verbose_listing_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    archive = tmp_path / "mpv.7z"
+    archive.write_bytes(b"7z-placeholder")
+    target = tmp_path / "mpv-out"
+    invoked_flags: list[str] = []
+
+    def _fake_tar_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        flag = cmd[1]
+        invoked_flags.append(flag)
+        if flag == "-tf":
+            return subprocess.CompletedProcess(cmd, 0, stdout="mpv.exe\n", stderr="")
+        if flag == "-tvf":
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="verbose listing unsupported")
+        raise AssertionError(f"tar should never extract after -tvf failure: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", _fake_tar_run)
+    with pytest.raises(AssetDownloadError, match="Failed verbose listing 7z"):
+        extract_7z_safe(archive, target, tar_executable="tar.exe")
+    assert invoked_flags == ["-tf", "-tvf"]
+    assert not target.exists()
+
+
 # =============================================================================
 # 4. Hard Offline Privacy Lock (0-Byte Block & Redirect / DNS Guard)
 # =============================================================================
@@ -606,6 +634,61 @@ def test_offline_privacy_lock_blocks_external_urls_redirects_dns_and_component_e
     assert is_loopback_host("localhost") is False
     assert is_loopback_host("127.0.0.1") is True
     assert is_loopback_host("::1") is True
+
+
+def test_dynamic_privacy_lock_toggle_and_component_env_offline_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _make_paths(tmp_path)
+
+    # 1. Dynamic privacy_lock_getter responds immediately if privacy lock toggles on after client creation.
+    dyn_downloader = AssetDownloader(paths, privacy_lock=False)
+    client = dyn_downloader._build_client(
+        url="http://127.0.0.1:8000/start",
+        privacy_lock_getter=lambda: dyn_downloader.privacy_lock,
+    )
+    try:
+        dyn_downloader.set_privacy_lock(True)
+        with pytest.raises(OfflinePrivacyBlockedError):
+            client.get("https://example.invalid/redirected.bin")
+    finally:
+        client.close()
+
+    # 2. Component env with privacy_lock=True + loopback index strips proxy env vars & disables Python downloads.
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+    seen_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_uv_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raw_env = kwargs.get("env")
+        assert isinstance(raw_env, dict)
+        seen_calls.append((list(cmd), dict(raw_env)))
+        if cmd[1] == "venv":
+            env_dir = Path(cmd[-1])
+            py_path = AssetDownloader._venv_python_in_dir(env_dir)
+            py_path.parent.mkdir(parents=True, exist_ok=True)
+            py_path.write_bytes(b"fake-python")
+            (env_dir / "pyvenv.cfg").write_text("home = fake\n", encoding="utf-8", newline="\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_uv_run)
+    offline_dl = AssetDownloader(paths, privacy_lock=True)
+    res = offline_dl.download_asset(
+        "asr-env-cpu",
+        url_override="http://127.0.0.1:9999/simple",
+        uv_executable="uv",
+    )
+    assert res.status == AssetInstallStatus.INSTALLED
+    assert len(seen_calls) == 2
+    venv_cmd, venv_env = seen_calls[0]
+    pip_cmd, pip_env = seen_calls[1]
+    assert "--no-python-downloads" in venv_cmd
+    assert "--index-url" in pip_cmd and "http://127.0.0.1:9999/simple" in pip_cmd
+    for env_map in (venv_env, pip_env):
+        for proxy_var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            assert proxy_var not in env_map
 
 
 # =============================================================================

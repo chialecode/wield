@@ -16,6 +16,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 from typing import Protocol, runtime_checkable
 
 from wield.sdk.media_types import MediaProbeInfo, PlaybackSnapshot, PlaybackState
@@ -26,6 +27,7 @@ MIN_PLAYBACK_SPEED = 0.1
 MAX_PLAYBACK_SPEED = 8.0
 MIN_VOLUME = 0
 MAX_VOLUME = 150
+_STDERR_TAIL_LIMIT_BYTES = 65_536
 
 
 class MediaPlayerError(RuntimeError):
@@ -320,16 +322,35 @@ def iter_pcm_f32le_chunks(
         raise MediaProbeError(f"Failed to launch ffmpeg ({resolved_exe}): {exc}") from exc
 
     assert proc.stdout is not None and proc.stderr is not None
+    stderr_tail = bytearray()
+
+    def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        while True:
+            data = proc.stderr.read(4096)
+            if not data:
+                break
+            stderr_tail.extend(data)
+            if len(stderr_tail) > _STDERR_TAIL_LIMIT_BYTES:
+                del stderr_tail[: len(stderr_tail) - _STDERR_TAIL_LIMIT_BYTES]
+
+    stderr_thread = threading.Thread(
+        target=_drain_stderr,
+        name="wield-ffmpeg-stderr-drain",
+        daemon=True,
+    )
+    stderr_thread.start()
+
     try:
         while True:
             chunk = proc.stdout.read(chunk_bytes)
             if not chunk:
                 break
             yield chunk
-        stderr_raw = proc.stderr.read()
         returncode = proc.wait()
+        stderr_thread.join(timeout=3.0)
         if returncode != 0:
-            detail = stderr_raw.decode("utf-8", errors="replace").strip() or f"exit code {returncode}"
+            detail = bytes(stderr_tail).decode("utf-8", errors="replace").strip() or f"exit code {returncode}"
             raise MediaProbeError(f"ffmpeg PCM extraction failed for {path.name}: {detail}")
     finally:
         if proc.poll() is None:
@@ -339,6 +360,7 @@ def iter_pcm_f32le_chunks(
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=2.0)
+        stderr_thread.join(timeout=2.0)
         proc.stdout.close()
         proc.stderr.close()
 

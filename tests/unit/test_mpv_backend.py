@@ -38,6 +38,7 @@ from wield.media.player_protocol import (
     MockMediaPlayerBackend,
     build_ffmpeg_pcm_command,
     build_ffprobe_command,
+    iter_pcm_f32le_chunks,
     parse_ffprobe_json,
     probe_media,
 )
@@ -495,6 +496,53 @@ def test_probe_media_and_ffmpeg_pcm_command_flags(tmp_path: Path, monkeypatch: p
     assert kwargs["stdin"] == subprocess.DEVNULL
     if sys.platform == "win32":
         assert kwargs["creationflags"] == subprocess.CREATE_NO_WINDOW
+
+
+def test_iter_pcm_f32le_chunks_drains_large_stderr_without_deadlock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Synthetic noisy `ffmpeg` writing >72 KiB to stderr alongside f32le PCM must never deadlock."""
+    noisy_script = tmp_path / "noisy_ffmpeg.py"
+    noisy_script.write_text(
+        "\n".join(
+            [
+                "import sys",
+                "exit_code = int(sys.argv[1])",
+                "pcm_block = b'\\x00\\x00\\x80\\x3f' * 256  # 1024 bytes of float32 1.0",
+                "err_line = b'WARNING: corrupt mpegts packet timestamp discontinuity\\n' * 16",
+                "for idx in range(96):",
+                "    sys.stderr.buffer.write(err_line)",
+                "    sys.stderr.buffer.flush()",
+                "    if idx % 4 == 0:",
+                "        sys.stdout.buffer.write(pcm_block)",
+                "        sys.stdout.buffer.flush()",
+                "sys.stderr.buffer.write(b'TAIL_ERROR_MARKER_END\\n')",
+                "sys.stderr.buffer.flush()",
+                "raise SystemExit(exit_code)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    sample = tmp_path / "noisy.ts"
+
+    # Case 1: noisy stderr (>72 KiB) + exit 0 -> all 24 * 1024 PCM bytes streamed with zero deadlock.
+    monkeypatch.setattr(
+        "wield.media.player_protocol.build_ffmpeg_pcm_command",
+        lambda *_a, **_kw: [sys.executable, "-X", "utf8", str(noisy_script), "0"],
+    )
+    chunks = list(iter_pcm_f32le_chunks(sample, ffmpeg_path="synthetic-ffmpeg", chunk_bytes=2048))
+    assert sum(len(c) for c in chunks) == 24 * 1024
+
+    # Case 2: noisy stderr (>72 KiB) + exit 1 -> raises MediaProbeError preserving bounded 64 KiB tail.
+    monkeypatch.setattr(
+        "wield.media.player_protocol.build_ffmpeg_pcm_command",
+        lambda *_a, **_kw: [sys.executable, "-X", "utf8", str(noisy_script), "1"],
+    )
+    with pytest.raises(MediaProbeError, match="TAIL_ERROR_MARKER_END"):
+        list(iter_pcm_f32le_chunks(sample, ffmpeg_path="synthetic-ffmpeg", chunk_bytes=2048))
 
 
 # =============================================================================
