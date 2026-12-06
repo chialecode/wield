@@ -37,6 +37,10 @@ from wield.ui_kit.icons import make_tinted_icon
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.widgets import WieldCard, repolish_widget
 
+VIDEO_OVERLAY_TITLE_RGBA = "rgba(243, 243, 243, 0.96)"
+VIDEO_OVERLAY_META_RGBA = "rgba(200, 200, 200, 0.88)"
+VIDEO_OVERLAY_META_RGB: tuple[int, int, int] = (200, 200, 200)
+
 
 def is_text_input_widget(widget: QWidget | None) -> bool:
     """Return True if `widget` accepts text typing so playback shortcuts must never steal its keys."""
@@ -98,7 +102,7 @@ class _NativeVideoSurface(QWidget):
         self._overlay_meta.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._overlay_meta.setWordWrap(True)
         meta_pal = self._overlay_meta.palette()
-        meta_pal.setColor(QPalette.ColorRole.WindowText, QColor(200, 200, 200))
+        meta_pal.setColor(QPalette.ColorRole.WindowText, QColor(*VIDEO_OVERLAY_META_RGB))
         self._overlay_meta.setPalette(meta_pal)
         layout.addWidget(self._overlay_meta)
 
@@ -518,6 +522,9 @@ class SubtitleShortcutFilter(QObject):
 __all__ = [
     "SubtitlePlayerPanel",
     "SubtitleShortcutFilter",
+    "VIDEO_OVERLAY_META_RGB",
+    "VIDEO_OVERLAY_META_RGBA",
+    "VIDEO_OVERLAY_TITLE_RGBA",
     "is_text_input_widget",
     "should_ignore_playback_shortcut",
 ]

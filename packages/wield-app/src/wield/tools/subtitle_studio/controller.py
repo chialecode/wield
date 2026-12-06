@@ -11,7 +11,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Iterator, Sequence
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -495,6 +495,8 @@ class HttpAsrGatewayClient:
             trust_env=False,
             timeout=httpx.Timeout(connect=self._timeout_sec, read=self._timeout_sec, write=self._timeout_sec, pool=5.0),
         )
+        self._sse_lock = threading.Lock()
+        self._active_sse_client: httpx.Client | None = None
         self._closed = False
 
     @property
@@ -531,12 +533,18 @@ class HttpAsrGatewayClient:
         if last_event_id is not None:
             headers["Last-Event-ID"] = str(last_event_id)
         stream_timeout = httpx.Timeout(connect=self._timeout_sec, read=None, write=self._timeout_sec, pool=5.0)
-        with httpx.Client(
+        sse_client = httpx.Client(
             base_url=self._base_url,
             transport=self._transport,
             trust_env=False,
             timeout=stream_timeout,
-        ) as sse_client:
+        )
+        with self._sse_lock:
+            if self._closed:
+                sse_client.close()
+                return
+            self._active_sse_client = sse_client
+        try:
             with sse_client.stream("GET", GATEWAY_EVENTS_PATH, headers=headers) as resp:
                 resp.raise_for_status()
 
@@ -547,9 +555,21 @@ class HttpAsrGatewayClient:
                         yield line
 
                 yield from parse_sse_lines(_bounded_lines())
+        finally:
+            with self._sse_lock:
+                if self._active_sse_client is sse_client:
+                    self._active_sse_client = None
+            with contextlib.suppress(Exception):
+                sse_client.close()
 
     def close(self) -> None:
         self._closed = True
+        with self._sse_lock:
+            active_sse = self._active_sse_client
+            self._active_sse_client = None
+        if active_sse is not None:
+            with contextlib.suppress(Exception):
+                active_sse.close()
         with contextlib.suppress(Exception):
             self._client.close()
 
@@ -584,6 +604,8 @@ class SubtitleStudioController:
         owns_player: bool | None = None,
     ) -> None:
         self._media_store = media_store
+        self._store_owner_thread_id: int = threading.get_ident()
+        self._store_db_path: Path | None = resolve_media_store_db_path(media_store)
         self._config_manager = config_manager
         self._config = config if config is not None else (config_manager.load() if config_manager else WieldConfig())
         self._paths = paths
@@ -620,6 +642,7 @@ class SubtitleStudioController:
         self._asr_state = AsrStateSnapshot()
         self._last_event_sequence: int = 0
         self._last_error: str = ""
+        self._last_sse_error: str = ""
 
         self._sse_stop = threading.Event()
         self._sse_thread: threading.Thread | None = None
@@ -710,6 +733,29 @@ class SubtitleStudioController:
     def last_error(self) -> str:
         with self._lock:
             return self._last_error
+
+    @property
+    def last_sse_error(self) -> str:
+        with self._lock:
+            return self._last_sse_error
+
+    @contextlib.contextmanager
+    def _borrow_media_store(self) -> Iterator[MediaStore]:
+        """Yield a thread-safe `MediaStore` handle for the current thread.
+
+        Reuses `self._media_store` on its creator thread (and for `:memory:` stores).
+        On background worker threads backed by an on-disk SQLite WAL database, opens
+        a short-lived `MediaStore(db_path)` closed with `checkpoint=False` so default
+        `check_same_thread=True` never raises `sqlite3.ProgrammingError`.
+        """
+        if threading.get_ident() == self._store_owner_thread_id or self._store_db_path is None:
+            yield self._media_store
+            return
+        worker_store = MediaStore(self._store_db_path)
+        try:
+            yield worker_store
+        finally:
+            worker_store.close(checkpoint=False)
 
     def add_roots_listener(self, cb: Callable[[list[LibraryRoot]], None]) -> None:
         self._roots_listeners.append(cb)
@@ -983,8 +1029,17 @@ class SubtitleStudioController:
             and snapshot.duration_ms > 0
             and current_entry.duration_ms != snapshot.duration_ms
         ):
-            with contextlib.suppress(Exception):
-                self._media_store.update_media_duration(media_key, snapshot.duration_ms)
+            persisted = False
+            try:
+                with self._borrow_media_store() as store:
+                    store.update_media_duration(media_key, snapshot.duration_ms)
+                persisted = True
+            except Exception:
+                persisted = False
+            if persisted:
+                with self._lock:
+                    if self._current_media_key == media_key and self._current_media is not None:
+                        self._current_media = replace(self._current_media, duration_ms=snapshot.duration_ms)
 
         for cb in list(self._playback_listeners):
             cb(snapshot, active_idx, active_seg)
@@ -1181,7 +1236,8 @@ class SubtitleStudioController:
                 self._emit_error(f"离线语音识别依赖未就绪（缺少：{missing_str}），请前往「模型与组件中心」安装。")
                 return None
 
-        media_path = self._media_store.get_media_path(target_key)
+        with self._borrow_media_store() as store:
+            media_path = store.get_media_path(target_key)
         if media_path is None:
             self._emit_error("未找到对应的媒体文件路径")
             return None
@@ -1190,14 +1246,17 @@ class SubtitleStudioController:
         eff_model_id = model_id if model_id else self._default_model_id(eff_engine)
         job_id = f"asr-{uuid.uuid4().hex[:12]}"
 
-        self._media_store.begin_transcription(target_key, eff_engine, eff_model_id)
+        with self._borrow_media_store() as store:
+            store.begin_transcription(target_key, eff_engine, eff_model_id)
+            refreshed_entry = store.get_media_file(target_key)
+
         reloaded_current: tuple[MediaFileEntry, Path | None] | None = None
         with self._lock:
             if target_key == self._current_media_key:
                 self._current_segments = []
                 self._active_segment_index = -1
                 if self._current_media is not None:
-                    self._current_media = self._media_store.get_media_file(target_key) or self._current_media
+                    self._current_media = refreshed_entry or self._current_media
                     reloaded_current = (self._current_media, self._current_media_path)
             self._active_asr_job_id = job_id
             self._active_asr_media_key = target_key
@@ -1231,7 +1290,8 @@ class SubtitleStudioController:
         try:
             progress = client.submit_asr_job(req, media_key=target_key)
         except Exception as exc:
-            self._media_store.finish_transcription(target_key, TranscriptStatus.FAILED)
+            with self._borrow_media_store() as store:
+                store.finish_transcription(target_key, TranscriptStatus.FAILED)
             with self._lock:
                 self._active_asr_job_id = None
                 self._active_asr_media_key = None
@@ -1329,8 +1389,8 @@ class SubtitleStudioController:
             client.cancel_asr_job(job_id)
 
         if media_key is not None:
-            with contextlib.suppress(KeyError):
-                self._media_store.finish_transcription(media_key, TranscriptStatus.CANCELLED)
+            with contextlib.suppress(KeyError), self._borrow_media_store() as store:
+                store.finish_transcription(media_key, TranscriptStatus.CANCELLED)
 
         with self._lock:
             self._active_asr_job_id = None
@@ -1385,7 +1445,9 @@ class SubtitleStudioController:
                 # Injected finite event iterators finish cleanly once exhausted.
                 if self._injected_gateway:
                     break
-            except Exception:
+            except Exception as exc:
+                with self._lock:
+                    self._last_sse_error = f"{type(exc).__name__}: {exc}"
                 if self._injected_gateway or self._sse_stop.is_set() or self._closed:
                     break
                 time.sleep(0.5)
@@ -1419,9 +1481,9 @@ class SubtitleStudioController:
             if not media_key:
                 return
 
-            # Persist segment immediately into SQLite WAL + FTS5!
-            with contextlib.suppress(KeyError):
-                self._media_store.append_segments(media_key, [payload.segment])
+            # Persist segment immediately into SQLite WAL + FTS5 (thread-safe per-thread store).
+            with contextlib.suppress(KeyError), self._borrow_media_store() as store:
+                store.append_segments(media_key, [payload.segment])
 
             is_current = False
             with self._lock:
@@ -1457,19 +1519,21 @@ class SubtitleStudioController:
                 media_key = (
                     self._job_media_keys.get(payload.job_id) or payload.media_key or self._active_asr_media_key or ""
                 )
+            refreshed_completed: MediaFileEntry | None = None
             if media_key:
-                with contextlib.suppress(KeyError):
-                    self._media_store.finish_transcription(
+                with contextlib.suppress(KeyError), self._borrow_media_store() as store:
+                    store.finish_transcription(
                         media_key,
                         TranscriptStatus.COMPLETED,
                         duration_ms=payload.duration_ms if payload.duration_ms > 0 else None,
                     )
+                    refreshed_completed = store.get_media_file(media_key)
             with self._lock:
                 if self._active_asr_job_id == payload.job_id:
                     self._active_asr_job_id = None
                     self._active_asr_media_key = None
-                if media_key and media_key == self._current_media_key:
-                    self._current_media = self._media_store.get_media_file(media_key) or self._current_media
+                if media_key and media_key == self._current_media_key and refreshed_completed is not None:
+                    self._current_media = refreshed_completed
                 self._asr_state = AsrStateSnapshot(
                     active=False,
                     job_id=payload.job_id,
@@ -1489,15 +1553,17 @@ class SubtitleStudioController:
             with self._lock:
                 media_key = self._job_media_keys.get(payload.job_id, self._active_asr_media_key or "")
             final_status = TranscriptStatus.CANCELLED if payload.cancelled else TranscriptStatus.FAILED
+            refreshed_failed: MediaFileEntry | None = None
             if media_key:
-                with contextlib.suppress(KeyError):
-                    self._media_store.finish_transcription(media_key, final_status)
+                with contextlib.suppress(KeyError), self._borrow_media_store() as store:
+                    store.finish_transcription(media_key, final_status)
+                    refreshed_failed = store.get_media_file(media_key)
             with self._lock:
                 if self._active_asr_job_id == payload.job_id:
                     self._active_asr_job_id = None
                     self._active_asr_media_key = None
-                if media_key and media_key == self._current_media_key:
-                    self._current_media = self._media_store.get_media_file(media_key) or self._current_media
+                if media_key and media_key == self._current_media_key and refreshed_failed is not None:
+                    self._current_media = refreshed_failed
                 self._asr_state = AsrStateSnapshot(
                     active=False,
                     job_id=payload.job_id,
@@ -1529,12 +1595,13 @@ class SubtitleStudioController:
         if self._closed:
             return
         self._closed = True
-        self.stop_sse_listener()
-        with contextlib.suppress(Exception):
-            self._unsubscribe_player()
+        self._sse_stop.set()
         if self._gateway_client is not None and not self._injected_gateway:
             with contextlib.suppress(Exception):
                 self._gateway_client.close()
+        self.stop_sse_listener()
+        with contextlib.suppress(Exception):
+            self._unsubscribe_player()
         if self._owns_player:
             with contextlib.suppress(Exception):
                 self._player.close()

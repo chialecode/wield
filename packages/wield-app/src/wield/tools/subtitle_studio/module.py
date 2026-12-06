@@ -29,7 +29,12 @@ from wield.tools.subtitle_studio.controller import (
     default_export_dir,
 )
 from wield.tools.subtitle_studio.left_sidebar import SubtitleLeftSidebar
-from wield.tools.subtitle_studio.player_panel import SubtitlePlayerPanel, SubtitleShortcutFilter
+from wield.tools.subtitle_studio.player_panel import (
+    VIDEO_OVERLAY_META_RGBA,
+    VIDEO_OVERLAY_TITLE_RGBA,
+    SubtitlePlayerPanel,
+    SubtitleShortcutFilter,
+)
 from wield.tools.subtitle_studio.right_sidebar import SubtitleRightSidebar
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY, WieldColorTokens
@@ -160,14 +165,14 @@ QFrame#SubtitleViewportFrame {{
 QLabel#SubtitleViewportOverlayTitle {{
     font-size: 15px;
     font-weight: 600;
-    color: rgba(243, 243, 243, 0.96);
+    color: {VIDEO_OVERLAY_TITLE_RGBA};
     background: transparent;
 }}
 
 QLabel#SubtitleViewportOverlayMeta {{
     font-family: {MONO_FONT_FAMILY};
     font-size: 12px;
-    color: rgba(200, 200, 200, 0.88);
+    color: {VIDEO_OVERLAY_META_RGBA};
     background: transparent;
 }}
 

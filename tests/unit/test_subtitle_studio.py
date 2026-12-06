@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Iterator
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import sys
 import threading
@@ -517,6 +519,236 @@ def test_dependency_readiness_detects_installed_local_assets(tmp_path: Path) -> 
     assert ready.is_asr_ready is True
     assert ready.missing_for_playback == ()
     assert ready.missing_for_asr == ()
+
+
+def test_multithreaded_sse_streaming_and_background_player_snapshot_on_disk_db(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test: off-owner-thread SSE & player callbacks never hit SQLite check_same_thread errors."""
+    db_path = tmp_path / "workspace.db"
+    # Default check_same_thread=True!
+    store = MediaStore(db_path)
+    media_root = tmp_path / "recordings"
+    media_root.mkdir()
+    rec1 = media_root / "线程测试_01.ts"
+    rec2 = media_root / "线程测试_02.mp4"
+    rec1.write_bytes(b"ts")
+    rec2.write_bytes(b"mp4")
+    store.scan_directory(media_root)
+    key1 = compute_media_key(rec1)
+    key2 = compute_media_key(rec2)
+
+    class _StreamingQueueGateway:
+        def __init__(self) -> None:
+            self.submitted: list[tuple[AsrJobRequest, str]] = []
+            self.submitted_event = threading.Event()
+            self.second_submitted_event = threading.Event()
+            self.events: queue.Queue[GatewayEvent | None] = queue.Queue()
+
+        def submit_asr_job(self, request: AsrJobRequest, *, media_key: str = "") -> AsrJobProgress:
+            self.submitted.append((request, media_key))
+            if len(self.submitted) == 1:
+                self.submitted_event.set()
+            elif len(self.submitted) >= 2:
+                self.second_submitted_event.set()
+            return AsrJobProgress(job_id=request.job_id, status=TranscriptStatus.QUEUED)
+
+        def cancel_asr_job(self, job_id: str) -> AsrJobProgress | None:
+            return AsrJobProgress(job_id=job_id, status=TranscriptStatus.CANCELLED)
+
+        def iter_events(
+            self,
+            *,
+            last_event_id: int | None = None,
+            stop_event: threading.Event | None = None,
+        ) -> Iterator[GatewayEvent]:
+            del last_event_id
+            while stop_event is None or not stop_event.is_set():
+                try:
+                    ev = self.events.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if ev is None:
+                    break
+                yield ev
+
+        def close(self) -> None:
+            self.events.put(None)
+
+    gateway = _StreamingQueueGateway()
+    player = MockMediaPlayerBackend(default_duration_ms=0)
+    ctrl = SubtitleStudioController(
+        media_store=store,
+        player=player,
+        gateway_client=gateway,
+    )
+
+    duration_write_calls: list[tuple[str, int, int]] = []
+    orig_update_duration = MediaStore.update_media_duration
+
+    def _spy_update_duration(self_store: MediaStore, media_key: str, duration_ms: int) -> None:
+        duration_write_calls.append((media_key, duration_ms, threading.get_ident()))
+        orig_update_duration(self_store, media_key, duration_ms)
+
+    monkeypatch.setattr(MediaStore, "update_media_duration", _spy_update_duration)
+
+    try:
+        ctrl.open_media(key1, autoplay=False)
+
+        # (a) Start real daemon SSE worker thread via enqueue_batch_transcription(..., start_sse=True)
+        assert ctrl.enqueue_batch_transcription([key1, key2], start_sse=True) == 2
+        assert gateway.submitted_event.wait(timeout=3.0)
+        job1_id = gateway.submitted[0][0].job_id
+
+        seg0 = TranscriptSegment(index=0, start_ms=1_000, end_ms=3_000, text="后台线程流式字幕第一条")
+        seg1 = TranscriptSegment(index=1, start_ms=3_500, end_ms=6_200, text="后台线程流式字幕第二条")
+        gateway.events.put(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_JOB_STARTED,
+                timestamp_utc="2026-12-06T12:00:00Z",
+                sequence=1,
+                payload=AsrJobStartedEvent(
+                    timestamp_utc="2026-12-06T12:00:00Z",
+                    job_id=job1_id,
+                    media_path=str(rec1),
+                ),
+            )
+        )
+        gateway.events.put(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_SEGMENT_READY,
+                timestamp_utc="2026-12-06T12:00:01Z",
+                sequence=2,
+                payload=AsrSegmentReadyEvent(
+                    timestamp_utc="2026-12-06T12:00:01Z",
+                    job_id=job1_id,
+                    segment=seg0,
+                    progress_ratio=0.5,
+                    processed_ms=3_000,
+                    total_ms=6_200,
+                ),
+            )
+        )
+        gateway.events.put(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_SEGMENT_READY,
+                timestamp_utc="2026-12-06T12:00:02Z",
+                sequence=3,
+                payload=AsrSegmentReadyEvent(
+                    timestamp_utc="2026-12-06T12:00:02Z",
+                    job_id=job1_id,
+                    segment=seg1,
+                    progress_ratio=1.0,
+                    processed_ms=6_200,
+                    total_ms=6_200,
+                ),
+            )
+        )
+        gateway.events.put(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_JOB_COMPLETED,
+                timestamp_utc="2026-12-06T12:00:03Z",
+                sequence=4,
+                payload=AsrJobCompletedEvent(
+                    timestamp_utc="2026-12-06T12:00:03Z",
+                    job_id=job1_id,
+                    media_key=key1,
+                    segment_count=2,
+                    duration_ms=6_200,
+                ),
+            )
+        )
+
+        # Completing job 1 on the SSE thread must advance the serial queue to job 2!
+        assert gateway.second_submitted_event.wait(timeout=3.0)
+        assert ctrl.last_sse_error == ""
+        assert len(gateway.submitted) == 2
+        job2_id = gateway.submitted[1][0].job_id
+
+        seg_rec2 = TranscriptSegment(index=0, start_ms=5_000, end_ms=8_000, text="第二个任务在后台线程完成")
+        gateway.events.put(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_SEGMENT_READY,
+                timestamp_utc="2026-12-06T12:00:04Z",
+                sequence=5,
+                payload=AsrSegmentReadyEvent(
+                    timestamp_utc="2026-12-06T12:00:04Z",
+                    job_id=job2_id,
+                    segment=seg_rec2,
+                    progress_ratio=1.0,
+                    processed_ms=8_000,
+                    total_ms=8_000,
+                ),
+            )
+        )
+        gateway.events.put(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_JOB_COMPLETED,
+                timestamp_utc="2026-12-06T12:00:05Z",
+                sequence=6,
+                payload=AsrJobCompletedEvent(
+                    timestamp_utc="2026-12-06T12:00:05Z",
+                    job_id=job2_id,
+                    media_key=key2,
+                    segment_count=1,
+                    duration_ms=8_000,
+                ),
+            )
+        )
+        gateway.events.put(None)
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            e2 = store.get_media_file(key2)
+            if e2 is not None and e2.transcript_status == TranscriptStatus.COMPLETED:
+                break
+            time.sleep(0.02)
+
+        assert ctrl.last_sse_error == ""
+        assert store.get_segments(key1) == [seg0, seg1]
+        assert store.get_segments(key2) == [seg_rec2]
+        entry1 = store.get_media_file(key1)
+        entry2 = store.get_media_file(key2)
+        assert entry1 is not None and entry1.transcript_status == TranscriptStatus.COMPLETED
+        assert entry2 is not None and entry2.transcript_status == TranscriptStatus.COMPLETED
+
+        # (b) Background IPC thread firing playback snapshots persists duration_ms once without repeated writes
+        bg_errors: list[BaseException] = []
+
+        def _bg_player_ticks() -> None:
+            try:
+                base = player.snapshot
+                player._emit(replace(base, state=PlaybackState.PLAYING, duration_ms=98_765, position_ms=12_000))
+                player._emit(replace(base, state=PlaybackState.PLAYING, duration_ms=98_765, position_ms=13_000))
+                player._emit(replace(base, state=PlaybackState.PLAYING, duration_ms=98_765, position_ms=14_000))
+            except BaseException as exc:  # pragma: no cover
+                bg_errors.append(exc)
+
+        bg_thread = threading.Thread(target=_bg_player_ticks, name="test-bg-mpv-ipc")
+        bg_thread.start()
+        bg_thread.join(timeout=3.0)
+        assert not bg_thread.is_alive()
+        assert bg_errors == []
+
+        persisted_entry1 = store.get_media_file(key1)
+        assert persisted_entry1 is not None and persisted_entry1.duration_ms == 98_765
+        assert ctrl.current_media is not None and ctrl.current_media.duration_ms == 98_765
+        assert len(duration_write_calls) == 1
+        assert duration_write_calls[0][0] == key1
+        assert duration_write_calls[0][1] == 98_765
+        assert duration_write_calls[0][2] != threading.get_ident()
+
+        # (c) HttpAsrGatewayClient.close() closes active sse_client cleanly
+        http_client = HttpAsrGatewayClient("http://127.0.0.1:11480")
+        dummy_sse = httpx.Client(trust_env=False)
+        http_client._active_sse_client = dummy_sse
+        http_client.close()
+        assert dummy_sse.is_closed is True
+        assert http_client._active_sse_client is None
+    finally:
+        ctrl.close()
+        store.close()
 
 
 # =============================================================================
