@@ -128,6 +128,7 @@ class MainDockWindow(WieldFramelessChrome):
         chrome_backend: WindowChromeBackend | None = None,
         backdrop: BackdropKind = "mica_alt",
         hide_on_close: bool = False,
+        show_standalone_actions: bool = False,
         window_title_prefix: str = "WIELD",
         parent: QWidget | None = None,
     ) -> None:
@@ -139,6 +140,7 @@ class MainDockWindow(WieldFramelessChrome):
             hide_on_close=hide_on_close,
             parent=parent,
         )
+        self._show_standalone_actions = bool(show_standalone_actions)
         self._window_title_prefix = window_title_prefix.strip() or "WIELD"
         self.setWindowTitle(self._window_title_prefix)
         self.setMinimumSize(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
@@ -269,6 +271,7 @@ class MainDockWindow(WieldFramelessChrome):
 
         # Register hit-test targets on WieldFramelessChrome
         self.set_titlebar_hit_targets(
+            titlebar=self._titlebar,
             max_button=self._max_button_widget,
             interactive_widgets=(
                 self._detach_button,
@@ -425,8 +428,8 @@ class MainDockWindow(WieldFramelessChrome):
         btn.setObjectName(object_name)
         btn.setCursor(Qt.CursorShape.ArrowCursor)
         btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        btn.setFixedSize(46, 32)
-        btn.setIconSize(QSize(14, 14))
+        btn.setFixedSize(46, TITLEBAR_HEIGHT)
+        btn.setIconSize(QSize(13, 13))
         btn.setAccessibleName(accessible_name)
         btn.setAccessibleDescription(tooltip)
         btn.setToolTip(tooltip)
@@ -470,7 +473,7 @@ class MainDockWindow(WieldFramelessChrome):
 
     def _refresh_chrome_icons(self) -> None:
         tokens = self._theme.tokens
-        brand_icon = make_tinted_icon("wield_brand", tokens.accent_primary)
+        brand_icon = make_tinted_icon("wield_brand", tokens.text_primary)
         self._brand_icon_label.setPixmap(brand_icon.pixmap(QSize(18, 18)))
 
         text_resolver = make_theme_icon_resolver(self._theme, normal_attr="text_primary", active_attr="text_primary")
@@ -573,6 +576,23 @@ class MainDockWindow(WieldFramelessChrome):
     @property
     def standalone_actions_visible(self) -> bool:
         return self._standalone_actions.isVisibleTo(self)
+
+    @property
+    def show_standalone_actions(self) -> bool:
+        return self._show_standalone_actions
+
+    def set_show_standalone_actions(self, enabled: bool) -> None:
+        """Toggle V1 titlebar standalone actions strip (still gated strictly by fixed ToolManifest)."""
+        self._show_standalone_actions = bool(enabled)
+        reg = self._active_reg()
+        allow_standalone_strip = bool(
+            self._show_standalone_actions
+            and reg is not None
+            and reg.manifest is not None
+            and reg.manifest.is_standalone
+            and reg.manifest.supports_detached_window
+        )
+        self._standalone_actions.setVisible(allow_standalone_strip)
 
     # ------------------------------------------------------------------
     # Module Registration & Switching API
@@ -685,10 +705,14 @@ class MainDockWindow(WieldFramelessChrome):
         self.setWindowTitle(f"{self._window_title_prefix} — {reg.title}")
 
         # Fixed Selective Standalone enforcement (Hard Redline #4, docs/ui.md#layout):
-        # ONLY show standalone titlebar controls for fixed standalone manifests that support
-        # detached windows. Management / dock_only modules NEVER display them.
+        # Hide MVP-1-inactive standalone ghost buttons by default (`show_standalone_actions=False`);
+        # when enabled in V1, ONLY show standalone titlebar controls for fixed standalone manifests
+        # that support detached windows. Management / dock_only modules NEVER display them.
         allow_standalone_strip = bool(
-            reg.manifest is not None and reg.manifest.is_standalone and reg.manifest.supports_detached_window
+            self._show_standalone_actions
+            and reg.manifest is not None
+            and reg.manifest.is_standalone
+            and reg.manifest.supports_detached_window
         )
         self._standalone_actions.setVisible(allow_standalone_strip)
 

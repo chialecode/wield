@@ -30,7 +30,7 @@ from wield.tools.subtitle_studio.controller import (
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.widgets import WieldIconButton, repolish_widget
 
-CONTROL_BAR_HEIGHT = 86
+CONTROL_BAR_HEIGHT = 84
 
 
 class _ClickableTimelineSlider(QSlider):
@@ -172,7 +172,7 @@ class SubtitleControlBar(QFrame):
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(12, 6, 12, 8)
+        outer.setContentsMargins(14, 6, 14, 10)
         outer.setSpacing(6)
 
         # ---- Row 1: Seekable Timeline Slider + Monospace `00:00:00 / 00:00:00` ----
@@ -223,11 +223,11 @@ class SubtitleControlBar(QFrame):
         row2.addWidget(self._fwd_5s_btn)
         row2.addWidget(self._next_seg_btn)
 
-        # Playback speed selector
+        # Playback speed selector (flat borderless trigger)
         self._speed_combo = QComboBox(self)
-        self._speed_combo.setObjectName("SubtitleComboBox")
-        self._speed_combo.setMinimumSize(70, 32)
-        self._speed_combo.setMaximumWidth(78)
+        self._speed_combo.setObjectName("SubtitleFlatComboBox")
+        self._speed_combo.setMinimumSize(64, 32)
+        self._speed_combo.setMaximumWidth(74)
         self._speed_combo.setAccessibleName("播放倍速")
         self._speed_combo.setToolTip("选择播放倍速 ([ 减速 / ] 加速)")
         for preset in SPEED_PRESETS:

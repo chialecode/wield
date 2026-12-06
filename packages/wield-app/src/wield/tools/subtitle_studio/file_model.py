@@ -36,7 +36,7 @@ from wield.ui_kit.theme import WieldTheme
 
 DEFAULT_PAGE_SIZE = 200
 MAX_CACHED_PAGES = 32
-MEDIA_ROW_HEIGHT = 56
+MEDIA_ROW_HEIGHT = 58
 _RGBA_RE = re.compile(
     r"^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([0-9]*\.?[0-9]+)\s*)?\)$",
     re.IGNORECASE,
@@ -295,7 +295,7 @@ class MediaFileItemDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         rect = option.rect
-        card_rect = QRectF(rect.x() + 4, rect.y() + 2, max(0, rect.width() - 8), max(0, rect.height() - 4))
+        card_rect = QRectF(rect.x() + 8, rect.y() + 2, max(0, rect.width() - 16), max(0, rect.height() - 4))
         is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
         is_hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
 
@@ -304,21 +304,17 @@ class MediaFileItemDelegate(QStyledItemDelegate):
 
         if is_selected or is_active_media:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(parse_theme_color(tokens.accent_subtle))
-            painter.drawRoundedRect(card_rect, 6.0, 6.0)
-            painter.setBrush(parse_theme_color(tokens.accent_primary))
-            bar_h = max(16.0, card_rect.height() - 16.0)
-            bar_y = card_rect.y() + (card_rect.height() - bar_h) / 2.0
-            painter.drawRoundedRect(QRectF(card_rect.x() + 1.0, bar_y, 3.0, bar_h), 1.5, 1.5)
+            painter.setBrush(parse_theme_color(tokens.surface_selected))
+            painter.drawRoundedRect(card_rect, 8.0, 8.0)
         elif is_hovered:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(parse_theme_color(tokens.surface_subtle))
-            painter.drawRoundedRect(card_rect, 6.0, 6.0)
+            painter.setBrush(parse_theme_color(tokens.surface_hover))
+            painter.drawRoundedRect(card_rect, 8.0, 8.0)
 
         # Row 1: Filename
-        pad_x = 12
+        pad_x = 10
         content_left = int(card_rect.x()) + pad_x
-        content_right = int(card_rect.right()) - 8
+        content_right = int(card_rect.right()) - pad_x
         content_width = max(40, content_right - content_left)
 
         title_font = QFont(option.font)
@@ -328,10 +324,10 @@ class MediaFileItemDelegate(QStyledItemDelegate):
         painter.setPen(QColor(tokens.text_primary))
         title_fm = QFontMetrics(title_font)
         elided_title = title_fm.elidedText(entry.display_name, Qt.TextElideMode.ElideMiddle, content_width)
-        title_rect = QRect(content_left, int(card_rect.y()) + 6, content_width, 20)
+        title_rect = QRect(content_left, int(card_rect.y()) + 7, content_width, 20)
         painter.drawText(title_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_title)
 
-        # Row 2: Left metadata + Right status badge (icon/glyph + text, never color-only)
+        # Row 2: Left metadata + Right quiet status text (glyph + label, zero boxed outline)
         meta_font = QFont(option.font)
         meta_font.setPixelSize(11)
         painter.setFont(meta_font)
@@ -340,27 +336,20 @@ class MediaFileItemDelegate(QStyledItemDelegate):
         glyph = status_symbol_glyph(entry.transcript_status)
         badge_label = f"{glyph} {status_display_label(entry.transcript_status, entry.segment_count)}"
         badge_text_w = meta_fm.horizontalAdvance(badge_label)
-        badge_w = min(content_width // 2 + 24, badge_text_w + 12)
+        badge_w = min(content_width // 2 + 20, badge_text_w + 4)
         badge_h = 18
         badge_x = content_right - badge_w
-        badge_y = int(card_rect.y()) + 28
+        badge_y = int(card_rect.y()) + 30
 
-        badge_fg = self._badge_color(entry.transcript_status)
-        badge_bg = QColor(badge_fg)
-        badge_bg.setAlpha(28)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(badge_bg)
-        painter.drawRoundedRect(QRectF(badge_x, badge_y, badge_w, badge_h), 4.0, 4.0)
-
-        painter.setPen(badge_fg)
-        badge_rect = QRect(badge_x + 5, badge_y, max(10, badge_w - 10), badge_h)
+        painter.setPen(self._badge_color(entry.transcript_status))
+        badge_rect = QRect(badge_x, badge_y, badge_w, badge_h)
         elided_badge = meta_fm.elidedText(badge_label, Qt.TextElideMode.ElideRight, badge_rect.width())
-        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, elided_badge)
+        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, elided_badge)
 
-        meta_max_w = max(20, badge_x - content_left - 6)
+        meta_max_w = max(20, badge_x - content_left - 8)
         meta_text = format_media_meta_line(entry)
         elided_meta = meta_fm.elidedText(meta_text, Qt.TextElideMode.ElideRight, meta_max_w)
-        painter.setPen(QColor(tokens.text_secondary))
+        painter.setPen(QColor(tokens.text_muted))
         meta_rect = QRect(content_left, badge_y, meta_max_w, badge_h)
         painter.drawText(meta_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_meta)
 

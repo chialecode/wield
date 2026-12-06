@@ -29,6 +29,7 @@ from wield.ui_kit.tokens import (
     compile_wield_qss,
     contrast_ratio,
     relative_luminance,
+    temper_system_accent,
 )
 
 __all__ = [
@@ -46,6 +47,7 @@ __all__ = [
     "compile_wield_qss",
     "contrast_ratio",
     "relative_luminance",
+    "temper_system_accent",
 ]
 
 
@@ -95,7 +97,7 @@ class WieldTheme(QObject):
         self,
         *,
         mode: ThemeMode = "system",
-        use_system_accent: bool = True,
+        use_system_accent: bool = False,
         accent_override: str | None = None,
         backdrop_enabled: bool = False,
         chrome_backend: WindowChromeBackend | None = None,

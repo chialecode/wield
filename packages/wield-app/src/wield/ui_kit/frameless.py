@@ -9,8 +9,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from PySide6.QtCore import QByteArray, QEvent, QPoint, Qt, Signal
-from PySide6.QtGui import QCloseEvent, QHideEvent, QShowEvent
+from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, QObject, QPoint, Qt, Signal
+from PySide6.QtGui import QCloseEvent, QHideEvent, QMouseEvent, QShowEvent
 from PySide6.QtWidgets import QWidget
 
 from wield.platform import (
@@ -32,6 +32,8 @@ from wield.platform import (
 )
 from wield.ui_kit.theme import WieldTheme
 
+DEFAULT_RESIZE_BORDER_LOGICAL = 8
+
 
 def _repolish_widget(widget: QWidget) -> None:
     style = widget.style()
@@ -39,6 +41,22 @@ def _repolish_widget(widget: QWidget) -> None:
         style.unpolish(widget)
         style.polish(widget)
     widget.update()
+
+
+def _cursor_shape_for_edges(edges: Qt.Edge) -> Qt.CursorShape | None:
+    left = bool(edges & Qt.Edge.LeftEdge)
+    right = bool(edges & Qt.Edge.RightEdge)
+    top = bool(edges & Qt.Edge.TopEdge)
+    bottom = bool(edges & Qt.Edge.BottomEdge)
+    if (top and left) or (bottom and right):
+        return Qt.CursorShape.SizeFDiagCursor
+    if (top and right) or (bottom and left):
+        return Qt.CursorShape.SizeBDiagCursor
+    if left or right:
+        return Qt.CursorShape.SizeHorCursor
+    if top or bottom:
+        return Qt.CursorShape.SizeVerCursor
+    return None
 
 
 class WieldFramelessChrome(QWidget):
@@ -54,11 +72,14 @@ class WieldFramelessChrome(QWidget):
         chrome_backend: WindowChromeBackend | None = None,
         backdrop: BackdropKind = "mica_alt",
         titlebar_height: int = 40,
-        resize_border: int = 6,
+        resize_border: int = DEFAULT_RESIZE_BORDER_LOGICAL,
         rounded_corners: bool = True,
         hide_on_close: bool = False,
         parent: QWidget | None = None,
     ) -> None:
+        # Defensive guard: ensure child WA_NativeWindow widgets (e.g. mpv surface) never promote
+        # sibling/ancestor chrome widgets (titlebar, sidebars, status bar) to native Win32 HWNDs.
+        QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings, True)
         super().__init__(parent)
         self._chrome_backend: WindowChromeBackend = (
             chrome_backend if chrome_backend is not None else create_window_chrome_backend()
@@ -68,20 +89,24 @@ class WieldFramelessChrome(QWidget):
         )
         self._backdrop: BackdropKind = backdrop
         self._titlebar_height: int = titlebar_height
-        self._resize_border: int = resize_border
+        self._resize_border: int = max(4, int(resize_border))
         self._rounded_corners: bool = rounded_corners
         self._hide_on_close: bool = hide_on_close
         self._force_closing: bool = False
 
         self._chrome_applied: bool = False
         self._chrome_result: ChromeApplyResult = ChromeApplyResult(applied=False, backdrop_applied="none")
+        self._titlebar_widget: QWidget | None = None
+        self._watched_titlebar_widgets: list[QWidget] = []
         self._max_button: QWidget | None = None
         self._interactive_titlebar_widgets: list[QWidget] = []
         self._last_visible_emitted: bool | None = None
         self._nc_max_hovered: bool = False
+        self._edge_cursor_active: bool = False
 
         self.setObjectName("WieldRootSurface")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setMouseTracking(True)
         self.setProperty("backdropActive", False)
         self.setProperty("windowActive", True)
         self.setProperty("privacyLock", False)
@@ -106,6 +131,10 @@ class WieldFramelessChrome(QWidget):
         return self._backdrop
 
     @property
+    def resize_border(self) -> int:
+        return self._resize_border
+
+    @property
     def hide_on_close(self) -> bool:
         return self._hide_on_close
 
@@ -124,12 +153,32 @@ class WieldFramelessChrome(QWidget):
     def set_titlebar_hit_targets(
         self,
         *,
+        titlebar: QWidget | None = None,
         max_button: QWidget | None = None,
         interactive_widgets: Sequence[QWidget] = (),
     ) -> None:
         """Register custom maximize button (`HTMAXBUTTON`) and interactive titlebar controls (`HTCLIENT`)."""
+        for prev in self._watched_titlebar_widgets:
+            prev.removeEventFilter(self)
+        self._watched_titlebar_widgets.clear()
+
+        self._titlebar_widget = titlebar
         self._max_button = max_button
         self._interactive_titlebar_widgets = [w for w in interactive_widgets if w is not max_button]
+
+        if titlebar is not None:
+            interactive_set = set(self._interactive_titlebar_widgets)
+            if max_button is not None:
+                interactive_set.add(max_button)
+
+            def _is_interactive(w: QWidget) -> bool:
+                return any(w is target or target.isAncestorOf(w) for target in interactive_set)
+
+            for candidate in (titlebar, *titlebar.findChildren(QWidget)):
+                if not _is_interactive(candidate):
+                    candidate.setMouseTracking(True)
+                    candidate.installEventFilter(self)
+                    self._watched_titlebar_widgets.append(candidate)
 
     def toggle_maximize_restore(self) -> None:
         """Toggle between maximized and normal window states."""
@@ -207,6 +256,19 @@ class WieldFramelessChrome(QWidget):
         dpr = max(1.0, dpi / 96.0)
         is_max = self._chrome_backend.is_maximized(hwnd)
 
+        # When maximized, Windows oversizes GetWindowRect by SM_CX/YSIZEFRAME while WM_NCCALCSIZE
+        # insets the visible client origin to rcWork; align the titlebar top edge to client_origin.
+        effective_rect = win_rect
+        if is_max:
+            eff_left = min(win_rect.right, max(win_rect.left, client_origin[0]))
+            eff_top = min(win_rect.bottom, max(win_rect.top, client_origin[1]))
+            effective_rect = PhysicalRect(
+                left=eff_left,
+                top=eff_top,
+                right=win_rect.right,
+                bottom=win_rect.bottom,
+            )
+
         max_rect: PhysicalRect | None = None
         if self._max_button is not None:
             max_rect = self._child_physical_rect(self._max_button, client_origin, dpr)
@@ -219,7 +281,7 @@ class WieldFramelessChrome(QWidget):
 
         return compute_nchittest(
             cursor_phys,
-            win_rect,
+            effective_rect,
             dpr=dpr,
             is_maximized=is_max,
             resize_border_logical=float(self._resize_border),
@@ -227,6 +289,114 @@ class WieldFramelessChrome(QWidget):
             max_button_rect_phys=max_rect,
             interactive_rects_phys=interactive_rects,
         )
+
+    # ------------------------------------------------------------------
+    # Belt-and-Suspenders Qt System Move / Resize & Double-Click Fallback
+    # ------------------------------------------------------------------
+
+    def _resize_edges_for_local_pos(self, local_pos: QPoint) -> Qt.Edge:
+        if self.isMaximized() or self.isFullScreen():
+            return Qt.Edge(0)
+        b = self._resize_border
+        edges = Qt.Edge(0)
+        if 0 <= local_pos.x() < b:
+            edges |= Qt.Edge.LeftEdge
+        elif self.width() - b <= local_pos.x() < self.width():
+            edges |= Qt.Edge.RightEdge
+        if 0 <= local_pos.y() < b:
+            edges |= Qt.Edge.TopEdge
+        elif self.height() - b <= local_pos.y() < self.height():
+            edges |= Qt.Edge.BottomEdge
+        return edges
+
+    def _is_point_in_widget(self, widget: QWidget | None, local_pos: QPoint) -> bool:
+        if widget is None or not widget.isVisibleTo(self) or widget.width() <= 0 or widget.height() <= 0:
+            return False
+        top_left = widget.mapTo(self, QPoint(0, 0))
+        return (
+            top_left.x() <= local_pos.x() < top_left.x() + widget.width()
+            and top_left.y() <= local_pos.y() < top_left.y() + widget.height()
+        )
+
+    def _is_draggable_titlebar_pos(self, local_pos: QPoint) -> bool:
+        if not (0 <= local_pos.x() < self.width() and 0 <= local_pos.y() < self._titlebar_height):
+            return False
+        if self._resize_edges_for_local_pos(local_pos) != Qt.Edge(0):
+            return False
+        if self._is_point_in_widget(self._max_button, local_pos):
+            return False
+        return not any(self._is_point_in_widget(w, local_pos) for w in self._interactive_titlebar_widgets)
+
+    def _update_edge_cursor(self, local_pos: QPoint) -> None:
+        edges = self._resize_edges_for_local_pos(local_pos)
+        shape = _cursor_shape_for_edges(edges)
+        if shape is not None:
+            self.setCursor(shape)
+            self._edge_cursor_active = True
+        elif self._edge_cursor_active:
+            self.unsetCursor()
+            self._edge_cursor_active = False
+
+    def _handle_client_mouse_press(self, local_pos: QPoint, event: QMouseEvent) -> bool:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return False
+        wh = self.windowHandle()
+        edges = self._resize_edges_for_local_pos(local_pos)
+        if edges != Qt.Edge(0):
+            if wh is not None and wh.startSystemResize(edges):
+                event.accept()
+                return True
+            return False
+        if self._is_draggable_titlebar_pos(local_pos):
+            if wh is not None and wh.startSystemMove():
+                event.accept()
+                return True
+        return False
+
+    def _handle_client_mouse_dblclick(self, local_pos: QPoint, event: QMouseEvent) -> bool:
+        if event.button() == Qt.MouseButton.LeftButton and self._is_draggable_titlebar_pos(local_pos):
+            self.toggle_maximize_restore()
+            event.accept()
+            return True
+        return False
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if isinstance(watched, QWidget) and watched in self._watched_titlebar_widgets:
+            etype = event.type()
+            if etype == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+                local_pos = watched.mapTo(self, event.position().toPoint())
+                if self._handle_client_mouse_press(local_pos, event):
+                    return True
+            elif etype == QEvent.Type.MouseButtonDblClick and isinstance(event, QMouseEvent):
+                local_pos = watched.mapTo(self, event.position().toPoint())
+                if self._handle_client_mouse_dblclick(local_pos, event):
+                    return True
+            elif etype == QEvent.Type.MouseMove and isinstance(event, QMouseEvent):
+                if not self._chrome_backend.is_supported and event.buttons() == Qt.MouseButton.NoButton:
+                    local_pos = watched.mapTo(self, event.position().toPoint())
+                    self._update_edge_cursor(local_pos)
+        return super().eventFilter(watched, event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if self._handle_client_mouse_press(event.position().toPoint(), event):
+            return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if self._handle_client_mouse_dblclick(event.position().toPoint(), event):
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if not self._chrome_backend.is_supported and event.buttons() == Qt.MouseButton.NoButton:
+            self._update_edge_cursor(event.position().toPoint())
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        if self._edge_cursor_active:
+            self.unsetCursor()
+            self._edge_cursor_active = False
+        super().leaveEvent(event)
 
     def _set_nc_max_hover(self, hovered: bool) -> None:
         if self._nc_max_hovered == hovered or self._max_button is None:

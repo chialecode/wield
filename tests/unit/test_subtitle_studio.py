@@ -1019,6 +1019,14 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
     qapp.processEvents()
 
     try:
+        # Verify lazy native HWND isolation (never eagerly promotes sibling chrome widgets to Win32 HWNDs!)
+        from PySide6.QtCore import QCoreApplication
+
+        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings) is True
+        assert module.main_widget.video_surface.testAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors) is True
+        assert module.main_widget.video_surface.testAttribute(Qt.WidgetAttribute.WA_NativeWindow) is False
+        assert module.main_widget.video_surface.has_native_window() is False
+
         # Verify CSS rgba(...) semantic token parsing produces translucent (non-black) QColor
         from wield.tools.subtitle_studio.file_model import parse_theme_color
 

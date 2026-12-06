@@ -77,6 +77,7 @@ class WieldConfig(BaseModel):
     model_config = ConfigDict(extra="ignore", validate_assignment=True)
 
     theme: ThemeMode = "system"
+    follow_system_accent: StrictBool = False
     privacy_lock: StrictBool = False
     models_dir: str = ""
     custom_hf_endpoint: str = ""
@@ -180,7 +181,7 @@ def _build_default_document(config: WieldConfig) -> tomlkit.TOMLDocument:
     doc.add(tomlkit.nl())
 
     payload = config.model_dump(mode="python")
-    scalar_keys = ("theme", "privacy_lock", "models_dir", "custom_hf_endpoint")
+    scalar_keys = ("theme", "follow_system_accent", "privacy_lock", "models_dir", "custom_hf_endpoint")
     for key in scalar_keys:
         doc[key] = payload[key]
 

@@ -227,7 +227,7 @@ def compute_nchittest(
     *,
     dpr: float,
     is_maximized: bool,
-    resize_border_logical: float = 6.0,
+    resize_border_logical: float = 8.0,
     titlebar_height_logical: float = 40.0,
     max_button_rect_phys: PhysicalRect | None = None,
     interactive_rects_phys: Sequence[PhysicalRect] = (),
@@ -375,6 +375,10 @@ class WindowChromeBackend(Protocol):
         """Return True iff OS high-contrast mode is active."""
         ...
 
+    def list_child_window_rects(self, hwnd: int) -> list[tuple[int, PhysicalRect]]:
+        """Return visible native child `(child_hwnd, PhysicalRect)` pairs belonging to `hwnd`."""
+        ...
+
 
 class NullWindowChromeBackend:
     """Safe no-op `WindowChromeBackend` for non-Windows OSes, Linux CI, and offscreen tests."""
@@ -441,3 +445,6 @@ class NullWindowChromeBackend:
 
     def is_high_contrast(self) -> bool:
         return False
+
+    def list_child_window_rects(self, hwnd: int) -> list[tuple[int, PhysicalRect]]:
+        return []
