@@ -1,0 +1,784 @@
+"""Full MVP-1 desktop composition root (`WieldDesktopShell`) wiring all 3 modules and L1 Gateway.
+
+Composes:
+- `WieldTheme` (System / Light / Dark hot-switching from `config.toml`)
+- `MainDockWindow` (5-region zero-WebView Win11 native workbench shell)
+- `SubtitleStudioModule` (default active module on top Activity Rail)
+- `ModelHubModule` (managed official-source downloader on top Activity Rail)
+- `SettingsCenterModule` (appearance, paths/sources/ASR, About & Licenses on bottom Activity Rail)
+- `GatewayCoordinator` (non-blocking detached L1 Gateway bootstrap + SSE event fan-out)
+
+Enforces all architectural boundaries:
+- Zero cross-tool imports inside `wield.tools.*` (all cross-module routing happens here via signals).
+- Zero `wield.gateway` imports inside `wield-app` (loopback HTTP/SSE + `GatewayCoordinator` only).
+- Fail-closed Offline Privacy Lock synchronization across UI, `ModelHub`, `config.toml`, and L1 Gateway.
+- Clean teardown: persists pane visibility, stops `mpv`, stops SSE & download workers, checkpoints SQLite WAL.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import contextlib
+from dataclasses import replace
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any
+
+import httpx
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QApplication
+import shiboken6
+
+from wield.core.config import ConfigManager, ThemeMode, WieldConfig, config_path_for
+from wield.core.gateway_boot import GatewayCoordinator
+from wield.core.lifecycle import channel_display_name, resolve_launcher_exe, resolve_runtime_version
+from wield.core.media_store import MediaStore
+from wield.core.paths import WieldPaths
+from wield.media.mpv_backend import MpvSubprocessPlayer
+from wield.platform import BackdropKind, WindowChromeBackend
+from wield.sdk.events import (
+    GatewayEvent,
+    GatewayEventKind,
+    PrivacyLockChangedEvent,
+)
+from wield.sdk.gateway_types import (
+    DEFAULT_GATEWAY_PORT,
+    GATEWAY_EVENTS_PATH,
+    GATEWAY_PRIVACY_LOCK_PATH,
+    GATEWAY_VRAM_PANIC_FREE_PATH,
+    GATEWAY_VRAM_STATUS_PATH,
+    GatewayDiscovery,
+)
+from wield.tools.model_hub.module import ModelHubModule
+from wield.tools.settings_center import load_legal_documents
+from wield.tools.settings_center.module import SettingsCenterModule
+from wield.tools.subtitle_studio.controller import (
+    DependencyReadiness,
+    HttpAsrGatewayClient,
+    inspect_studio_dependencies,
+    parse_sse_lines,
+)
+from wield.tools.subtitle_studio.module import SubtitleStudioModule
+from wield.ui_kit.theme import WieldTheme
+from wield.workbench.main_dock import MainDockWindow
+
+_ASR_EVENT_KINDS: frozenset[GatewayEventKind] = frozenset(
+    {
+        GatewayEventKind.ASR_JOB_STARTED,
+        GatewayEventKind.ASR_SEGMENT_READY,
+        GatewayEventKind.ASR_JOB_COMPLETED,
+        GatewayEventKind.ASR_JOB_FAILED,
+    }
+)
+
+
+def resolve_install_app_root(launcher_exe: Path | None = None) -> Path | None:
+    """Resolve `$INSTDIR` from `launcher_exe` or installed `app/.venv/Scripts/python[w].exe`."""
+    effective_launcher = launcher_exe if launcher_exe is not None else resolve_launcher_exe()
+    if effective_launcher is not None:
+        return effective_launcher.expanduser().resolve().parent
+    exe = Path(sys.executable).resolve()
+    if len(exe.parents) >= 4:
+        candidate = exe.parents[3]
+        if (candidate / "LICENSE").is_file() or (candidate / "THIRD-PARTY-NOTICES.txt").is_file():
+            return candidate
+    return None
+
+
+def compute_effective_paths(base_paths: WieldPaths, config: WieldConfig) -> WieldPaths:
+    """Apply `config.models_dir` override to `base_paths` without mutating other channel directories."""
+    raw_models = config.models_dir.strip()
+    if raw_models:
+        return replace(base_paths, models=Path(raw_models).expanduser().resolve())
+    return base_paths
+
+
+class WieldDesktopShell(QObject):
+    """Composition root assembling `MainDockWindow`, 3 MVP-1 modules, storage, and detached L1 Gateway."""
+
+    gateway_connected = Signal(object)  # GatewayDiscovery
+    gateway_boot_failed = Signal(str)
+    gateway_event_received = Signal(object)  # GatewayEvent
+    vram_status_received = Signal(object)  # dict[str, object]
+
+    def __init__(
+        self,
+        *,
+        paths: WieldPaths,
+        version: str | None = None,
+        launcher_exe: Path | None = None,
+        icon: QIcon | None = None,
+        hide_on_close: bool = True,
+        chrome_backend: WindowChromeBackend | None = None,
+        backdrop: BackdropKind = "mica_alt",
+        on_window_state_change: Callable[[bool], None] | None = None,
+        auto_start_gateway: bool = True,
+        gateway_coordinator: GatewayCoordinator | None = None,
+        gateway_preferred_port: int = DEFAULT_GATEWAY_PORT,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._base_paths = paths
+        self._base_paths.ensure_dirs()
+        self._launcher_exe = launcher_exe if launcher_exe is not None else resolve_launcher_exe()
+        self._version = version if version is not None else resolve_runtime_version(launcher_exe=self._launcher_exe)
+        self._on_window_state_change = on_window_state_change
+
+        self._config_manager = ConfigManager(config_path_for(self._base_paths))
+        self._config: WieldConfig = self._config_manager.load()
+        self._effective_paths: WieldPaths = compute_effective_paths(self._base_paths, self._config)
+        with contextlib.suppress(OSError):
+            self._effective_paths.models.mkdir(parents=True, exist_ok=True)
+
+        self._media_store = MediaStore(self._base_paths.workspace / "workspace.db")
+
+        self._theme = WieldTheme(
+            mode=self._config.theme,
+            chrome_backend=chrome_backend,
+            parent=self,
+        )
+        app_inst = QApplication.instance()
+        if isinstance(app_inst, QApplication):
+            self._theme.apply_to_application(app_inst)
+
+        display_name = channel_display_name(self._base_paths.channel)
+        self._main_dock = MainDockWindow(
+            theme=self._theme,
+            chrome_backend=chrome_backend,
+            backdrop=backdrop,
+            hide_on_close=hide_on_close,
+            window_title_prefix=display_name,
+        )
+        if icon is not None:
+            self._main_dock.setWindowIcon(icon)
+
+        # Fail-closed Privacy Lock initialization before registering modules.
+        self._main_dock.set_privacy_lock(bool(self._config.privacy_lock), emit_signal=False)
+
+        # Instantiate all 3 MVP-1 modules (zero cross-tool imports).
+        self._subtitle_studio = SubtitleStudioModule(
+            media_store=self._media_store,
+            theme=self._theme,
+            config=self._config,
+            config_manager=self._config_manager,
+            paths=self._effective_paths,
+            readiness_checker=self._check_studio_readiness,
+            parent=self,
+        )
+        self._model_hub = ModelHubModule(
+            paths=self._base_paths,
+            theme=self._theme,
+            config_manager=self._config_manager,
+            parent=self,
+        )
+        legal_docs = load_legal_documents(app_root=resolve_install_app_root(self._launcher_exe))
+        self._settings_center = SettingsCenterModule(
+            paths=self._base_paths,
+            theme=self._theme,
+            config_manager=self._config_manager,
+            version=self._version,
+            legal_documents=legal_docs,
+            on_theme_changed=self._on_theme_mode_changed,
+            parent=self,
+        )
+
+        # Register modules into MainDockWindow: Subtitle Studio first (default active).
+        self._subtitle_studio.register_on(self._main_dock, position="top")
+        self._model_hub.register_on(self._main_dock)
+        self._settings_center.register_on(self._main_dock)
+        self._main_dock.activate_module("subtitle_studio")
+
+        # Restore persisted pane visibility preferences.
+        self._saved_left_visible = bool(self._config.subtitle_studio.left_sidebar_visible)
+        self._saved_right_visible = bool(self._config.subtitle_studio.right_sidebar_visible)
+        self._saved_bottom_visible = bool(self._config.subtitle_studio.bottom_bar_visible)
+        self._main_dock.set_left_sidebar_visible(self._saved_left_visible)
+        self._main_dock.set_right_sidebar_visible(self._saved_right_visible)
+        self._main_dock.set_bottom_bar_visible(self._saved_bottom_visible, module_id="subtitle_studio")
+
+        # L1 Gateway coordinator & background SSE state
+        self._gateway_coordinator = (
+            gateway_coordinator
+            if gateway_coordinator is not None
+            else GatewayCoordinator(
+                self._base_paths,
+                config_path=self._config_manager.path,
+                preferred_port=gateway_preferred_port,
+                version=self._version,
+                launcher_exe=self._launcher_exe,
+            )
+        )
+        self._state_lock = threading.RLock()
+        self._privacy_lock_state: bool = bool(self._config.privacy_lock)
+        self._user_toggled_privacy_lock: bool = False
+        self._gateway_discovery: GatewayDiscovery | None = None
+        self._stop_event = threading.Event()
+        self._gateway_thread: threading.Thread | None = None
+        self._active_sse_client: httpx.Client | None = None
+        self._last_sse_sequence: int = 0
+        self._last_forwarded_asr_seq: int = 0
+        self._syncing_config = False
+        self._closed = False
+
+        self._wire_host_signals()
+        self._sync_subtitle_player_paths()
+
+        if auto_start_gateway:
+            self.start_gateway_bootstrap()
+
+    # ------------------------------------------------------------------
+    # Public Properties
+    # ------------------------------------------------------------------
+
+    @property
+    def paths(self) -> WieldPaths:
+        return self._base_paths
+
+    @property
+    def effective_paths(self) -> WieldPaths:
+        return self._effective_paths
+
+    @property
+    def config_manager(self) -> ConfigManager:
+        return self._config_manager
+
+    @property
+    def config(self) -> WieldConfig:
+        return self._config
+
+    @property
+    def media_store(self) -> MediaStore:
+        return self._media_store
+
+    @property
+    def theme(self) -> WieldTheme:
+        return self._theme
+
+    @property
+    def main_dock(self) -> MainDockWindow:
+        return self._main_dock
+
+    @property
+    def subtitle_studio(self) -> SubtitleStudioModule:
+        return self._subtitle_studio
+
+    @property
+    def model_hub(self) -> ModelHubModule:
+        return self._model_hub
+
+    @property
+    def settings_center(self) -> SettingsCenterModule:
+        return self._settings_center
+
+    @property
+    def gateway_coordinator(self) -> GatewayCoordinator:
+        return self._gateway_coordinator
+
+    @property
+    def gateway_discovery(self) -> GatewayDiscovery | None:
+        with self._state_lock:
+            return self._gateway_discovery
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    # ------------------------------------------------------------------
+    # Window Presentation & Lifecycle Helpers
+    # ------------------------------------------------------------------
+
+    def is_window_open(self) -> bool:
+        if self._closed or not shiboken6.isValid(self._main_dock):
+            return False
+        return bool(self._main_dock.isVisible())
+
+    def present(self) -> None:
+        """Show, restore, raise, and focus `MainDockWindow`."""
+        if self._closed or not shiboken6.isValid(self._main_dock):
+            return
+        if self._main_dock.isMinimized():
+            self._main_dock.showNormal()
+        else:
+            self._main_dock.show()
+        self._main_dock.raise_()
+        self._main_dock.activateWindow()
+        if self._on_window_state_change is not None:
+            self._on_window_state_change(True)
+
+    def is_busy(self) -> tuple[bool, str]:
+        """Return `(True, reason)` if active transcription or asset downloads would be interrupted."""
+        if self._closed:
+            return False, ""
+        if self._subtitle_studio.controller.asr_state.active:
+            return True, "正在进行离线字幕识别"
+        hub_summary = self._model_hub.controller.summary()
+        if hub_summary.active_download_count > 0 or hub_summary.bundle_running:
+            return True, "正在下载模型或组件"
+        return False, ""
+
+    # ------------------------------------------------------------------
+    # Cross-Module Host Signal Wiring (Zero Cross-Tool Imports)
+    # ------------------------------------------------------------------
+
+    def _wire_host_signals(self) -> None:
+        self._model_hub.asset_changed.connect(self._on_model_hub_asset_changed)
+        self._model_hub.config_changed.connect(self._on_model_hub_config_changed)
+        self._settings_center.config_changed.connect(self._on_settings_config_changed)
+
+        self._main_dock.privacy_lock_toggled.connect(self._on_privacy_lock_toggled)
+        self._main_dock.panic_free_vram_requested.connect(self._on_panic_free_vram_requested)
+        self._main_dock.left_sidebar_toggled.connect(self._on_left_sidebar_toggled)
+        self._main_dock.right_sidebar_toggled.connect(self._on_right_sidebar_toggled)
+        self._main_dock.bottom_bar_toggled.connect(self._on_bottom_bar_toggled)
+        self._main_dock.window_visibility_changed.connect(self._on_window_visibility_changed)
+
+        self.gateway_connected.connect(self._on_gateway_connected)
+        self.gateway_boot_failed.connect(self._on_gateway_boot_failed)
+        self.gateway_event_received.connect(self.apply_gateway_event)
+        self.vram_status_received.connect(self._apply_vram_status_snapshot)
+
+    def _check_studio_readiness(self) -> DependencyReadiness:
+        return inspect_studio_dependencies(self._effective_paths, self._config)
+
+    def _sync_subtitle_player_paths(self) -> DependencyReadiness:
+        """Refresh Subtitle Studio dependency badges and update `MpvSubprocessPlayer` paths dynamically."""
+        readiness = self._subtitle_studio.refresh_readiness()
+        player = self._subtitle_studio.controller.player
+        if isinstance(player, MpvSubprocessPlayer):
+            player._mpv_path = readiness.mpv_path
+            player._ffprobe_path = readiness.ffprobe_path
+        return readiness
+
+    def _apply_config_to_studio(self, cfg: WieldConfig) -> None:
+        self._config = cfg.model_copy(deep=True)
+        self._effective_paths = compute_effective_paths(self._base_paths, self._config)
+        with contextlib.suppress(OSError):
+            self._effective_paths.models.mkdir(parents=True, exist_ok=True)
+        ctrl = self._subtitle_studio.controller
+        ctrl._config = self._config
+        ctrl._paths = self._effective_paths
+        self._sync_subtitle_player_paths()
+
+    def _on_model_hub_asset_changed(self, _asset_id: str) -> None:
+        if self._closed:
+            return
+        self._apply_config_to_studio(self._config_manager.load())
+
+    def _on_model_hub_config_changed(self, cfg_obj: object) -> None:
+        if self._closed or self._syncing_config or not isinstance(cfg_obj, WieldConfig):
+            return
+        self._syncing_config = True
+        try:
+            self._apply_config_to_studio(cfg_obj)
+            self._settings_center.reload_config(cfg_obj)
+        finally:
+            self._syncing_config = False
+
+    def _on_settings_config_changed(self, cfg_obj: object) -> None:
+        if self._closed or self._syncing_config or not isinstance(cfg_obj, WieldConfig):
+            return
+        self._syncing_config = True
+        try:
+            self._apply_config_to_studio(cfg_obj)
+            self._model_hub.controller.reload_config()
+        finally:
+            self._syncing_config = False
+
+    def _on_theme_mode_changed(self, _mode: ThemeMode) -> None:
+        app_inst = QApplication.instance()
+        if isinstance(app_inst, QApplication):
+            self._theme.apply_to_application(app_inst)
+
+    def _on_left_sidebar_toggled(self, visible: bool) -> None:
+        self._saved_left_visible = bool(visible)
+        self._persist_pane_visibility()
+
+    def _on_right_sidebar_toggled(self, visible: bool) -> None:
+        self._saved_right_visible = bool(visible)
+        self._persist_pane_visibility()
+
+    def _on_bottom_bar_toggled(self, module_id: str, visible: bool) -> None:
+        if module_id == "subtitle_studio":
+            self._saved_bottom_visible = bool(visible)
+            self._persist_pane_visibility()
+
+    def _persist_pane_visibility(self) -> None:
+        left_vis = self._saved_left_visible
+        right_vis = self._saved_right_visible
+        bottom_vis = self._saved_bottom_visible
+
+        def _apply(cfg: WieldConfig) -> WieldConfig:
+            cfg.subtitle_studio.left_sidebar_visible = left_vis
+            cfg.subtitle_studio.right_sidebar_visible = right_vis
+            cfg.subtitle_studio.bottom_bar_visible = bottom_vis
+            return cfg
+
+        with contextlib.suppress(OSError):
+            updated = self._config_manager.update(_apply)
+            self._config = updated
+            self._subtitle_studio.controller._config.subtitle_studio.left_sidebar_visible = left_vis
+            self._subtitle_studio.controller._config.subtitle_studio.right_sidebar_visible = right_vis
+            self._subtitle_studio.controller._config.subtitle_studio.bottom_bar_visible = bottom_vis
+
+    def _on_window_visibility_changed(self, visible: bool) -> None:
+        if self._closed or not shiboken6.isValid(self._main_dock):
+            return
+        minimized = bool(self._main_dock.isMinimized())
+        effectively_open = bool(visible or minimized)
+        if not effectively_open:
+            # Hide-to-tray: pause active mpv playback cleanly so audio never plays invisibly.
+            if self._subtitle_studio.controller.player.is_running:
+                self._subtitle_studio.controller.pause()
+        if self._on_window_state_change is not None:
+            self._on_window_state_change(effectively_open)
+
+    # ------------------------------------------------------------------
+    # Fail-Closed Offline Privacy Lock & Panic Free VRAM Sync
+    # ------------------------------------------------------------------
+
+    def _persist_privacy_lock(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        with self._state_lock:
+            self._privacy_lock_state = flag
+
+        def _apply(cfg: WieldConfig) -> WieldConfig:
+            cfg.privacy_lock = flag
+            return cfg
+
+        with contextlib.suppress(OSError):
+            updated = self._config_manager.update(_apply)
+            self._config = updated
+            self._subtitle_studio.controller._config.privacy_lock = flag
+
+    def _on_privacy_lock_toggled(self, enabled: bool) -> None:
+        if self._closed:
+            return
+        flag = bool(enabled)
+        with self._state_lock:
+            self._user_toggled_privacy_lock = True
+            self._privacy_lock_state = flag
+        self._persist_privacy_lock(flag)
+        # Ensure ModelHub enforces lock immediately (idempotent with ModelHubModule.register_on).
+        self._model_hub.set_privacy_lock(flag)
+        self._post_privacy_lock_async(flag, reason="user_toggle")
+
+    def _post_privacy_lock_async(self, enabled: bool, *, reason: str) -> None:
+        with self._state_lock:
+            disc = self._gateway_discovery
+        if disc is None:
+            return
+
+        def _worker(base_url: str) -> None:
+            with contextlib.suppress(httpx.HTTPError, OSError):
+                with httpx.Client(trust_env=False, timeout=2.0) as client:
+                    client.post(
+                        f"{base_url}{GATEWAY_PRIVACY_LOCK_PATH}",
+                        json={"enabled": bool(enabled), "reason": reason},
+                    )
+
+        threading.Thread(
+            target=_worker,
+            args=(disc.base_url,),
+            name="wield-privacy-lock-sync",
+            daemon=True,
+        ).start()
+
+    def _on_panic_free_vram_requested(self) -> None:
+        if self._closed:
+            return
+        with self._state_lock:
+            disc = self._gateway_discovery
+        if disc is None:
+            return
+
+        def _worker(base_url: str) -> None:
+            try:
+                with httpx.Client(trust_env=False, timeout=5.0) as client:
+                    resp = client.post(f"{base_url}{GATEWAY_VRAM_PANIC_FREE_PATH}")
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    if isinstance(payload, dict) and isinstance(payload.get("status"), dict):
+                        self._emit_if_alive(self.vram_status_received, payload["status"])
+            except (httpx.HTTPError, ValueError, OSError):
+                pass
+
+        threading.Thread(
+            target=_worker,
+            args=(disc.base_url,),
+            name="wield-panic-free-vram",
+            daemon=True,
+        ).start()
+
+    # ------------------------------------------------------------------
+    # Background L1 Gateway Bootstrap & Unified SSE Event Fan-Out
+    # ------------------------------------------------------------------
+
+    def _emit_if_alive(self, sig: Any, value: object) -> None:
+        if not self._closed and not self._stop_event.is_set() and shiboken6.isValid(self):
+            sig.emit(value)
+
+    def start_gateway_bootstrap(self) -> None:
+        """Non-blockingly boot/discover L1 Gateway on a background thread and subscribe to SSE."""
+        with self._state_lock:
+            if self._closed:
+                return
+            if self._gateway_thread is not None and self._gateway_thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._main_dock.status_bar.set_gateway_status(
+                False,
+                port=self._gateway_coordinator.preferred_port,
+                state="connecting",
+            )
+            thread = threading.Thread(
+                target=self._gateway_worker_loop,
+                name="wield-gateway-bootstrap-sse",
+                daemon=True,
+            )
+            self._gateway_thread = thread
+            thread.start()
+
+    def _reconcile_privacy_lock_with_gateway(self, disc: GatewayDiscovery) -> None:
+        with self._state_lock:
+            desired_lock = self._privacy_lock_state
+            user_toggled = self._user_toggled_privacy_lock
+        try:
+            with httpx.Client(trust_env=False, timeout=1.5) as client:
+                resp = client.get(f"{disc.base_url}{GATEWAY_PRIVACY_LOCK_PATH}")
+                gw_locked = bool(resp.json().get("enabled", False)) if resp.status_code == 200 else False
+                if user_toggled:
+                    if gw_locked != desired_lock:
+                        client.post(
+                            f"{disc.base_url}{GATEWAY_PRIVACY_LOCK_PATH}",
+                            json={"enabled": desired_lock, "reason": "shell_user_toggle_sync"},
+                        )
+                elif desired_lock and not gw_locked:
+                    client.post(
+                        f"{disc.base_url}{GATEWAY_PRIVACY_LOCK_PATH}",
+                        json={"enabled": True, "reason": "shell_fail_closed_sync"},
+                    )
+                elif gw_locked and not desired_lock:
+                    # Fail-closed: adopt already-locked gateway state on shell & ModelHub.
+                    self._emit_if_alive(
+                        self.gateway_event_received,
+                        GatewayEvent(
+                            event_type=GatewayEventKind.PRIVACY_LOCK_CHANGED,
+                            timestamp_utc="",
+                            sequence=0,
+                            payload=PrivacyLockChangedEvent(
+                                timestamp_utc="",
+                                enabled=True,
+                                reason="gateway_fail_closed_sync",
+                            ),
+                        ),
+                    )
+        except (httpx.HTTPError, ValueError, OSError):
+            pass
+
+    def _fetch_initial_vram_status(self, disc: GatewayDiscovery) -> None:
+        try:
+            with httpx.Client(trust_env=False, timeout=1.5) as client:
+                resp = client.get(f"{disc.base_url}{GATEWAY_VRAM_STATUS_PATH}")
+            if resp.status_code == 200:
+                payload = resp.json()
+                if isinstance(payload, dict):
+                    self._emit_if_alive(self.vram_status_received, payload)
+        except (httpx.HTTPError, ValueError, OSError):
+            pass
+
+    def _gateway_worker_loop(self) -> None:
+        with self._state_lock:
+            initial_lock = self._privacy_lock_state
+            models_dir = self._effective_paths.models
+        try:
+            disc = self._gateway_coordinator.ensure_running(
+                privacy_lock=initial_lock,
+                models_dir=models_dir,
+            )
+        except Exception as exc:
+            self._emit_if_alive(self.gateway_boot_failed, str(exc))
+            return
+
+        if self._stop_event.is_set() or self._closed:
+            return
+
+        with self._state_lock:
+            self._gateway_discovery = disc
+
+        self._reconcile_privacy_lock_with_gateway(disc)
+        self._fetch_initial_vram_status(disc)
+        self._emit_if_alive(self.gateway_connected, disc)
+
+        # Stream L1 SSE events until shutdown (with clean reconnect backoff).
+        stream_timeout = httpx.Timeout(connect=3.0, read=None, write=3.0, pool=3.0)
+        while not self._stop_event.is_set() and not self._closed:
+            headers: dict[str, str] = {"Accept": "text/event-stream"}
+            if self._last_sse_sequence > 0:
+                headers["Last-Event-ID"] = str(self._last_sse_sequence)
+
+            sse_client = httpx.Client(
+                base_url=disc.base_url,
+                trust_env=False,
+                timeout=stream_timeout,
+            )
+            with self._state_lock:
+                if self._stop_event.is_set() or self._closed:
+                    sse_client.close()
+                    return
+                self._active_sse_client = sse_client
+
+            try:
+                with sse_client.stream("GET", GATEWAY_EVENTS_PATH, headers=headers) as resp:
+                    resp.raise_for_status()
+
+                    def _bounded_lines() -> Any:
+                        for line in resp.iter_lines():
+                            if self._stop_event.is_set() or self._closed:
+                                break
+                            yield line
+
+                    for event in parse_sse_lines(_bounded_lines()):
+                        if self._stop_event.is_set() or self._closed:
+                            break
+                        if event.sequence > self._last_sse_sequence:
+                            self._last_sse_sequence = event.sequence
+                        self._emit_if_alive(self.gateway_event_received, event)
+            except Exception:
+                if self._stop_event.is_set() or self._closed:
+                    break
+                time.sleep(0.5)
+            finally:
+                with self._state_lock:
+                    if self._active_sse_client is sse_client:
+                        self._active_sse_client = None
+                with contextlib.suppress(Exception):
+                    sse_client.close()
+
+    def _on_gateway_connected(self, disc_obj: object) -> None:
+        if self._closed or not isinstance(disc_obj, GatewayDiscovery):
+            return
+        self._main_dock.status_bar.set_gateway_status(
+            True,
+            host=disc_obj.host,
+            port=disc_obj.port,
+        )
+        self._bind_studio_gateway_url(disc_obj.base_url)
+
+    def _on_gateway_boot_failed(self, _detail: str) -> None:
+        if self._closed:
+            return
+        self._main_dock.status_bar.set_gateway_status(
+            False,
+            port=self._gateway_coordinator.preferred_port,
+            state="error",
+        )
+
+    def _bind_studio_gateway_url(self, base_url: str) -> None:
+        """Bind `SubtitleStudioController`'s HTTP ASR client to the live gateway URL."""
+        ctrl = self._subtitle_studio.controller
+        if ctrl.uses_injected_gateway:
+            return
+        existing = ctrl._gateway_client
+        if isinstance(existing, HttpAsrGatewayClient) and existing.base_url == base_url.rstrip("/"):
+            return
+        if existing is not None:
+            with contextlib.suppress(Exception):
+                existing.close()
+        ctrl._gateway_client = HttpAsrGatewayClient(base_url=base_url)
+
+    def _apply_vram_status_snapshot(self, payload_obj: object) -> None:
+        if self._closed or not isinstance(payload_obj, dict):
+            return
+        telemetry = payload_obj.get("telemetry")
+        if not isinstance(telemetry, dict):
+            return
+        global_vram = telemetry.get("global_vram")
+        if not isinstance(global_vram, dict):
+            return
+        used_mb = int(float(global_vram.get("used_mib", 0.0) or 0.0))
+        total_mb = int(float(global_vram.get("total_mib", 0.0) or 0.0))
+        sysmem = telemetry.get("sysmem_alert")
+        shared_mb = int(float(sysmem.get("shared_mib", 0.0) or 0.0)) if isinstance(sysmem, dict) else 0
+        raw_slots = payload_obj.get("active_slot_ids")
+        active_slots = [str(s) for s in raw_slots] if isinstance(raw_slots, list) else []
+        self._main_dock.status_bar.set_vram_usage(
+            used_mb,
+            total_mb,
+            shared_used_mb=shared_mb,
+            active_slots=active_slots,
+        )
+
+    def apply_gateway_event(self, event_obj: object) -> None:
+        """Fan out a typed L1 `GatewayEvent` across `MainDockWindow`, `ModelHub`, and `SubtitleStudio`."""
+        if self._closed or not isinstance(event_obj, GatewayEvent):
+            return
+
+        self._main_dock.apply_gateway_event(event_obj)
+        self._model_hub.apply_gateway_event(event_obj)
+
+        if isinstance(event_obj.payload, PrivacyLockChangedEvent):
+            if bool(self._config.privacy_lock) != bool(event_obj.payload.enabled):
+                self._persist_privacy_lock(event_obj.payload.enabled)
+
+        if event_obj.event_type in _ASR_EVENT_KINDS:
+            # Forward ASR events to SubtitleStudio when its dedicated SSE thread is not active,
+            # deduplicating by sequence so streaming segments are never appended twice.
+            ctrl = self._subtitle_studio.controller
+            studio_sse = ctrl._sse_thread
+            studio_sse_active = studio_sse is not None and studio_sse.is_alive()
+            if not studio_sse_active:
+                if event_obj.sequence == 0 or event_obj.sequence > self._last_forwarded_asr_seq:
+                    if event_obj.sequence > 0:
+                        self._last_forwarded_asr_seq = event_obj.sequence
+                    ctrl.handle_gateway_event(event_obj)
+
+    # ------------------------------------------------------------------
+    # Clean Teardown
+    # ------------------------------------------------------------------
+
+    def close_all(self, *, shutdown_gateway: bool = False) -> None:
+        """Persist pane visibility, stop `mpv`/SSE/downloads, checkpoint SQLite WAL, and close window."""
+        if self._closed:
+            return
+        self._closed = True
+        self._stop_event.set()
+
+        self._persist_pane_visibility()
+
+        with self._state_lock:
+            sse_client = self._active_sse_client
+            self._active_sse_client = None
+            gw_thread = self._gateway_thread
+            self._gateway_thread = None
+
+        if sse_client is not None:
+            with contextlib.suppress(Exception):
+                sse_client.close()
+        if gw_thread is not None and gw_thread.is_alive() and gw_thread is not threading.current_thread():
+            gw_thread.join(timeout=2.0)
+
+        with contextlib.suppress(Exception):
+            self._subtitle_studio.close()
+        with contextlib.suppress(Exception):
+            self._model_hub.shutdown()
+        if shiboken6.isValid(self._main_dock):
+            with contextlib.suppress(Exception):
+                self._main_dock.force_close()
+        with contextlib.suppress(Exception):
+            self._media_store.close(checkpoint=True)
+        with contextlib.suppress(Exception):
+            self._config_manager.stop_watching()
+
+        if shutdown_gateway:
+            with contextlib.suppress(Exception):
+                self._gateway_coordinator.shutdown_discovered(timeout_s=3.0)
+
+
+__all__ = [
+    "WieldDesktopShell",
+    "compute_effective_paths",
+    "resolve_install_app_root",
+]
