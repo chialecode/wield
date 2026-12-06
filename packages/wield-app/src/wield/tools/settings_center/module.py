@@ -1,4 +1,4 @@
-"""`MainDockWindow` registration facade for Wield's native Settings & About Center (`settings_center`)."""
+"""`MainDockWindow` registration facade for Wield's categorized Settings & About Center (`settings_center`)."""
 
 from __future__ import annotations
 
@@ -6,8 +6,10 @@ from PySide6.QtCore import QObject, Signal
 
 from wield.core.config import ConfigManager, WieldConfig
 from wield.core.paths import WieldPaths
-from wield.tools.settings_center import LegalDocuments
+from wield.tools.settings_center import LegalDocuments, SettingsCategoryId, parse_settings_category
+from wield.tools.settings_center.left_sidebar import SettingsCenterLeftSidebar
 from wield.tools.settings_center.panel import (
+    DirectoryOpener,
     DirPicker,
     FilePicker,
     SettingsCenterPanel,
@@ -18,10 +20,11 @@ from wield.workbench.main_dock import MainDockWindow, ModuleRegistration
 
 
 class SettingsCenterModule(QObject):
-    """Workbench module facade registering `settings_center` (`dock_only`) at the bottom of the rail."""
+    """Workbench module facade registering `settings_center` (`dock_only`) with left category navigation."""
 
     theme_mode_changed = Signal(str)
     config_changed = Signal(object)
+    category_changed = Signal(str)
 
     def __init__(
         self,
@@ -34,9 +37,11 @@ class SettingsCenterModule(QObject):
         on_theme_changed: ThemeSwitchCallback | None = None,
         file_picker: FilePicker | None = None,
         dir_picker: DirPicker | None = None,
+        directory_opener: DirectoryOpener | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
+        self._left_sidebar = SettingsCenterLeftSidebar(theme=theme)
         self._panel = SettingsCenterPanel(
             paths=paths,
             theme=theme,
@@ -46,13 +51,25 @@ class SettingsCenterModule(QObject):
             on_theme_changed=on_theme_changed,
             file_picker=file_picker,
             dir_picker=dir_picker,
+            directory_opener=directory_opener,
         )
+        self._left_sidebar.category_selected.connect(self._on_sidebar_category_selected)
+        self._panel.category_changed.connect(self._on_panel_category_changed)
         self._panel.theme_mode_changed.connect(self.theme_mode_changed.emit)
         self._panel.config_changed.connect(self.config_changed.emit)
 
     @property
+    def left_sidebar(self) -> SettingsCenterLeftSidebar:
+        return self._left_sidebar
+
+    @property
     def panel(self) -> SettingsCenterPanel:
         return self._panel
+
+    def select_category(self, category_id: SettingsCategoryId) -> None:
+        """Select a settings category in both the sidebar and main stacked panel."""
+        self._left_sidebar.set_category(category_id, emit_signal=False)
+        self._panel.set_category(category_id)
 
     def reload_config(self, config: WieldConfig | None = None) -> None:
         if config is not None:
@@ -61,17 +78,25 @@ class SettingsCenterModule(QObject):
             self._panel.reload_from_disk()
 
     def register_on(self, main_dock: MainDockWindow) -> ModuleRegistration:
-        """Register `settings_center` (`dock_only`, bottom rail slot) on `MainDockWindow`."""
+        """Register `settings_center` (`dock_only`, bottom rail slot) with categorized `left_sidebar`."""
         return main_dock.register_module(
             "settings_center",
             "设置",
             "settings_center",
             main_widget=self._panel,
-            left_sidebar=None,
+            left_sidebar=self._left_sidebar,
             right_sidebar=None,
             bottom_bar=None,
             position="bottom",
         )
+
+    def _on_sidebar_category_selected(self, category_id: str) -> None:
+        self._panel.set_category(category_id)
+
+    def _on_panel_category_changed(self, category_id: str) -> None:
+        valid = parse_settings_category(category_id)
+        self._left_sidebar.set_category(valid, emit_signal=False)
+        self.category_changed.emit(valid)
 
 
 __all__ = ["SettingsCenterModule"]
