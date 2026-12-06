@@ -833,14 +833,14 @@ def test_settings_pure_python_legal_documents_and_config_update(tmp_path: Path) 
     assert updated.asr.num_threads == 8
     assert default_model_id_for_engine("sensevoice") == "sensevoice-small-int8"
     assert default_model_id_for_engine("paraformer") == "paraformer-zh-int8"
-    assert default_model_id_for_engine("whisper") == ""
+    assert default_model_id_for_engine("whisper") == "whisper-large-v3-turbo-int8"
     assert engine_matches_model_id("paraformer", "paraformer-zh-int8") is True
     assert engine_matches_model_id("paraformer", "sensevoice-small-int8") is False
 
-    # Switching to whisper clears incompatible model_id; switching back to sensevoice restores default.
+    # Switching to whisper selects the curated whisper model; switching back to sensevoice restores default.
     whisper_cfg = apply_settings_update(mgr, asr_engine="whisper")
     assert whisper_cfg.asr.default_engine == "whisper"
-    assert whisper_cfg.asr.default_model_id == ""
+    assert whisper_cfg.asr.default_model_id == "whisper-large-v3-turbo-int8"
     sv_cfg = apply_settings_update(mgr, asr_engine="sensevoice")
     assert sv_cfg.asr.default_engine == "sensevoice"
     assert sv_cfg.asr.default_model_id == "sensevoice-small-int8"
@@ -903,7 +903,9 @@ def _gui_case_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: P
     # Category filter buttons filter cards cleanly
     hub.left_sidebar.category_button("asr_model").click()
     qapp.processEvents()
-    assert hub.main_panel.visible_asset_ids() == ["sensevoice-small-int8", "paraformer-zh-int8"]
+    assert hub.main_panel.visible_asset_ids() == [
+        spec.asset_id for spec in MANAGED_ASSETS if spec.kind == AssetKind.ASR_MODEL
+    ]
 
     hub.left_sidebar.category_button("binary_tool").click()
     qapp.processEvents()
@@ -1253,7 +1255,7 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
     assert "已保存" in settings.panel.feedback_label.text()
     assert config_events
 
-    # Switching to whisper in UI also clears incompatible default_model_id
+    # Switching to whisper in UI selects the curated whisper model
     whisper_idx = settings.panel.asr_engine_combo.findData("whisper")
     assert whisper_idx >= 0
     settings.panel.asr_engine_combo.setCurrentIndex(whisper_idx)
@@ -1261,7 +1263,7 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
     qapp.processEvents()
     saved_whisper = load_config(config_path_for(paths))
     assert saved_whisper.asr.default_engine == "whisper"
-    assert saved_whisper.asr.default_model_id == ""
+    assert saved_whisper.asr.default_model_id == "whisper-large-v3-turbo-int8"
 
     # 3. About & Open Source Licenses viewer (DEC-003)
     settings.left_sidebar.category_button("about").click()

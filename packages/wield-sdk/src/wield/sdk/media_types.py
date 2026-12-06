@@ -23,7 +23,13 @@ class AsrEngineKind(StrEnum):
 
     SENSEVOICE = "sensevoice"
     PARAFORMER = "paraformer"
+    FIRERED_ASR2_CTC = "firered_asr2_ctc"
+    FIRERED_ASR2_AED = "firered_asr2_aed"
+    FUNASR_NANO = "funasr_nano"
+    QWEN3_ASR = "qwen3_asr"
     WHISPER = "whisper"
+    TRANSDUCER = "transducer"
+    COHERE_TRANSCRIBE = "cohere_transcribe"
 
 
 class PlaybackState(StrEnum):

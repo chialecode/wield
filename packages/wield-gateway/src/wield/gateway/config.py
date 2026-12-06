@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field
 import ipaddress
 import json
 import os
@@ -66,6 +66,7 @@ class RuntimeConfigOverrides:
     ffmpeg_path: Path | None = None
     asr_num_threads: int | None = None
     privacy_lock: bool | None = None
+    custom_asr_targets: Mapping[str, str] = field(default_factory=dict)
 
 
 def read_runtime_config_overrides(config_file: Path | None) -> RuntimeConfigOverrides:
@@ -107,11 +108,29 @@ def read_runtime_config_overrides(config_file: Path | None) -> RuntimeConfigOver
     if isinstance(raw_privacy, bool):
         privacy_lock = raw_privacy
 
+    custom_asr_targets: dict[str, str] = {}
+    raw_custom_models = parsed.get("custom_asr_models")
+    if isinstance(raw_custom_models, list):
+        for entry in raw_custom_models:
+            if not isinstance(entry, dict):
+                continue
+            rel_target = entry.get("relative_target")
+            if not isinstance(rel_target, str) or not rel_target.strip():
+                continue
+            cleaned_target = rel_target.strip()
+            asset_id = entry.get("asset_id")
+            if isinstance(asset_id, str) and asset_id.strip():
+                custom_asr_targets[asset_id.strip()] = cleaned_target
+            hf_repo_id = entry.get("hf_repo_id")
+            if isinstance(hf_repo_id, str) and hf_repo_id.strip():
+                custom_asr_targets[hf_repo_id.strip()] = cleaned_target
+
     return RuntimeConfigOverrides(
         models_dir=models_dir,
         ffmpeg_path=ffmpeg_path,
         asr_num_threads=asr_num_threads,
         privacy_lock=privacy_lock,
+        custom_asr_targets=custom_asr_targets,
     )
 
 

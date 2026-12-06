@@ -20,6 +20,7 @@ import argparse
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 import importlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,18 @@ DEFAULT_MIN_SILENCE_SEC = 0.5
 DEFAULT_MIN_SPEECH_SEC = 0.25
 DEFAULT_MAX_SPEECH_SEC = 20.0
 DEFAULT_VAD_BUFFER_SEC = 60.0
+
+SUPPORTED_ASR_ENGINES: tuple[str, ...] = (
+    "sensevoice",
+    "paraformer",
+    "firered_asr2_ctc",
+    "firered_asr2_aed",
+    "funasr_nano",
+    "qwen3_asr",
+    "whisper",
+    "transducer",
+    "cohere_transcribe",
+)
 
 _SENSEVOICE_TAG_RE = re.compile(r"<\|[^|>]+\|>")
 
@@ -300,32 +313,191 @@ def resolve_vad_model_path(vad_path: Path) -> Path:
     raise FileNotFoundError(f"Silero VAD ONNX model not found at {vad_path}")
 
 
+def _iter_model_dirs(model_dir: Path) -> Iterator[Path]:
+    """Yield `model_dir` followed by immediate child directories in deterministic order."""
+    if not model_dir.is_dir():
+        raise FileNotFoundError(f"ASR model directory not found: {model_dir}")
+    yield model_dir
+    for child in sorted(model_dir.iterdir()):
+        if child.is_dir():
+            yield child
+
+
+def _find_onnx_file(
+    directory: Path,
+    *,
+    exact_candidates: Sequence[str] = (),
+    glob_patterns: Sequence[str] = (),
+    exclude_prefixes: Sequence[str] = (),
+) -> Path | None:
+    """Locate an ONNX file inside `directory`, strictly preferring `.int8.onnx` over FP32."""
+    for name in exact_candidates:
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+
+    excluded_lower = tuple(prefix.lower() for prefix in exclude_prefixes)
+    matched: list[Path] = []
+    seen: set[Path] = set()
+    for pattern in glob_patterns:
+        for candidate in directory.glob(pattern):
+            if not candidate.is_file() or candidate in seen:
+                continue
+            lower_name = candidate.name.lower()
+            if not lower_name.endswith(".onnx"):
+                continue
+            if excluded_lower and any(lower_name.startswith(prefix) for prefix in excluded_lower):
+                continue
+            seen.add(candidate)
+            matched.append(candidate)
+
+    if not matched:
+        return None
+    matched.sort(key=lambda p: (0 if p.name.lower().endswith(".int8.onnx") else 1, p.name.lower()))
+    return matched[0]
+
+
+def _find_tokens_file(directory: Path) -> Path | None:
+    direct = directory / "tokens.txt"
+    if direct.is_file():
+        return direct
+    candidates = sorted(p for p in directory.glob("*tokens*.txt") if p.is_file())
+    return candidates[0] if candidates else None
+
+
+def _is_tokenizer_dir(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    if (directory / "tokenizer.json").is_file():
+        return True
+    if (directory / "vocab.json").is_file():
+        return True
+    return False
+
+
+def _find_tokenizer_dir(directory: Path) -> Path | None:
+    """Auto-locate a tokenizer directory (`tokenizer`, `Qwen3-0.6B`, or containing tokenizer/vocab JSON)."""
+    preferred_names = ("tokenizer", "Qwen3-0.6B")
+    for name in preferred_names:
+        candidate = directory / name
+        if _is_tokenizer_dir(candidate):
+            return candidate
+    for child in sorted(directory.iterdir()):
+        if child.is_dir() and _is_tokenizer_dir(child):
+            return child
+    if _is_tokenizer_dir(directory):
+        return directory
+    return None
+
+
 def resolve_model_weights(
     model_dir: Path, *, candidates: Sequence[str] = ("model.int8.onnx", "model.onnx")
 ) -> tuple[Path, Path]:
-    """Locate ONNX model weights (preferring INT8) and `tokens.txt` inside `model_dir`."""
-    if not model_dir.is_dir():
-        raise FileNotFoundError(f"ASR model directory not found: {model_dir}")
-
-    def _find_in(directory: Path) -> tuple[Path, Path] | None:
-        tokens = directory / "tokens.txt"
-        if not tokens.is_file():
-            return None
-        for name in candidates:
-            weight = directory / name
-            if weight.is_file():
-                return weight, tokens
-        return None
-
-    direct = _find_in(model_dir)
-    if direct is not None:
-        return direct
-    for child in sorted(model_dir.iterdir()):
-        if child.is_dir():
-            nested = _find_in(child)
-            if nested is not None:
-                return nested
+    """Locate single-file ONNX model weights (preferring INT8) and `tokens.txt` inside `model_dir`."""
+    for directory in _iter_model_dirs(model_dir):
+        tokens = _find_tokens_file(directory)
+        if tokens is None:
+            continue
+        model_file = _find_onnx_file(directory, exact_candidates=candidates, glob_patterns=("*model*.onnx",))
+        if model_file is not None:
+            return model_file, tokens
     raise FileNotFoundError(f"Could not find {candidates} and tokens.txt inside {model_dir}")
+
+
+def _resolve_encoder_decoder_tokens(model_dir: Path) -> tuple[Path, Path, Path]:
+    for directory in _iter_model_dirs(model_dir):
+        tokens = _find_tokens_file(directory)
+        encoder = _find_onnx_file(
+            directory,
+            exact_candidates=("encoder.int8.onnx", "encoder.onnx"),
+            glob_patterns=("*encoder*.onnx",),
+            exclude_prefixes=("encoder_adaptor",),
+        )
+        decoder = _find_onnx_file(
+            directory,
+            exact_candidates=("decoder.int8.onnx", "decoder.onnx"),
+            glob_patterns=("*decoder*.onnx",),
+        )
+        if encoder is not None and decoder is not None and tokens is not None:
+            return encoder, decoder, tokens
+    raise FileNotFoundError(f"Could not find encoder/decoder ONNX models and tokens.txt inside {model_dir}")
+
+
+def _resolve_funasr_nano_files(model_dir: Path) -> tuple[Path, Path, Path, Path]:
+    for directory in _iter_model_dirs(model_dir):
+        encoder_adaptor = _find_onnx_file(
+            directory,
+            exact_candidates=("encoder_adaptor.int8.onnx", "encoder_adaptor.onnx"),
+            glob_patterns=("*encoder_adaptor*.onnx",),
+        )
+        llm = _find_onnx_file(
+            directory,
+            exact_candidates=("llm.int8.onnx", "llm.onnx"),
+            glob_patterns=("*llm*.onnx",),
+        )
+        embedding = _find_onnx_file(
+            directory,
+            exact_candidates=("embedding.int8.onnx", "embedding.onnx"),
+            glob_patterns=("*embedding*.onnx",),
+        )
+        tokenizer_dir = _find_tokenizer_dir(directory)
+        if encoder_adaptor is not None and llm is not None and embedding is not None and tokenizer_dir is not None:
+            return encoder_adaptor, llm, embedding, tokenizer_dir
+    raise FileNotFoundError(
+        f"Could not find FunASR-Nano files (encoder_adaptor, llm, embedding, tokenizer dir) inside {model_dir}"
+    )
+
+
+def _resolve_qwen3_asr_files(model_dir: Path) -> tuple[Path, Path, Path, Path]:
+    for directory in _iter_model_dirs(model_dir):
+        conv_frontend = _find_onnx_file(
+            directory,
+            exact_candidates=("conv_frontend.int8.onnx", "conv_frontend.onnx"),
+            glob_patterns=("*conv_frontend*.onnx",),
+        )
+        encoder = _find_onnx_file(
+            directory,
+            exact_candidates=("encoder.int8.onnx", "encoder.onnx"),
+            glob_patterns=("*encoder*.onnx",),
+            exclude_prefixes=("encoder_adaptor",),
+        )
+        decoder = _find_onnx_file(
+            directory,
+            exact_candidates=("decoder.int8.onnx", "decoder.onnx"),
+            glob_patterns=("*decoder*.onnx",),
+        )
+        tokenizer_dir = _find_tokenizer_dir(directory)
+        if conv_frontend is not None and encoder is not None and decoder is not None and tokenizer_dir is not None:
+            return conv_frontend, encoder, decoder, tokenizer_dir
+    raise FileNotFoundError(
+        f"Could not find Qwen3-ASR files (conv_frontend, encoder, decoder, tokenizer dir) inside {model_dir}"
+    )
+
+
+def _resolve_transducer_files(model_dir: Path) -> tuple[Path, Path, Path, Path]:
+    for directory in _iter_model_dirs(model_dir):
+        tokens = _find_tokens_file(directory)
+        encoder = _find_onnx_file(
+            directory,
+            exact_candidates=("encoder.int8.onnx", "encoder.onnx"),
+            glob_patterns=("*encoder*.onnx",),
+            exclude_prefixes=("encoder_adaptor",),
+        )
+        decoder = _find_onnx_file(
+            directory,
+            exact_candidates=("decoder.int8.onnx", "decoder.onnx"),
+            glob_patterns=("*decoder*.onnx",),
+        )
+        joiner = _find_onnx_file(
+            directory,
+            exact_candidates=("joiner.int8.onnx", "joiner.onnx"),
+            glob_patterns=("*joiner*.onnx",),
+        )
+        if encoder is not None and decoder is not None and joiner is not None and tokens is not None:
+            return encoder, decoder, joiner, tokens
+    raise FileNotFoundError(
+        f"Could not find transducer files (encoder, decoder, joiner, tokens.txt) inside {model_dir}"
+    )
 
 
 class SherpaSileroVadDriver:
@@ -480,6 +652,152 @@ def create_paraformer_engine(
     return _SherpaOfflineRecognizerAdapter(recognizer)
 
 
+def create_firered_asr2_ctc_engine(
+    model_dir: Path,
+    *,
+    num_threads: int = 4,
+    provider: str = "cpu",
+) -> AsrEngineAdapter:
+    """Create the FireRedASR2-CTC offline recognizer via `sherpa-onnx`."""
+    sherpa_onnx = importlib.import_module("sherpa_onnx")
+    model_file, tokens_file = resolve_model_weights(model_dir)
+    recognizer = sherpa_onnx.OfflineRecognizer.from_fire_red_asr_ctc(
+        model=str(model_file),
+        tokens=str(tokens_file),
+        num_threads=num_threads,
+        decoding_method="greedy_search",
+        debug=False,
+        provider=provider,
+    )
+    return _SherpaOfflineRecognizerAdapter(recognizer)
+
+
+def create_firered_asr2_aed_engine(
+    model_dir: Path,
+    *,
+    num_threads: int = 4,
+    provider: str = "cpu",
+) -> AsrEngineAdapter:
+    """Create the FireRedASR2-AED (encoder + decoder) offline recognizer via `sherpa-onnx`."""
+    sherpa_onnx = importlib.import_module("sherpa_onnx")
+    encoder, decoder, tokens = _resolve_encoder_decoder_tokens(model_dir)
+    recognizer = sherpa_onnx.OfflineRecognizer.from_fire_red_asr(
+        encoder=str(encoder),
+        decoder=str(decoder),
+        tokens=str(tokens),
+        num_threads=num_threads,
+        decoding_method="greedy_search",
+        debug=False,
+        provider=provider,
+    )
+    return _SherpaOfflineRecognizerAdapter(recognizer)
+
+
+def create_funasr_nano_engine(
+    model_dir: Path,
+    *,
+    language: str = "zh",
+    num_threads: int = 4,
+    provider: str = "cpu",
+    itn: bool = True,
+) -> AsrEngineAdapter:
+    """Create the Fun-ASR-Nano LLM-ASR offline recognizer via `sherpa-onnx`."""
+    sherpa_onnx = importlib.import_module("sherpa_onnx")
+    encoder_adaptor, llm, embedding, tokenizer_dir = _resolve_funasr_nano_files(model_dir)
+    effective_lang = "" if language.strip().lower() == "auto" else language.strip()
+    recognizer = sherpa_onnx.OfflineRecognizer.from_funasr_nano(
+        encoder_adaptor=str(encoder_adaptor),
+        llm=str(llm),
+        embedding=str(embedding),
+        tokenizer=str(tokenizer_dir),
+        num_threads=num_threads,
+        sample_rate=SAMPLE_RATE,
+        feature_dim=80,
+        decoding_method="greedy_search",
+        debug=False,
+        provider=provider,
+        language=effective_lang,
+        itn=itn,
+    )
+    return _SherpaOfflineRecognizerAdapter(recognizer)
+
+
+def create_qwen3_asr_engine(
+    model_dir: Path,
+    *,
+    num_threads: int = 4,
+    provider: str = "cpu",
+) -> AsrEngineAdapter:
+    """Create the Qwen3-ASR offline recognizer via `sherpa-onnx` (`feature_dim=128`)."""
+    sherpa_onnx = importlib.import_module("sherpa_onnx")
+    conv_frontend, encoder, decoder, tokenizer_dir = _resolve_qwen3_asr_files(model_dir)
+    recognizer = sherpa_onnx.OfflineRecognizer.from_qwen3_asr(
+        conv_frontend=str(conv_frontend),
+        encoder=str(encoder),
+        decoder=str(decoder),
+        tokenizer=str(tokenizer_dir),
+        num_threads=num_threads,
+        sample_rate=SAMPLE_RATE,
+        feature_dim=128,
+        decoding_method="greedy_search",
+        debug=False,
+        provider=provider,
+    )
+    return _SherpaOfflineRecognizerAdapter(recognizer)
+
+
+def create_transducer_engine(
+    model_dir: Path,
+    *,
+    num_threads: int = 4,
+    provider: str = "cpu",
+) -> AsrEngineAdapter:
+    """Create a Zipformer / RNN-T transducer offline recognizer via `sherpa-onnx`."""
+    sherpa_onnx = importlib.import_module("sherpa_onnx")
+    encoder, decoder, joiner, tokens = _resolve_transducer_files(model_dir)
+    recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
+        encoder=str(encoder),
+        decoder=str(decoder),
+        joiner=str(joiner),
+        tokens=str(tokens),
+        num_threads=num_threads,
+        sample_rate=SAMPLE_RATE,
+        feature_dim=80,
+        decoding_method="greedy_search",
+        debug=False,
+        provider=provider,
+    )
+    return _SherpaOfflineRecognizerAdapter(recognizer)
+
+
+def create_cohere_transcribe_engine(
+    model_dir: Path,
+    *,
+    language: str = "zh",
+    num_threads: int = 4,
+    provider: str = "cpu",
+    use_punct: bool = True,
+    use_itn: bool = True,
+) -> AsrEngineAdapter:
+    """Create the Cohere Transcribe offline recognizer via `sherpa-onnx`."""
+    sherpa_onnx = importlib.import_module("sherpa_onnx")
+    encoder, decoder, tokens = _resolve_encoder_decoder_tokens(model_dir)
+    effective_lang = "" if language.strip().lower() == "auto" else language.strip()
+    recognizer = sherpa_onnx.OfflineRecognizer.from_cohere_transcribe(
+        encoder=str(encoder),
+        decoder=str(decoder),
+        tokens=str(tokens),
+        num_threads=num_threads,
+        language=effective_lang,
+        use_punct=use_punct,
+        use_itn=use_itn,
+        decoding_method="greedy_search",
+        debug=False,
+        provider=provider,
+    )
+    return _SherpaOfflineRecognizerAdapter(recognizer)
+
+
 def create_whisper_engine(
     model_dir: Path,
     *,
@@ -490,25 +808,49 @@ def create_whisper_engine(
     """Create the pluggable Whisper adapter (ONNX via `sherpa-onnx`, zero `av`/`faster-whisper`)."""
     if not model_dir.is_dir():
         raise FileNotFoundError(f"Whisper model directory not found: {model_dir}")
-    encoder = next(iter(sorted(model_dir.glob("*encoder*.onnx"))), None)
-    decoder = next(iter(sorted(model_dir.glob("*decoder*.onnx"))), None)
-    tokens = next(iter(sorted(model_dir.glob("*tokens*.txt"))), None)
-    if encoder is None or decoder is None or tokens is None:
+    try:
+        encoder, decoder, tokens = _resolve_encoder_decoder_tokens(model_dir)
+    except FileNotFoundError as exc:
         raise NotImplementedError(
             "Whisper engine adapter requires ONNX encoder/decoder/tokens files inside model_dir "
             "(or a future zero-av ctranslate2 + tokenizers runner)."
-        )
+        ) from exc
+
     sherpa_onnx = importlib.import_module("sherpa_onnx")
-    recognizer = sherpa_onnx.OfflineRecognizer.from_whisper(
-        encoder=str(encoder),
-        decoder=str(decoder),
-        tokens=str(tokens),
-        language=language,
-        task="transcribe",
-        num_threads=num_threads,
-        debug=False,
-        provider=provider,
-    )
+    factory = sherpa_onnx.OfflineRecognizer.from_whisper
+    effective_lang = "" if language.strip().lower() == "auto" else language.strip()
+    base_kwargs: dict[str, object] = {
+        "encoder": str(encoder),
+        "decoder": str(decoder),
+        "tokens": str(tokens),
+        "language": effective_lang,
+        "task": "transcribe",
+        "num_threads": num_threads,
+        "debug": False,
+        "provider": provider,
+    }
+    ts_kwargs = {
+        "enable_token_timestamps": True,
+        "enable_segment_timestamps": True,
+    }
+
+    supports_ts = False
+    try:
+        sig = inspect.signature(factory)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        supports_ts = has_var_kw or ("enable_token_timestamps" in params and "enable_segment_timestamps" in params)
+    except (TypeError, ValueError):
+        supports_ts = True
+
+    if supports_ts:
+        try:
+            recognizer = factory(**base_kwargs, **ts_kwargs)
+            return _SherpaOfflineRecognizerAdapter(recognizer)
+        except TypeError:
+            pass
+
+    recognizer = factory(**base_kwargs)
     return _SherpaOfflineRecognizerAdapter(recognizer)
 
 
@@ -520,9 +862,9 @@ def create_asr_engine(
     num_threads: int = 4,
     provider: str = "cpu",
 ) -> AsrEngineAdapter:
-    """Dispatch `AsrEngineKind` (`sensevoice` / `paraformer` / `whisper`) to its adapter."""
-    normalized = engine_kind.strip().lower()
-    if normalized == "sensevoice":
+    """Dispatch `AsrEngineKind` (and safe aliases) to its `sherpa-onnx` offline adapter."""
+    normalized = engine_kind.strip().lower().replace("-", "_")
+    if normalized in {"sensevoice", "sense_voice"}:
         return create_sensevoice_engine(
             model_dir,
             language=language,
@@ -536,12 +878,53 @@ def create_asr_engine(
             num_threads=num_threads,
             provider=provider,
         )
+    if normalized in {"firered_asr2_ctc", "firered", "firered_ctc"}:
+        return create_firered_asr2_ctc_engine(
+            model_dir,
+            num_threads=num_threads,
+            provider=provider,
+        )
+    if normalized in {"firered_asr2_aed", "firered_aed"}:
+        return create_firered_asr2_aed_engine(
+            model_dir,
+            num_threads=num_threads,
+            provider=provider,
+        )
+    if normalized == "funasr_nano":
+        return create_funasr_nano_engine(
+            model_dir,
+            language=language,
+            num_threads=num_threads,
+            provider=provider,
+            itn=True,
+        )
+    if normalized == "qwen3_asr":
+        return create_qwen3_asr_engine(
+            model_dir,
+            num_threads=num_threads,
+            provider=provider,
+        )
     if normalized == "whisper":
         return create_whisper_engine(
             model_dir,
             language=language,
             num_threads=num_threads,
             provider=provider,
+        )
+    if normalized == "transducer":
+        return create_transducer_engine(
+            model_dir,
+            num_threads=num_threads,
+            provider=provider,
+        )
+    if normalized == "cohere_transcribe":
+        return create_cohere_transcribe_engine(
+            model_dir,
+            language=language,
+            num_threads=num_threads,
+            provider=provider,
+            use_punct=True,
+            use_itn=True,
         )
     raise ValueError(f"Unsupported ASR engine kind: {engine_kind!r}")
 
@@ -654,7 +1037,7 @@ def parse_worker_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ffmpeg", type=Path, required=True, help="Path to standalone ffmpeg executable")
     parser.add_argument("--model-dir", type=Path, required=True, help="ASR model directory")
     parser.add_argument("--vad-model", type=Path, default=None, help="Silero VAD ONNX file or directory")
-    parser.add_argument("--engine", type=str, default="sensevoice", choices=("sensevoice", "paraformer", "whisper"))
+    parser.add_argument("--engine", type=str, default="sensevoice", choices=SUPPORTED_ASR_ENGINES)
     parser.add_argument("--model-id", type=str, default="")
     parser.add_argument("--language", type=str, default="zh")
     parser.add_argument("--provider", type=str, default="cpu")
