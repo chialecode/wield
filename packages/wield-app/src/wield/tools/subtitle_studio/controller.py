@@ -1,0 +1,1634 @@
+"""Pure-Python Subtitle Studio controller, L1 ASR HTTP/SSE client, and formatting helpers.
+
+Strictly free of `PySide6` imports so all media library orchestration, playback state sync,
+serial batch ASR queueing, SSE streaming ingestion, cross-file FTS5 search jump, dependency
+readiness checks, and SRT/TXT export logic run and test cleanly on headless Linux CI without
+`libEGL.so.1` or GUI toolkits.
+"""
+
+from __future__ import annotations
+
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Iterable, Iterator, Sequence
+import contextlib
+from dataclasses import dataclass, replace
+import json
+import os
+from pathlib import Path
+import threading
+import time
+from typing import Literal, Protocol, runtime_checkable
+import uuid
+
+import httpx
+
+from wield.core.config import ConfigManager, WieldConfig
+from wield.core.media_store import (
+    DEFAULT_MEDIA_EXTENSIONS,
+    LibraryRoot,
+    MediaSortField,
+    MediaStore,
+    ScannedMediaRecord,
+    ScanResult,
+    export_srt,
+    export_txt,
+    find_segment_in_list,
+)
+from wield.core.paths import WieldPaths, atomic_write_text
+from wield.media.downloader import AssetDownloader
+from wield.media.mpv_backend import MpvSubprocessPlayer
+from wield.media.player_protocol import MediaPlayerBackend, MediaPlayerError
+from wield.sdk.events import (
+    AsrJobCompletedEvent,
+    AsrJobFailedEvent,
+    AsrJobStartedEvent,
+    AsrSegmentReadyEvent,
+    GatewayEvent,
+    GatewayEventKind,
+)
+from wield.sdk.gateway_types import (
+    DEFAULT_GATEWAY_HOST,
+    DEFAULT_GATEWAY_PORT,
+    GATEWAY_ASR_JOBS_PATH,
+    GATEWAY_EVENTS_PATH,
+    GatewayDiscovery,
+)
+from wield.sdk.media_types import (
+    AsrEngineKind,
+    AsrJobProgress,
+    AsrJobRequest,
+    MediaFileEntry,
+    PlaybackSnapshot,
+    PlaybackState,
+    SubtitleSearchHit,
+    TranscriptSegment,
+    TranscriptStatus,
+)
+from wield.sdk.model_types import AssetInstallStatus
+
+SPEED_PRESETS: tuple[float, ...] = (0.75, 1.0, 1.25, 1.5, 2.0, 3.0)
+DEFAULT_STEP_MS = 5_000
+
+DEFAULT_MODEL_ID_BY_ENGINE: dict[AsrEngineKind, str] = {
+    AsrEngineKind.SENSEVOICE: "sensevoice-small-int8",
+    AsrEngineKind.PARAFORMER: "paraformer-zh-int8",
+    AsrEngineKind.WHISPER: "whisper-large-v3-turbo",
+}
+
+ExportFormat = Literal["srt", "txt"]
+
+
+def format_time_hms(ms: int) -> str:
+    """Format milliseconds into fixed-width monospace `HH:MM:SS` notation."""
+    total_seconds = max(0, int(ms)) // 1_000
+    hours, rem = divmod(total_seconds, 3_600)
+    minutes, seconds = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def format_duration_compact(ms: int | None) -> str:
+    """Format optional media duration for compact two-line list metadata."""
+    if ms is None or ms <= 0:
+        return "--:--"
+    total_seconds = int(ms) // 1_000
+    hours, rem = divmod(total_seconds, 3_600)
+    minutes, seconds = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+    return f"{minutes:02d}:{seconds:02d}"
+
+
+def format_file_size(size_bytes: int) -> str:
+    """Format byte size into concise human-readable units."""
+    size = max(0, int(size_bytes))
+    if size >= 1_073_741_824:
+        return f"{size / 1_073_741_824:.2f} GB"
+    if size >= 1_048_576:
+        return f"{size / 1_048_576:.1f} MB"
+    if size >= 1_024:
+        return f"{size / 1_024:.0f} KB"
+    return f"{size} B"
+
+
+def status_display_label(status: TranscriptStatus, segment_count: int = 0) -> str:
+    """Return explicit icon-free Chinese status label (paired with shape glyph in UI)."""
+    if status == TranscriptStatus.COMPLETED:
+        return f"已转写 · {segment_count} 条" if segment_count > 0 else "已转写"
+    if status == TranscriptStatus.RUNNING:
+        return "转写中"
+    if status == TranscriptStatus.QUEUED:
+        return "队列中"
+    if status == TranscriptStatus.FAILED:
+        return "失败"
+    if status == TranscriptStatus.CANCELLED:
+        return "已取消"
+    return "未转写"
+
+
+def status_symbol_glyph(status: TranscriptStatus) -> str:
+    """Return non-color shape indicator for accessibility compliance (`docs/ui.md#accessibility`)."""
+    if status == TranscriptStatus.COMPLETED:
+        return "●"
+    if status == TranscriptStatus.RUNNING:
+        return "◐"
+    if status == TranscriptStatus.QUEUED:
+        return "◷"
+    if status == TranscriptStatus.FAILED:
+        return "▲"
+    if status == TranscriptStatus.CANCELLED:
+        return "⊘"
+    return "○"
+
+
+def step_speed(current: float, direction: int, presets: Sequence[float] = SPEED_PRESETS) -> float:
+    """Step playback speed down (`direction < 0`) or up (`direction > 0`) through `presets`."""
+    if not presets:
+        return 1.0
+    ordered = sorted(float(val) for val in presets)
+    cur = float(current)
+    if direction > 0:
+        for val in ordered:
+            if val > cur + 1e-6:
+                return val
+        return ordered[-1]
+    if direction < 0:
+        for val in reversed(ordered):
+            if val < cur - 1e-6:
+                return val
+        return ordered[0]
+    return min(ordered, key=lambda val: abs(val - cur))
+
+
+def find_active_segment_index(segments: Sequence[TranscriptSegment], position_ms: int) -> int:
+    """Return the index of the active subtitle segment at `position_ms` using binary search, or `-1`."""
+    active = find_segment_in_list(segments, position_ms)
+    if active is None:
+        return -1
+    idx = bisect_left(segments, active.start_ms, key=lambda seg: seg.start_ms)
+    while idx < len(segments) and segments[idx].start_ms == active.start_ms:
+        if segments[idx].index == active.index and segments[idx].end_ms == active.end_ms:
+            return idx
+        idx += 1
+    for fallback_idx, seg in enumerate(segments):
+        if seg == active:
+            return fallback_idx
+    return -1
+
+
+def find_adjacent_segment(
+    segments: Sequence[TranscriptSegment],
+    position_ms: int,
+    direction: int,
+) -> TranscriptSegment | None:
+    """Return previous (`direction < 0`) or next (`direction > 0`) subtitle segment relative to `position_ms`."""
+    if not segments:
+        return None
+    active_idx = find_active_segment_index(segments, position_ms)
+    if active_idx >= 0:
+        target = active_idx + (1 if direction > 0 else -1)
+        target = max(0, min(len(segments) - 1, target))
+        return segments[target]
+
+    pos = max(0, int(position_ms))
+    insert_pos = bisect_right(segments, pos, key=lambda seg: seg.start_ms)
+    if direction < 0:
+        prev_idx = max(0, insert_pos - 1)
+        return segments[prev_idx]
+    next_idx = min(len(segments) - 1, insert_pos)
+    return segments[next_idx]
+
+
+def default_export_dir(paths: WieldPaths | None) -> Path:
+    """Resolve default subtitle export directory (`paths.exports` or `paths.workspace / 'exports'`)."""
+    if paths is not None:
+        resolved = getattr(paths, "exports", paths.workspace / "exports")
+        return Path(resolved)
+    return Path.cwd() / "exports"
+
+
+def resolve_media_store_db_path(store: MediaStore) -> Path | None:
+    """Return the on-disk SQLite path for `store`, or `None` if backed by an in-memory DB."""
+    try:
+        rows = store.connection.execute("PRAGMA database_list").fetchall()
+    except Exception:
+        return None
+    for row in rows:
+        name = str(row[1]) if len(row) > 1 else ""
+        file_str = str(row[2]) if len(row) > 2 else ""
+        if name == "main" and file_str:
+            return Path(file_str)
+    return None
+
+
+def scan_filesystem_media_records(
+    root_dir: Path,
+    extensions: Sequence[str] = DEFAULT_MEDIA_EXTENSIONS,
+    *,
+    on_progress: Callable[[int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> list[ScannedMediaRecord]:
+    """Iteratively enumerate media files via `os.scandir` without holding any SQLite handle."""
+    allowed: frozenset[str] = frozenset(
+        (ext.strip().lower() if ext.strip().startswith(".") else f".{ext.strip().lower()}")
+        for ext in extensions
+        if ext.strip()
+    )
+    resolved_root = Path(root_dir).expanduser().resolve()
+    if not resolved_root.exists():
+        raise FileNotFoundError(f"Media library root does not exist: {resolved_root}")
+    if not resolved_root.is_dir():
+        raise NotADirectoryError(f"Media library root is not a directory: {resolved_root}")
+
+    records: list[ScannedMediaRecord] = []
+    stack: list[tuple[str, str]] = [(str(resolved_root), "")]
+    while stack:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        current_dir, rel_prefix = stack.pop()
+        try:
+            with os.scandir(current_dir) as entries:
+                subdirs: list[tuple[str, str]] = []
+                for entry in entries:
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            child_rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+                            subdirs.append((entry.path, child_rel))
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    name = entry.name
+                    dot_idx = name.rfind(".")
+                    if dot_idx <= 0:
+                        continue
+                    ext = name[dot_idx:].lower()
+                    if ext not in allowed:
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    rel_path = f"{rel_prefix}/{name}" if rel_prefix else name
+                    records.append(
+                        ScannedMediaRecord(
+                            abs_path=entry.path,
+                            rel_path=rel_path,
+                            display_name=name,
+                            ext=ext,
+                            size_bytes=int(st.st_size),
+                            mtime_ns=int(st.st_mtime_ns),
+                        )
+                    )
+                    if on_progress is not None and (len(records) % 500 == 0):
+                        on_progress(len(records))
+                if subdirs:
+                    subdirs.sort(key=lambda item: item[1], reverse=True)
+                    stack.extend(subdirs)
+        except OSError:
+            continue
+
+    if on_progress is not None:
+        on_progress(len(records))
+    return records
+
+
+@dataclass(frozen=True, slots=True)
+class DependencyReadiness:
+    """Point-in-time readiness snapshot for Subtitle Studio playback and offline ASR."""
+
+    mpv_path: Path | None = None
+    ffmpeg_path: Path | None = None
+    ffprobe_path: Path | None = None
+    vad_model_path: Path | None = None
+    asr_model_dir: Path | None = None
+    asr_env_python: Path | None = None
+    missing_for_playback: tuple[str, ...] = ()
+    missing_for_asr: tuple[str, ...] = ()
+
+    @property
+    def is_playback_ready(self) -> bool:
+        return len(self.missing_for_playback) == 0
+
+    @property
+    def is_asr_ready(self) -> bool:
+        return len(self.missing_for_asr) == 0
+
+
+def inspect_studio_dependencies(
+    paths: WieldPaths | None,
+    config: WieldConfig,
+    *,
+    search_system_path: bool = False,
+) -> DependencyReadiness:
+    """Inspect local availability of `mpv`, `ffmpeg`, VAD, ASR model, and isolated `asr-env-cpu`."""
+    if paths is None:
+        return DependencyReadiness(
+            missing_for_playback=("mpv-win64",),
+            missing_for_asr=("ffmpeg-essentials", "silero-vad-v5", "sensevoice-small-int8", "asr-env-cpu"),
+        )
+
+    downloader = AssetDownloader(
+        paths,
+        privacy_lock=config.privacy_lock,
+        custom_download_urls=config.custom_download_urls,
+        custom_hf_endpoint=config.custom_hf_endpoint,
+        tool_paths=config.tool_paths,
+    )
+    mpv_path = downloader.resolve_mpv_path(search_system_path=search_system_path)
+    ffmpeg_path = downloader.resolve_ffmpeg_path(search_system_path=search_system_path)
+    ffprobe_path = downloader.resolve_ffprobe_path(search_system_path=search_system_path)
+    vad_path = downloader.resolve_vad_model_path("silero-vad-v5")
+
+    model_id = config.asr.default_model_id or DEFAULT_MODEL_ID_BY_ENGINE.get(
+        AsrEngineKind(config.asr.default_engine),
+        "sensevoice-small-int8",
+    )
+    asr_model_dir: Path | None = None
+    try:
+        model_status = downloader.inspect_asset(model_id)
+        if model_status.status == AssetInstallStatus.INSTALLED and model_status.local_path:
+            asr_model_dir = Path(model_status.local_path)
+    except KeyError:
+        candidate = paths.models / "asr" / model_id
+        if candidate.is_dir():
+            asr_model_dir = candidate
+
+    asr_env_python = downloader.resolve_component_env_python("asr-env-cpu")
+
+    missing_playback: list[str] = []
+    if mpv_path is None:
+        missing_playback.append("mpv-win64")
+
+    missing_asr: list[str] = []
+    if ffmpeg_path is None:
+        missing_asr.append("ffmpeg-essentials")
+    if config.asr.vad_enabled and vad_path is None:
+        missing_asr.append("silero-vad-v5")
+    if asr_model_dir is None:
+        missing_asr.append(model_id)
+    if asr_env_python is None:
+        missing_asr.append("asr-env-cpu")
+
+    return DependencyReadiness(
+        mpv_path=mpv_path,
+        ffmpeg_path=ffmpeg_path,
+        ffprobe_path=ffprobe_path,
+        vad_model_path=vad_path,
+        asr_model_dir=asr_model_dir,
+        asr_env_python=asr_env_python,
+        missing_for_playback=tuple(missing_playback),
+        missing_for_asr=tuple(missing_asr),
+    )
+
+
+def discover_gateway_base_url(paths: WieldPaths | None) -> str:
+    """Resolve L1 loopback gateway URL from `run/gateway.json` or default `127.0.0.1:11480`."""
+    if paths is not None:
+        discovery_file = paths.run / "gateway.json"
+        if discovery_file.is_file():
+            try:
+                raw = json.loads(discovery_file.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return GatewayDiscovery.from_dict(raw).base_url
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+    return f"http://{DEFAULT_GATEWAY_HOST}:{DEFAULT_GATEWAY_PORT}"
+
+
+def parse_sse_lines(lines: Iterable[str]) -> Iterator[GatewayEvent]:
+    """Parse raw UTF-8 SSE stream lines into typed `GatewayEvent` envelopes."""
+    event_id: int | None = None
+    event_name: str = ""
+    data_lines: list[str] = []
+
+    def _flush() -> GatewayEvent | None:
+        nonlocal event_id, event_name, data_lines
+        if not data_lines:
+            event_id = None
+            event_name = ""
+            return None
+        raw_data = "\n".join(data_lines)
+        cur_id = event_id
+        cur_name = event_name
+        event_id = None
+        event_name = ""
+        data_lines = []
+        try:
+            decoded = json.loads(raw_data)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(decoded, dict):
+            return None
+        if cur_name and "event_type" not in decoded:
+            decoded["event_type"] = cur_name
+        if cur_id is not None and "sequence" not in decoded:
+            decoded["sequence"] = cur_id
+        return GatewayEvent.from_dict(decoded)
+
+    for raw_line in lines:
+        line = raw_line.rstrip("\r\n")
+        if not line:
+            parsed = _flush()
+            if parsed is not None:
+                yield parsed
+            continue
+        if line.startswith(":"):
+            continue
+        field, sep, value = line.partition(":")
+        if sep:
+            if value.startswith(" "):
+                value = value[1:]
+        else:
+            value = ""
+        if field == "id":
+            with contextlib.suppress(ValueError):
+                event_id = int(value.strip())
+        elif field == "event":
+            event_name = value.strip()
+        elif field == "data":
+            data_lines.append(value)
+
+    trailing = _flush()
+    if trailing is not None:
+        yield trailing
+
+
+@runtime_checkable
+class AsrGatewayClient(Protocol):
+    """Injectable loopback HTTP/SSE client for L1 gateway ASR job submission and streaming."""
+
+    def submit_asr_job(self, request: AsrJobRequest, *, media_key: str = "") -> AsrJobProgress: ...
+
+    def cancel_asr_job(self, job_id: str) -> AsrJobProgress | None: ...
+
+    def iter_events(
+        self,
+        *,
+        last_event_id: int | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> Iterator[GatewayEvent]: ...
+
+    def close(self) -> None: ...
+
+
+class HttpAsrGatewayClient:
+    """Loopback-only `httpx` client (`trust_env=False`) speaking L1 gateway ASR & SSE endpoints."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        *,
+        paths: WieldPaths | None = None,
+        transport: httpx.BaseTransport | None = None,
+        timeout_sec: float = 15.0,
+    ) -> None:
+        resolved = (base_url or discover_gateway_base_url(paths)).rstrip("/")
+        self._base_url = resolved
+        self._transport = transport
+        self._timeout_sec = float(timeout_sec)
+        self._client = httpx.Client(
+            base_url=self._base_url,
+            transport=self._transport,
+            trust_env=False,
+            timeout=httpx.Timeout(connect=self._timeout_sec, read=self._timeout_sec, write=self._timeout_sec, pool=5.0),
+        )
+        self._sse_lock = threading.Lock()
+        self._active_sse_client: httpx.Client | None = None
+        self._closed = False
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    def submit_asr_job(self, request: AsrJobRequest, *, media_key: str = "") -> AsrJobProgress:
+        payload: dict[str, object] = request.to_dict()
+        payload["media_key"] = media_key
+        resp = self._client.post(GATEWAY_ASR_JOBS_PATH, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise RuntimeError("Unexpected non-object response from L1 gateway ASR submit endpoint")
+        return AsrJobProgress.from_dict(data)
+
+    def cancel_asr_job(self, job_id: str) -> AsrJobProgress | None:
+        resp = self._client.delete(f"{GATEWAY_ASR_JOBS_PATH}/{job_id}")
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, dict):
+            return None
+        return AsrJobProgress.from_dict(data)
+
+    def iter_events(
+        self,
+        *,
+        last_event_id: int | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> Iterator[GatewayEvent]:
+        headers: dict[str, str] = {"Accept": "text/event-stream"}
+        if last_event_id is not None:
+            headers["Last-Event-ID"] = str(last_event_id)
+        stream_timeout = httpx.Timeout(connect=self._timeout_sec, read=None, write=self._timeout_sec, pool=5.0)
+        sse_client = httpx.Client(
+            base_url=self._base_url,
+            transport=self._transport,
+            trust_env=False,
+            timeout=stream_timeout,
+        )
+        with self._sse_lock:
+            if self._closed:
+                sse_client.close()
+                return
+            self._active_sse_client = sse_client
+        try:
+            with sse_client.stream("GET", GATEWAY_EVENTS_PATH, headers=headers) as resp:
+                resp.raise_for_status()
+
+                def _bounded_lines() -> Iterator[str]:
+                    for line in resp.iter_lines():
+                        if self._closed or (stop_event is not None and stop_event.is_set()):
+                            break
+                        yield line
+
+                yield from parse_sse_lines(_bounded_lines())
+        finally:
+            with self._sse_lock:
+                if self._active_sse_client is sse_client:
+                    self._active_sse_client = None
+            with contextlib.suppress(Exception):
+                sse_client.close()
+
+    def close(self) -> None:
+        self._closed = True
+        with self._sse_lock:
+            active_sse = self._active_sse_client
+            self._active_sse_client = None
+        if active_sse is not None:
+            with contextlib.suppress(Exception):
+                active_sse.close()
+        with contextlib.suppress(Exception):
+            self._client.close()
+
+
+@dataclass(frozen=True, slots=True)
+class AsrStateSnapshot:
+    """Snapshot of active transcription job and serial batch queue state."""
+
+    active: bool = False
+    job_id: str = ""
+    media_key: str = ""
+    progress_ratio: float = 0.0
+    processed_ms: int = 0
+    total_ms: int = 0
+    queue_length: int = 0
+    status_text: str = ""
+
+
+class SubtitleStudioController:
+    """Framework-agnostic orchestrator for Subtitle Studio library, playback, ASR, search, and export."""
+
+    def __init__(
+        self,
+        *,
+        media_store: MediaStore,
+        config: WieldConfig | None = None,
+        config_manager: ConfigManager | None = None,
+        paths: WieldPaths | None = None,
+        player: MediaPlayerBackend | None = None,
+        gateway_client: AsrGatewayClient | None = None,
+        readiness_checker: Callable[[], DependencyReadiness] | None = None,
+        owns_player: bool | None = None,
+    ) -> None:
+        self._media_store = media_store
+        self._store_owner_thread_id: int = threading.get_ident()
+        self._store_db_path: Path | None = resolve_media_store_db_path(media_store)
+        self._config_manager = config_manager
+        self._config = config if config is not None else (config_manager.load() if config_manager else WieldConfig())
+        self._paths = paths
+        self._readiness_checker = readiness_checker
+        self._injected_gateway = gateway_client is not None
+        self._gateway_client: AsrGatewayClient | None = gateway_client
+        self._injected_player = player is not None
+
+        if player is not None:
+            self._player: MediaPlayerBackend = player
+            self._owns_player = False if owns_player is None else owns_player
+        else:
+            readiness = self.check_readiness()
+            self._player = MpvSubprocessPlayer(
+                mpv_path=readiness.mpv_path,
+                ffprobe_path=readiness.ffprobe_path,
+            )
+            self._owns_player = True if owns_player is None else owns_player
+
+        self._lock = threading.RLock()
+        self._current_media_key: str | None = None
+        self._current_media: MediaFileEntry | None = None
+        self._current_media_path: Path | None = None
+        self._current_segments: list[TranscriptSegment] = []
+        self._active_segment_index: int = -1
+        self._playback_snapshot: PlaybackSnapshot = self._player.snapshot
+
+        self._active_asr_job_id: str | None = None
+        self._active_asr_media_key: str | None = None
+        self._active_asr_engine: AsrEngineKind = self._default_engine()
+        self._active_asr_model_id: str = self._default_model_id(self._active_asr_engine)
+        self._asr_queue: list[str] = []
+        self._job_media_keys: dict[str, str] = {}
+        self._asr_state = AsrStateSnapshot()
+        self._last_event_sequence: int = 0
+        self._last_error: str = ""
+        self._last_sse_error: str = ""
+
+        self._sse_stop = threading.Event()
+        self._sse_thread: threading.Thread | None = None
+        self._closed = False
+
+        # Observer lists (all safe to subscribe from UI signal bridges or tests)
+        self._roots_listeners: list[Callable[[list[LibraryRoot]], None]] = []
+        self._library_listeners: list[Callable[[], None]] = []
+        self._media_loaded_listeners: list[Callable[[MediaFileEntry, Path | None, list[TranscriptSegment]], None]] = []
+        self._playback_listeners: list[Callable[[PlaybackSnapshot, int, TranscriptSegment | None], None]] = []
+        self._segment_appended_listeners: list[Callable[[str, TranscriptSegment, float, int, int], None]] = []
+        self._asr_state_listeners: list[Callable[[AsrStateSnapshot], None]] = []
+        self._error_listeners: list[Callable[[str], None]] = []
+
+        self._unsubscribe_player = self._player.add_listener(self._on_player_snapshot)
+
+    # ------------------------------------------------------------------
+    # Properties & Listener Registration
+    # ------------------------------------------------------------------
+
+    @property
+    def media_store(self) -> MediaStore:
+        return self._media_store
+
+    @property
+    def config(self) -> WieldConfig:
+        return self._config
+
+    @property
+    def paths(self) -> WieldPaths | None:
+        return self._paths
+
+    @property
+    def player(self) -> MediaPlayerBackend:
+        return self._player
+
+    @property
+    def uses_injected_player(self) -> bool:
+        return self._injected_player
+
+    @property
+    def uses_injected_gateway(self) -> bool:
+        return self._injected_gateway
+
+    @property
+    def current_media_key(self) -> str | None:
+        with self._lock:
+            return self._current_media_key
+
+    @property
+    def current_media(self) -> MediaFileEntry | None:
+        with self._lock:
+            return self._current_media
+
+    @property
+    def current_media_path(self) -> Path | None:
+        with self._lock:
+            return self._current_media_path
+
+    @property
+    def current_segments(self) -> tuple[TranscriptSegment, ...]:
+        with self._lock:
+            return tuple(self._current_segments)
+
+    @property
+    def active_segment_index(self) -> int:
+        with self._lock:
+            return self._active_segment_index
+
+    @property
+    def active_segment(self) -> TranscriptSegment | None:
+        with self._lock:
+            if 0 <= self._active_segment_index < len(self._current_segments):
+                return self._current_segments[self._active_segment_index]
+            return None
+
+    @property
+    def playback_snapshot(self) -> PlaybackSnapshot:
+        with self._lock:
+            return self._playback_snapshot
+
+    @property
+    def asr_state(self) -> AsrStateSnapshot:
+        with self._lock:
+            return self._asr_state
+
+    @property
+    def last_error(self) -> str:
+        with self._lock:
+            return self._last_error
+
+    @property
+    def last_sse_error(self) -> str:
+        with self._lock:
+            return self._last_sse_error
+
+    @contextlib.contextmanager
+    def _borrow_media_store(self) -> Iterator[MediaStore]:
+        """Yield a thread-safe `MediaStore` handle for the current thread.
+
+        Reuses `self._media_store` on its creator thread (and for `:memory:` stores).
+        On background worker threads backed by an on-disk SQLite WAL database, opens
+        a short-lived `MediaStore(db_path)` closed with `checkpoint=False` so default
+        `check_same_thread=True` never raises `sqlite3.ProgrammingError`.
+        """
+        if threading.get_ident() == self._store_owner_thread_id or self._store_db_path is None:
+            yield self._media_store
+            return
+        worker_store = MediaStore(self._store_db_path)
+        try:
+            yield worker_store
+        finally:
+            worker_store.close(checkpoint=False)
+
+    def add_roots_listener(self, cb: Callable[[list[LibraryRoot]], None]) -> None:
+        self._roots_listeners.append(cb)
+
+    def add_library_listener(self, cb: Callable[[], None]) -> None:
+        self._library_listeners.append(cb)
+
+    def add_media_loaded_listener(
+        self,
+        cb: Callable[[MediaFileEntry, Path | None, list[TranscriptSegment]], None],
+    ) -> None:
+        self._media_loaded_listeners.append(cb)
+
+    def add_playback_listener(
+        self,
+        cb: Callable[[PlaybackSnapshot, int, TranscriptSegment | None], None],
+    ) -> None:
+        self._playback_listeners.append(cb)
+
+    def add_segment_appended_listener(
+        self,
+        cb: Callable[[str, TranscriptSegment, float, int, int], None],
+    ) -> None:
+        self._segment_appended_listeners.append(cb)
+
+    def add_asr_state_listener(self, cb: Callable[[AsrStateSnapshot], None]) -> None:
+        self._asr_state_listeners.append(cb)
+
+    def add_error_listener(self, cb: Callable[[str], None]) -> None:
+        self._error_listeners.append(cb)
+
+    def _emit_error(self, message: str) -> None:
+        with self._lock:
+            self._last_error = message
+        for cb in list(self._error_listeners):
+            cb(message)
+
+    def _emit_library_changed(self) -> None:
+        for cb in list(self._library_listeners):
+            cb()
+
+    def _emit_roots_changed(self) -> None:
+        roots = self.list_library_roots()
+        for cb in list(self._roots_listeners):
+            cb(roots)
+
+    def _emit_asr_state(self) -> None:
+        with self._lock:
+            snap = self._asr_state
+        for cb in list(self._asr_state_listeners):
+            cb(snap)
+
+    # ------------------------------------------------------------------
+    # Dependency Readiness & Config Helpers
+    # ------------------------------------------------------------------
+
+    def check_readiness(self) -> DependencyReadiness:
+        if self._readiness_checker is not None:
+            return self._readiness_checker()
+        return inspect_studio_dependencies(self._paths, self._config)
+
+    def _default_engine(self) -> AsrEngineKind:
+        try:
+            return AsrEngineKind(self._config.asr.default_engine)
+        except ValueError:
+            return AsrEngineKind.SENSEVOICE
+
+    def _default_model_id(self, engine: AsrEngineKind) -> str:
+        if engine.value == self._config.asr.default_engine and self._config.asr.default_model_id:
+            return self._config.asr.default_model_id
+        return DEFAULT_MODEL_ID_BY_ENGINE.get(engine, "sensevoice-small-int8")
+
+    def _persist_config(self) -> None:
+        if self._config_manager is None:
+            return
+        with contextlib.suppress(OSError):
+            self._config_manager.save(self._config)
+
+    def _ensure_gateway_client(self) -> AsrGatewayClient:
+        if self._gateway_client is None:
+            self._gateway_client = HttpAsrGatewayClient(paths=self._paths)
+        return self._gateway_client
+
+    # ------------------------------------------------------------------
+    # Library Roots & Media Queries
+    # ------------------------------------------------------------------
+
+    def list_library_roots(self) -> list[LibraryRoot]:
+        return self._media_store.list_library_roots()
+
+    def add_library_root(
+        self,
+        root_path: Path | str,
+        *,
+        label: str | None = None,
+        persist_config: bool = True,
+    ) -> LibraryRoot:
+        root = self._media_store.register_library_root(root_path, label=label)
+        if root.root_path not in self._config.subtitle_studio.library_roots:
+            updated_roots = [*self._config.subtitle_studio.library_roots, root.root_path]
+            self._config.subtitle_studio.library_roots = updated_roots
+        self._config.subtitle_studio.last_opened_root = root.root_path
+        if persist_config:
+            self._persist_config()
+        self._emit_roots_changed()
+        return root
+
+    def remove_library_root(self, root_id: str, *, delete_media: bool = True) -> bool:
+        existing = self._media_store.get_library_root(root_id)
+        removed = self._media_store.remove_library_root(root_id, delete_media=delete_media)
+        if existing is not None:
+            self._config.subtitle_studio.library_roots = [
+                p for p in self._config.subtitle_studio.library_roots if p != existing.root_path
+            ]
+            if self._config.subtitle_studio.last_opened_root == existing.root_path:
+                self._config.subtitle_studio.last_opened_root = (
+                    self._config.subtitle_studio.library_roots[0] if self._config.subtitle_studio.library_roots else ""
+                )
+            self._persist_config()
+        if removed:
+            self._emit_roots_changed()
+            self._emit_library_changed()
+        return removed
+
+    def scan_root_sync(
+        self,
+        root_path: Path | str,
+        *,
+        extensions: Sequence[str] = DEFAULT_MEDIA_EXTENSIONS,
+        on_progress: Callable[[int], None] | None = None,
+    ) -> ScanResult:
+        """Synchronously scan `root_path` into `MediaStore` and notify library listeners."""
+        result = self._media_store.scan_directory(root_path, extensions=extensions, on_progress=on_progress)
+        self._emit_roots_changed()
+        self._emit_library_changed()
+        return result
+
+    def sync_scanned_records(
+        self,
+        root_path: Path | str,
+        records: Sequence[ScannedMediaRecord],
+    ) -> ScanResult:
+        """Apply worker-enumerated records into `MediaStore` and refresh listeners."""
+        result = self._media_store.sync_scanned_records(root_path, records)
+        self._emit_roots_changed()
+        self._emit_library_changed()
+        return result
+
+    def query_media_page(
+        self,
+        *,
+        root_id: str | None = None,
+        query: str = "",
+        status: TranscriptStatus | str | None = None,
+        ext: str | None = None,
+        sort_by: MediaSortField = "rel_path",
+        descending: bool = False,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[MediaFileEntry]:
+        return self._media_store.query_media_files(
+            root_id=root_id,
+            query=query,
+            status=status,
+            ext=ext,
+            sort_by=sort_by,
+            descending=descending,
+            limit=limit,
+            offset=offset,
+        )
+
+    def count_media(
+        self,
+        *,
+        root_id: str | None = None,
+        query: str = "",
+        status: TranscriptStatus | str | None = None,
+        ext: str | None = None,
+    ) -> int:
+        return self._media_store.count_media_files(
+            root_id=root_id,
+            query=query,
+            status=status,
+            ext=ext,
+        )
+
+    # ------------------------------------------------------------------
+    # Media Loading, Playback Control & Subtitle Seeking
+    # ------------------------------------------------------------------
+
+    def bind_video_surface(self, wid: int | None) -> bool:
+        """Start/bind playback backend to native `wid` when desktop-hosted and `mpv` is ready."""
+        if not self._injected_player:
+            if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
+                return False
+            readiness = self.check_readiness()
+            if not readiness.is_playback_ready:
+                return False
+        try:
+            self._player.start(wid=wid)
+        except (FileNotFoundError, MediaPlayerError, OSError) as exc:
+            self._emit_error(str(exc))
+            return False
+        return True
+
+    def open_media(
+        self,
+        media_key: str,
+        *,
+        autoplay: bool = False,
+        seek_ms: int | None = None,
+        wid: int | None = None,
+    ) -> MediaFileEntry | None:
+        """Load `media_key` metadata + persisted subtitles and request playback backend load."""
+        entry = self._media_store.get_media_file(media_key)
+        if entry is None:
+            return None
+        media_path = self._media_store.get_media_path(media_key)
+        segments = self._media_store.get_segments(media_key)
+
+        target_pos = max(0, int(seek_ms)) if seek_ms is not None else 0
+        initial_active_idx = find_active_segment_index(segments, target_pos) if segments else -1
+
+        with self._lock:
+            self._current_media_key = media_key
+            self._current_media = entry
+            self._current_media_path = media_path
+            self._current_segments = list(segments)
+            self._active_segment_index = initial_active_idx
+
+        for cb in list(self._media_loaded_listeners):
+            cb(entry, media_path, list(segments))
+
+        if media_path is not None:
+            can_invoke_player = self._injected_player or (
+                os.environ.get("QT_QPA_PLATFORM", "").strip().lower() != "offscreen"
+                and self.check_readiness().is_playback_ready
+            )
+            if can_invoke_player:
+                try:
+                    if wid is not None and not self._player.is_running:
+                        self._player.start(wid=wid)
+                    self._player.load_file(media_path, autoplay=autoplay)
+                    if seek_ms is not None:
+                        self._player.seek_ms(target_pos, exact=True)
+                except (FileNotFoundError, MediaPlayerError, OSError) as exc:
+                    self._emit_error(str(exc))
+
+        # Ensure listeners observe the active segment immediately after load/seek.
+        with self._lock:
+            snap = self._playback_snapshot
+            idx = self._active_segment_index
+            seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else None
+        for cb in list(self._playback_listeners):
+            cb(snap, idx, seg)
+
+        return entry
+
+    def _on_player_snapshot(self, snapshot: PlaybackSnapshot) -> None:
+        with self._lock:
+            self._playback_snapshot = snapshot
+            active_idx = find_active_segment_index(self._current_segments, snapshot.position_ms)
+            self._active_segment_index = active_idx
+            active_seg = self._current_segments[active_idx] if 0 <= active_idx < len(self._current_segments) else None
+            media_key = self._current_media_key
+            current_entry = self._current_media
+
+        if (
+            media_key is not None
+            and current_entry is not None
+            and snapshot.duration_ms > 0
+            and current_entry.duration_ms != snapshot.duration_ms
+        ):
+            persisted = False
+            try:
+                with self._borrow_media_store() as store:
+                    store.update_media_duration(media_key, snapshot.duration_ms)
+                persisted = True
+            except Exception:
+                persisted = False
+            if persisted:
+                with self._lock:
+                    if self._current_media_key == media_key and self._current_media is not None:
+                        self._current_media = replace(self._current_media, duration_ms=snapshot.duration_ms)
+
+        for cb in list(self._playback_listeners):
+            cb(snapshot, active_idx, active_seg)
+
+    def jump_to_segment(self, segment: TranscriptSegment, *, autoplay: bool = True) -> None:
+        """Seek accurately to `segment.start_ms` (`exact=True`) and start/resume playback."""
+        target_ms = max(0, int(segment.start_ms))
+        try:
+            self._player.seek_ms(target_ms, exact=True)
+            if autoplay and self._player.snapshot.state != PlaybackState.PLAYING:
+                self._player.play()
+        except (FileNotFoundError, MediaPlayerError, OSError) as exc:
+            self._emit_error(str(exc))
+
+        with self._lock:
+            idx = find_active_segment_index(self._current_segments, target_ms)
+            if idx < 0:
+                for pos, candidate in enumerate(self._current_segments):
+                    if candidate.index == segment.index and candidate.start_ms == segment.start_ms:
+                        idx = pos
+                        break
+            self._active_segment_index = idx
+            snap = self._playback_snapshot
+            active_seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else segment
+        for cb in list(self._playback_listeners):
+            cb(snap, idx, active_seg)
+
+    def jump_to_search_hit(self, hit: SubtitleSearchHit, *, autoplay: bool = True) -> bool:
+        """Load the hit's recording (if needed) and seek straight to `hit.start_ms` (`exact=True`)."""
+        with self._lock:
+            same_file = self._current_media_key == hit.media_key
+        if not same_file:
+            loaded = self.open_media(hit.media_key, autoplay=autoplay, seek_ms=hit.start_ms)
+            if loaded is None:
+                return False
+            # Ensure highlight pins cleanly to the exact segment index of the hit.
+            with self._lock:
+                idx = self._find_segment_index_for_hit(hit)
+                if idx >= 0:
+                    self._active_segment_index = idx
+                snap = self._playback_snapshot
+                seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else None
+            for cb in list(self._playback_listeners):
+                cb(snap, idx, seg)
+            return True
+
+        try:
+            self._player.seek_ms(hit.start_ms, exact=True)
+            if autoplay and self._player.snapshot.state != PlaybackState.PLAYING:
+                self._player.play()
+        except (FileNotFoundError, MediaPlayerError, OSError) as exc:
+            self._emit_error(str(exc))
+            return False
+
+        with self._lock:
+            idx = self._find_segment_index_for_hit(hit)
+            if idx >= 0:
+                self._active_segment_index = idx
+            snap = self._playback_snapshot
+            seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else None
+        for cb in list(self._playback_listeners):
+            cb(snap, idx, seg)
+        return True
+
+    def _find_segment_index_for_hit(self, hit: SubtitleSearchHit) -> int:
+        for i, seg in enumerate(self._current_segments):
+            if seg.index == hit.segment_index and seg.start_ms == hit.start_ms:
+                return i
+        return find_active_segment_index(self._current_segments, hit.start_ms)
+
+    def step_subtitle(self, direction: int, *, autoplay: bool = True) -> TranscriptSegment | None:
+        """Jump to previous (`direction < 0`) or next (`direction > 0`) subtitle segment."""
+        with self._lock:
+            segments = list(self._current_segments)
+            pos_ms = self._playback_snapshot.position_ms
+        target = find_adjacent_segment(segments, pos_ms, direction)
+        if target is None:
+            return None
+        self.jump_to_segment(target, autoplay=autoplay)
+        return target
+
+    def play(self) -> None:
+        with contextlib.suppress(FileNotFoundError, MediaPlayerError, OSError):
+            self._player.play()
+
+    def pause(self) -> None:
+        with contextlib.suppress(FileNotFoundError, MediaPlayerError, OSError):
+            self._player.pause()
+
+    def toggle_pause(self) -> None:
+        with contextlib.suppress(FileNotFoundError, MediaPlayerError, OSError):
+            self._player.toggle_pause()
+
+    def seek_ms(self, position_ms: int, *, exact: bool = True) -> None:
+        with contextlib.suppress(FileNotFoundError, MediaPlayerError, OSError):
+            self._player.seek_ms(max(0, int(position_ms)), exact=exact)
+
+    def step_ms(self, delta_ms: int) -> None:
+        with contextlib.suppress(FileNotFoundError, MediaPlayerError, OSError):
+            self._player.step_ms(int(delta_ms))
+
+    def set_speed(self, speed: float) -> None:
+        clamped = float(speed)
+        self._config.subtitle_studio.default_speed = max(0.25, min(4.0, clamped))
+        with contextlib.suppress(FileNotFoundError, MediaPlayerError, OSError, ValueError):
+            self._player.set_speed(clamped)
+
+    def step_speed(self, direction: int) -> float:
+        next_speed = step_speed(self._player.snapshot.speed, direction)
+        self.set_speed(next_speed)
+        return next_speed
+
+    def set_volume(self, volume: int) -> None:
+        with contextlib.suppress(FileNotFoundError, MediaPlayerError, OSError):
+            self._player.set_volume(int(volume))
+
+    def set_muted(self, muted: bool) -> None:
+        with contextlib.suppress(FileNotFoundError, MediaPlayerError, OSError):
+            self._player.set_muted(bool(muted))
+
+    def toggle_mute(self) -> None:
+        self.set_muted(not self._player.snapshot.muted)
+
+    # ------------------------------------------------------------------
+    # Cross-File Mandarin FTS5 Search & SRT/TXT Export
+    # ------------------------------------------------------------------
+
+    def search_all_subtitles(
+        self,
+        query: str,
+        *,
+        root_id: str | None = None,
+        limit: int = 200,
+    ) -> list[SubtitleSearchHit]:
+        cleaned = query.strip()
+        if not cleaned:
+            return []
+        return self._media_store.search_subtitles(cleaned, root_id=root_id, limit=limit)
+
+    def export_current_subtitles(
+        self,
+        output_path: Path | None = None,
+        *,
+        fmt: ExportFormat = "srt",
+        include_timestamps: bool = False,
+    ) -> Path:
+        """Export the currently loaded recording's subtitles atomically to `.srt` or `.txt`."""
+        with self._lock:
+            segments = list(self._current_segments)
+            current = self._current_media
+
+        if fmt == "srt":
+            content = export_srt(segments)
+            suffix = ".srt"
+        elif fmt == "txt":
+            content = export_txt(segments, include_timestamps=include_timestamps)
+            suffix = ".txt"
+        else:
+            raise ValueError(f"Unsupported subtitle export format: {fmt!r}")
+
+        if output_path is None:
+            out_dir = default_export_dir(self._paths)
+            stem = Path(current.display_name).stem if current is not None else "subtitles"
+            target = out_dir / f"{stem}{suffix}"
+        else:
+            target = Path(output_path)
+
+        atomic_write_text(target, content)
+        return target
+
+    # ------------------------------------------------------------------
+    # Serial Offline ASR Queue & Live SSE Streaming Ingestion
+    # ------------------------------------------------------------------
+
+    def start_transcription(
+        self,
+        media_key: str | None = None,
+        *,
+        engine: AsrEngineKind | None = None,
+        model_id: str | None = None,
+        start_sse: bool = True,
+    ) -> str | None:
+        """Submit an offline ASR job to the L1 gateway for `media_key` (or active media)."""
+        with self._lock:
+            target_key = media_key if media_key is not None else self._current_media_key
+        if not target_key:
+            self._emit_error("请先从左侧录播目录选择一个音视频文件")
+            return None
+
+        if not self._injected_gateway:
+            readiness = self.check_readiness()
+            if not readiness.is_asr_ready:
+                missing_str = ", ".join(readiness.missing_for_asr)
+                self._emit_error(f"离线语音识别依赖未就绪（缺少：{missing_str}），请前往「模型与组件中心」安装。")
+                return None
+
+        with self._borrow_media_store() as store:
+            media_path = store.get_media_path(target_key)
+        if media_path is None:
+            self._emit_error("未找到对应的媒体文件路径")
+            return None
+
+        eff_engine = engine if engine is not None else self._default_engine()
+        eff_model_id = model_id if model_id else self._default_model_id(eff_engine)
+        job_id = f"asr-{uuid.uuid4().hex[:12]}"
+
+        with self._borrow_media_store() as store:
+            store.begin_transcription(target_key, eff_engine, eff_model_id)
+            refreshed_entry = store.get_media_file(target_key)
+
+        reloaded_current: tuple[MediaFileEntry, Path | None] | None = None
+        with self._lock:
+            if target_key == self._current_media_key:
+                self._current_segments = []
+                self._active_segment_index = -1
+                if self._current_media is not None:
+                    self._current_media = refreshed_entry or self._current_media
+                    reloaded_current = (self._current_media, self._current_media_path)
+            self._active_asr_job_id = job_id
+            self._active_asr_media_key = target_key
+            self._active_asr_engine = eff_engine
+            self._active_asr_model_id = eff_model_id
+            self._job_media_keys[job_id] = target_key
+            self._asr_state = AsrStateSnapshot(
+                active=True,
+                job_id=job_id,
+                media_key=target_key,
+                progress_ratio=0.0,
+                processed_ms=0,
+                total_ms=0,
+                queue_length=len(self._asr_queue),
+                status_text="正在提交离线 AI 字幕识别任务...",
+            )
+
+        if reloaded_current is not None:
+            for cb in list(self._media_loaded_listeners):
+                cb(reloaded_current[0], reloaded_current[1], [])
+
+        client = self._ensure_gateway_client()
+        req = AsrJobRequest(
+            job_id=job_id,
+            media_path=str(media_path),
+            language=self._config.asr.language or "zh",
+            engine=eff_engine,
+            model_id=eff_model_id,
+            vad_enabled=bool(self._config.asr.vad_enabled),
+        )
+        try:
+            progress = client.submit_asr_job(req, media_key=target_key)
+        except Exception as exc:
+            with self._borrow_media_store() as store:
+                store.finish_transcription(target_key, TranscriptStatus.FAILED)
+            with self._lock:
+                self._active_asr_job_id = None
+                self._active_asr_media_key = None
+                self._asr_state = AsrStateSnapshot(
+                    active=False,
+                    queue_length=len(self._asr_queue),
+                    status_text=f"提交识别失败：{exc}",
+                )
+            self._emit_library_changed()
+            self._emit_asr_state()
+            self._emit_error(f"无法连接本地 AI 网关提交转写任务：{exc}")
+            return None
+
+        resolved_job_id = progress.job_id or job_id
+        with self._lock:
+            self._active_asr_job_id = resolved_job_id
+            self._job_media_keys[resolved_job_id] = target_key
+            self._asr_state = AsrStateSnapshot(
+                active=True,
+                job_id=resolved_job_id,
+                media_key=target_key,
+                progress_ratio=progress.progress_ratio,
+                processed_ms=progress.processed_ms,
+                total_ms=progress.total_ms,
+                queue_length=len(self._asr_queue),
+                status_text="离线 AI 字幕识别进行中...",
+            )
+
+        self._emit_library_changed()
+        self._emit_asr_state()
+        if start_sse:
+            self.start_sse_listener()
+        return resolved_job_id
+
+    def enqueue_batch_transcription(
+        self,
+        media_keys: Sequence[str],
+        *,
+        engine: AsrEngineKind | None = None,
+        start_sse: bool = True,
+    ) -> int:
+        """Append media keys to the serial offline ASR queue and start if idle."""
+        added = 0
+        with self._lock:
+            existing = set(self._asr_queue)
+            if self._active_asr_media_key:
+                existing.add(self._active_asr_media_key)
+            for key in media_keys:
+                if key and key not in existing:
+                    self._asr_queue.append(key)
+                    existing.add(key)
+                    added += 1
+            if engine is not None:
+                self._active_asr_engine = engine
+                self._active_asr_model_id = self._default_model_id(engine)
+            idle = self._active_asr_job_id is None
+            self._asr_state = AsrStateSnapshot(
+                active=self._asr_state.active,
+                job_id=self._asr_state.job_id,
+                media_key=self._asr_state.media_key,
+                progress_ratio=self._asr_state.progress_ratio,
+                processed_ms=self._asr_state.processed_ms,
+                total_ms=self._asr_state.total_ms,
+                queue_length=len(self._asr_queue),
+                status_text=self._asr_state.status_text
+                or (f"已加入 {len(self._asr_queue)} 个待识别任务" if added else ""),
+            )
+        if added > 0:
+            self._emit_asr_state()
+        if idle:
+            self._advance_asr_queue(start_sse=start_sse)
+        return added
+
+    def _advance_asr_queue(self, *, start_sse: bool = True) -> str | None:
+        with self._lock:
+            if self._active_asr_job_id is not None or not self._asr_queue:
+                return None
+            next_key = self._asr_queue.pop(0)
+            engine = self._active_asr_engine
+            model_id = self._active_asr_model_id
+        return self.start_transcription(next_key, engine=engine, model_id=model_id, start_sse=start_sse)
+
+    def cancel_active_transcription(self, *, clear_queue: bool = False) -> bool:
+        """Cancel the currently active ASR job via L1 gateway `DELETE /internal/asr/jobs/{id}`."""
+        with self._lock:
+            job_id = self._active_asr_job_id
+            media_key = self._active_asr_media_key
+            if clear_queue:
+                self._asr_queue.clear()
+        if not job_id:
+            return False
+
+        client = self._ensure_gateway_client()
+        with contextlib.suppress(Exception):
+            client.cancel_asr_job(job_id)
+
+        if media_key is not None:
+            with contextlib.suppress(KeyError), self._borrow_media_store() as store:
+                store.finish_transcription(media_key, TranscriptStatus.CANCELLED)
+
+        with self._lock:
+            self._active_asr_job_id = None
+            self._active_asr_media_key = None
+            self._asr_state = AsrStateSnapshot(
+                active=False,
+                job_id="",
+                media_key="",
+                progress_ratio=0.0,
+                processed_ms=0,
+                total_ms=0,
+                queue_length=len(self._asr_queue),
+                status_text="已取消字幕识别",
+            )
+        self._emit_library_changed()
+        self._emit_asr_state()
+        return True
+
+    def start_sse_listener(self) -> None:
+        """Start the background L1 SSE event consumer thread if not already running."""
+        with self._lock:
+            if self._closed:
+                return
+            if self._sse_thread is not None and self._sse_thread.is_alive():
+                return
+            self._sse_stop.clear()
+            thread = threading.Thread(
+                target=self._sse_worker_loop,
+                name="wield-subtitle-studio-sse",
+                daemon=True,
+            )
+            self._sse_thread = thread
+            thread.start()
+
+    def stop_sse_listener(self, *, timeout_sec: float = 1.5) -> None:
+        self._sse_stop.set()
+        with self._lock:
+            thread = self._sse_thread
+            self._sse_thread = None
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=timeout_sec)
+
+    def _sse_worker_loop(self) -> None:
+        client = self._ensure_gateway_client()
+        while not self._sse_stop.is_set() and not self._closed:
+            try:
+                last_id = self._last_event_sequence if self._last_event_sequence > 0 else None
+                for event in client.iter_events(last_event_id=last_id, stop_event=self._sse_stop):
+                    if self._sse_stop.is_set() or self._closed:
+                        break
+                    self.handle_gateway_event(event)
+                # Injected finite event iterators finish cleanly once exhausted.
+                if self._injected_gateway:
+                    break
+            except Exception as exc:
+                with self._lock:
+                    self._last_sse_error = f"{type(exc).__name__}: {exc}"
+                if self._injected_gateway or self._sse_stop.is_set() or self._closed:
+                    break
+                time.sleep(0.5)
+
+    def handle_gateway_event(self, event: GatewayEvent) -> None:
+        """Process one typed L1 SSE `GatewayEvent` (`asr.segment.ready`, `completed`, `failed`)."""
+        with self._lock:
+            if event.sequence > self._last_event_sequence:
+                self._last_event_sequence = event.sequence
+
+        payload = event.payload
+        if event.event_type == GatewayEventKind.ASR_JOB_STARTED and isinstance(payload, AsrJobStartedEvent):
+            with self._lock:
+                media_key = self._job_media_keys.get(payload.job_id, self._active_asr_media_key or "")
+                self._asr_state = AsrStateSnapshot(
+                    active=True,
+                    job_id=payload.job_id,
+                    media_key=media_key,
+                    progress_ratio=0.0,
+                    processed_ms=0,
+                    total_ms=payload.total_ms,
+                    queue_length=len(self._asr_queue),
+                    status_text=f"正在识别（{payload.engine.value}）...",
+                )
+            self._emit_asr_state()
+            return
+
+        if event.event_type == GatewayEventKind.ASR_SEGMENT_READY and isinstance(payload, AsrSegmentReadyEvent):
+            with self._lock:
+                media_key = self._job_media_keys.get(payload.job_id, self._active_asr_media_key or "")
+            if not media_key:
+                return
+
+            # Persist segment immediately into SQLite WAL + FTS5 (thread-safe per-thread store).
+            with contextlib.suppress(KeyError), self._borrow_media_store() as store:
+                store.append_segments(media_key, [payload.segment])
+
+            is_current = False
+            with self._lock:
+                if media_key == self._current_media_key:
+                    is_current = True
+                    self._upsert_current_segment_locked(payload.segment)
+                pct = int(round(max(0.0, min(1.0, payload.progress_ratio)) * 100))
+                self._asr_state = AsrStateSnapshot(
+                    active=True,
+                    job_id=payload.job_id,
+                    media_key=media_key,
+                    progress_ratio=max(0.0, min(1.0, payload.progress_ratio)),
+                    processed_ms=payload.processed_ms,
+                    total_ms=payload.total_ms,
+                    queue_length=len(self._asr_queue),
+                    status_text=f"实时流式识别中 · {pct}%",
+                )
+
+            if is_current:
+                for cb in list(self._segment_appended_listeners):
+                    cb(
+                        media_key,
+                        payload.segment,
+                        payload.progress_ratio,
+                        payload.processed_ms,
+                        payload.total_ms,
+                    )
+            self._emit_asr_state()
+            return
+
+        if event.event_type == GatewayEventKind.ASR_JOB_COMPLETED and isinstance(payload, AsrJobCompletedEvent):
+            with self._lock:
+                media_key = (
+                    self._job_media_keys.get(payload.job_id) or payload.media_key or self._active_asr_media_key or ""
+                )
+            refreshed_completed: MediaFileEntry | None = None
+            if media_key:
+                with contextlib.suppress(KeyError), self._borrow_media_store() as store:
+                    store.finish_transcription(
+                        media_key,
+                        TranscriptStatus.COMPLETED,
+                        duration_ms=payload.duration_ms if payload.duration_ms > 0 else None,
+                    )
+                    refreshed_completed = store.get_media_file(media_key)
+            with self._lock:
+                if self._active_asr_job_id == payload.job_id:
+                    self._active_asr_job_id = None
+                    self._active_asr_media_key = None
+                if media_key and media_key == self._current_media_key and refreshed_completed is not None:
+                    self._current_media = refreshed_completed
+                self._asr_state = AsrStateSnapshot(
+                    active=False,
+                    job_id=payload.job_id,
+                    media_key=media_key,
+                    progress_ratio=1.0,
+                    processed_ms=payload.duration_ms,
+                    total_ms=payload.duration_ms,
+                    queue_length=len(self._asr_queue),
+                    status_text=f"字幕识别完成（{payload.segment_count} 条）",
+                )
+            self._emit_library_changed()
+            self._emit_asr_state()
+            self._advance_asr_queue(start_sse=False)
+            return
+
+        if event.event_type == GatewayEventKind.ASR_JOB_FAILED and isinstance(payload, AsrJobFailedEvent):
+            with self._lock:
+                media_key = self._job_media_keys.get(payload.job_id, self._active_asr_media_key or "")
+            final_status = TranscriptStatus.CANCELLED if payload.cancelled else TranscriptStatus.FAILED
+            refreshed_failed: MediaFileEntry | None = None
+            if media_key:
+                with contextlib.suppress(KeyError), self._borrow_media_store() as store:
+                    store.finish_transcription(media_key, final_status)
+                    refreshed_failed = store.get_media_file(media_key)
+            with self._lock:
+                if self._active_asr_job_id == payload.job_id:
+                    self._active_asr_job_id = None
+                    self._active_asr_media_key = None
+                if media_key and media_key == self._current_media_key and refreshed_failed is not None:
+                    self._current_media = refreshed_failed
+                self._asr_state = AsrStateSnapshot(
+                    active=False,
+                    job_id=payload.job_id,
+                    media_key=media_key,
+                    progress_ratio=0.0,
+                    processed_ms=0,
+                    total_ms=0,
+                    queue_length=len(self._asr_queue),
+                    status_text="已取消字幕识别" if payload.cancelled else f"识别失败：{payload.error_message}",
+                )
+            self._emit_library_changed()
+            self._emit_asr_state()
+            if not payload.cancelled:
+                self._emit_error(payload.error_message or "离线字幕识别失败")
+                self._advance_asr_queue(start_sse=False)
+
+    def _upsert_current_segment_locked(self, segment: TranscriptSegment) -> None:
+        for idx, existing in enumerate(self._current_segments):
+            if existing.index == segment.index:
+                self._current_segments[idx] = segment
+                return
+        if not self._current_segments or segment.start_ms >= self._current_segments[-1].start_ms:
+            self._current_segments.append(segment)
+            return
+        pos = bisect_right(self._current_segments, segment.start_ms, key=lambda item: item.start_ms)
+        self._current_segments.insert(pos, segment)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._sse_stop.set()
+        if self._gateway_client is not None and not self._injected_gateway:
+            with contextlib.suppress(Exception):
+                self._gateway_client.close()
+        self.stop_sse_listener()
+        with contextlib.suppress(Exception):
+            self._unsubscribe_player()
+        if self._owns_player:
+            with contextlib.suppress(Exception):
+                self._player.close()
+
+
+__all__ = [
+    "AsrGatewayClient",
+    "AsrStateSnapshot",
+    "DEFAULT_MODEL_ID_BY_ENGINE",
+    "DEFAULT_STEP_MS",
+    "DependencyReadiness",
+    "ExportFormat",
+    "HttpAsrGatewayClient",
+    "SPEED_PRESETS",
+    "SubtitleStudioController",
+    "default_export_dir",
+    "discover_gateway_base_url",
+    "find_active_segment_index",
+    "find_adjacent_segment",
+    "format_duration_compact",
+    "format_file_size",
+    "format_time_hms",
+    "inspect_studio_dependencies",
+    "parse_sse_lines",
+    "resolve_media_store_db_path",
+    "scan_filesystem_media_records",
+    "status_display_label",
+    "status_symbol_glyph",
+    "step_speed",
+]

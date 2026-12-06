@@ -1,0 +1,709 @@
+"""`SubtitleStudioModule` facade wiring controller, 4 native panes, QSS tokens, and `MainDockWindow`."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import os
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtWidgets import QFileDialog, QWidget
+
+from wield.core.config import ConfigManager, WieldConfig
+from wield.core.media_store import LibraryRoot, MediaStore
+from wield.core.paths import WieldPaths
+from wield.media.player_protocol import MediaPlayerBackend
+from wield.sdk.media_types import (
+    MediaFileEntry,
+    PlaybackSnapshot,
+    SubtitleSearchHit,
+    TranscriptSegment,
+)
+from wield.tools.subtitle_studio.control_bar import SubtitleControlBar
+from wield.tools.subtitle_studio.controller import (
+    AsrGatewayClient,
+    AsrStateSnapshot,
+    DependencyReadiness,
+    ExportFormat,
+    SubtitleStudioController,
+    default_export_dir,
+)
+from wield.tools.subtitle_studio.left_sidebar import SubtitleLeftSidebar
+from wield.tools.subtitle_studio.player_panel import (
+    VIDEO_OVERLAY_META_RGBA,
+    VIDEO_OVERLAY_TITLE_RGBA,
+    SubtitlePlayerPanel,
+    SubtitleShortcutFilter,
+)
+from wield.tools.subtitle_studio.right_sidebar import SubtitleRightSidebar
+from wield.ui_kit.theme import WieldTheme
+from wield.ui_kit.tokens import MONO_FONT_FAMILY, WieldColorTokens
+from wield.workbench.main_dock import MainDockWindow, ModuleRegistration, RailPosition
+
+MODULE_ID = "subtitle_studio"
+MODULE_TITLE = "字幕工坊"
+MODULE_ICON = "subtitle_studio"
+
+
+def compile_subtitle_studio_qss(tokens: WieldColorTokens) -> str:
+    """Compile Subtitle Studio module QSS strictly from `WieldColorTokens` (zero hardcoded hexes)."""
+    t = tokens
+    return f"""
+QLineEdit#SubtitleSearchInput,
+QComboBox#SubtitleComboBox {{
+    background-color: {t.surface_elevated};
+    color: {t.text_primary};
+    border: 1px solid {t.border_hairline};
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 13px;
+}}
+
+QLineEdit#SubtitleSearchInput:focus,
+QComboBox#SubtitleComboBox:focus {{
+    border: 2px solid {t.accent_primary};
+}}
+
+QComboBox#SubtitleComboBox::drop-down {{
+    border: none;
+    width: 16px;
+}}
+
+QComboBox#SubtitleComboBox QAbstractItemView {{
+    background-color: {t.surface_elevated};
+    color: {t.text_primary};
+    border: 1px solid {t.border_strong};
+    selection-background-color: {t.accent_subtle};
+    selection-color: {t.text_primary};
+}}
+
+QPushButton#SubtitleFilterChip {{
+    background-color: {t.surface_subtle};
+    color: {t.text_secondary};
+    border: 1px solid {t.border_hairline};
+    border-radius: 5px;
+    padding: 2px 6px;
+    font-size: 12px;
+}}
+
+QPushButton#SubtitleFilterChip:hover {{
+    color: {t.text_primary};
+    border: 1px solid {t.border_strong};
+}}
+
+QPushButton#SubtitleFilterChip:checked {{
+    background-color: {t.accent_subtle};
+    color: {t.accent_primary};
+    border: 1px solid {t.accent_primary};
+    font-weight: 600;
+}}
+
+QListView#SubtitleFileListView,
+QListView#SubtitleTimelineListView,
+QListView#SubtitleSearchHitListView {{
+    background: transparent;
+    border: none;
+    outline: none;
+}}
+
+QFrame#SubtitleSidebarFooter {{
+    background: transparent;
+    border-top: 1px solid {t.border_hairline};
+}}
+
+QFrame#SubtitleMediaInfoBar {{
+    background-color: {t.surface_elevated};
+    border: 1px solid {t.border_hairline};
+    border-radius: 8px;
+}}
+
+QLabel#SubtitleMediaTitle {{
+    font-size: 13px;
+    font-weight: 600;
+    color: {t.text_primary};
+    background: transparent;
+}}
+
+QLabel#SubtitleStatusPill {{
+    font-size: 12px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 4px;
+    background-color: {t.surface_subtle};
+    color: {t.text_secondary};
+    border: 1px solid {t.border_hairline};
+}}
+
+QLabel#SubtitleStatusPill[transcriptStatus="completed"] {{
+    color: {t.status_ok};
+    border: 1px solid {t.status_ok};
+}}
+
+QLabel#SubtitleStatusPill[transcriptStatus="running"] {{
+    color: {t.accent_primary};
+    background-color: {t.accent_subtle};
+    border: 1px solid {t.accent_primary};
+}}
+
+QLabel#SubtitleStatusPill[transcriptStatus="failed"] {{
+    color: {t.status_err};
+    border: 1px solid {t.status_err};
+}}
+
+QFrame#SubtitleNoticeBar {{
+    background-color: {t.surface_elevated};
+    border: 1px solid {t.status_warn};
+    border-radius: 8px;
+}}
+
+QFrame#SubtitleViewportFrame {{
+    background-color: {t.surface_solid_backdrop};
+    border: 1px solid {t.border_hairline};
+    border-radius: 8px;
+}}
+
+QLabel#SubtitleViewportOverlayTitle {{
+    font-size: 15px;
+    font-weight: 600;
+    color: {VIDEO_OVERLAY_TITLE_RGBA};
+    background: transparent;
+}}
+
+QLabel#SubtitleViewportOverlayMeta {{
+    font-family: {MONO_FONT_FAMILY};
+    font-size: 12px;
+    color: {VIDEO_OVERLAY_META_RGBA};
+    background: transparent;
+}}
+
+QFrame#SubtitleCaptionStrip {{
+    background-color: {t.surface_elevated};
+    border: 1px solid {t.border_hairline};
+    border-radius: 8px;
+}}
+
+QLabel#SubtitleCaptionTime {{
+    font-family: {MONO_FONT_FAMILY};
+    font-size: 12px;
+    font-weight: 600;
+    color: {t.accent_primary};
+    background-color: {t.accent_subtle};
+    border-radius: 5px;
+    padding: 4px 8px;
+}}
+
+QLabel#SubtitleCaptionText {{
+    font-size: 16px;
+    font-weight: 600;
+    color: {t.text_primary};
+    background: transparent;
+}}
+
+QLabel#SubtitleCaptionText[empty="true"] {{
+    font-size: 13px;
+    font-weight: 400;
+    color: {t.text_muted};
+}}
+
+QFrame#SubtitleControlBar {{
+    background-color: {t.surface_elevated};
+}}
+
+QPushButton#SubtitleTransportButton,
+QToolButton#SubtitleExportButton {{
+    background-color: {t.surface_subtle};
+    color: {t.text_primary};
+    border: 1px solid {t.border_hairline};
+    border-radius: 6px;
+    padding: 3px 6px;
+    font-size: 12px;
+}}
+
+QPushButton#SubtitleTransportButton:hover,
+QToolButton#SubtitleExportButton:hover {{
+    border: 1px solid {t.border_strong};
+}}
+
+QPushButton#SubtitleTransportButton:checked {{
+    background-color: {t.accent_subtle};
+    color: {t.accent_primary};
+    border: 1px solid {t.accent_primary};
+}}
+
+QPushButton#SubtitleTransportButton:focus,
+QToolButton#SubtitleExportButton:focus,
+QPushButton#SubtitleWarnButton:focus,
+QPushButton#SubtitleFollowButton:focus {{
+    border: 2px solid {t.accent_primary};
+    outline: none;
+}}
+
+QPushButton#SubtitleWarnButton {{
+    background-color: {t.surface_subtle};
+    color: {t.status_warn};
+    border: 1px solid {t.status_warn};
+    border-radius: 6px;
+    padding: 3px 7px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QPushButton#SubtitlePrimaryCta {{
+    background-color: {t.accent_primary};
+    color: {t.accent_text};
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QPushButton#SubtitlePrimaryCta:hover {{
+    background-color: {t.accent_hover};
+}}
+
+QPushButton#SubtitlePrimaryCta:pressed {{
+    background-color: {t.accent_pressed};
+}}
+
+QPushButton#SubtitlePrimaryCta:focus {{
+    border: 2px solid {t.text_primary};
+    outline: none;
+}}
+
+QPushButton#SubtitlePrimaryCta[transcribing="true"] {{
+    background-color: {t.status_err};
+    color: {t.accent_text};
+}}
+
+QSlider#SubtitleTimelineSlider::groove:horizontal,
+QSlider#SubtitleVolumeSlider::groove:horizontal {{
+    height: 4px;
+    background-color: {t.border_strong};
+    border-radius: 2px;
+}}
+
+QSlider#SubtitleTimelineSlider::sub-page:horizontal,
+QSlider#SubtitleVolumeSlider::sub-page:horizontal {{
+    background-color: {t.accent_primary};
+    border-radius: 2px;
+}}
+
+QSlider#SubtitleTimelineSlider::handle:horizontal,
+QSlider#SubtitleVolumeSlider::handle:horizontal {{
+    background-color: {t.accent_primary};
+    border: 2px solid {t.surface_elevated};
+    width: 12px;
+    height: 12px;
+    margin: -5px 0;
+    border-radius: 7px;
+}}
+
+QTabWidget#SubtitleRightTabs::pane {{
+    border: none;
+    background: transparent;
+}}
+
+QTabWidget#SubtitleRightTabs QTabBar::tab {{
+    background: transparent;
+    color: {t.text_secondary};
+    padding: 8px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    border-bottom: 2px solid transparent;
+}}
+
+QTabWidget#SubtitleRightTabs QTabBar::tab:selected {{
+    color: {t.accent_primary};
+    border-bottom: 2px solid {t.accent_primary};
+}}
+
+QTabWidget#SubtitleRightTabs QTabBar::tab:hover {{
+    color: {t.text_primary};
+}}
+
+QPushButton#SubtitleFollowButton {{
+    background-color: {t.accent_subtle};
+    color: {t.accent_primary};
+    border: 1px solid {t.accent_primary};
+    border-radius: 5px;
+    padding: 2px 8px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QFrame#SubtitleProgressBox {{
+    background-color: {t.surface_subtle};
+    border: 1px solid {t.border_hairline};
+    border-radius: 6px;
+}}
+
+QProgressBar#SubtitleAsrProgressBar {{
+    background-color: {t.border_hairline};
+    border: none;
+    border-radius: 3px;
+}}
+
+QProgressBar#SubtitleAsrProgressBar::chunk {{
+    background-color: {t.accent_primary};
+    border-radius: 3px;
+}}
+"""
+
+
+class _ControllerSignalBridge(QObject):
+    """Thread-safe Qt signal relay marshaling controller callbacks onto the GUI thread."""
+
+    roots_changed = Signal(object)  # list[LibraryRoot]
+    library_changed = Signal()
+    media_loaded = Signal(object, object, object)  # (MediaFileEntry, Path | None, list[TranscriptSegment])
+    playback_updated = Signal(object, int, object)  # (PlaybackSnapshot, active_idx, TranscriptSegment | None)
+    segment_appended = Signal(str, object, float, int, int)
+    asr_state_changed = Signal(object)  # AsrStateSnapshot
+    error_occurred = Signal(str)
+
+
+class SubtitleStudioModule(QObject):
+    """End-to-end Subtitle Studio module registering 4 native panes into `MainDockWindow`."""
+
+    open_module_requested = Signal(str)
+    media_changed = Signal(str)
+    export_completed = Signal(str)
+
+    def __init__(
+        self,
+        *,
+        media_store: MediaStore,
+        theme: WieldTheme,
+        config: WieldConfig | None = None,
+        config_manager: ConfigManager | None = None,
+        paths: WieldPaths | None = None,
+        player: MediaPlayerBackend | None = None,
+        gateway_client: AsrGatewayClient | None = None,
+        readiness_checker: Callable[[], DependencyReadiness] | None = None,
+        controller: SubtitleStudioController | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._theme = theme
+        self._controller = (
+            controller
+            if controller is not None
+            else SubtitleStudioController(
+                media_store=media_store,
+                config=config,
+                config_manager=config_manager,
+                paths=paths,
+                player=player,
+                gateway_client=gateway_client,
+                readiness_checker=readiness_checker,
+            )
+        )
+        self._bridge = _ControllerSignalBridge(self)
+
+        self._left_sidebar = SubtitleLeftSidebar(self._controller, theme=theme)
+        self._player_panel = SubtitlePlayerPanel(
+            theme=theme,
+            uses_injected_player=self._controller.uses_injected_player,
+        )
+        self._right_sidebar = SubtitleRightSidebar(theme=theme)
+        self._control_bar = SubtitleControlBar(theme=theme)
+
+        self._shortcut_filter = SubtitleShortcutFilter(
+            self._player_panel,
+            vertical_blocked_widgets=(self._left_sidebar.list_view,),
+            parent=self,
+        )
+        self._install_shortcut_filters()
+        self._wire_controller_bridge()
+        self._wire_ui_actions()
+        self._apply_module_qss()
+        self.refresh_readiness()
+        self._theme.theme_changed.connect(self._on_theme_changed)
+
+    @property
+    def controller(self) -> SubtitleStudioController:
+        return self._controller
+
+    @property
+    def left_sidebar(self) -> SubtitleLeftSidebar:
+        return self._left_sidebar
+
+    @property
+    def main_widget(self) -> SubtitlePlayerPanel:
+        return self._player_panel
+
+    @property
+    def right_sidebar(self) -> SubtitleRightSidebar:
+        return self._right_sidebar
+
+    @property
+    def bottom_bar(self) -> SubtitleControlBar:
+        return self._control_bar
+
+    def _install_shortcut_filters(self) -> None:
+        for pane in (self._left_sidebar, self._player_panel, self._right_sidebar, self._control_bar):
+            pane.installEventFilter(self._shortcut_filter)
+            for child in pane.findChildren(QWidget):
+                child.installEventFilter(self._shortcut_filter)
+
+    def _apply_module_qss(self) -> None:
+        qss = compile_subtitle_studio_qss(self._theme.tokens)
+        for pane in (self._left_sidebar, self._player_panel, self._right_sidebar, self._control_bar):
+            pane.setStyleSheet(qss)
+
+    def _on_theme_changed(self, _resolved: str) -> None:
+        self._apply_module_qss()
+
+    def _wire_controller_bridge(self) -> None:
+        self._controller.add_roots_listener(self._bridge.roots_changed.emit)
+        self._controller.add_library_listener(self._bridge.library_changed.emit)
+        self._controller.add_media_loaded_listener(self._bridge.media_loaded.emit)
+        self._controller.add_playback_listener(self._bridge.playback_updated.emit)
+        self._controller.add_segment_appended_listener(self._bridge.segment_appended.emit)
+        self._controller.add_asr_state_listener(self._bridge.asr_state_changed.emit)
+        self._controller.add_error_listener(self._bridge.error_occurred.emit)
+
+        self._bridge.roots_changed.connect(self._on_roots_changed)
+        self._bridge.library_changed.connect(self._on_library_changed)
+        self._bridge.media_loaded.connect(self._on_media_loaded)
+        self._bridge.playback_updated.connect(self._on_playback_updated)
+        self._bridge.segment_appended.connect(self._on_segment_appended)
+        self._bridge.asr_state_changed.connect(self._on_asr_state_changed)
+        self._bridge.error_occurred.connect(self._on_error_occurred)
+
+    def _wire_ui_actions(self) -> None:
+        # Left sidebar -> controller
+        self._left_sidebar.media_selected.connect(self.open_media)
+        self._left_sidebar.transcribe_single_requested.connect(self._on_transcribe_single)
+        self._left_sidebar.batch_transcribe_requested.connect(self._on_enqueue_batch)
+        self._left_sidebar.enqueue_selected_requested.connect(self._on_enqueue_batch)
+
+        # Player panel shortcuts & missing mpv CTA
+        self._player_panel.open_module_requested.connect(self.open_module_requested.emit)
+        self._player_panel.toggle_pause_requested.connect(self._controller.toggle_pause)
+        self._player_panel.step_ms_requested.connect(self._controller.step_ms)
+        self._player_panel.step_subtitle_requested.connect(self._controller.step_subtitle)
+        self._player_panel.step_speed_requested.connect(self._controller.step_speed)
+
+        # Bottom control bar -> controller
+        self._control_bar.play_pause_clicked.connect(self._controller.toggle_pause)
+        self._control_bar.prev_segment_clicked.connect(lambda: self._controller.step_subtitle(-1))
+        self._control_bar.next_segment_clicked.connect(lambda: self._controller.step_subtitle(1))
+        self._control_bar.step_ms_clicked.connect(self._controller.step_ms)
+        self._control_bar.seek_ms_requested.connect(lambda ms: self._controller.seek_ms(ms, exact=True))
+        self._control_bar.speed_changed.connect(self._controller.set_speed)
+        self._control_bar.volume_changed.connect(self._controller.set_volume)
+        self._control_bar.mute_toggled.connect(self._controller.set_muted)
+        self._control_bar.transcribe_clicked.connect(self._on_start_current_transcription)
+        self._control_bar.cancel_transcribe_clicked.connect(self._controller.cancel_active_transcription)
+        self._control_bar.export_srt_requested.connect(lambda: self._handle_export_action("srt", False))
+        self._control_bar.export_txt_requested.connect(lambda ts: self._handle_export_action("txt", ts))
+        self._control_bar.open_module_requested.connect(self.open_module_requested.emit)
+
+        # Right sidebar -> controller
+        self._right_sidebar.segment_clicked.connect(self._on_subtitle_segment_clicked)
+        self._right_sidebar.search_query_requested.connect(self._on_cross_search_requested)
+        self._right_sidebar.search_hit_clicked.connect(self._on_search_hit_clicked)
+
+    # ------------------------------------------------------------------
+    # Public Facade Operations & Host Registration
+    # ------------------------------------------------------------------
+
+    def register_on(
+        self,
+        main_dock: MainDockWindow,
+        *,
+        position: RailPosition = "top",
+    ) -> ModuleRegistration:
+        """Register all 4 Subtitle Studio panes onto `MainDockWindow` under `subtitle_studio`."""
+        reg = main_dock.register_module(
+            MODULE_ID,
+            MODULE_TITLE,
+            MODULE_ICON,
+            main_widget=self._player_panel,
+            left_sidebar=self._left_sidebar,
+            right_sidebar=self._right_sidebar,
+            bottom_bar=self._control_bar,
+            position=position,
+        )
+
+        def _route_open_module(target_id: str) -> None:
+            if target_id in main_dock.registered_module_ids():
+                main_dock.activate_module(target_id)
+
+        self.open_module_requested.connect(_route_open_module)
+        return reg
+
+    def refresh_readiness(self) -> DependencyReadiness:
+        readiness = self._controller.check_readiness()
+        self._player_panel.set_readiness(readiness)
+        self._control_bar.set_readiness(
+            readiness,
+            allow_injected_gateway=self._controller.uses_injected_gateway,
+        )
+        return readiness
+
+    def open_media(
+        self, media_key: str, *, autoplay: bool = False, seek_ms: int | None = None
+    ) -> MediaFileEntry | None:
+        self._player_panel.clear_notice()
+        wid = self._player_panel.native_wid_if_valid()
+        entry = self._controller.open_media(media_key, autoplay=autoplay, seek_ms=seek_ms, wid=wid)
+        if entry is not None:
+            self.media_changed.emit(entry.media_key)
+        return entry
+
+    def export_subtitles(
+        self,
+        *,
+        fmt: ExportFormat = "srt",
+        output_path: Path | None = None,
+        include_timestamps: bool = False,
+    ) -> Path:
+        exported = self._controller.export_current_subtitles(
+            output_path=output_path,
+            fmt=fmt,
+            include_timestamps=include_timestamps,
+        )
+        self.export_completed.emit(str(exported))
+        return exported
+
+    def _handle_export_action(self, fmt: ExportFormat, include_timestamps: bool) -> None:
+        if self._controller.current_media is None:
+            self._player_panel.set_notice("请先选择一条已识别字幕的录播再导出。")
+            return
+        quiet = (
+            os.environ.get("WIELD_QUIET", "").strip() == "1"
+            or os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+        )
+        target_path: Path | None = None
+        if not quiet:
+            out_dir = default_export_dir(self._controller.paths)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stem = Path(self._controller.current_media.display_name).stem
+            suffix = ".srt" if fmt == "srt" else ".txt"
+            filt = "SubRip 字幕 (*.srt)" if fmt == "srt" else "纯文本字幕 (*.txt)"
+            chosen, _ = QFileDialog.getSaveFileName(
+                self._control_bar,
+                "导出字幕文件",
+                str(out_dir / f"{stem}{suffix}"),
+                filt,
+            )
+            if not chosen:
+                return
+            target_path = Path(chosen)
+        exported = self.export_subtitles(fmt=fmt, output_path=target_path, include_timestamps=include_timestamps)
+        self._player_panel.set_notice(f"已导出字幕：{exported.name}")
+
+    # ------------------------------------------------------------------
+    # Signal Handlers (always on Qt GUI thread)
+    # ------------------------------------------------------------------
+
+    def _on_roots_changed(self, roots_obj: object) -> None:
+        if isinstance(roots_obj, list):
+            typed = [r for r in roots_obj if isinstance(r, LibraryRoot)]
+            self._left_sidebar.reload_roots(typed)
+
+    def _on_library_changed(self) -> None:
+        self._left_sidebar.refresh_list()
+        cur = self._controller.current_media
+        if cur is not None:
+            self._player_panel.set_media_entry(cur)
+
+    def _on_media_loaded(self, entry_obj: object, _path_obj: object, segments_obj: object) -> None:
+        if not isinstance(entry_obj, MediaFileEntry):
+            return
+        segments = (
+            [seg for seg in segments_obj if isinstance(seg, TranscriptSegment)]
+            if isinstance(segments_obj, list)
+            else []
+        )
+        self._left_sidebar.set_active_media_key(entry_obj.media_key)
+        self._player_panel.set_media_entry(entry_obj)
+        self._right_sidebar.set_segments(segments)
+        active_idx = self._controller.active_segment_index
+        if active_idx >= 0:
+            self._right_sidebar.set_active_segment_index(active_idx, force_scroll=True)
+            if active_idx < len(segments):
+                self._player_panel.set_active_caption(segments[active_idx])
+        else:
+            self._player_panel.set_active_caption(None)
+
+    def _on_playback_updated(self, snap_obj: object, active_idx: int, seg_obj: object) -> None:
+        if not isinstance(snap_obj, PlaybackSnapshot):
+            return
+        active_seg = seg_obj if isinstance(seg_obj, TranscriptSegment) else None
+        self._player_panel.update_playback(snap_obj, active_seg)
+        self._control_bar.update_playback(snap_obj)
+        self._right_sidebar.set_active_segment_index(active_idx)
+
+    def _on_segment_appended(
+        self,
+        media_key: str,
+        seg_obj: object,
+        _ratio: float,
+        _processed_ms: int,
+        _total_ms: int,
+    ) -> None:
+        if media_key != self._controller.current_media_key:
+            return
+        if isinstance(seg_obj, TranscriptSegment):
+            self._right_sidebar.append_streaming_segment(seg_obj)
+
+    def _on_asr_state_changed(self, state_obj: object) -> None:
+        if isinstance(state_obj, AsrStateSnapshot):
+            self._control_bar.update_asr_state(state_obj)
+            self._right_sidebar.update_asr_state(state_obj)
+
+    def _on_error_occurred(self, message: str) -> None:
+        needs_hub = "模型与组件" in message or "mpv" in message.lower() or "ffmpeg" in message.lower()
+        self._player_panel.set_notice(message, show_model_hub_button=needs_hub)
+
+    def _on_start_current_transcription(self) -> None:
+        self._player_panel.clear_notice()
+        self._controller.start_transcription()
+
+    def _on_transcribe_single(self, media_key: str) -> None:
+        self._player_panel.clear_notice()
+        self._controller.start_transcription(media_key)
+
+    def _on_enqueue_batch(self, keys_obj: object) -> None:
+        if isinstance(keys_obj, list):
+            keys = [str(k) for k in keys_obj if isinstance(k, str) and k]
+            if keys:
+                self._player_panel.clear_notice()
+                self._controller.enqueue_batch_transcription(keys)
+
+    def _on_subtitle_segment_clicked(self, seg_obj: object) -> None:
+        if isinstance(seg_obj, TranscriptSegment):
+            self._controller.jump_to_segment(seg_obj, autoplay=True)
+
+    def _on_cross_search_requested(self, query: str) -> None:
+        hits = self._controller.search_all_subtitles(query)
+        self._right_sidebar.set_search_results(query, hits)
+
+    def _on_search_hit_clicked(self, hit_obj: object) -> None:
+        if not isinstance(hit_obj, SubtitleSearchHit):
+            return
+        self._player_panel.clear_notice()
+        if self._controller.jump_to_search_hit(hit_obj, autoplay=True):
+            self._right_sidebar.tabs.setCurrentIndex(0)
+            active_idx = self._controller.active_segment_index
+            if active_idx >= 0:
+                self._right_sidebar.set_active_segment_index(active_idx, force_scroll=True)
+            self.media_changed.emit(hit_obj.media_key)
+
+    def close(self) -> None:
+        """Cleanly terminate background directory scanners, SSE listeners, and owned player."""
+        self._left_sidebar.shutdown()
+        self._controller.close()
+
+
+__all__ = [
+    "MODULE_ICON",
+    "MODULE_ID",
+    "MODULE_TITLE",
+    "SubtitleStudioModule",
+    "compile_subtitle_studio_qss",
+]
