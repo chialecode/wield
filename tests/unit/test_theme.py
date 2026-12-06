@@ -1,0 +1,391 @@
+"""Unit and offscreen GUI tests for WieldTheme, TintedSvgIconEngine, and platform chrome math.
+
+Note: `wield.ui_kit` imports `PySide6` and is imported lazily inside test functions so
+pytest collection never loads `PySide6` before pure-Python tests run.
+"""
+
+from __future__ import annotations
+
+import ast
+import math
+import os
+from pathlib import Path
+import re
+import sys
+from typing import cast
+
+import pytest
+
+from wield.platform import (
+    HTBOTTOM,
+    HTBOTTOMLEFT,
+    HTBOTTOMRIGHT,
+    HTCAPTION,
+    HTCLIENT,
+    HTLEFT,
+    HTMAXBUTTON,
+    HTRIGHT,
+    HTTOP,
+    HTTOPLEFT,
+    HTTOPRIGHT,
+    NullWindowChromeBackend,
+    PhysicalRect,
+    WindowsChromeBackend,
+    compute_nccalcsize_client_rect,
+    compute_nchittest,
+    compute_win32_frame_thickness,
+    pack_lparam_screen_pos,
+    parse_dwm_accent_abgr,
+    unpack_lparam_screen_pos,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+HEX_COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}\b")
+
+
+class _StubChromeBackend(NullWindowChromeBackend):
+    """Deterministic stub backend simulating Windows 11 with a custom DWM accent color."""
+
+    def __init__(self, *, accent_hex: str | None = "#0078D4", win11: bool = True) -> None:
+        self._accent_hex = accent_hex
+        self._win11 = win11
+
+    @property
+    def is_windows_11(self) -> bool:
+        return self._win11
+
+    def read_system_accent_hex(self) -> str | None:
+        return self._accent_hex
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ.setdefault("WIELD_QUIET", "1")
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError as exc:
+        msg = str(exc)
+        if sys.platform.startswith("linux") and ("libEGL.so.1" in msg or "libGL.so.1" in msg):
+            pytest.skip(f"headless Linux runner lacks OpenGL/EGL shared library required by PySide6: {msg}")
+        raise
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return cast(QApplication, app)
+
+
+def test_color_tokens_cover_every_required_doc_token_in_light_and_dark() -> None:
+    from wield.ui_kit.tokens import REQUIRED_SEMANTIC_TOKEN_KEYS, build_color_tokens
+
+    light_solid = build_color_tokens("light", backdrop_enabled=False)
+    light_mica = build_color_tokens("light", backdrop_enabled=True)
+    dark_solid = build_color_tokens("dark", backdrop_enabled=False)
+    dark_mica = build_color_tokens("dark", backdrop_enabled=True)
+
+    for tokens in (light_solid, light_mica, dark_solid, dark_mica):
+        mapping = tokens.as_dict()
+        for key in REQUIRED_SEMANTIC_TOKEN_KEYS:
+            assert key in mapping and mapping[key], f"Missing semantic token {key!r}"
+
+    # Verify exact docs/ui.md#tokens values
+    assert light_solid.surface_backdrop == "#F3F3F3"
+    assert light_mica.surface_backdrop == "transparent"
+    assert light_solid.surface_canvas == "rgba(255, 255, 255, 0.72)"
+    assert light_solid.surface_elevated == "#FFFFFF"
+    assert light_solid.surface_subtle == "rgba(0, 0, 0, 0.04)"
+    assert light_solid.text_primary == "#1A1A1A"
+    assert light_solid.text_secondary == "#5C5C5C"
+    assert light_solid.text_muted == "#767676"
+    assert light_solid.border_hairline == "rgba(0, 0, 0, 0.08)"
+    assert light_solid.status_ok == "#107C10"
+    assert light_solid.status_warn == "#9D5D00"
+    assert light_solid.status_err == "#C42B1C"
+    assert light_solid.status_offline_lock == "#0F766E"
+
+    assert dark_solid.surface_backdrop == "#202020"
+    assert dark_mica.surface_backdrop == "transparent"
+    assert dark_solid.surface_canvas == "rgba(36, 36, 36, 0.72)"
+    assert dark_solid.surface_elevated == "#2C2C2C"
+    assert dark_solid.surface_subtle == "rgba(255, 255, 255, 0.05)"
+    assert dark_solid.text_primary == "#F3F3F3"
+    assert dark_solid.text_secondary == "#B3B3B3"
+    assert dark_solid.text_muted == "#8A8A8A"
+    assert dark_solid.border_hairline == "rgba(255, 255, 255, 0.09)"
+    assert dark_solid.status_ok == "#6CCB5F"
+    assert dark_solid.status_warn == "#FCE100"
+    assert dark_solid.status_err == "#FF99A4"
+    assert dark_solid.status_offline_lock == "#2DD4BF"
+
+
+def test_text_and_calibrated_accent_meet_wcag_aa_and_aaa_targets() -> None:
+    from wield.ui_kit.tokens import (
+        DEFAULT_ACCENT_DARK,
+        DEFAULT_ACCENT_LIGHT,
+        build_color_tokens,
+        calibrate_accent_for_wcag_aa,
+        contrast_ratio,
+    )
+
+    light = build_color_tokens("light")
+    dark = build_color_tokens("dark")
+
+    # docs/ui.md#tokens: primary text >= 7:1, secondary text >= 4.5:1
+    assert contrast_ratio(light.text_primary, "#FFFFFF") >= 7.0
+    assert contrast_ratio(light.text_secondary, "#FFFFFF") >= 4.5
+    assert contrast_ratio(dark.text_primary, "#202020") >= 7.0
+    assert contrast_ratio(dark.text_secondary, "#202020") >= 4.5
+
+    # Extreme Windows DWM accents are calibrated to >= 4.5:1 in both Light & Dark
+    for sample in ("#0078D4", "#FFFF99", "#0D1117", "#E81123", "#107C10", "#FFB900"):
+        cal_light = calibrate_accent_for_wcag_aa(sample, dark=False)
+        cal_dark = calibrate_accent_for_wcag_aa(sample, dark=True)
+        assert contrast_ratio(cal_light, "#FFFFFF") >= 4.5
+        assert contrast_ratio(cal_dark, "#202020") >= 4.5
+
+    # Cobalt-blue defaults when no system accent exists
+    assert light.accent_primary == DEFAULT_ACCENT_LIGHT
+    assert dark.accent_primary == DEFAULT_ACCENT_DARK
+    assert parse_dwm_accent_abgr(0xFFD47800) == "#0078D4"
+
+
+def test_compiled_qss_contains_semantic_tokens_and_privacy_lock_rules() -> None:
+    from wield.ui_kit.tokens import build_color_tokens, compile_wield_qss
+
+    for mode in ("light", "dark"):
+        tokens = build_color_tokens(mode)
+        qss = compile_wield_qss(tokens)
+        assert tokens.text_primary in qss
+        assert tokens.surface_canvas in qss
+        assert tokens.surface_elevated in qss
+        assert tokens.status_offline_lock in qss
+        assert tokens.accent_primary in qss
+        assert 'privacyLock="true"' in qss
+        assert "Segoe UI Variable Text" in qss
+        assert "Cascadia Code" in qss
+
+
+def test_widgets_and_workbench_contain_zero_hardcoded_hex_and_zero_direct_ctypes() -> None:
+    app_src = REPO_ROOT / "packages" / "wield-app" / "src" / "wield"
+    # Palette hex definitions live exclusively in ui_kit/tokens.py; widget/workbench files must have zero hexes.
+    hex_allowlist = {app_src / "ui_kit" / "tokens.py"}
+    no_hex_files = (
+        app_src / "ui_kit" / "theme.py",
+        app_src / "ui_kit" / "widgets.py",
+        app_src / "ui_kit" / "frameless.py",
+        app_src / "workbench" / "main_dock.py",
+        app_src / "workbench" / "status_bar.py",
+    )
+    for py_file in no_hex_files:
+        assert py_file not in hex_allowlist
+        text = py_file.read_text(encoding="utf-8")
+        assert HEX_COLOR_RE.findall(text) == [], f"Hardcoded hex color found in {py_file.name}"
+
+    # Pure-Python tokens.py must never import PySide6 so Linux CI runs token/QSS tests without libEGL.so.1.
+    tokens_tree = ast.parse((app_src / "ui_kit" / "tokens.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tokens_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0].lower() != "pyside6"
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0].lower() != "pyside6"
+
+    # REVIEW.md rule: ui_kit and workbench must never bypass wield.platform with direct ctypes/winreg
+    for subdir in (app_src / "ui_kit", app_src / "workbench"):
+        for py_file in sorted(subdir.glob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        assert alias.name.split(".")[0] not in {"ctypes", "winreg"}, f"{py_file.name}: {alias.name}"
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    assert node.module.split(".")[0] not in {"ctypes", "winreg"}, f"{py_file.name}: {node.module}"
+
+
+def test_platform_nccalcsize_nchittest_and_negative_monitor_math() -> None:
+    # Signed 16-bit multi-monitor negative X/Y coordinates roundtrip
+    for pt in ((0, 0), (-1920, 0), (-1, -1), (3839, 2159)):
+        assert unpack_lparam_screen_pos(pack_lparam_screen_pos(*pt)) == pt
+
+    # Maximized WM_NCCALCSIZE inset by SM_CXSIZEFRAME + SM_CXPADDEDBORDER clamped to rcWork
+    fx, fy = compute_win32_frame_thickness(6, 6, 6)
+    assert (fx, fy) == (12, 12)
+    mon = PhysicalRect(0, 0, 3840, 2160)
+    work = PhysicalRect(0, 0, 3840, 2088)
+    proposed = PhysicalRect(-12, -12, 3852, 2100)
+    adjusted = compute_nccalcsize_client_rect(proposed, mon, work, is_maximized=True, frame_x=fx, frame_y=fy)
+    assert adjusted == work
+
+    # Auto-hide taskbar edge inset when rcWork == rcMonitor
+    autohide = compute_nccalcsize_client_rect(
+        PhysicalRect(-12, -12, 3852, 2172),
+        mon,
+        mon,
+        is_maximized=True,
+        frame_x=12,
+        frame_y=12,
+        auto_hide_edge="bottom",
+        auto_hide_px=2,
+    )
+    assert autohide == PhysicalRect(0, 0, 3840, 2158)
+
+    # WM_NCHITTEST DPR-scaled borders + HTMAXBUTTON (9) for Win11 Snap Layouts
+    win_rect = PhysicalRect(200, 100, 1640, 1060)
+    min_btn = PhysicalRect(1433, 100, 1502, 148)
+    max_btn = PhysicalRect(1502, 100, 1571, 148)
+    close_btn = PhysicalRect(1571, 100, 1640, 148)
+    hit = lambda x, y, is_max=False: compute_nchittest(  # noqa: E731
+        (x, y),
+        win_rect,
+        dpr=1.5,
+        is_maximized=is_max,
+        resize_border_logical=6.0,
+        titlebar_height_logical=40.0,
+        max_button_rect_phys=max_btn,
+        interactive_rects_phys=(min_btn, close_btn),
+    )
+    assert hit(200, 100) == HTTOPLEFT
+    assert hit(1639, 100) == HTTOPRIGHT
+    assert hit(200, 1059) == HTBOTTOMLEFT
+    assert hit(1639, 1059) == HTBOTTOMRIGHT
+    assert hit(204, 500) == HTLEFT
+    assert hit(1635, 500) == HTRIGHT
+    assert hit(700, 104) == HTTOP
+    assert hit(700, 1055) == HTBOTTOM
+    assert hit(1536, 124) == HTMAXBUTTON == 9
+    assert hit(1460, 124) == HTCLIENT
+    assert hit(1600, 124) == HTCLIENT
+    assert hit(600, 130) == HTCAPTION
+    assert hit(600, 400) == HTCLIENT
+    # When maximized, resize borders are disabled so top edge of max button still returns HTMAXBUTTON
+    assert hit(1536, 100, is_max=True) == HTMAXBUTTON
+
+
+def test_chrome_backend_graceful_fallback_on_null_and_win10() -> None:
+    null_backend = NullWindowChromeBackend()
+    assert null_backend.is_supported is False
+    assert null_backend.is_windows_11 is False
+    res = null_backend.apply_window_chrome(12345, dark=True, backdrop="mica_alt")
+    assert res.applied is False
+    assert res.backdrop_applied == "none"
+
+    # Simulated Windows 10 build (19045): is_windows_11 is False and invalid HWND degrades silently
+    win10 = WindowsChromeBackend(bindings=None, build_number=19045)
+    assert win10.is_windows_11 is False
+    assert win10.apply_window_chrome(0, dark=True, backdrop="mica_alt").applied is False
+
+
+@pytest.mark.gui
+def test_wield_theme_switches_modes_and_reads_system_accent(qapp, monkeypatch: pytest.MonkeyPatch) -> None:
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QGuiApplication
+
+    from wield.ui_kit.theme import DEFAULT_ACCENT_DARK, WieldTheme, contrast_ratio
+
+    backend = _StubChromeBackend(accent_hex="#0078D4", win11=True)
+    theme = WieldTheme(mode="dark", use_system_accent=True, chrome_backend=backend)
+    observed: list[str] = []
+    theme.theme_changed.connect(observed.append)
+
+    recorded_schemes: list[Qt.ColorScheme] = []
+    hints = QGuiApplication.styleHints()
+    if hints is not None and hasattr(hints, "setColorScheme"):
+        orig_setter = hints.setColorScheme
+
+        def _spy_set_color_scheme(scheme: Qt.ColorScheme) -> None:
+            recorded_schemes.append(scheme)
+            orig_setter(scheme)
+
+        monkeypatch.setattr(hints, "setColorScheme", _spy_set_color_scheme)
+
+    qss_dark = theme.apply_to_application(qapp)
+    assert theme.resolved_theme == "dark"
+    assert theme.is_dark is True
+    assert contrast_ratio(theme.tokens.accent_primary, "#202020") >= 4.5
+    assert theme.tokens.text_primary == "#F3F3F3"
+    assert qapp.styleSheet() == qss_dark
+
+    resolved = theme.set_mode("light", app=qapp)
+    assert resolved == "light"
+    assert theme.is_dark is False
+    assert theme.tokens.text_primary == "#1A1A1A"
+    assert observed[-1] == "light"
+    if hints is not None and hasattr(hints, "setColorScheme"):
+        assert Qt.ColorScheme.Light in recorded_schemes
+
+    theme.set_mode("dark", app=qapp)
+    assert theme.is_dark is True
+    assert observed[-1] == "dark"
+    if hints is not None and hasattr(hints, "setColorScheme"):
+        assert Qt.ColorScheme.Dark in recorded_schemes
+
+    # Disable system accent -> falls back to Wield cobalt blue
+    theme.set_use_system_accent(False, app=qapp)
+    assert theme.tokens.accent_primary == DEFAULT_ACCENT_DARK
+
+    # Switch to system mode cleanly without error
+    sys_resolved = theme.set_mode("system", app=qapp)
+    assert sys_resolved in ("light", "dark")
+    if hints is not None and hasattr(hints, "setColorScheme"):
+        assert recorded_schemes[-1] == Qt.ColorScheme.Unknown
+
+
+@pytest.mark.gui
+def test_tinted_svg_icon_engine_renders_all_required_icons_and_caches_by_dpr(qapp) -> None:
+    from PySide6.QtCore import QSize
+    from PySide6.QtGui import QIcon
+
+    from wield.ui_kit.icons import (
+        REQUIRED_ICON_NAMES,
+        TintedSvgIconEngine,
+        build_svg_document,
+        clear_icon_cache,
+        icon_cache_keys,
+        icon_cache_stats,
+        make_tinted_icon,
+        render_svg_pixmap,
+    )
+
+    clear_icon_cache()
+    assert icon_cache_stats().entries == 0
+
+    # Every required built-in icon produces valid SVG 1.1 (zero SVG 2 <symbol>/<use>) and visible pixels
+    for name in REQUIRED_ICON_NAMES:
+        doc = build_svg_document(name, "#2DD4BF")
+        assert "<symbol" not in doc and "<use" not in doc
+        pixmap = render_svg_pixmap(name, 20, "#2DD4BF", dpr=1.5)
+        assert not pixmap.isNull(), f"Icon {name!r} rendered null pixmap"
+        assert pixmap.width() == math.ceil(20 * 1.5)
+        assert pixmap.height() == math.ceil(20 * 1.5)
+        assert pixmap.devicePixelRatio() == pytest.approx(1.5)
+        img = pixmap.toImage()
+        has_visible_pixel = any(
+            img.pixelColor(x, y).alpha() > 0 for y in range(img.height()) for x in range(img.width())
+        )
+        assert has_visible_pixel, f"Icon {name!r} rendered 0 visible pixels"
+
+    # Cache hit & DPR key separation check across 100% / 125% / 150% / 175% / 200%
+    clear_icon_cache()
+    for dpr in (1.0, 1.25, 1.5, 1.75, 2.0):
+        pm1 = render_svg_pixmap("subtitle_studio", 16, "#F3F3F3", dpr=dpr)
+        pm2 = render_svg_pixmap("subtitle_studio", 16, "#F3F3F3", dpr=dpr)
+        assert pm1.cacheKey() == pm2.cacheKey()
+        assert pm1.width() == math.ceil(16 * dpr)
+        assert pm1.devicePixelRatio() == pytest.approx(dpr)
+
+    stats = icon_cache_stats()
+    assert stats.entries == 5
+    assert stats.misses == 5
+    assert stats.hits == 5
+    keys = icon_cache_keys()
+    assert ("subtitle_studio", 16, "#f3f3f3", 1.5) in keys
+
+    # Engine & QIcon integration
+    engine = TintedSvgIconEngine("lock", "#0F766E", default_dpr=2.0)
+    cloned = engine.clone()
+    assert isinstance(cloned, TintedSvgIconEngine)
+    icon = make_tinted_icon("lock", "#0F766E", default_dpr=2.0)
+    pm = icon.pixmap(QSize(16, 16), QIcon.Mode.Normal, QIcon.State.Off)
+    assert not pm.isNull()
+    assert pm.width() == 32
