@@ -78,7 +78,7 @@ PR 只要触及以下任一项即判定为高风险，必须加 `risk:high` 标�
 <a id="mvp-loop"></a>
 ## 4. MVP 优先与务实反馈循环
 
-先贯通 `MVP-1`（视觉 AI 闭环）与 `MVP-2`（媒体与离线字幕 + NSIS 安装版）端到端闭环（边界见[路线与验收](../delivery/roadmap.md#mvp-scope)），尽早投入真实自用并根据高频反馈迭代深化。不等边缘打磨清零才推进主干，也不得把缺失主链路包装成“后续优化”。零 WebView、MIT 许可、纯离线锁、显存单核仲裁与双通道隔离在 MVP 阶段同样严格生效。
+先贯通 `MVP-1`（5 区原生工作台壳 + L1 网关 + `model_hub` + 字幕工坊普通话离线 ASR 与时间戳跳转浏览器）与 `MVP-2`（视觉 AI 闭环 + 现代小丸媒体工坊 + 剪贴板历史底座 + NSIS 安装版）端到端闭环（边界见[路线与验收](../delivery/roadmap.md#mvp-scope)），尽早投入真实自用并根据高频反馈迭代深化。不等边缘打磨清零才推进主干，也不得把缺失主链路包装成“后续优化”。零 WebView、MIT 许可、纯离线锁、显存单核仲裁与双通道隔离在 MVP 阶段同样严格生效。
 
 <a id="local-reference"></a>
 ## 5. 本机参考索引（`WIELD_REFERENCE_DIR` / `reference/wield/`）

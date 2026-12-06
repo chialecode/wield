@@ -12,7 +12,7 @@
 | **仓库治理与门禁脚本** | CPython `3.12` 标准库（根目录 `.python-version` 锁定 `3.12`；`scripts/{check_docs,check,deps,fetch_nsis,fetch_uv}.py` 与 `scripts/test_*.py`） | **严格零第三方依赖**，无需激活项目 `.venv` 即可在任何标准 Python 3.12 环境与 CI 直接运行 | **已实现（M1 / MVP-1）** |
 | **Windows 安装器编译器** | **NSIS `3.13`**（`makensis.exe`，`zlib/libpng` 许可），经 `scripts/fetch_nsis.py` 按固定 SHA-256 下载解压至 Git 忽略的 `.tools/nsis-3.13/` | `makensis -WX` 警告即错误；脚本层以 `!if "${NSIS_VERSION}" != "v3.13"` 拒绝非锁定版本；仅构建期使用 | **下载校验脚本已实现（M1）；`wield.nsi` 打包待实现（MVP-2）** |
 | **三包 `uv` Monorepo 工作区** | 顶层 `pyproject.toml`（`[tool.uv] package = false`）+ 唯一 `uv.lock` + `packages/{wield-sdk,wield-gateway,wield-app}`；静态工具 `ruff` + `pyright` + `pytest` | 默认直连官方 PyPI 源（[DEC-019](../decisions.md#dec-019)）；所有依赖须通过 MIT 兼容与包名黑名单检查 | **已实现（MVP-1 骨架）** |
-| **零 WebView 原生 GUI 与瘦核心打包** | `python-build-standalone`（CPython 3.12 `install_only_stripped`）+ 随包 `uv.exe` + `PySide6-Essentials >= 6.8.3`（推荐 `6.12.x`）+ 隔离 Component Venvs | 物理禁用 `QtWebEngine`/`WebView2`/`PyQt6`/`PySide6-Fluent-Widgets`；按需独立 `ffmpeg` 与 `llama-server` | **待实现（MVP-1 / MVP-2 / V1）** |
+| **零 WebView 原生 GUI 与瘦核心打包** | `python-build-standalone`（CPython 3.12 `install_only_stripped`）+ 随包 `uv.exe` + `PySide6-Essentials >= 6.8.3`（推荐 `6.12.x`）+ 隔离 Component Venvs | 物理禁用 `QtWebEngine`/`WebView2`/`PyQt6`/`PySide6-Fluent-Widgets`/`PySide6-Addons`；按需独立 `ffmpeg`、`mpv` 与 `llama-server` | **本阶段（MVP-1 / MVP-2 / V1）** |
 
 ### 1.1 零 WebView 与三包单向依赖 DAG（CI 硬守卫）
 

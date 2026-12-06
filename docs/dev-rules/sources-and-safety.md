@@ -7,7 +7,7 @@
 
 触发条件：引入或更换 GUI/渲染框架、本地 AI 网关/模型推理侧车、多媒体转码/OCR/ASR/翻译引擎、本地向量/全文检索库、配置/加密/打包工具，以及升级依赖主版本或扩大自研范围。
 
-在 issue、PR 或设计变更中提出选型推荐前，必须按下表完成六维查证并将时点快照归档至 `docs/research/YYYY-MM-DD-<topic>.md`（初始全栈查证见[立项调研快照（2026-12-06）](../research/2026-12-06-initial-stack-baseline.md#overview)）：
+在 issue、PR 或设计变更中提出选型推荐前，必须按下表完成六维查证并将时点快照归档至 `docs/research/YYYY-MM-DD-<topic>.md`（初始全栈查证见[立项调研快照（2026-12-06）](../research/2026-12-06-initial-stack-baseline.md#overview)，内嵌播放与普通话离线 ASR 专项查证见[媒体播放与普通话 ASR 调研快照（2026-12-06）](../research/2026-12-06-media-player-and-mandarin-asr.md#overview)）：
 
 | 查证维度 | 最低事实依据 |
 | :--- | :--- |
@@ -38,13 +38,13 @@ Wield 自有代码与文档采用标准 **MIT License**（[LICENSE](../../LICENS
    - CI 静态扫描严禁导入 `QtCharts`、`QtGraphs`、`QtDataVisualization`、`QtVirtualKeyboard`、`QtShaderTools`、`QtQuickTimeline`、`QtWebEngine*`、`QtWebView`。
 2. **`Shapely`（`rapidocr` 传递依赖）与 `opencv-python-headless`（V1 可选长截图）**：两者的 Windows wheel 分别内置 LGPL-2.1 `geos_c.dll` 与 `opencv_videoio_ffmpeg*.dll`。**严禁打入瘦核心**，仅按需安装于可写隔离环境 `envs/ocr-*` / `envs/vision-extra` 标准 `site-packages` 中保持 DLL 动态可替换，并在 `THIRD-PARTY-NOTICES.txt` 附带 LGPL-2.1 声明与源码获取链接。
 3. **`pikepdf`（MPL-2.0）**：文件级弱著佐权，不修改其源码直接 `import` 完全兼容 MIT，随包附 MPL-2.0 声明。
-4. **独立 `ffmpeg.exe` / `ffprobe.exe`（GPLv2+/v3，含 `x264`/`x265`）**：**严禁打包进瘦核心、严禁同进程动态/静态链接**；仅由用户按需从 BtbN / gyan.dev 官方源下载独立可执行文件（或指定本机已有路径），由 L2 通过 `asyncio.create_subprocess_exec` 臂长调用，彻底隔离许可传染。
+4. **独立 `ffmpeg.exe` / `ffprobe.exe` 与独立 `mpv.exe`（GPLv2+/v3，含 `x264`/`x265` 等编码/滤镜组件）**：**严禁打包进瘦核心、严禁同进程动态/静态链接**（包括严禁在进程内链接 GPL `libmpv`）；仅由用户按需从官方源下载独立可执行文件（BtbN / gyan.dev 官方 `ffmpeg`、[mpv.io/installation](https://mpv.io/installation) 索引的官方 Windows `mpv` 构建，支持 `model_hub` `.part` 断点续传 + SHA-256 校验，受纯离线锁守卫）或手动指定本机已有路径，通过独立子进程（`asyncio.create_subprocess_exec` 或 `mpv.exe --wid` + Windows Named Pipe JSON IPC）+ Windows Job Object（`KILL_ON_JOB_CLOSE`）臂长隔离调用，彻底免疫许可传染。
 
 ### 2.3 🔴 红灯：强传染与安全红线硬封杀（CI 包名黑名单）
 
 自 MVP-1 建立 `tests/compliance/test_licenses.py` 起，对主 `app/.venv` 与全部 `envs/*` 组件环境锁文件执行 **许可证审计 + 显式包名黑名单** 双重阻断（专防 PyPI 元数据失真绕过）：
 
-- **严禁 GPL / AGPL / SSPL / 商业强传染库**：`PyQt6`、`PySide6-Fluent-Widgets`、`PyQt-Frameless-Window`、`PySide6-Addons`、`PySide6-WebEngine`、`PyMuPDF`、`fitz`、`pymupdf4llm`、`Ghostscript`、`Poppler` / `pdf2image`、`translators`、`Nuitka`；
+- **严禁 GPL / AGPL / SSPL / 商业强传染库**：`PyQt6`、`PySide6-Fluent-Widgets`、`PyQt-Frameless-Window`、`PySide6-Addons`（含 `QtMultimedia` 等非核心模块）、`PySide6-WebEngine`、`PyMuPDF`、`fitz`、`pymupdf4llm`、`Ghostscript`、`Poppler` / `pdf2image`、`translators`、`Nuitka`；
 - **严禁内嵌 GPL 二进制或高危包**：`av`（PyPI 官方 `PyAV` 轮子元数据标 BSD 却内嵌 GPL `x264`/`x265`）、`faster-whisper`（强制传递拉入 `av` 与 CPU `onnxruntime`，Wield 以零 `av` 的 `ctranslate2 + tokenizers` 轻量 Runner 替代）、`RapidOCRLite`（非 Apache 实验权重）；
 - **严禁触碰架构与供应链红线的包**：`QtWebEngine*`、`WebView2`、`pywebview`（违背零 WebView）、`litellm`（500MB 膨胀、静默外联与 2026 年两次重大 `.pth` 供应链投毒事件）、`llama-cpp-python`（Windows CUDA 编译地狱）、全量 `modelscope`（巨型依赖膨胀，仅可用轻量 `modelscope-hub`）、`soundcard`（NumPy 2 崩溃 + COM 冲突）、原版 `jieba`（Python 3.12 缺失 `pkg_resources` 崩溃，以 `rjieba` 替代）；
 - 若未来个别 POC 确需引入 `pywin32`，CI 必须断言打包结果不含其内置 LGPL `adodbapi`。
