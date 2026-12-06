@@ -72,4 +72,11 @@ reportUnnecessaryTypeIgnoreComment = "error"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
-addopts = ["-ra"]
+addopts = ["-ra", "--strict-markers"]
+markers = [
+  "slow: long-running stress, soak, or packaging tests (>2s); skipped in --quick and --ci",
+  "integration: multi-process, loopback server, SQLite WAL, or subprocess tests",
+  "gui: PySide6-Essentials offscreen widget tests (requires QT_QPA_PLATFORM=offscreen)",
+  "windows: Windows-only OS, Job Object, Win32, or NSIS tests",
+  "hardware: requires real NVIDIA GPU, mixed-HiDPI monitor, or audio device (manual only, never CI)",
+]

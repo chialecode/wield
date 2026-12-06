@@ -1,9 +1,11 @@
 """Two-tier quality gate for Wield (zero third-party dependencies).
 
 Usage:
-    python -B scripts/check.py --quick   # Local quick gate (pre-push & daily dev)
-    python -B scripts/check.py --ci      # CI required check (`repository-quality`)
-    python -B scripts/check.py           # Full gate (adds online deps audit & rehearsal)
+    python -B scripts/check.py --quick             # Local quick gate (pre-push & daily dev)
+    python -B scripts/check.py --ci                # CI required check (`repository-quality`)
+    python -B scripts/check.py --ci --docs-only    # CI docs-only fast path (skips Python workspace checks)
+    python -B scripts/check.py --ci --include-slow # CI/weekly full pytest (-m "not hardware") without online audit
+    python -B scripts/check.py                     # Full gate (adds online deps audit & rehearsal)
 
 Uses Python 3.12 standard library only. Runs quietly with zero popups (`WIELD_QUIET=1`,
 `QT_QPA_PLATFORM=offscreen`, `CREATE_NO_WINDOW`). Automatically enables `uv` Ruff /
@@ -14,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -23,6 +26,15 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
+
+MAX_PARALLEL_WORKERS = 6
+SKIP_LIVE_SELF_ENV = "WIELD_CHECK_SKIP_LIVE_SELF"
+
+PYTEST_MARKER_BY_MODE: dict[str, str] = {
+    "quick": "not slow and not integration and not hardware",
+    "ci": "not slow and not hardware",
+    "full": "not hardware",
+}
 
 GIT_HOOK_ENV_VARS = (
     "GIT_DIR",
@@ -178,7 +190,12 @@ def check_git_diff_step(root: Path, runner: RunnerFn, tool_finder: ToolFinderFn)
     return StepResult("git-diff", "passed", time.monotonic() - t0)
 
 
-def check_scripts_tests_step(root: Path, runner: RunnerFn) -> StepResult:
+def check_scripts_tests_step(
+    root: Path,
+    runner: RunnerFn,
+    *,
+    skip_live_self: bool = True,
+) -> StepResult:
     t0 = time.monotonic()
     scripts_dir = root / "scripts"
     test_files = sorted(scripts_dir.glob("test_*.py")) if scripts_dir.is_dir() else []
@@ -186,16 +203,18 @@ def check_scripts_tests_step(root: Path, runner: RunnerFn) -> StepResult:
         return StepResult("scripts-tests", "failed", time.monotonic() - t0, "no scripts/test_*.py files found")
 
     env = build_tool_env()
-    for test_file in test_files:
-        res = runner([sys.executable, "-B", str(test_file)], root, env)
-        if res.returncode != 0:
-            return StepResult(
-                "scripts-tests",
-                "failed",
-                time.monotonic() - t0,
-                f"{test_file.name}: {_summarize_failure(res)}",
-                _format_failure_output(res),
-            )
+    if skip_live_self:
+        env[SKIP_LIVE_SELF_ENV] = "1"
+    cmd = [sys.executable, "-B", "-m", "unittest", "discover", "-s", str(scripts_dir), "-p", "test_*.py"]
+    res = runner(cmd, root, env)
+    if res.returncode != 0:
+        return StepResult(
+            "scripts-tests",
+            "failed",
+            time.monotonic() - t0,
+            _summarize_failure(res),
+            _format_failure_output(res),
+        )
     names = ", ".join(p.name for p in test_files)
     return StepResult("scripts-tests", "passed", time.monotonic() - t0, f"{len(test_files)} suite(s): {names}")
 
@@ -217,12 +236,39 @@ def _run_python_script_step(
     return StepResult(name, "passed", time.monotonic() - t0)
 
 
+def _uv_run_prefix(root: Path) -> list[str]:
+    """Use `--frozen --no-sync` when both uv.lock and .venv are present."""
+    if (root / "uv.lock").is_file():
+        if (root / ".venv").is_dir():
+            return ["run", "--frozen", "--no-sync"]
+        return ["run", "--frozen"]
+    return ["run"]
+
+
+def _find_bundled_pyright_js(root: Path) -> Path | None:
+    """Locate bundled pyright CLI entrypoint inside `.venv` to avoid wrapper overhead."""
+    venv_dir = root / ".venv"
+    if not venv_dir.is_dir():
+        return None
+    win_candidate = venv_dir / "Lib" / "site-packages" / "pyright" / "dist" / "index.js"
+    if win_candidate.is_file():
+        return win_candidate
+    posix_lib = venv_dir / "lib"
+    if posix_lib.is_dir():
+        for candidate in sorted(posix_lib.glob("python*/site-packages/pyright/dist/index.js")):
+            if candidate.is_file():
+                return candidate
+    return None
+
+
 def _run_uv_step(
     name: str,
     uv_args: list[str],
     root: Path,
     runner: RunnerFn,
     tool_finder: ToolFinderFn,
+    *,
+    detail: str = "",
 ) -> StepResult:
     t0 = time.monotonic()
     uv = tool_finder("uv")
@@ -231,7 +277,142 @@ def _run_uv_step(
     res = runner([uv, *uv_args], root, build_tool_env(uv))
     if res.returncode != 0:
         return StepResult(name, "failed", time.monotonic() - t0, _summarize_failure(res), _format_failure_output(res))
-    return StepResult(name, "passed", time.monotonic() - t0)
+    return StepResult(name, "passed", time.monotonic() - t0, detail)
+
+
+def _run_pyright_step(
+    root: Path,
+    runner: RunnerFn,
+    tool_finder: ToolFinderFn,
+) -> StepResult:
+    t0 = time.monotonic()
+    uv = tool_finder("uv")
+    if not uv:
+        return StepResult(
+            "pyright", "failed", time.monotonic() - t0, "uv executable not found (required by pyproject.toml)"
+        )
+    pyright_js = _find_bundled_pyright_js(root)
+    node = tool_finder("node") if pyright_js is not None else None
+    if pyright_js is not None and node:
+        res = runner([node, str(pyright_js)], root, build_tool_env(node))
+        if res.returncode != 0:
+            return StepResult(
+                "pyright", "failed", time.monotonic() - t0, _summarize_failure(res), _format_failure_output(res)
+            )
+        return StepResult("pyright", "passed", time.monotonic() - t0, "direct node")
+    return _run_uv_step("pyright", [*_uv_run_prefix(root), "pyright"], root, runner, tool_finder)
+
+
+def _build_pytest_tasks(
+    root: Path,
+    runner: RunnerFn,
+    tool_finder: ToolFinderFn,
+    *,
+    mode: str,
+) -> Callable[[], list[StepResult]]:
+    """Build a single merged pytest step for the active gate mode plus honest not-run markers."""
+    marker_expr = PYTEST_MARKER_BY_MODE.get(mode, PYTEST_MARKER_BY_MODE["full"])
+    unit_dir = root / "tests" / "unit"
+    compliance_dir = root / "tests" / "compliance"
+    integration_dir = root / "tests" / "integration"
+    tests_dir = root / "tests"
+
+    targets: list[str] = []
+    missing_not_runs: list[StepResult] = []
+    if unit_dir.is_dir():
+        targets.append("tests/unit")
+    if compliance_dir.is_dir():
+        targets.append("tests/compliance")
+    else:
+        missing_not_runs.append(StepResult("pytest-compliance", "not-run", 0.0, "tests/compliance/ not present yet"))
+
+    if mode in ("ci", "full") and integration_dir.is_dir():
+        targets.append("tests/integration")
+    elif mode == "full":
+        missing_not_runs.append(StepResult("pytest-integration", "not-run", 0.0, "tests/integration/ not present yet"))
+
+    if not targets:
+        if tests_dir.is_dir():
+            targets.append("tests")
+        else:
+            missing_not_runs.insert(0, StepResult("pytest-unit", "not-run", 0.0, "tests/ directory not present yet"))
+
+    def _run() -> list[StepResult]:
+        out: list[StepResult] = []
+        if targets:
+            prefix = _uv_run_prefix(root)
+            detail = f"{', '.join(targets)} (-m '{marker_expr}')"
+            out.append(
+                _run_uv_step(
+                    "pytest",
+                    [*prefix, "pytest", "-m", marker_expr, *targets],
+                    root,
+                    runner,
+                    tool_finder,
+                    detail=detail,
+                )
+            )
+        out.extend(missing_not_runs)
+        return out
+
+    return _run
+
+
+def _m1_not_run_workspace_steps(include_integration: bool) -> list[StepResult]:
+    skipped = [
+        StepResult("ruff-check", "not-run", 0.0, "pyproject.toml not present yet (M1 framework stage)"),
+        StepResult("ruff-format", "not-run", 0.0, "pyproject.toml not present yet (M1 framework stage)"),
+        StepResult("pyright", "not-run", 0.0, "pyproject.toml not present yet (M1 framework stage)"),
+        StepResult("pytest", "not-run", 0.0, "pyproject.toml not present yet (M1 framework stage)"),
+        StepResult("pytest-compliance", "not-run", 0.0, "pyproject.toml not present yet (M1 framework stage)"),
+    ]
+    if include_integration:
+        skipped.append(
+            StepResult("pytest-integration", "not-run", 0.0, "pyproject.toml not present yet (M1 framework stage)")
+        )
+    return skipped
+
+
+def _docs_only_not_run_workspace_steps() -> list[StepResult]:
+    return [
+        StepResult("ruff-check", "not-run", 0.0, "docs-only fast path"),
+        StepResult("ruff-format", "not-run", 0.0, "docs-only fast path"),
+        StepResult("pyright", "not-run", 0.0, "docs-only fast path"),
+        StepResult("pytest", "not-run", 0.0, "docs-only fast path"),
+    ]
+
+
+def _build_python_workspace_tasks(
+    root: Path,
+    runner: RunnerFn,
+    tool_finder: ToolFinderFn,
+    *,
+    mode: str,
+    include_slow: bool = False,
+    docs_only: bool = False,
+) -> list[Callable[[], list[StepResult]]]:
+    """Build workspace check tasks (ruff pair sequential to avoid cache lock contention)."""
+    if docs_only:
+        not_run = _docs_only_not_run_workspace_steps()
+        return [lambda items=not_run: items]
+    if not (root / "pyproject.toml").is_file():
+        not_run = _m1_not_run_workspace_steps(include_integration=(mode == "full" or include_slow))
+        return [lambda items=not_run: items]
+
+    prefix = _uv_run_prefix(root)
+    pytest_mode = "full" if include_slow else mode
+
+    def _run_ruff_pair() -> list[StepResult]:
+        return [
+            _run_uv_step("ruff-check", [*prefix, "ruff", "check", "."], root, runner, tool_finder),
+            _run_uv_step("ruff-format", [*prefix, "ruff", "format", "--check", "."], root, runner, tool_finder),
+        ]
+
+    return [
+        _run_ruff_pair,
+        lambda: [_run_pyright_step(root, runner, tool_finder)],
+        _build_pytest_tasks(root, runner, tool_finder, mode=pytest_mode),
+    ]
 
 
 def check_python_workspace_steps(
@@ -239,55 +420,14 @@ def check_python_workspace_steps(
     runner: RunnerFn,
     tool_finder: ToolFinderFn,
     *,
-    include_integration: bool,
+    include_integration: bool = False,
+    mode: str | None = None,
 ) -> list[StepResult]:
     """Run uv/Ruff/Pyright/pytest/compliance checks automatically once pyproject.toml exists."""
-    if not (root / "pyproject.toml").is_file():
-        skipped = [
-            StepResult("ruff-check", "not-run", 0.0, "pyproject.toml not present yet (M1 framework stage)"),
-            StepResult("ruff-format", "not-run", 0.0, "pyproject.toml not present yet (M1 framework stage)"),
-            StepResult("pyright", "not-run", 0.0, "pyproject.toml not present yet (M1 framework stage)"),
-            StepResult("pytest-unit", "not-run", 0.0, "pyproject.toml not present yet (M1 framework stage)"),
-            StepResult("pytest-compliance", "not-run", 0.0, "pyproject.toml not present yet (M1 framework stage)"),
-        ]
-        if include_integration:
-            skipped.append(
-                StepResult("pytest-integration", "not-run", 0.0, "pyproject.toml not present yet (M1 framework stage)")
-            )
-        return skipped
-
-    results: list[StepResult] = [
-        _run_uv_step("ruff-check", ["run", "ruff", "check", "."], root, runner, tool_finder),
-        _run_uv_step("ruff-format", ["run", "ruff", "format", "--check", "."], root, runner, tool_finder),
-        _run_uv_step("pyright", ["run", "pyright"], root, runner, tool_finder),
-    ]
-
-    unit_dir = root / "tests" / "unit"
-    tests_dir = root / "tests"
-    if unit_dir.is_dir():
-        results.append(_run_uv_step("pytest-unit", ["run", "pytest", "tests/unit"], root, runner, tool_finder))
-    elif tests_dir.is_dir():
-        results.append(_run_uv_step("pytest-unit", ["run", "pytest", "tests"], root, runner, tool_finder))
-    else:
-        results.append(StepResult("pytest-unit", "not-run", 0.0, "tests/ directory not present yet"))
-
-    compliance_dir = root / "tests" / "compliance"
-    if compliance_dir.is_dir():
-        results.append(
-            _run_uv_step("pytest-compliance", ["run", "pytest", "tests/compliance"], root, runner, tool_finder)
-        )
-    else:
-        results.append(StepResult("pytest-compliance", "not-run", 0.0, "tests/compliance/ not present yet"))
-
-    if include_integration:
-        integration_dir = root / "tests" / "integration"
-        if integration_dir.is_dir():
-            results.append(
-                _run_uv_step("pytest-integration", ["run", "pytest", "tests/integration"], root, runner, tool_finder)
-            )
-        else:
-            results.append(StepResult("pytest-integration", "not-run", 0.0, "tests/integration/ not present yet"))
-
+    effective_mode = mode if mode is not None else ("full" if include_integration else "quick")
+    results: list[StepResult] = []
+    for task in _build_python_workspace_tasks(root, runner, tool_finder, mode=effective_mode):
+        results.extend(task())
     return results
 
 
@@ -295,6 +435,8 @@ def run_gate(
     root: Path,
     *,
     mode: str = "full",
+    docs_only: bool = False,
+    include_slow: bool = False,
     platform: str | None = None,
     runner: RunnerFn | None = None,
     tool_finder: ToolFinderFn | None = None,
@@ -306,39 +448,53 @@ def run_gate(
     exec_cmd = runner if runner is not None else default_runner
     locate = tool_finder if tool_finder is not None else find_tool
 
-    results: list[StepResult] = [
-        check_python_version_step(root, version_info=python_version_info),
-        check_docs_step(root, exec_cmd),
-        check_git_diff_step(root, exec_cmd, locate),
-        check_scripts_tests_step(root, exec_cmd),
-        _run_python_script_step(
-            "deps-offline",
-            "scripts/deps.py",
-            ["--offline", "--root", str(root)],
-            root,
-            exec_cmd,
-        ),
-    ]
+    results: list[StepResult] = [check_python_version_step(root, version_info=python_version_info)]
 
-    results.extend(
-        check_python_workspace_steps(
-            root,
-            exec_cmd,
-            locate,
-            include_integration=(mode == "full"),
-        )
-    )
-
-    if mode == "full":
-        results.append(
+    parallel_tasks: list[Callable[[], list[StepResult]]] = [
+        lambda: [check_docs_step(root, exec_cmd)],
+        lambda: [check_git_diff_step(root, exec_cmd, locate)],
+        lambda: [check_scripts_tests_step(root, exec_cmd, skip_live_self=True)],
+        lambda: [
             _run_python_script_step(
-                "deps-audit",
+                "deps-offline",
                 "scripts/deps.py",
-                ["--audit", "--root", str(root)],
+                ["--offline", "--root", str(root)],
                 root,
                 exec_cmd,
             )
+        ],
+    ]
+    parallel_tasks.extend(
+        _build_python_workspace_tasks(
+            root,
+            exec_cmd,
+            locate,
+            mode=mode,
+            include_slow=include_slow,
+            docs_only=docs_only,
         )
+    )
+
+    if mode == "full" and not docs_only:
+        parallel_tasks.append(
+            lambda: [
+                _run_python_script_step(
+                    "deps-audit",
+                    "scripts/deps.py",
+                    ["--audit", "--root", str(root)],
+                    root,
+                    exec_cmd,
+                )
+            ]
+        )
+
+    worker_count = max(1, min(MAX_PARALLEL_WORKERS, len(parallel_tasks)))
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        futures = [pool.submit(task) for task in parallel_tasks]
+        for fut in futures:
+            results.extend(fut.result())
+
+    if mode == "full" and not docs_only:
         package_script = root / "scripts" / "package.py"
         if not package_script.is_file():
             results.append(
@@ -364,7 +520,7 @@ def run_gate(
     return (1 if any_failed else 0), results
 
 
-def print_results(mode: str, results: list[StepResult]) -> None:
+def print_results(mode: str, results: list[StepResult], *, wall_seconds: float | None = None) -> None:
     print(f"Wield quality gate ({mode}):")
     for step in results:
         tag = {"passed": "PASS", "failed": "FAIL", "not-run": "NOT-RUN"}.get(step.status, step.status.upper())
@@ -376,7 +532,8 @@ def print_results(mode: str, results: list[StepResult]) -> None:
     passed = sum(1 for r in results if r.status == "passed")
     failed = sum(1 for r in results if r.status == "failed")
     not_run = sum(1 for r in results if r.status == "not-run")
-    summary = f"Summary: {passed} passed, {failed} failed, {not_run} not-run."
+    wall_note = f" (wall {wall_seconds:.2f}s)" if wall_seconds is not None else ""
+    summary = f"Summary: {passed} passed, {failed} failed, {not_run} not-run.{wall_note}"
     stream = sys.stderr if failed else sys.stdout
     print(summary, file=stream)
 
@@ -387,6 +544,16 @@ def main(argv: list[str] | None = None) -> int:
     mode_group.add_argument("--quick", action="store_true", help="Run fast local gate (pre-push).")
     mode_group.add_argument("--ci", action="store_true", help="Run CI repository-quality gate.")
     parser.add_argument(
+        "--docs-only",
+        action="store_true",
+        help="Skip Python workspace checks (ruff/pyright/pytest); still run docs, diff, scripts, and offline deps.",
+    )
+    parser.add_argument(
+        "--include-slow",
+        action="store_true",
+        help="Include slow and integration pytest markers (-m 'not hardware') without online deps audit.",
+    )
+    parser.add_argument(
         "--root",
         type=Path,
         default=Path(__file__).resolve().parents[1],
@@ -395,8 +562,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     mode = "quick" if args.quick else ("ci" if args.ci else "full")
-    exit_code, results = run_gate(args.root, mode=mode)
-    print_results(mode, results)
+    label = f"{mode}+docs-only" if args.docs_only else (f"{mode}+slow" if args.include_slow else mode)
+    t0 = time.monotonic()
+    exit_code, results = run_gate(
+        args.root,
+        mode=mode,
+        docs_only=args.docs_only,
+        include_slow=args.include_slow,
+    )
+    print_results(label, results, wall_seconds=time.monotonic() - t0)
     return exit_code
 
 

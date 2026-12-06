@@ -28,6 +28,7 @@ ACTIONS_POLICY = REPO_ROOT / ".github" / "actions-policy.json"
 REPO_SETTINGS = REPO_ROOT / ".github" / "repository-settings.json"
 MAIN_RULESET = REPO_ROOT / ".github" / "rulesets" / "main.json"
 DEPENDABOT_CONFIG = REPO_ROOT / ".github" / "dependabot.yml"
+PR_TEMPLATE = REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
 
 
 def _strip_comment(line: str) -> str:
@@ -95,7 +96,7 @@ def _parse_job_fields_and_steps(job_lines: list[str]) -> tuple[dict[str, object]
             key, _, rest = stripped.partition(":")
             key = key.strip()
             val = rest.strip()
-            if key in ("permissions", "env"):
+            if key in ("permissions", "env", "outputs"):
                 submap: dict[str, str] = {}
                 if val == "{}":
                     fields[key] = submap
@@ -282,8 +283,14 @@ class WorkflowAndPolicyContractTests(unittest.TestCase):
         self.assertIn("python -B scripts/fetch_uv.py --github-path", all_runs)
         self.assertIn("uv sync --locked --no-progress", all_runs)
         self.assertIn("Signed-off-by:", all_runs)
+        self.assertIn("python -B scripts/check.py --ci --docs-only", all_runs)
         self.assertIn("python -B scripts/check.py --ci", all_runs)
         self.assertNotIn("astral-sh/setup-uv", self.ci_text)
+        scope_steps = [s for s in steps if s.get("id") == "scope"]
+        self.assertEqual(len(scope_steps), 1)
+        self.assertIn("docs_only=", str(scope_steps[0].get("run", "")))
+        self.assertNotIn("THIRD-PARTY-NOTICES.txt", str(scope_steps[0].get("run", "")))
+        self.assertNotIn('"LICENSE"', str(scope_steps[0].get("run", "")))
 
     def test_release_workflow_is_read_only_main_guarded_and_never_publishes(self) -> None:
         self.assertEqual(_unquote(self.rel_blocks["name"][0]), "Release Build Check")
@@ -320,22 +327,60 @@ class WorkflowAndPolicyContractTests(unittest.TestCase):
         ]
         self.assertEqual(crons, ["0 0 * * 1"])
 
-        # Jobs: check (ubuntu-24.04) + build (windows-2025), all guarded by main & contents: read
-        self.assertEqual(set(self.rel_jobs.keys()), {"check", "build"})
+        # Jobs: plan (ubuntu-24.04) + check (ubuntu-24.04) + build (windows-2025),
+        # all guarded by main & strictly read-only permissions.
+        self.assertEqual(set(self.rel_jobs.keys()), {"plan", "check", "build"})
+        allowed_read_only_perms = {
+            "plan": {"contents": "read", "actions": "read"},
+            "check": {"contents": "read"},
+            "build": {"contents": "read"},
+        }
         for job_name, (fields, steps) in self.rel_jobs.items():
             with self.subTest(job=job_name):
-                self.assertEqual(fields.get("if"), "github.ref == 'refs/heads/main'")
-                self.assertEqual(fields.get("permissions"), {"contents": "read"})
+                self.assertIn("github.ref == 'refs/heads/main'", str(fields.get("if", "")))
+                self.assertEqual(fields.get("permissions"), allowed_read_only_perms[job_name])
                 checkouts = [s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@")]
-                self.assertEqual(len(checkouts), 1)
-                self.assertEqual(checkouts[0]["with"].get("persist-credentials"), "false")
+                if job_name in ("check", "build"):
+                    self.assertEqual(len(checkouts), 1)
+                for chk in checkouts:
+                    self.assertEqual(chk["with"].get("persist-credentials"), "false")
+
+        plan_fields, plan_steps = self.rel_jobs["plan"]
+        self.assertEqual(plan_fields.get("runs-on"), "ubuntu-24.04")
+        plan_outputs = plan_fields.get("outputs", {})
+        self.assertIsInstance(plan_outputs, dict)
+        self.assertIn("run_heavy", plan_outputs)
+        plan_runs = "\n".join(str(s.get("run", "")) for s in plan_steps)
+        self.assertIn("workflow_dispatch", plan_runs)
+        self.assertIn("status=success", plan_runs)
+        self.assertIn("fail-open", plan_runs)
+
+        check_fields, check_steps = self.rel_jobs["check"]
+        self.assertEqual(check_fields.get("runs-on"), "ubuntu-24.04")
+        self.assertEqual(check_fields.get("needs"), "[plan]")
+        check_cache_paths = [
+            s["with"].get("path") for s in check_steps if str(s.get("uses", "")).startswith("actions/cache@")
+        ]
+        self.assertIn(".uv-cache", check_cache_paths)
+        check_runs = "\n".join(str(s.get("run", "")) for s in check_steps)
+        self.assertIn("python -B scripts/deps.py --audit", check_runs)
+        self.assertIn("python -B scripts/check_docs.py", check_runs)
+        self.assertIn("python -B scripts/check.py --ci", check_runs)
 
         build_fields, build_steps = self.rel_jobs["build"]
         self.assertEqual(build_fields.get("runs-on"), "windows-2025")
-        self.assertEqual(build_fields.get("needs"), "[check]")
+        self.assertEqual(build_fields.get("needs"), "[plan, check]")
+        self.assertIn("needs.plan.outputs.run_heavy == 'true'", str(build_fields.get("if", "")))
+        build_cache_paths = [
+            s["with"].get("path") for s in build_steps if str(s.get("uses", "")).startswith("actions/cache@")
+        ]
+        self.assertIn(".uv-cache", build_cache_paths)
         pwsh_steps = [s for s in build_steps if s.get("run")]
         self.assertTrue(pwsh_steps)
+        build_runs = "\n".join(str(s.get("run", "")) for s in pwsh_steps)
+        self.assertIn("python -B scripts/check.py --ci --include-slow", build_runs)
         pwsh_exe = shutil.which("pwsh") or (shutil.which("powershell") if sys.platform == "win32" else None)
+        pwsh_payload: list[dict[str, str]] = []
         for step in pwsh_steps:
             self.assertEqual(step.get("shell"), "pwsh")
             run_text = str(step["run"])
@@ -346,43 +391,47 @@ class WorkflowAndPolicyContractTests(unittest.TestCase):
                 r"<<-?\s*['\"]?[A-Za-z_]",
                 f"pwsh step {step.get('name')!r} must not use POSIX heredoc syntax",
             )
-            if pwsh_exe:
-                ast_cmd = [
-                    pwsh_exe,
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-Command",
-                    (
-                        "$code = [Console]::In.ReadToEnd(); "
-                        "$tokens = $null; $errs = $null; "
-                        "[void][System.Management.Automation.Language.Parser]"
-                        "::ParseInput($code, [ref]$tokens, [ref]$errs); "
-                        "if ($errs.Count -gt 0) { $errs | ForEach-Object { "
-                        "[Console]::Error.WriteLine($_.Message) }; exit 1 }"
-                    ),
-                ]
-                proc = subprocess.run(
-                    ast_cmd,
-                    input=run_text,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-                    check=False,
-                )
-                self.assertEqual(
-                    proc.returncode,
-                    0,
-                    f"pwsh AST parse failed for step {step.get('name')!r}: {proc.stderr.strip()}",
-                )
+            pwsh_payload.append({"name": str(step.get("name", "")), "code": run_text})
+        if pwsh_exe and pwsh_payload:
+            ast_cmd = [
+                pwsh_exe,
+                "-NoLogo",
+                "-NoProfile",
+                "-Command",
+                (
+                    "$items = [Console]::In.ReadToEnd() | ConvertFrom-Json; "
+                    "$failed = $false; "
+                    "foreach ($item in @($items)) { "
+                    "$tokens = $null; $errs = $null; "
+                    "[void][System.Management.Automation.Language.Parser]"
+                    "::ParseInput([string]$item.code, [ref]$tokens, [ref]$errs); "
+                    "if ($errs.Count -gt 0) { $failed = $true; $errs | ForEach-Object { "
+                    '[Console]::Error.WriteLine("$($item.name): $($_.Message)") } } }; '
+                    "if ($failed) { exit 1 }"
+                ),
+            ]
+            proc = subprocess.run(
+                ast_cmd,
+                input=json.dumps(pwsh_payload),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"pwsh AST parse failed: {proc.stderr.strip()}",
+            )
 
         upload_steps = [s for s in build_steps if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
         self.assertEqual(len(upload_steps), 1)
         self.assertEqual(upload_steps[0]["with"].get("retention-days"), "7")
 
         non_comment = "\n".join(_strip_comment(line) for line in self.rel_lines)
-        self.assertNotRegex(non_comment, r"\bcontents\s*:\s*write\b")
+        self.assertNotRegex(non_comment, r"\b(?:contents|actions)\s*:\s*write\b")
         self.assertNotIn("gh release", non_comment)
         self.assertNotIn("git tag", non_comment)
         self.assertNotIn("download-artifact", non_comment)
@@ -407,6 +456,18 @@ class WorkflowAndPolicyContractTests(unittest.TestCase):
         self.assertIn("default-days: 7", dep_text)
         self.assertIn("rebase-strategy: disabled", dep_text)
         self.assertIn("timezone: Asia/Shanghai", dep_text)
+
+    def test_pr_template_uses_plain_bullets_without_tasklist_checkboxes(self) -> None:
+        raw = PR_TEMPLATE.read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "UTF-8 BOM is forbidden")
+        self.assertNotIn(b"\r\n", raw, "CRLF line endings are forbidden")
+        text = raw.decode("utf-8")
+        self.assertNotRegex(
+            text,
+            r"(?m)^\s*-\s*\[[ xX]\]",
+            "PR template must use plain '-' bullets instead of '- [ ]' tasklist checkboxes",
+        )
+        self.assertIn("python -B scripts/check.py --quick", text)
 
 
 if __name__ == "__main__":
