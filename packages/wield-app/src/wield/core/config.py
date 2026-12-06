@@ -1,0 +1,415 @@
+"""Atomic comment-preserving TOML configuration management for Wield.
+
+Reads `config.toml` with standard-library `tomllib`, validates with Pydantic v2
+(`WieldConfig`), and writes updates with `tomlkit` + `atomic_write_text` so
+user comments and layout are preserved across round-trips. Corrupt or
+schema-invalid configuration files are atomically backed up to
+`config.toml.bak.<ts>` and replaced with clean defaults without crashing.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+import hashlib
+import math
+from pathlib import Path
+import threading
+import tomllib
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError, field_validator
+import tomlkit
+from tomlkit.container import Container
+from tomlkit.exceptions import TOMLKitError
+from tomlkit.items import Item, Table
+from watchfiles import watch as watch_files
+
+from wield.core.paths import WieldPaths, atomic_write_bytes, atomic_write_text
+
+DEFAULT_CONFIG_FILENAME = "config.toml"
+
+ThemeMode = Literal["system", "light", "dark"]
+AsrEngineName = Literal["sensevoice", "paraformer", "whisper"]
+
+_DYNAMIC_MAP_KEYS: frozenset[str] = frozenset({"custom_download_urls", "tool_paths"})
+
+
+class AsrConfig(BaseModel):
+    """Offline ASR preferences persisted under `[asr]`."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    default_engine: AsrEngineName = "sensevoice"
+    default_model_id: str = "sensevoice-small-int8"
+    language: str = "zh"
+    vad_enabled: StrictBool = True
+    num_threads: StrictInt = Field(default=4, ge=1, le=64)
+
+
+class SubtitleStudioConfig(BaseModel):
+    """Subtitle Studio workspace & layout preferences persisted under `[subtitle_studio]`."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    library_roots: list[str] = Field(default_factory=list)
+    last_opened_root: str = ""
+    default_speed: float = Field(default=1.0, ge=0.25, le=4.0)
+    auto_follow_subtitle: StrictBool = True
+    left_sidebar_visible: StrictBool = True
+    right_sidebar_visible: StrictBool = True
+    bottom_bar_visible: StrictBool = True
+
+    @field_validator("default_speed", mode="before")
+    @classmethod
+    def _reject_bool_and_non_finite_speed(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("default_speed must be a finite number, not a boolean")
+        if isinstance(value, int | float) and not math.isfinite(float(value)):
+            raise ValueError("default_speed must be finite")
+        return value
+
+
+class WieldConfig(BaseModel):
+    """Root Wield desktop configuration validated with Pydantic v2."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    theme: ThemeMode = "system"
+    privacy_lock: StrictBool = False
+    models_dir: str = ""
+    custom_hf_endpoint: str = ""
+    custom_download_urls: dict[str, str] = Field(default_factory=dict)
+    tool_paths: dict[str, str] = Field(default_factory=dict)
+    asr: AsrConfig = Field(default_factory=AsrConfig)
+    subtitle_studio: SubtitleStudioConfig = Field(default_factory=SubtitleStudioConfig)
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigLoadResult:
+    """Outcome of loading `config.toml`, including corruption recovery metadata."""
+
+    config: WieldConfig
+    path: Path
+    existed: bool
+    recovered: bool
+    backup_path: Path | None = None
+    error: str = ""
+
+
+def config_path_for(paths: WieldPaths) -> Path:
+    """Return the canonical `config.toml` path for a resolved Wield channel."""
+    return paths.config / DEFAULT_CONFIG_FILENAME
+
+
+def _utc_backup_stamp() -> str:
+    return datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+
+
+def _allocate_backup_path(config_path: Path) -> Path:
+    stamp = _utc_backup_stamp()
+    candidate = config_path.with_name(f"{config_path.name}.bak.{stamp}")
+    counter = 1
+    while candidate.exists():
+        candidate = config_path.with_name(f"{config_path.name}.bak.{stamp}.{counter}")
+        counter += 1
+    return candidate
+
+
+def _backup_corrupt_bytes(config_path: Path, raw_bytes: bytes) -> Path:
+    backup_path = _allocate_backup_path(config_path)
+    atomic_write_bytes(backup_path, raw_bytes)
+    return backup_path
+
+
+def _assign_preserving_trivia(container: Container | Table, key: str, value: object) -> None:
+    """Assign a scalar or list value into a tomlkit container while keeping inline comments."""
+    new_item: Item = tomlkit.item(value)
+    if key in container:
+        raw_existing = container.value.item(key) if isinstance(container, Table) else container.item(key)
+        if isinstance(raw_existing, Item):
+            existing_comment = raw_existing.trivia.comment
+            existing_comment_ws = raw_existing.trivia.comment_ws
+            existing_indent = raw_existing.trivia.indent
+            if existing_indent:
+                new_item.trivia.indent = existing_indent
+            if existing_comment:
+                new_item.trivia.comment_ws = existing_comment_ws or " "
+                new_item.trivia.comment = existing_comment
+    container[key] = new_item
+
+
+def _merge_mapping_into_toml(
+    container: Container | Table,
+    data: Mapping[str, Any],
+    *,
+    prune_unknown_keys: bool = False,
+) -> None:
+    """Recursively merge a validated dict into a tomlkit container preserving comments."""
+    if prune_unknown_keys:
+        existing_keys = list(container.keys())
+        for existing_key in existing_keys:
+            if existing_key not in data:
+                del container[existing_key]
+
+    for key, value in data.items():
+        if isinstance(value, Mapping):
+            sub_prune = prune_unknown_keys or (key in _DYNAMIC_MAP_KEYS)
+            existing = container.get(key)
+            if isinstance(existing, Table):
+                _merge_mapping_into_toml(existing, value, prune_unknown_keys=sub_prune)
+            elif isinstance(existing, dict):
+                # Convert inline/abstract table to a standard section table while keeping keys.
+                new_table = tomlkit.table()
+                _merge_mapping_into_toml(new_table, value, prune_unknown_keys=sub_prune)
+                container[key] = new_table
+            else:
+                new_table = tomlkit.table()
+                _merge_mapping_into_toml(new_table, value, prune_unknown_keys=sub_prune)
+                container[key] = new_table
+        else:
+            _assign_preserving_trivia(container, key, value)
+
+
+def _build_default_document(config: WieldConfig) -> tomlkit.TOMLDocument:
+    """Build a fresh, cleanly commented TOML document from a `WieldConfig` model."""
+    doc = tomlkit.document()
+    doc.add(tomlkit.comment("Wield configuration (local-first, UTF-8 TOML)."))
+    doc.add(tomlkit.comment("User comments are preserved across atomic saves."))
+    doc.add(tomlkit.nl())
+
+    payload = config.model_dump(mode="python")
+    scalar_keys = ("theme", "privacy_lock", "models_dir", "custom_hf_endpoint")
+    for key in scalar_keys:
+        doc[key] = payload[key]
+
+    doc.add(tomlkit.nl())
+    for table_key in ("custom_download_urls", "tool_paths", "asr", "subtitle_studio"):
+        tbl = tomlkit.table()
+        for sub_key, sub_val in payload[table_key].items():
+            tbl[sub_key] = sub_val
+        doc[table_key] = tbl
+
+    return doc
+
+
+def render_config_toml(config: WieldConfig, *, existing_text: str | None = None) -> str:
+    """Render `WieldConfig` to LF-normalized TOML, preserving comments from `existing_text`."""
+    validated = WieldConfig.model_validate(config.model_dump(mode="python"))
+    payload = validated.model_dump(mode="python")
+
+    doc: tomlkit.TOMLDocument
+    if existing_text is not None:
+        try:
+            doc = tomlkit.parse(existing_text)
+        except TOMLKitError:
+            doc = _build_default_document(validated)
+        else:
+            _merge_mapping_into_toml(doc, payload, prune_unknown_keys=False)
+    else:
+        doc = _build_default_document(validated)
+
+    rendered = tomlkit.dumps(doc).replace("\r\n", "\n")
+    if not rendered.endswith("\n"):
+        rendered += "\n"
+    return rendered
+
+
+def load_config_with_status(path: Path) -> ConfigLoadResult:
+    """Load `config.toml` via `tomllib` + Pydantic v2 with atomic corrupt-file backup recovery."""
+    target = path.expanduser()
+    if not target.is_file():
+        return ConfigLoadResult(
+            config=WieldConfig(),
+            path=target,
+            existed=False,
+            recovered=False,
+        )
+
+    raw_bytes = target.read_bytes()
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+        parsed = tomllib.loads(text)
+        config = WieldConfig.model_validate(parsed)
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValidationError) as exc:
+        backup_path = _backup_corrupt_bytes(target, raw_bytes)
+        defaults = WieldConfig()
+        atomic_write_text(target, render_config_toml(defaults))
+        return ConfigLoadResult(
+            config=defaults,
+            path=target,
+            existed=True,
+            recovered=True,
+            backup_path=backup_path,
+            error=str(exc),
+        )
+
+    return ConfigLoadResult(
+        config=config,
+        path=target,
+        existed=True,
+        recovered=False,
+    )
+
+
+def load_config(path: Path) -> WieldConfig:
+    """Load and validate `config.toml`, recovering cleanly to defaults on corruption."""
+    return load_config_with_status(path).config
+
+
+def save_config(config: WieldConfig, path: Path) -> Path:
+    """Atomically save `config` to `path` while preserving existing TOML comments."""
+    validated = WieldConfig.model_validate(config.model_dump(mode="python"))
+    target = path.expanduser()
+    existing_text: str | None = None
+
+    if target.is_file():
+        raw_bytes = target.read_bytes()
+        try:
+            candidate_text = raw_bytes.decode("utf-8-sig")
+            tomlkit.parse(candidate_text)
+        except (UnicodeDecodeError, TOMLKitError):
+            _backup_corrupt_bytes(target, raw_bytes)
+            existing_text = None
+        else:
+            existing_text = candidate_text
+
+    rendered = render_config_toml(validated, existing_text=existing_text)
+    atomic_write_text(target, rendered)
+    return target
+
+
+def update_config(path: Path, updater: Callable[[WieldConfig], WieldConfig | None]) -> WieldConfig:
+    """Load `config.toml`, apply `updater`, and atomically persist the updated config."""
+    current = load_config(path)
+    updated = updater(current)
+    final_cfg = current if updated is None else updated
+    validated = WieldConfig.model_validate(final_cfg.model_dump(mode="python"))
+    save_config(validated, path)
+    return validated
+
+
+class ConfigManager:
+    """Thread-safe configuration store with optional `watchfiles` hot-reload notifications."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path.expanduser()
+        self._lock = threading.RLock()
+        self._last_digest: str | None = None
+        self._stop_event: threading.Event | None = None
+        self._watcher_thread: threading.Thread | None = None
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def _record_current_digest(self) -> None:
+        if self._path.is_file():
+            self._last_digest = hashlib.sha256(self._path.read_bytes()).hexdigest()
+        else:
+            self._last_digest = None
+
+    def load_with_status(self) -> ConfigLoadResult:
+        with self._lock:
+            result = load_config_with_status(self._path)
+            self._record_current_digest()
+            return result
+
+    def load(self) -> WieldConfig:
+        return self.load_with_status().config
+
+    def save(self, config: WieldConfig) -> Path:
+        with self._lock:
+            saved_path = save_config(config, self._path)
+            self._record_current_digest()
+            return saved_path
+
+    def update(self, updater: Callable[[WieldConfig], WieldConfig | None]) -> WieldConfig:
+        with self._lock:
+            result = update_config(self._path, updater)
+            self._record_current_digest()
+            return result
+
+    def start_watching(
+        self,
+        on_reload: Callable[[WieldConfig], None],
+        *,
+        debounce_ms: int = 120,
+    ) -> None:
+        """Start a daemon `watchfiles` watcher invoking `on_reload` on external config edits."""
+        with self._lock:
+            if self._watcher_thread is not None and self._watcher_thread.is_alive():
+                return
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._record_current_digest()
+            stop_event = threading.Event()
+            self._stop_event = stop_event
+            target_resolved = self._path.resolve()
+
+            def _watch_loop() -> None:
+                for changes in watch_files(
+                    self._path.parent,
+                    stop_event=stop_event,
+                    debounce=debounce_ms,
+                    rust_timeout=100,
+                ):
+                    if stop_event.is_set():
+                        break
+                    matched = any(Path(changed_path).resolve() == target_resolved for _chg, changed_path in changes)
+                    if not matched or not self._path.is_file():
+                        continue
+                    with self._lock:
+                        try:
+                            digest = hashlib.sha256(self._path.read_bytes()).hexdigest()
+                        except OSError:
+                            continue
+                        if digest == self._last_digest:
+                            continue
+                        reloaded = load_config(self._path)
+                        self._record_current_digest()
+                    on_reload(reloaded)
+
+            thread = threading.Thread(
+                target=_watch_loop,
+                name=f"wield-config-watch-{self._path.name}",
+                daemon=True,
+            )
+            self._watcher_thread = thread
+            thread.start()
+
+    def stop_watching(self, *, timeout: float = 2.0) -> None:
+        """Stop the background `watchfiles` watcher cleanly."""
+        with self._lock:
+            stop_event = self._stop_event
+            thread = self._watcher_thread
+            self._stop_event = None
+            self._watcher_thread = None
+        if stop_event is not None:
+            stop_event.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+
+    def __enter__(self) -> ConfigManager:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.stop_watching()
+
+
+__all__ = [
+    "AsrConfig",
+    "AsrEngineName",
+    "ConfigLoadResult",
+    "ConfigManager",
+    "DEFAULT_CONFIG_FILENAME",
+    "SubtitleStudioConfig",
+    "ThemeMode",
+    "WieldConfig",
+    "config_path_for",
+    "load_config",
+    "load_config_with_status",
+    "render_config_toml",
+    "save_config",
+    "update_config",
+]
