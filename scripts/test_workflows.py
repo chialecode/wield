@@ -279,8 +279,11 @@ class WorkflowAndPolicyContractTests(unittest.TestCase):
         self.assertEqual(py_steps[0]["with"].get("python-version"), "3.12")
 
         all_runs = "\n".join(str(s.get("run", "")) for s in steps)
+        self.assertIn("python -B scripts/fetch_uv.py --github-path", all_runs)
+        self.assertIn("uv sync --locked --no-progress", all_runs)
         self.assertIn("Signed-off-by:", all_runs)
         self.assertIn("python -B scripts/check.py --ci", all_runs)
+        self.assertNotIn("astral-sh/setup-uv", self.ci_text)
 
     def test_release_workflow_is_read_only_main_guarded_and_never_publishes(self) -> None:
         self.assertEqual(_unquote(self.rel_blocks["name"][0]), "Release Build Check")
@@ -352,8 +355,10 @@ class WorkflowAndPolicyContractTests(unittest.TestCase):
                     (
                         "$code = [Console]::In.ReadToEnd(); "
                         "$tokens = $null; $errs = $null; "
-                        "[void][System.Management.Automation.Language.Parser]::ParseInput($code, [ref]$tokens, [ref]$errs); "
-                        "if ($errs.Count -gt 0) { $errs | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 }"
+                        "[void][System.Management.Automation.Language.Parser]"
+                        "::ParseInput($code, [ref]$tokens, [ref]$errs); "
+                        "if ($errs.Count -gt 0) { $errs | ForEach-Object { "
+                        "[Console]::Error.WriteLine($_.Message) }; exit 1 }"
                     ),
                 ]
                 proc = subprocess.run(
@@ -381,6 +386,9 @@ class WorkflowAndPolicyContractTests(unittest.TestCase):
         self.assertNotIn("gh release", non_comment)
         self.assertNotIn("git tag", non_comment)
         self.assertNotIn("download-artifact", non_comment)
+        self.assertNotIn("astral-sh/setup-uv", non_comment)
+        self.assertIn("scripts/fetch_uv.py --github-path", non_comment)
+        self.assertIn("uv sync --locked --no-progress", non_comment)
 
     def test_repository_settings_and_dependabot_mirrors(self) -> None:
         self.assertEqual(self.settings["default_branch"], "main")

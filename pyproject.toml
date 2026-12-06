@@ -1,0 +1,75 @@
+[project]
+name = "wield-workspace"
+version = "0.1.0.dev0"
+description = "Wield Integrated Extensible Local Dock — Python 3.12 uv three-package workspace"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12,<3.13"
+
+[dependency-groups]
+dev = [
+  "wield-sdk",
+  "wield-gateway",
+  "wield-app",
+  "ruff>=0.8,<1",
+  "pyright>=1.1.390,<2",
+  "pytest>=8.3,<10",
+  "pytest-asyncio>=0.24,<2",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = [
+  "packages/wield-sdk",
+  "packages/wield-gateway",
+  "packages/wield-app",
+]
+
+[tool.uv.sources]
+wield-sdk = { workspace = true }
+wield-gateway = { workspace = true }
+wield-app = { workspace = true }
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+force-sort-within-sections = true
+combine-as-imports = true
+known-first-party = ["wield"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+exclude = ["*.md"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+venvPath = "."
+venv = ".venv"
+include = [
+  "packages/wield-sdk/src",
+  "packages/wield-gateway/src",
+  "packages/wield-app/src",
+  "tests",
+]
+extraPaths = [
+  "packages/wield-sdk/src",
+  "packages/wield-gateway/src",
+  "packages/wield-app/src",
+]
+reportUnnecessaryTypeIgnoreComment = "error"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = ["-ra"]

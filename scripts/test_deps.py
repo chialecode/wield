@@ -6,7 +6,7 @@ Run from any directory:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 from pathlib import Path
 import sys
@@ -20,7 +20,7 @@ import deps  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VALID_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
-NOW = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 6, 12, 0, 0, tzinfo=UTC)
 
 
 class FakeHttpClient:
@@ -73,7 +73,10 @@ class DepsFixtureCase(unittest.TestCase):
         )
         self.write(
             ".github/workflows/ci.yml",
-            f"name: CI\njobs:\n  repository-quality:\n    steps:\n      - uses: actions/checkout@{VALID_SHA} # v7.0.1\n",
+            (
+                "name: CI\njobs:\n  repository-quality:\n    steps:\n"
+                f"      - uses: actions/checkout@{VALID_SHA} # v7.0.1\n"
+            ),
         )
 
     def tearDown(self) -> None:
@@ -141,7 +144,10 @@ class DepsTests(DepsFixtureCase):
         )
         self.write(
             "uv.lock",
-            'version = 1\n\n[[package]]\nname = "httpx"\nversion = "0.27.0"\nsource = { registry = "https://pypi.org/simple" }\n',
+            (
+                'version = 1\n\n[[package]]\nname = "httpx"\nversion = "0.27.0"\n'
+                'source = { registry = "https://pypi.org/simple" }\n'
+            ),
         )
         client = FakeHttpClient(
             responses={

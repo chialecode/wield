@@ -178,9 +178,7 @@ TEXT_FILENAMES = {
 TEXT_DIRS = {".githooks"}
 CRLF_ALLOWED_EXTENSIONS = {".bat", ".cmd", ".ps1"}
 
-EXTERNAL_URL_STRIP_RE = re.compile(
-    r"https?://(?!(?:www\.)?github\.com/chialecode/)[^\s\"'<>`)]+", re.I
-)
+EXTERNAL_URL_STRIP_RE = re.compile(r"https?://(?!(?:www\.)?github\.com/chialecode/)[^\s\"'<>`)]+", re.I)
 PLAIN_ALPHA_NAME_RE = re.compile(r"[A-Za-z]+")
 
 
@@ -434,10 +432,7 @@ def load_forbidden_repo_terms(
                     ref_children = []
                 is_per_project_ref_root = repo_ref_dir.is_dir() or any(
                     not (child / ".git").exists()
-                    and (
-                        child.name.lower() in sibling_dirs_lower
-                        or (child / "PROPOSALS.md").is_file()
-                    )
+                    and (child.name.lower() in sibling_dirs_lower or (child / "PROPOSALS.md").is_file())
                     for child in ref_children
                 )
                 if repo_ref_dir.is_dir():
@@ -483,7 +478,8 @@ def load_forbidden_repo_terms(
     context_note = f" ({context_sibling_count} context-matched)" if context_sibling_count else ""
     return (
         entries,
-        f"check_docs: loaded {ref_count} reference-index term(s) and {sibling_count} sibling-repo term(s){context_note}",
+        f"check_docs: loaded {ref_count} reference-index term(s) and "
+        f"{sibling_count} sibling-repo term(s){context_note}",
     )
 
 
@@ -514,15 +510,9 @@ def check(
         if not research_dir.is_dir():
             errors.append("missing required directory: docs/research")
         else:
-            dated_docs = [
-                p.name
-                for p in research_dir.iterdir()
-                if p.is_file() and DATED_RESEARCH_RE.match(p.name)
-            ]
+            dated_docs = [p.name for p in research_dir.iterdir() if p.is_file() and DATED_RESEARCH_RE.match(p.name)]
             if not dated_docs:
-                errors.append(
-                    "docs/research: expected at least one dated research file matching YYYY-MM-DD-<topic>.md"
-                )
+                errors.append("docs/research: expected at least one dated research file matching YYYY-MM-DD-<topic>.md")
 
         docs_dir = root / "docs"
         if docs_dir.is_dir():
@@ -557,11 +547,7 @@ def check(
                     errors.append(f"{rel}: forbidden sensitive or database file in repository")
 
             suffix = path.suffix.lower()
-            is_text = (
-                suffix in TEXT_EXTENSIONS
-                or filename in TEXT_FILENAMES
-                or rel.split("/", 1)[0] in TEXT_DIRS
-            )
+            is_text = suffix in TEXT_EXTENSIONS or filename in TEXT_FILENAMES or rel.split("/", 1)[0] in TEXT_DIRS
             if not is_text:
                 continue
 
@@ -606,9 +592,7 @@ def check(
                     for term, term_re, strip_urls in forbidden_terms:
                         haystack = stripped_urls_text if strip_urls else text
                         if term_re.search(haystack):
-                            errors.append(
-                                f"{rel}: contains forbidden reference or sibling repository name ({term})"
-                            )
+                            errors.append(f"{rel}: contains forbidden reference or sibling repository name ({term})")
 
     if "CLAUDE.md" in documents or check_layout:
         claude_text = documents.get("CLAUDE.md")
@@ -644,11 +628,7 @@ def check(
                 errors.append(f"{rel}: use portable forward-slash relative link: {target}")
                 continue
 
-            dest = (
-                ((root / rel).parent / unquote(parsed.path)).resolve()
-                if parsed.path
-                else (root / rel).resolve()
-            )
+            dest = ((root / rel).parent / unquote(parsed.path)).resolve() if parsed.path else (root / rel).resolve()
             if not dest.is_relative_to(root):
                 errors.append(f"{rel}: link escapes repository root: {target}")
                 continue

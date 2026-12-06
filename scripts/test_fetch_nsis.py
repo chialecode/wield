@@ -72,7 +72,7 @@ class FetchNsisTests(unittest.TestCase):
             data = _make_archive(entries, symlinks=symlinks)
             with self.subTest(entries=list(entries), symlinks=symlinks), tempfile.TemporaryDirectory() as tmp:
                 with _pinned(data), self.assertRaises(fetch_nsis.FetchError):
-                    fetch_nsis.fetch(Path(tmp) / "nsis-3.13", download=lambda _url: data)
+                    fetch_nsis.fetch(Path(tmp) / "nsis-3.13", download=lambda _url, payload=data: payload)
                 self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_download_failure_names_override_env_var(self) -> None:

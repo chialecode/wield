@@ -158,9 +158,7 @@ def check_docs_step(root: Path, runner: RunnerFn) -> StepResult:
         return StepResult("docs", "failed", time.monotonic() - t0, "missing scripts/check_docs.py")
     res = runner([sys.executable, "-B", str(script), "--root", str(root)], root, build_tool_env())
     if res.returncode != 0:
-        return StepResult(
-            "docs", "failed", time.monotonic() - t0, _summarize_failure(res), _format_failure_output(res)
-        )
+        return StepResult("docs", "failed", time.monotonic() - t0, _summarize_failure(res), _format_failure_output(res))
     return StepResult("docs", "passed", time.monotonic() - t0)
 
 
@@ -215,9 +213,7 @@ def _run_python_script_step(
         return StepResult(name, "failed", time.monotonic() - t0, f"missing {script_rel}")
     res = runner([sys.executable, "-B", str(script), *args], root, build_tool_env())
     if res.returncode != 0:
-        return StepResult(
-            name, "failed", time.monotonic() - t0, _summarize_failure(res), _format_failure_output(res)
-        )
+        return StepResult(name, "failed", time.monotonic() - t0, _summarize_failure(res), _format_failure_output(res))
     return StepResult(name, "passed", time.monotonic() - t0)
 
 
@@ -234,9 +230,7 @@ def _run_uv_step(
         return StepResult(name, "failed", time.monotonic() - t0, "uv executable not found (required by pyproject.toml)")
     res = runner([uv, *uv_args], root, build_tool_env(uv))
     if res.returncode != 0:
-        return StepResult(
-            name, "failed", time.monotonic() - t0, _summarize_failure(res), _format_failure_output(res)
-        )
+        return StepResult(name, "failed", time.monotonic() - t0, _summarize_failure(res), _format_failure_output(res))
     return StepResult(name, "passed", time.monotonic() - t0)
 
 
