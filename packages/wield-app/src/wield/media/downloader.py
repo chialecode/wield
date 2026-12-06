@@ -1,0 +1,1440 @@
+"""Resumable official-source asset downloader with SHA-256 verification and Offline Privacy Lock.
+
+Enforces:
+- Hard Offline Privacy Lock via `OfflineGuardedTransport` (`httpx` transport layer + `trust_env=False`
+  for loopback/offline safety, blocking non-loopback requests and redirect hops with zero bytes sent
+  and zero external DNS resolution).
+- Chunked streaming to `<target>.wield.part` with HTTP `Range` resume, mid-transfer cancellation
+  preserving `.part`, progress emission (`AssetDownloadProgress`), and mandatory SHA-256 verification
+  before atomic `os.replace` or path-traversal-proof extraction (`.zip`, `.tar.bz2`/`.tar.gz`, `.7z`).
+- Safe asset status inspection (`not_installed` / `installed` / `corrupted`), manual binary path
+  overrides, read-only external directory protection (`readonly=True` mounts are never deleted), and
+  active path resolution from `WieldPaths`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Collection, Mapping, Sequence
+import contextlib
+from datetime import UTC, datetime
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+from urllib.parse import urlsplit
+import uuid
+import zipfile
+
+import httpx
+
+from wield.core.paths import WieldPaths, atomic_write_text
+from wield.media.asset_catalog import (
+    FORBIDDEN_COMPONENT_PACKAGES,
+    MANAGED_ASSETS,
+    AssetInstallRecipe,
+    get_install_recipe,
+    resolve_asset_target_path,
+    resolve_download_url,
+    validate_http_url,
+)
+from wield.sdk.model_types import AssetDownloadProgress, AssetInstallStatus, AssetKind, ManagedAssetSpec
+
+ProgressCallback = Callable[[AssetDownloadProgress], None]
+
+ASSET_MARKER_FILENAME = ".wield-asset.json"
+DEFAULT_CHUNK_SIZE = 65_536
+HASH_CHUNK_SIZE = 262_144
+USER_AGENT = "wield-asset-downloader/1"
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(?:(?P<start>\d+)-(?P<end>\d+)|\*)/(?P<total>\d+|\*)$", re.IGNORECASE)
+_PEP508_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+_NORMALIZE_PKG_RE = re.compile(r"[-_.]+")
+
+
+class AssetDownloadError(RuntimeError):
+    """Base error for managed asset download, verification, or installation failures."""
+
+
+class OfflinePrivacyBlockedError(AssetDownloadError):
+    """Raised when Offline Privacy Lock blocks a non-loopback network transfer."""
+
+
+class AssetDownloadCancelledError(AssetDownloadError):
+    """Raised when an active download is cancelled via its cancel event."""
+
+
+class AssetChecksumError(AssetDownloadError):
+    """Raised when a downloaded asset fails mandatory SHA-256 verification."""
+
+
+class UnsafeArchiveError(AssetDownloadError):
+    """Raised when an archive contains path traversal, symlinks, absolute paths, or NUL bytes."""
+
+
+class ReadOnlyAssetError(AssetDownloadError):
+    """Raised when an operation attempts to modify or delete a protected read-only path."""
+
+
+def _subprocess_creationflags() -> int:
+    if sys.platform == "win32":
+        return subprocess.CREATE_NO_WINDOW
+    return 0
+
+
+def _normalize_pkg_name(spec: str) -> str:
+    match = _PEP508_NAME_RE.match(spec)
+    raw = match.group(1) if match else spec
+    return _NORMALIZE_PKG_RE.sub("-", raw.strip()).lower()
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True iff `host` is a literal loopback IP or `localhost` resolving strictly to loopback.
+
+    Never performs DNS resolution for arbitrary external hostnames (prevents DNS rebinding/exfiltration).
+    """
+    cleaned = host.strip()
+    if not cleaned:
+        return False
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if "%" in cleaned:
+        cleaned = cleaned.split("%", 1)[0]
+
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        pass
+
+    if cleaned.lower() == "localhost":
+        try:
+            infos = socket.getaddrinfo("localhost", None)
+        except OSError:
+            return False
+        if not infos:
+            return False
+        for info in infos:
+            addr_raw = str(info[4][0])
+            if "%" in addr_raw:
+                addr_raw = addr_raw.split("%", 1)[0]
+            try:
+                if not ipaddress.ip_address(addr_raw).is_loopback:
+                    return False
+            except ValueError:
+                return False
+        return True
+
+    return False
+
+
+def assert_url_allowed_by_privacy_lock(
+    url: str,
+    *,
+    privacy_lock: bool,
+    allowed_lan_hosts: Collection[str] = (),
+) -> None:
+    """Block any non-loopback URL immediately when `privacy_lock` is enabled."""
+    validated = validate_http_url(url)
+    if not privacy_lock:
+        return
+    host = urlsplit(validated).hostname or ""
+    allowed_lower = {item.strip().lower() for item in allowed_lan_hosts if item.strip()}
+    if is_loopback_host(host) or host.lower() in allowed_lower:
+        return
+    raise OfflinePrivacyBlockedError(
+        f"Offline Privacy Lock is active and blocked outbound request to {host!r}; "
+        "disable Offline Privacy Lock or configure a local binary/model path."
+    )
+
+
+class OfflineGuardedTransport(httpx.BaseTransport):
+    """`httpx` transport physically enforcing Wield's Offline Privacy Lock on every request & redirect."""
+
+    def __init__(
+        self,
+        *,
+        privacy_lock_getter: Callable[[], bool],
+        inner_transport: httpx.BaseTransport | None = None,
+        allowed_lan_hosts: Collection[str] = (),
+        trust_env: bool = False,
+    ) -> None:
+        self._privacy_lock_getter = privacy_lock_getter
+        self._allowed_lan_hosts = frozenset(item.strip().lower() for item in allowed_lan_hosts if item.strip())
+        self._owns_inner = inner_transport is None
+        self._inner = inner_transport if inner_transport is not None else httpx.HTTPTransport(trust_env=trust_env)
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if self._privacy_lock_getter():
+            host = request.url.host or ""
+            if not is_loopback_host(host) and host.lower() not in self._allowed_lan_hosts:
+                raise OfflinePrivacyBlockedError(
+                    f"Offline Privacy Lock blocked outbound HTTP request to {host!r}; zero bytes transmitted."
+                )
+        return self._inner.handle_request(request)
+
+    def close(self) -> None:
+        if self._owns_inner:
+            self._inner.close()
+
+
+def compute_file_sha256(path: Path, *, chunk_size: int = HASH_CHUNK_SIZE) -> str:
+    """Compute lowercase SHA-256 hex digest of a file using bounded streaming reads."""
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            block = handle.read(chunk_size)
+            if not block:
+                break
+            hasher.update(block)
+    return hasher.hexdigest().lower()
+
+
+def validate_archive_member_path(raw_name: str) -> PurePosixPath:
+    """Validate an archive entry path against NUL bytes, traversal (`..`), absolute, and drive paths."""
+    if not raw_name or "\x00" in raw_name:
+        raise UnsafeArchiveError(f"Unsafe empty or NUL-containing archive entry: {raw_name!r}")
+
+    win_path = PureWindowsPath(raw_name)
+    if win_path.is_absolute() or win_path.drive:
+        raise UnsafeArchiveError(f"Unsafe absolute or drive-qualified archive entry: {raw_name!r}")
+
+    normalized = raw_name.replace("\\", "/")
+    if normalized.startswith("/"):
+        raise UnsafeArchiveError(f"Unsafe absolute POSIX archive entry: {raw_name!r}")
+
+    rel = PurePosixPath(normalized)
+    parts = [part for part in rel.parts if part not in ("", ".")]
+    if any(part == ".." or ":" in part for part in parts):
+        raise UnsafeArchiveError(f"Unsafe path traversal in archive entry: {raw_name!r}")
+    return PurePosixPath(*parts)
+
+
+def _detect_single_top_dir(rel_paths: Sequence[PurePosixPath]) -> str | None:
+    top_names: set[str] = set()
+    for rel in rel_paths:
+        if not rel.parts:
+            continue
+        top_names.add(rel.parts[0])
+        if len(top_names) > 1:
+            return None
+    if len(top_names) != 1:
+        return None
+    sole = next(iter(top_names))
+    if any(len(rel.parts) > 1 for rel in rel_paths):
+        return sole
+    return None
+
+
+def _atomic_swap_directory(staging: Path, target_dir: Path) -> None:
+    """Atomically swap `staging` into `target_dir`, rolling back if replacement fails."""
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    backup: Path | None = None
+    if target_dir.exists():
+        backup = target_dir.parent / f".{target_dir.name}.backup-{uuid.uuid4().hex}"
+        if target_dir.is_file() or target_dir.is_symlink():
+            target_dir.unlink()
+            backup = None
+        else:
+            os.replace(target_dir, backup)
+    try:
+        os.replace(staging, target_dir)
+    except BaseException:
+        if backup is not None and backup.exists() and not target_dir.exists():
+            with contextlib.suppress(OSError):
+                os.replace(backup, target_dir)
+        raise
+    else:
+        if backup is not None and backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+
+
+def _verify_required_rel_paths(root: Path, required_rel_paths: Sequence[str]) -> None:
+    for rel_str in required_rel_paths:
+        candidate = (root / rel_str).resolve()
+        if not candidate.is_relative_to(root.resolve()) or not candidate.is_file() or candidate.stat().st_size <= 0:
+            raise AssetDownloadError(f"Extracted archive is missing required file: {rel_str}")
+
+
+def extract_zip_safe(
+    archive_path: Path,
+    target_dir: Path,
+    *,
+    strip_top_dir: bool = False,
+    flatten_member_names: Collection[str] = (),
+    required_rel_paths: Sequence[str] = (),
+) -> None:
+    """Safely validate and atomically extract a `.zip` archive into `target_dir`."""
+    target_resolved = target_dir.resolve()
+    target_resolved.parent.mkdir(parents=True, exist_ok=True)
+    staging = target_resolved.parent / f".{target_resolved.name}.staging-{uuid.uuid4().hex}"
+    staging.mkdir(parents=True, exist_ok=True)
+    flatten_lower = {name.lower() for name in flatten_member_names}
+
+    try:
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            entries: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
+            for info in zf.infolist():
+                unix_mode = info.external_attr >> 16
+                if stat.S_ISLNK(unix_mode):
+                    raise UnsafeArchiveError(f"Symlink entry not allowed in zip archive: {info.filename!r}")
+                rel = validate_archive_member_path(info.filename)
+                entries.append((info, rel))
+
+            common_top = _detect_single_top_dir([rel for _, rel in entries]) if strip_top_dir else None
+            staging_resolved = staging.resolve()
+
+            for info, rel in entries:
+                if not rel.parts:
+                    continue
+                is_dir = info.is_dir() or info.filename.endswith(("/", "\\"))
+                if flatten_lower:
+                    if is_dir:
+                        continue
+                    if rel.name.lower() not in flatten_lower:
+                        continue
+                    effective_rel = PurePosixPath(rel.name)
+                else:
+                    if common_top is not None and rel.parts[0] == common_top:
+                        effective_rel = PurePosixPath(*rel.parts[1:])
+                        if not effective_rel.parts:
+                            continue
+                    else:
+                        effective_rel = rel
+
+                destination = staging.joinpath(*effective_rel.parts).resolve()
+                if not destination.is_relative_to(staging_resolved):
+                    raise UnsafeArchiveError(f"Zip entry escapes staging directory: {info.filename!r}")
+                if is_dir:
+                    destination.mkdir(parents=True, exist_ok=True)
+                    continue
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, destination.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+
+        _verify_required_rel_paths(staging, required_rel_paths)
+        _atomic_swap_directory(staging, target_resolved)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def extract_tar_safe(
+    archive_path: Path,
+    target_dir: Path,
+    *,
+    strip_top_dir: bool = False,
+    required_rel_paths: Sequence[str] = (),
+) -> None:
+    """Safely validate and atomically extract a `.tar` / `.tar.bz2` / `.tar.gz` archive."""
+    target_resolved = target_dir.resolve()
+    target_resolved.parent.mkdir(parents=True, exist_ok=True)
+    staging = target_resolved.parent / f".{target_resolved.name}.staging-{uuid.uuid4().hex}"
+    staging.mkdir(parents=True, exist_ok=True)
+
+    try:
+        with tarfile.open(archive_path, "r:*") as tf:
+            members = tf.getmembers()
+            validated: list[tuple[tarfile.TarInfo, PurePosixPath]] = []
+            for member in members:
+                if member.issym() or member.islnk():
+                    raise UnsafeArchiveError(f"Link entry not allowed in tar archive: {member.name!r}")
+                if member.isdev() or member.isfifo() or not (member.isfile() or member.isdir()):
+                    raise UnsafeArchiveError(f"Special non-file entry not allowed in tar archive: {member.name!r}")
+                rel = validate_archive_member_path(member.name)
+                validated.append((member, rel))
+
+            common_top = _detect_single_top_dir([rel for _, rel in validated]) if strip_top_dir else None
+            staging_resolved = staging.resolve()
+
+            for member, rel in validated:
+                if not rel.parts:
+                    continue
+                if common_top is not None and rel.parts[0] == common_top:
+                    effective_rel = PurePosixPath(*rel.parts[1:])
+                    if not effective_rel.parts:
+                        continue
+                else:
+                    effective_rel = rel
+
+                destination = staging.joinpath(*effective_rel.parts).resolve()
+                if not destination.is_relative_to(staging_resolved):
+                    raise UnsafeArchiveError(f"Tar entry escapes staging directory: {member.name!r}")
+                if member.isdir():
+                    destination.mkdir(parents=True, exist_ok=True)
+                    continue
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    continue
+                with extracted, destination.open("wb") as dst:
+                    shutil.copyfileobj(extracted, dst)
+
+        _verify_required_rel_paths(staging, required_rel_paths)
+        _atomic_swap_directory(staging, target_resolved)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def validate_7z_listing(raw_names: Sequence[str], *, verbose_lines: Sequence[str] = ()) -> list[PurePosixPath]:
+    """Validate raw member listing from `tar -tf` / `tar -tvf` before extracting a `.7z` archive."""
+    for line in verbose_lines:
+        stripped = line.lstrip()
+        if stripped.startswith(("l", "h", "b", "c", "p")):
+            raise UnsafeArchiveError(f"Symlink or special entry not allowed in 7z archive: {line!r}")
+
+    paths: list[PurePosixPath] = []
+    for raw in raw_names:
+        entry = raw.rstrip("\r\n")
+        if not entry:
+            continue
+        paths.append(validate_archive_member_path(entry))
+    if not paths:
+        raise UnsafeArchiveError("7z archive listing is empty")
+    return paths
+
+
+def extract_7z_safe(
+    archive_path: Path,
+    target_dir: Path,
+    *,
+    tar_executable: Path | str | None = None,
+    required_rel_paths: Sequence[str] = (),
+) -> None:
+    """Validate member paths via `tar -tf`/`-tvf` and atomically extract `.7z` via Windows `tar.exe`."""
+    tar_exe = str(tar_executable) if tar_executable is not None else shutil.which("tar")
+    if not tar_exe:
+        raise AssetDownloadError(
+            "System `tar` executable not found; unable to extract .7z archive without external 7-Zip."
+        )
+
+    list_res = subprocess.run(
+        [tar_exe, "-tf", str(archive_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        creationflags=_subprocess_creationflags(),
+        check=False,
+    )
+    if list_res.returncode != 0:
+        detail = list_res.stderr.strip() or list_res.stdout.strip() or f"exit code {list_res.returncode}"
+        raise AssetDownloadError(f"Failed listing 7z archive members: {detail}")
+
+    verbose_res = subprocess.run(
+        [tar_exe, "-tvf", str(archive_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        creationflags=_subprocess_creationflags(),
+        check=False,
+    )
+    verbose_lines = verbose_res.stdout.splitlines() if verbose_res.returncode == 0 else []
+    validate_7z_listing(list_res.stdout.splitlines(), verbose_lines=verbose_lines)
+
+    target_resolved = target_dir.resolve()
+    target_resolved.parent.mkdir(parents=True, exist_ok=True)
+    staging = target_resolved.parent / f".{target_resolved.name}.staging-{uuid.uuid4().hex}"
+    staging.mkdir(parents=True, exist_ok=True)
+    try:
+        extract_res = subprocess.run(
+            [tar_exe, "-xf", str(archive_path), "-C", str(staging)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            creationflags=_subprocess_creationflags(),
+            check=False,
+        )
+        if extract_res.returncode != 0:
+            detail = extract_res.stderr.strip() or extract_res.stdout.strip() or f"exit code {extract_res.returncode}"
+            raise AssetDownloadError(f"Failed extracting 7z archive: {detail}")
+
+        staging_resolved = staging.resolve()
+        for entry in staging.rglob("*"):
+            if entry.is_symlink():
+                raise UnsafeArchiveError(f"Extracted 7z archive produced forbidden symlink: {entry.name}")
+            if not entry.resolve().is_relative_to(staging_resolved):
+                raise UnsafeArchiveError(f"Extracted 7z entry escaped staging directory: {entry.name}")
+
+        _verify_required_rel_paths(staging, required_rel_paths)
+        _atomic_swap_directory(staging, target_resolved)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _parse_content_range(header_value: str | None) -> tuple[int | None, int | None, int | None]:
+    if not header_value:
+        return None, None, None
+    match = _CONTENT_RANGE_RE.match(header_value.strip())
+    if not match:
+        return None, None, None
+    start_s = match.group("start")
+    end_s = match.group("end")
+    total_s = match.group("total")
+    start = int(start_s) if start_s is not None else None
+    end = int(end_s) if end_s is not None else None
+    total = int(total_s) if total_s is not None and total_s != "*" else None
+    return start, end, total
+
+
+def _write_asset_marker(target_dir: Path, *, spec: ManagedAssetSpec, source_url: str, sha256: str) -> None:
+    payload = {
+        "asset_id": spec.asset_id,
+        "version": spec.version,
+        "engine": spec.engine,
+        "sha256": sha256,
+        "source_url": source_url,
+        "installed_at": datetime.now(tz=UTC).isoformat(),
+    }
+    atomic_write_text(target_dir / ASSET_MARKER_FILENAME, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+
+
+class AssetDownloader:
+    """Official-source asset manager & resumable downloader with Offline Privacy Lock enforcement."""
+
+    def __init__(
+        self,
+        paths: WieldPaths,
+        *,
+        privacy_lock: bool = False,
+        custom_download_urls: Mapping[str, str] | None = None,
+        custom_hf_endpoint: str = "",
+        tool_paths: Mapping[str, str | Path] | None = None,
+        readonly_mounts: Sequence[Path] = (),
+        catalog: Sequence[ManagedAssetSpec] = MANAGED_ASSETS,
+        allowed_lan_hosts: Collection[str] = (),
+        trust_env: bool = False,
+        timeout_sec: float = 30.0,
+    ) -> None:
+        self._paths = paths
+        self._privacy_lock = bool(privacy_lock)
+        self._custom_download_urls: dict[str, str] = {
+            k: str(v).strip() for k, v in (custom_download_urls or {}).items() if str(v).strip()
+        }
+        self._custom_hf_endpoint = custom_hf_endpoint.strip()
+        self._tool_paths: dict[str, Path] = {}
+        if tool_paths:
+            for key, val in tool_paths.items():
+                if str(val).strip():
+                    self._tool_paths[key.strip().lower()] = Path(val).expanduser()
+        self._readonly_mounts: list[Path] = [Path(p).expanduser().resolve() for p in readonly_mounts]
+        self._catalog: dict[str, ManagedAssetSpec] = {spec.asset_id: spec for spec in catalog}
+        self._allowed_lan_hosts = frozenset(item.strip().lower() for item in allowed_lan_hosts if item.strip())
+        self._trust_env = bool(trust_env)
+        self._timeout_sec = float(timeout_sec)
+
+    @property
+    def paths(self) -> WieldPaths:
+        return self._paths
+
+    @property
+    def privacy_lock(self) -> bool:
+        return self._privacy_lock
+
+    def set_privacy_lock(self, enabled: bool) -> None:
+        self._privacy_lock = bool(enabled)
+
+    @property
+    def catalog(self) -> tuple[ManagedAssetSpec, ...]:
+        return tuple(self._catalog.values())
+
+    def get_spec(self, asset_or_id: ManagedAssetSpec | str) -> ManagedAssetSpec:
+        if isinstance(asset_or_id, ManagedAssetSpec):
+            return asset_or_id
+        try:
+            return self._catalog[asset_or_id]
+        except KeyError as exc:
+            raise KeyError(f"Unknown asset_id: {asset_or_id!r}") from exc
+
+    def set_manual_tool_path(self, tool_name: str, path: Path | str | None) -> None:
+        """Configure or clear a manual user-provided binary path (`ffmpeg`, `ffprobe`, `mpv`)."""
+        key = tool_name.strip().lower()
+        if key not in {"ffmpeg", "ffprobe", "mpv"}:
+            raise ValueError(f"Unsupported manual tool key: {tool_name!r}; expected ffmpeg, ffprobe, or mpv")
+        if path is None or not str(path).strip():
+            self._tool_paths.pop(key, None)
+            return
+        self._tool_paths[key] = Path(path).expanduser()
+
+    set_manual_binary_path = set_manual_tool_path
+
+    def get_manual_tool_path(self, tool_name: str) -> Path | None:
+        return self._tool_paths.get(tool_name.strip().lower())
+
+    def add_readonly_mount(self, path: Path) -> None:
+        resolved = path.expanduser().resolve()
+        if resolved not in self._readonly_mounts:
+            self._readonly_mounts.append(resolved)
+
+    def is_readonly_path(self, path: Path) -> bool:
+        resolved = path.expanduser().resolve()
+        return any(resolved.is_relative_to(mount) for mount in self._readonly_mounts)
+
+    def target_path_for(self, asset_or_id: ManagedAssetSpec | str) -> Path:
+        spec = self.get_spec(asset_or_id)
+        return resolve_asset_target_path(spec, self._paths)
+
+    def part_path_for(self, asset_or_id: ManagedAssetSpec | str) -> Path:
+        target = self.target_path_for(asset_or_id)
+        return target.with_name(f"{target.name}.wield.part")
+
+    def resolve_url_for(self, asset_or_id: ManagedAssetSpec | str, *, url_override: str | None = None) -> str:
+        spec = self.get_spec(asset_or_id)
+        if url_override and url_override.strip():
+            return validate_http_url(url_override)
+        return resolve_download_url(
+            spec,
+            custom_download_urls=self._custom_download_urls,
+            hf_endpoint=self._custom_hf_endpoint,
+        )
+
+    def _managed_roots(self) -> tuple[Path, ...]:
+        return (
+            self._paths.models.resolve(),
+            self._paths.bin.resolve(),
+            self._paths.envs.resolve(),
+            self._paths.cache.resolve(),
+        )
+
+    def _build_client(self, *, url: str, privacy_lock: bool) -> httpx.Client:
+        host = urlsplit(url).hostname or ""
+        # Always force trust_env=False for loopback addresses and whenever Offline Privacy Lock is active.
+        effective_trust_env = False if (privacy_lock or is_loopback_host(host)) else self._trust_env
+        transport = OfflineGuardedTransport(
+            privacy_lock_getter=lambda: privacy_lock,
+            allowed_lan_hosts=self._allowed_lan_hosts,
+            trust_env=effective_trust_env,
+        )
+        return httpx.Client(
+            transport=transport,
+            trust_env=effective_trust_env,
+            follow_redirects=True,
+            timeout=httpx.Timeout(
+                connect=self._timeout_sec, read=self._timeout_sec, write=self._timeout_sec, pool=10.0
+            ),
+            headers={"User-Agent": USER_AGENT},
+        )
+
+    def _emit_progress(
+        self,
+        callback: ProgressCallback | None,
+        progress: AssetDownloadProgress,
+    ) -> AssetDownloadProgress:
+        if callback is not None:
+            callback(progress)
+        return progress
+
+    def download_asset(
+        self,
+        asset_or_id: ManagedAssetSpec | str,
+        *,
+        url_override: str | None = None,
+        expected_sha256: str | None = None,
+        allow_unverified: bool = False,
+        progress_callback: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+        privacy_lock: bool | None = None,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        tar_executable: Path | str | None = None,
+        uv_executable: Path | str | None = None,
+    ) -> AssetDownloadProgress:
+        """Download, verify SHA-256, and atomically install a managed asset."""
+        spec = self.get_spec(asset_or_id)
+        recipe = get_install_recipe(spec)
+        effective_lock = self._privacy_lock if privacy_lock is None else bool(privacy_lock)
+        target_path = self.target_path_for(spec)
+
+        if self.is_readonly_path(target_path):
+            err = ReadOnlyAssetError(f"Refusing to overwrite read-only asset location: {target_path}")
+            self._emit_progress(
+                progress_callback,
+                AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.ERROR,
+                    message=str(err),
+                ),
+            )
+            raise err
+
+        if recipe.archive_format == "component_env":
+            return self._install_component_env(
+                spec,
+                recipe,
+                target_path,
+                url_override=url_override,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+                privacy_lock=effective_lock,
+                uv_executable=uv_executable,
+            )
+
+        url = self.resolve_url_for(spec, url_override=url_override)
+        try:
+            assert_url_allowed_by_privacy_lock(
+                url,
+                privacy_lock=effective_lock,
+                allowed_lan_hosts=self._allowed_lan_hosts,
+            )
+        except OfflinePrivacyBlockedError as exc:
+            self._emit_progress(
+                progress_callback,
+                AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.ERROR,
+                    total_bytes=spec.size_bytes,
+                    message=str(exc),
+                ),
+            )
+            raise
+
+        digest_expected = (expected_sha256 if expected_sha256 is not None else spec.sha256).strip().lower()
+        if not digest_expected and not allow_unverified:
+            err = AssetChecksumError(
+                f"Asset {spec.asset_id!r} has no SHA-256 digest configured; refusing unverified download."
+            )
+            self._emit_progress(
+                progress_callback,
+                AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.ERROR,
+                    message=str(err),
+                ),
+            )
+            raise err
+
+        part_path = self.part_path_for(spec)
+        part_path.parent.mkdir(parents=True, exist_ok=True)
+
+        if cancel_event is not None and cancel_event.is_set():
+            existing_bytes = part_path.stat().st_size if part_path.is_file() else 0
+            self._emit_progress(
+                progress_callback,
+                AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.CANCELLED,
+                    downloaded_bytes=existing_bytes,
+                    total_bytes=spec.size_bytes,
+                    message="Download cancelled before start",
+                ),
+            )
+            raise AssetDownloadCancelledError(f"Download cancelled for {spec.asset_id!r}")
+
+        downloaded_bytes, total_bytes = self._stream_to_part(
+            spec=spec,
+            url=url,
+            part_path=part_path,
+            privacy_lock=effective_lock,
+            chunk_size=max(1024, int(chunk_size)),
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+        )
+
+        # Verify SHA-256 strictly BEFORE touching target_path.
+        self._emit_progress(
+            progress_callback,
+            AssetDownloadProgress(
+                asset_id=spec.asset_id,
+                status=AssetInstallStatus.VERIFYING,
+                downloaded_bytes=downloaded_bytes,
+                total_bytes=total_bytes,
+                message="Verifying SHA-256 checksum",
+            ),
+        )
+        actual_sha256 = compute_file_sha256(part_path)
+        if digest_expected and not hmac.compare_digest(actual_sha256, digest_expected):
+            part_path.unlink(missing_ok=True)
+            msg = f"SHA-256 mismatch for {spec.asset_id!r}: expected {digest_expected}, got {actual_sha256}"
+            self._emit_progress(
+                progress_callback,
+                AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.CORRUPTED,
+                    downloaded_bytes=downloaded_bytes,
+                    total_bytes=total_bytes,
+                    message=msg,
+                ),
+            )
+            raise AssetChecksumError(msg)
+
+        # Atomic install / safe archive extraction.
+        try:
+            self._install_verified_part(
+                spec=spec,
+                recipe=recipe,
+                part_path=part_path,
+                target_path=target_path,
+                source_url=url,
+                sha256=actual_sha256,
+                tar_executable=tar_executable,
+            )
+        except Exception as exc:
+            self._emit_progress(
+                progress_callback,
+                AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.ERROR,
+                    downloaded_bytes=downloaded_bytes,
+                    total_bytes=total_bytes,
+                    message=str(exc),
+                ),
+            )
+            raise
+
+        return self._emit_progress(
+            progress_callback,
+            AssetDownloadProgress(
+                asset_id=spec.asset_id,
+                status=AssetInstallStatus.INSTALLED,
+                downloaded_bytes=downloaded_bytes,
+                total_bytes=max(total_bytes, downloaded_bytes),
+                speed_bps=0.0,
+                message="Installed and verified",
+                local_path=str(target_path),
+            ),
+        )
+
+    def _stream_to_part(
+        self,
+        *,
+        spec: ManagedAssetSpec,
+        url: str,
+        part_path: Path,
+        privacy_lock: bool,
+        chunk_size: int,
+        progress_callback: ProgressCallback | None,
+        cancel_event: threading.Event | None,
+    ) -> tuple[int, int]:
+        with self._build_client(url=url, privacy_lock=privacy_lock) as client:
+            for attempt in range(2):
+                existing_size = part_path.stat().st_size if part_path.is_file() else 0
+                headers: dict[str, str] = {}
+                if existing_size > 0 and attempt == 0:
+                    headers["Range"] = f"bytes={existing_size}-"
+
+                try:
+                    with client.stream("GET", url, headers=headers) as response:
+                        status = response.status_code
+                        if status == 416 and existing_size > 0:
+                            _, _, range_total = _parse_content_range(response.headers.get("Content-Range"))
+                            if range_total is not None and range_total == existing_size:
+                                return existing_size, range_total
+                            if range_total is None and spec.size_bytes > 0 and existing_size == spec.size_bytes:
+                                return existing_size, existing_size
+                            part_path.unlink(missing_ok=True)
+                            continue
+
+                        if status not in {200, 206}:
+                            raise AssetDownloadError(f"HTTP {status} downloading {spec.asset_id!r} from {url}")
+
+                        open_mode = "wb"
+                        downloaded = 0
+                        total_bytes = spec.size_bytes
+
+                        if status == 206 and existing_size > 0:
+                            range_start, _, range_total = _parse_content_range(response.headers.get("Content-Range"))
+                            if range_start == existing_size:
+                                open_mode = "ab"
+                                downloaded = existing_size
+                                if range_total is not None:
+                                    total_bytes = range_total
+                                elif content_len := response.headers.get("Content-Length"):
+                                    with contextlib.suppress(ValueError):
+                                        total_bytes = existing_size + int(content_len)
+                            else:
+                                # Server returned unexpected range start; restart cleanly from 0.
+                                open_mode = "wb"
+                                downloaded = 0
+                                if range_total is not None:
+                                    total_bytes = range_total
+                        else:
+                            if content_len := response.headers.get("Content-Length"):
+                                with contextlib.suppress(ValueError):
+                                    total_bytes = int(content_len)
+
+                        started_at = time.monotonic()
+                        session_bytes = 0
+                        self._emit_progress(
+                            progress_callback,
+                            AssetDownloadProgress(
+                                asset_id=spec.asset_id,
+                                status=AssetInstallStatus.DOWNLOADING,
+                                downloaded_bytes=downloaded,
+                                total_bytes=total_bytes,
+                                speed_bps=0.0,
+                                message="Resuming download" if open_mode == "ab" else "Downloading",
+                            ),
+                        )
+
+                        with part_path.open(open_mode) as sink:
+                            for chunk in response.iter_bytes(chunk_size=chunk_size):
+                                if cancel_event is not None and cancel_event.is_set():
+                                    sink.flush()
+                                    os.fsync(sink.fileno())
+                                    self._emit_progress(
+                                        progress_callback,
+                                        AssetDownloadProgress(
+                                            asset_id=spec.asset_id,
+                                            status=AssetInstallStatus.CANCELLED,
+                                            downloaded_bytes=downloaded,
+                                            total_bytes=total_bytes,
+                                            speed_bps=0.0,
+                                            message="Download cancelled",
+                                        ),
+                                    )
+                                    raise AssetDownloadCancelledError(f"Download cancelled for {spec.asset_id!r}")
+                                if not chunk:
+                                    continue
+                                sink.write(chunk)
+                                downloaded += len(chunk)
+                                session_bytes += len(chunk)
+                                elapsed = max(time.monotonic() - started_at, 1e-6)
+                                speed_bps = session_bytes / elapsed
+                                self._emit_progress(
+                                    progress_callback,
+                                    AssetDownloadProgress(
+                                        asset_id=spec.asset_id,
+                                        status=AssetInstallStatus.DOWNLOADING,
+                                        downloaded_bytes=downloaded,
+                                        total_bytes=max(total_bytes, downloaded) if total_bytes > 0 else 0,
+                                        speed_bps=round(speed_bps, 2),
+                                        message="Downloading",
+                                    ),
+                                )
+                            sink.flush()
+                            os.fsync(sink.fileno())
+
+                        return downloaded, max(total_bytes, downloaded)
+                except OfflinePrivacyBlockedError as exc:
+                    self._emit_progress(
+                        progress_callback,
+                        AssetDownloadProgress(
+                            asset_id=spec.asset_id,
+                            status=AssetInstallStatus.ERROR,
+                            message=str(exc),
+                        ),
+                    )
+                    raise
+                except (AssetDownloadCancelledError, AssetDownloadError):
+                    raise
+                except httpx.HTTPError as exc:
+                    msg = f"Network error downloading {spec.asset_id!r}: {exc}"
+                    self._emit_progress(
+                        progress_callback,
+                        AssetDownloadProgress(
+                            asset_id=spec.asset_id,
+                            status=AssetInstallStatus.ERROR,
+                            message=msg,
+                        ),
+                    )
+                    raise AssetDownloadError(msg) from exc
+
+        raise AssetDownloadError(f"Failed to download {spec.asset_id!r} after range retry")
+
+    def _install_verified_part(
+        self,
+        *,
+        spec: ManagedAssetSpec,
+        recipe: AssetInstallRecipe,
+        part_path: Path,
+        target_path: Path,
+        source_url: str,
+        sha256: str,
+        tar_executable: Path | str | None,
+    ) -> None:
+        fmt = recipe.archive_format
+        if fmt == "file":
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(part_path, target_path)
+            return
+
+        try:
+            if fmt == "zip":
+                extract_zip_safe(
+                    part_path,
+                    target_path,
+                    strip_top_dir=recipe.strip_top_dir,
+                    flatten_member_names=recipe.flatten_member_names,
+                    required_rel_paths=recipe.required_rel_paths,
+                )
+            elif fmt in {"tar.bz2", "tar.gz", "tar"}:
+                extract_tar_safe(
+                    part_path,
+                    target_path,
+                    strip_top_dir=recipe.strip_top_dir,
+                    required_rel_paths=recipe.required_rel_paths,
+                )
+            elif fmt == "7z":
+                extract_7z_safe(
+                    part_path,
+                    target_path,
+                    tar_executable=tar_executable,
+                    required_rel_paths=recipe.required_rel_paths,
+                )
+            else:
+                raise AssetDownloadError(f"Unsupported archive format {fmt!r} for {spec.asset_id!r}")
+            _write_asset_marker(target_path, spec=spec, source_url=source_url, sha256=sha256)
+        finally:
+            part_path.unlink(missing_ok=True)
+
+    def _install_component_env(
+        self,
+        spec: ManagedAssetSpec,
+        recipe: AssetInstallRecipe,
+        target_path: Path,
+        *,
+        url_override: str | None,
+        progress_callback: ProgressCallback | None,
+        cancel_event: threading.Event | None,
+        privacy_lock: bool,
+        uv_executable: Path | str | None,
+    ) -> AssetDownloadProgress:
+        index_url = self.resolve_url_for(spec, url_override=url_override)
+        try:
+            assert_url_allowed_by_privacy_lock(
+                index_url,
+                privacy_lock=privacy_lock,
+                allowed_lan_hosts=self._allowed_lan_hosts,
+            )
+        except OfflinePrivacyBlockedError as exc:
+            self._emit_progress(
+                progress_callback,
+                AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.ERROR,
+                    message=str(exc),
+                ),
+            )
+            raise
+
+        for pkg_spec in recipe.env_packages:
+            norm = _normalize_pkg_name(pkg_spec)
+            if norm in FORBIDDEN_COMPONENT_PACKAGES:
+                raise AssetDownloadError(
+                    f"Component environment {spec.asset_id!r} references forbidden package: {pkg_spec!r}"
+                )
+
+        if cancel_event is not None and cancel_event.is_set():
+            self._emit_progress(
+                progress_callback,
+                AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.CANCELLED,
+                    message="Component env installation cancelled",
+                ),
+            )
+            raise AssetDownloadCancelledError(f"Installation cancelled for {spec.asset_id!r}")
+
+        uv_exe = str(uv_executable) if uv_executable is not None else shutil.which("uv")
+        if not uv_exe:
+            raise AssetDownloadError("`uv` executable not found; unable to provision isolated component env.")
+
+        self._emit_progress(
+            progress_callback,
+            AssetDownloadProgress(
+                asset_id=spec.asset_id,
+                status=AssetInstallStatus.DOWNLOADING,
+                total_bytes=spec.size_bytes,
+                message=f"Creating isolated Python 3.12 env for {spec.asset_id}",
+            ),
+        )
+
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        venv_res = subprocess.run(
+            [uv_exe, "venv", "--python", "3.12", str(target_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            creationflags=_subprocess_creationflags(),
+            check=False,
+        )
+        if venv_res.returncode != 0:
+            detail = venv_res.stderr.strip() or venv_res.stdout.strip() or f"exit code {venv_res.returncode}"
+            raise AssetDownloadError(f"uv venv failed for {spec.asset_id!r}: {detail}")
+
+        venv_python = self._venv_python_in_dir(target_path)
+        if not venv_python.is_file():
+            raise AssetDownloadError(f"Isolated env created without python executable: {venv_python}")
+
+        if recipe.env_packages:
+            install_cmd = [
+                uv_exe,
+                "pip",
+                "install",
+                "--python",
+                str(venv_python),
+                "--index-url",
+                index_url,
+                *recipe.env_packages,
+            ]
+            install_res = subprocess.run(
+                install_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                stdin=subprocess.DEVNULL,
+                creationflags=_subprocess_creationflags(),
+                check=False,
+            )
+            if install_res.returncode != 0:
+                detail = (
+                    install_res.stderr.strip() or install_res.stdout.strip() or f"exit code {install_res.returncode}"
+                )
+                raise AssetDownloadError(f"uv pip install failed for {spec.asset_id!r}: {detail}")
+
+        _write_asset_marker(target_path, spec=spec, source_url=index_url, sha256="")
+        return self._emit_progress(
+            progress_callback,
+            AssetDownloadProgress(
+                asset_id=spec.asset_id,
+                status=AssetInstallStatus.INSTALLED,
+                downloaded_bytes=spec.size_bytes,
+                total_bytes=spec.size_bytes,
+                message="Component environment installed",
+                local_path=str(target_path),
+            ),
+        )
+
+    async def download_asset_async(
+        self,
+        asset_or_id: ManagedAssetSpec | str,
+        *,
+        url_override: str | None = None,
+        expected_sha256: str | None = None,
+        allow_unverified: bool = False,
+        progress_callback: ProgressCallback | None = None,
+        cancel_event: asyncio.Event | None = None,
+        privacy_lock: bool | None = None,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        tar_executable: Path | str | None = None,
+        uv_executable: Path | str | None = None,
+    ) -> AssetDownloadProgress:
+        """Async wrapper around `download_asset` supporting `asyncio.Event` cancellation."""
+        thread_cancel = threading.Event()
+        bridge_task: asyncio.Task[None] | None = None
+
+        if cancel_event is not None:
+            if cancel_event.is_set():
+                thread_cancel.set()
+            else:
+
+                async def _watch_cancel() -> None:
+                    await cancel_event.wait()
+                    thread_cancel.set()
+
+                bridge_task = asyncio.create_task(_watch_cancel())
+
+        try:
+            return await asyncio.to_thread(
+                self.download_asset,
+                asset_or_id,
+                url_override=url_override,
+                expected_sha256=expected_sha256,
+                allow_unverified=allow_unverified,
+                progress_callback=progress_callback,
+                cancel_event=thread_cancel,
+                privacy_lock=privacy_lock,
+                chunk_size=chunk_size,
+                tar_executable=tar_executable,
+                uv_executable=uv_executable,
+            )
+        finally:
+            if bridge_task is not None and not bridge_task.done():
+                bridge_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await bridge_task
+
+    @staticmethod
+    def _venv_python_in_dir(env_dir: Path) -> Path:
+        if sys.platform == "win32":
+            return env_dir / "Scripts" / "python.exe"
+        return env_dir / "bin" / "python"
+
+    def inspect_asset(
+        self,
+        asset_or_id: ManagedAssetSpec | str,
+        *,
+        verify_integrity: bool = False,
+    ) -> AssetDownloadProgress:
+        """Inspect whether an asset is `not_installed`, `installed`, or `corrupted`."""
+        spec = self.get_spec(asset_or_id)
+        recipe = get_install_recipe(spec)
+
+        # Manual override for binary tools takes precedence if valid on disk.
+        if spec.kind == AssetKind.BINARY_TOOL:
+            manual = self._tool_paths.get(spec.engine.lower())
+            if manual is not None:
+                if manual.is_file() and manual.stat().st_size > 0:
+                    return AssetDownloadProgress(
+                        asset_id=spec.asset_id,
+                        status=AssetInstallStatus.INSTALLED,
+                        downloaded_bytes=manual.stat().st_size,
+                        total_bytes=manual.stat().st_size,
+                        message="Configured via manual local path",
+                        local_path=str(manual),
+                    )
+                return AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.CORRUPTED,
+                    message=f"Configured manual path does not exist or is empty: {manual}",
+                    local_path=str(manual),
+                )
+
+        target_path = self.target_path_for(spec)
+        part_path = self.part_path_for(spec)
+        part_size = part_path.stat().st_size if part_path.is_file() else 0
+
+        if not target_path.exists():
+            return AssetDownloadProgress(
+                asset_id=spec.asset_id,
+                status=AssetInstallStatus.NOT_INSTALLED,
+                downloaded_bytes=part_size,
+                total_bytes=spec.size_bytes,
+                message="Partial download available to resume" if part_size > 0 else "Not installed",
+                local_path=str(target_path),
+            )
+
+        if recipe.archive_format == "file":
+            if not target_path.is_file():
+                return AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.CORRUPTED,
+                    message="Expected single file target but found directory",
+                    local_path=str(target_path),
+                )
+            file_size = target_path.stat().st_size
+            if file_size <= 0:
+                return AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.CORRUPTED,
+                    downloaded_bytes=0,
+                    total_bytes=spec.size_bytes,
+                    message="Installed file is empty",
+                    local_path=str(target_path),
+                )
+            if (
+                spec.size_bytes > 0
+                and file_size != spec.size_bytes
+                and not self._custom_download_urls.get(spec.asset_id)
+            ):
+                return AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.CORRUPTED,
+                    downloaded_bytes=file_size,
+                    total_bytes=spec.size_bytes,
+                    message=f"File size mismatch ({file_size} != {spec.size_bytes})",
+                    local_path=str(target_path),
+                )
+            if verify_integrity and spec.sha256:
+                actual = compute_file_sha256(target_path)
+                if not hmac.compare_digest(actual, spec.sha256.lower()):
+                    return AssetDownloadProgress(
+                        asset_id=spec.asset_id,
+                        status=AssetInstallStatus.CORRUPTED,
+                        downloaded_bytes=file_size,
+                        total_bytes=spec.size_bytes,
+                        message="SHA-256 verification failed",
+                        local_path=str(target_path),
+                    )
+            return AssetDownloadProgress(
+                asset_id=spec.asset_id,
+                status=AssetInstallStatus.INSTALLED,
+                downloaded_bytes=file_size,
+                total_bytes=file_size,
+                message="Installed",
+                local_path=str(target_path),
+            )
+
+        # Directory-based asset (binary tool archive, model directory, or component venv).
+        if not target_path.is_dir():
+            return AssetDownloadProgress(
+                asset_id=spec.asset_id,
+                status=AssetInstallStatus.CORRUPTED,
+                message="Expected directory target but found non-directory",
+                local_path=str(target_path),
+            )
+
+        if recipe.archive_format == "component_env":
+            venv_py = self._venv_python_in_dir(target_path)
+            if not (target_path / "pyvenv.cfg").is_file() or not venv_py.is_file():
+                return AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.CORRUPTED,
+                    message="Component environment is missing pyvenv.cfg or python executable",
+                    local_path=str(target_path),
+                )
+
+        for rel_file in recipe.required_rel_paths:
+            candidate = target_path / rel_file
+            if not candidate.is_file() or candidate.stat().st_size <= 0:
+                return AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.CORRUPTED,
+                    message=f"Missing or empty required file: {rel_file}",
+                    local_path=str(target_path),
+                )
+
+        if not recipe.required_rel_paths and not any(target_path.iterdir()):
+            return AssetDownloadProgress(
+                asset_id=spec.asset_id,
+                status=AssetInstallStatus.CORRUPTED,
+                message="Installed directory is empty",
+                local_path=str(target_path),
+            )
+
+        total_disk_bytes = sum(p.stat().st_size for p in target_path.rglob("*") if p.is_file())
+        return AssetDownloadProgress(
+            asset_id=spec.asset_id,
+            status=AssetInstallStatus.INSTALLED,
+            downloaded_bytes=total_disk_bytes,
+            total_bytes=total_disk_bytes,
+            message="Installed",
+            local_path=str(target_path),
+        )
+
+    def inspect_all(self, *, verify_integrity: bool = False) -> dict[str, AssetDownloadProgress]:
+        return {
+            spec.asset_id: self.inspect_asset(spec, verify_integrity=verify_integrity)
+            for spec in self._catalog.values()
+        }
+
+    def delete_asset(self, asset_or_id: ManagedAssetSpec | str) -> bool:
+        """Safely delete a Wield-managed asset; NEVER deletes `readonly=True` external directories."""
+        spec = self.get_spec(asset_or_id)
+        target_path = self.target_path_for(spec)
+        part_path = self.part_path_for(spec)
+
+        if self.is_readonly_path(target_path):
+            raise ReadOnlyAssetError(f"Refusing to delete asset inside read-only external directory: {target_path}")
+        if not any(target_path.resolve().is_relative_to(root) for root in self._managed_roots()):
+            raise ReadOnlyAssetError(f"Refusing to delete path outside managed Wield directories: {target_path}")
+
+        removed = False
+        if part_path.is_file():
+            part_path.unlink()
+            removed = True
+
+        if target_path.is_symlink() or target_path.is_file():
+            target_path.unlink()
+            removed = True
+        elif target_path.is_dir():
+            shutil.rmtree(target_path)
+            removed = True
+
+        return removed
+
+    # =========================================================================
+    # Active Binary & Model Path Resolvers
+    # =========================================================================
+
+    @staticmethod
+    def _exe_name(stem: str) -> str:
+        return f"{stem}.exe" if sys.platform == "win32" else stem
+
+    def resolve_ffmpeg_path(self, *, search_system_path: bool = False) -> Path | None:
+        manual = self._tool_paths.get("ffmpeg")
+        if manual is not None and manual.is_file():
+            return manual
+        for name in (self._exe_name("ffmpeg"), "ffmpeg.exe", "ffmpeg"):
+            candidate = self._paths.bin / "ffmpeg" / name
+            if candidate.is_file():
+                return candidate
+        if search_system_path:
+            found = shutil.which("ffmpeg")
+            if found:
+                return Path(found)
+        return None
+
+    def resolve_ffprobe_path(self, *, search_system_path: bool = False) -> Path | None:
+        manual = self._tool_paths.get("ffprobe")
+        if manual is not None and manual.is_file():
+            return manual
+        manual_ffmpeg = self._tool_paths.get("ffmpeg")
+        if manual_ffmpeg is not None:
+            for sibling_name in (self._exe_name("ffprobe"), "ffprobe.exe", "ffprobe"):
+                sibling = manual_ffmpeg.parent / sibling_name
+                if sibling.is_file():
+                    return sibling
+        for name in (self._exe_name("ffprobe"), "ffprobe.exe", "ffprobe"):
+            candidate = self._paths.bin / "ffmpeg" / name
+            if candidate.is_file():
+                return candidate
+        if search_system_path:
+            found = shutil.which("ffprobe")
+            if found:
+                return Path(found)
+        return None
+
+    def resolve_mpv_path(self, *, search_system_path: bool = False) -> Path | None:
+        manual = self._tool_paths.get("mpv")
+        if manual is not None and manual.is_file():
+            return manual
+        for name in (self._exe_name("mpv"), "mpv.exe", "mpv"):
+            candidate = self._paths.bin / "mpv" / name
+            if candidate.is_file():
+                return candidate
+        if search_system_path:
+            found = shutil.which("mpv")
+            if found:
+                return Path(found)
+        return None
+
+    def resolve_vad_model_path(self, asset_id: str = "silero-vad-v5") -> Path | None:
+        target = self.target_path_for(asset_id)
+        if target.is_file() and target.stat().st_size > 0:
+            return target
+        return None
+
+    def resolve_asr_model_dir(self, asset_id: str = "sensevoice-small-int8") -> Path | None:
+        progress = self.inspect_asset(asset_id)
+        if progress.status == AssetInstallStatus.INSTALLED and progress.local_path:
+            return Path(progress.local_path)
+        return None
+
+    def resolve_component_env_python(self, asset_id: str = "asr-env-cpu") -> Path | None:
+        target = self.target_path_for(asset_id)
+        venv_py = self._venv_python_in_dir(target)
+        if venv_py.is_file():
+            return venv_py
+        return None
+
+
+__all__ = [
+    "ASSET_MARKER_FILENAME",
+    "AssetChecksumError",
+    "AssetDownloadCancelledError",
+    "AssetDownloadError",
+    "AssetDownloader",
+    "DEFAULT_CHUNK_SIZE",
+    "OfflineGuardedTransport",
+    "OfflinePrivacyBlockedError",
+    "ProgressCallback",
+    "ReadOnlyAssetError",
+    "UnsafeArchiveError",
+    "assert_url_allowed_by_privacy_lock",
+    "compute_file_sha256",
+    "extract_7z_safe",
+    "extract_tar_safe",
+    "extract_zip_safe",
+    "is_loopback_host",
+    "validate_7z_listing",
+    "validate_archive_member_path",
+]
