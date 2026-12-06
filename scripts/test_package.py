@@ -88,6 +88,12 @@ class PackagingPureHelpersTests(unittest.TestCase):
         dev = package.get_channel_spec("wield-dev")
         rehearsal = package.get_channel_spec("wield-dev-test")
 
+        self.assertEqual(prod.display_name, "WIELD")
+        self.assertEqual(dev.display_name, "WIELD Dev")
+        self.assertEqual(rehearsal.display_name, "WIELD Dev Test")
+        self.assertEqual(prod.shortcut_name, "WIELD.lnk")
+        self.assertEqual(dev.shortcut_name, "WIELD Dev.lnk")
+        self.assertEqual(rehearsal.shortcut_name, "WIELD Dev Test.lnk")
         self.assertEqual(len({prod.uninstall_id, dev.uninstall_id, rehearsal.uninstall_id}), 3)
         self.assertEqual(len({prod.mutex_name, dev.mutex_name, rehearsal.mutex_name}), 3)
         self.assertEqual(prod.icon_stem, "icon")
@@ -381,6 +387,8 @@ class DevInstallStateMachineTests(unittest.TestCase):
         self.assertFalse(receipt.installed)
         self.assertTrue(receipt.skipped)
         self.assertEqual(receipt.reason, "window_open")
+        self.assertIn("WIELD Dev", receipt.guidance)
+        self.assertNotIn("Wield Dev", receipt.guidance)
         self.assertTrue(receipt.deferred)
         self.assertTrue(receipt.windowOpen)
         self.assertEqual(counters, {"quit": 0, "install": 0, "launch": 0})
@@ -408,6 +416,9 @@ class DevInstallStateMachineTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertFalse(receipt.installed)
         self.assertEqual(receipt.reason, "quit_timeout")
+        self.assertIn("WIELD Dev", receipt.error)
+        self.assertIn("WIELD Dev", receipt.guidance)
+        self.assertNotIn("Wield Dev", receipt.error)
         self.assertEqual(counters, {"quit": 1, "install": 0, "launch": 0})
 
     def test_version_mismatch_and_release_changed_fail_cleanly(self) -> None:
@@ -507,6 +518,9 @@ class NsisStaticContractTests(unittest.TestCase):
             "Local\\WieldSingleInstance-${WIELD_CHANNEL}",
             "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${WIELD_UNINSTALL_ID}",
             '${If} $IsUpdate == "0"\n  ${OrIf} $IsRelocation == "1"',
+            'Delete "$SMPROGRAMS\\${WIELD_DISPLAY_NAME}.lnk"',
+            'Delete "$DESKTOP\\${WIELD_DISPLAY_NAME}.lnk"',
+            "<Documents>\\<channel>",
         ):
             self.assertIn(token, wield_nsi, f"wield.nsi missing required contract token: {token}")
 

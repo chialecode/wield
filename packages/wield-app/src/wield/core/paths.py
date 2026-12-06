@@ -1,18 +1,24 @@
-"""Local-first lowercase channel path resolution and atomic file writes for Wield.
+"""Local-first lowercase channel path resolution and atomic file writes for WIELD.
 
 Resolution precedence (strict):
-1. `WIELD_HOME` environment variable
+1. `WIELD_HOME` environment variable (`<WIELD_HOME>/{config,...,documents/exports}`)
 2. `.wield-portable` marker next to the application root (`<app_root>/data/...`)
 3. Source-run sandbox (`<repo_root>/.local/wield-dev/`, or `<temp_dir>/wield-source-dev/`
    when outside a repository checkout); source-run mode never reads or writes installed
-   production `wield` data
-4. Standard OS directories (`platformdirs` with lowercase `wield` / `wield-dev`, and
-   isolated `<temp_dir>/wield-dev-test/` for installation rehearsal)
+   production `wield` app-data or user-documents directories
+4. Standard OS directories:
+   - Unified local app data (`%LOCALAPPDATA%\\<channel>\\` on Windows via
+     `platformdirs.user_data_path(..., roaming=False)` — no Roaming `%APPDATA%` split)
+   - User documents & exports (`<Documents>\\<channel>\\` via Win32
+     `SHGetKnownFolderPath(FOLDERID_Documents)` with `WIELD_DOCUMENTS_DIR` override)
+   - Isolated rehearsal channel `wield-dev-test` under `<temp_dir>/wield-dev-test/`
+     (never touches real `%LOCALAPPDATA%` or `<Documents>`)
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+import ctypes
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -30,9 +36,27 @@ VALID_CHANNELS: frozenset[str] = frozenset({"wield", "wield-dev", "wield-dev-tes
 PORTABLE_MARKER = ".wield-portable"
 
 
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+# Windows FOLDERID_Documents: {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
+_FOLDERID_DOCUMENTS = _GUID(
+    0xFDD39AD0,
+    0x238F,
+    0x46AF,
+    (ctypes.c_ubyte * 8)(0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7),
+)
+
+
 @dataclass(frozen=True, slots=True)
 class WieldPaths:
-    """Resolved local-first directory layout for a specific Wield channel."""
+    """Resolved local-first directory layout for a specific WIELD channel."""
 
     channel: Channel
     mode: PathMode
@@ -46,9 +70,11 @@ class WieldPaths:
     envs: Path
     run: Path
     logs: Path
+    documents: Path
+    exports: Path
 
     def all_directories(self) -> tuple[Path, ...]:
-        """Return all nine managed data directories in canonical order."""
+        """Return all eleven managed data and user-document directories in canonical order."""
         return (
             self.config,
             self.secrets,
@@ -59,6 +85,8 @@ class WieldPaths:
             self.envs,
             self.run,
             self.logs,
+            self.documents,
+            self.exports,
         )
 
     def ensure_dirs(self) -> None:
@@ -74,7 +102,127 @@ def _validate_channel(channel: str) -> Channel:
         return "wield-dev"
     if channel == "wield-dev-test":
         return "wield-dev-test"
-    raise ValueError(f"Invalid Wield channel {channel!r}; expected one of {sorted(VALID_CHANNELS)} (strict lowercase).")
+    raise ValueError(f"Invalid WIELD channel {channel!r}; expected one of {sorted(VALID_CHANNELS)} (strict lowercase).")
+
+
+def _resolve_windows_documents_root() -> Path | None:
+    """Resolve Windows `FOLDERID_Documents` via Win32 `SHGetKnownFolderPath` (`ctypes`)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+        sh_get = shell32.SHGetKnownFolderPath
+        sh_get.argtypes = [
+            ctypes.POINTER(_GUID),
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        sh_get.restype = ctypes.c_long
+        co_free = ole32.CoTaskMemFree
+        co_free.argtypes = [ctypes.c_void_p]
+        co_free.restype = None
+
+        path_ptr = ctypes.c_void_p()
+        hr = int(sh_get(ctypes.byref(_FOLDERID_DOCUMENTS), 0, None, ctypes.byref(path_ptr)))
+        try:
+            if hr == 0 and path_ptr.value:
+                raw_path = ctypes.wstring_at(path_ptr.value).strip()
+                if raw_path:
+                    return Path(raw_path)
+        finally:
+            if path_ptr.value:
+                co_free(path_ptr)
+    except OSError:
+        return None
+    return None
+
+
+def _resolve_os_documents_root() -> Path:
+    """Resolve the OS user Documents base directory without environment overrides."""
+    win_docs = _resolve_windows_documents_root()
+    if win_docs is not None:
+        return win_docs.expanduser().resolve()
+    return (Path.home() / "Documents").expanduser().resolve()
+
+
+def resolve_user_documents_root(env: Mapping[str, str] | None = None) -> Path:
+    """Resolve the base user Documents directory (honoring `WIELD_DOCUMENTS_DIR` override)."""
+    effective_env = env if env is not None else os.environ
+    raw_override = effective_env.get("WIELD_DOCUMENTS_DIR", "").strip()
+    if raw_override:
+        return Path(raw_override).expanduser().resolve()
+    return _resolve_os_documents_root()
+
+
+def _normalized_path_parts(path: Path) -> tuple[str, ...]:
+    """Resolve `path` and case-fold each segment for cross-platform containment checks."""
+    resolved = path.expanduser().resolve()
+    return tuple(part.casefold() for part in resolved.parts)
+
+
+def _is_same_or_descendant(candidate: Path, protected_root: Path) -> bool:
+    """Return True if `candidate` equals or lies inside `protected_root` (case-insensitive)."""
+    cand_parts = _normalized_path_parts(candidate)
+    root_parts = _normalized_path_parts(protected_root)
+    if len(cand_parts) < len(root_parts):
+        return False
+    return cand_parts[: len(root_parts)] == root_parts
+
+
+def production_protected_roots(
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path, ...]:
+    """Return resolved production (`wield`) app-data and user-documents roots."""
+    effective_env = env if env is not None else os.environ
+    candidates = (
+        user_data_path(appname="wield", appauthor=False, roaming=False).resolve(),
+        resolve_user_documents_root(effective_env) / "wield",
+        _resolve_os_documents_root() / "wield",
+    )
+    unique: list[Path] = []
+    seen: set[tuple[str, ...]] = set()
+    for root in candidates:
+        resolved = root.expanduser().resolve()
+        key = _normalized_path_parts(resolved)
+        if key not in seen:
+            seen.add(key)
+            unique.append(resolved)
+    return tuple(unique)
+
+
+def assert_channel_path_isolated(
+    path: Path,
+    *,
+    channel: Channel,
+    mode: PathMode | None = None,
+    env: Mapping[str, str] | None = None,
+    protected_roots: Sequence[Path] | None = None,
+) -> Path:
+    """Verify non-production channels and source-run mode never target production `wield` roots.
+
+    Resolves symlinks, parent traversals (`..`), and case variants (`Wield` / `WIELD`).
+    Returns the resolved path when isolated, or raises `ValueError` on violation.
+    """
+    validated_channel = _validate_channel(channel)
+    resolved = path.expanduser().resolve()
+    if validated_channel == "wield" and mode != "source_dev":
+        return resolved
+
+    forbidden = (
+        tuple(root.expanduser().resolve() for root in protected_roots)
+        if protected_roots is not None
+        else production_protected_roots(env=env)
+    )
+    for prod_root in forbidden:
+        if _is_same_or_descendant(resolved, prod_root):
+            raise ValueError(
+                f"Channel {validated_channel!r} (mode={mode or 'any'}) cannot target production "
+                "channel 'wield' app-data or user-documents directory."
+            )
+    return resolved
 
 
 def _detect_source_repo_root() -> Path | None:
@@ -94,7 +242,9 @@ def _build_unified_paths(
     mode: PathMode,
     base: Path,
     models_override: Path | None,
+    documents_base: Path | None = None,
 ) -> WieldPaths:
+    docs_root = documents_base if documents_base is not None else (base / "documents")
     return WieldPaths(
         channel=channel,
         mode=mode,
@@ -108,7 +258,24 @@ def _build_unified_paths(
         envs=base / "envs",
         run=base / "run",
         logs=base / "logs",
+        documents=docs_root,
+        exports=docs_root / "exports",
     )
+
+
+def _enforce_paths_isolation(paths: WieldPaths, *, env: Mapping[str, str]) -> WieldPaths:
+    if paths.channel == "wield" and paths.mode != "source_dev":
+        return paths
+    protected = production_protected_roots(env=env)
+    for directory in (paths.root, *paths.all_directories()):
+        assert_channel_path_isolated(
+            directory,
+            channel=paths.channel,
+            mode=paths.mode,
+            env=env,
+            protected_roots=protected,
+        )
+    return paths
 
 
 def resolve_paths(
@@ -120,7 +287,7 @@ def resolve_paths(
     source_run: bool | None = None,
     temp_dir: Path | None = None,
 ) -> WieldPaths:
-    """Resolve Wield data directories honoring channel isolation and precedence rules."""
+    """Resolve WIELD data and user-document directories honoring channel isolation and precedence."""
     validated_channel = _validate_channel(channel)
     effective_env = env if env is not None else os.environ
     resolved_temp = (temp_dir if temp_dir is not None else Path(tempfile.gettempdir())).resolve()
@@ -132,22 +299,28 @@ def resolve_paths(
     raw_home = effective_env.get("WIELD_HOME", "").strip()
     if raw_home:
         home_base = Path(raw_home).expanduser().resolve()
-        return _build_unified_paths(
-            channel=validated_channel,
-            mode="env_home",
-            base=home_base,
-            models_override=models_override,
+        return _enforce_paths_isolation(
+            _build_unified_paths(
+                channel=validated_channel,
+                mode="env_home",
+                base=home_base,
+                models_override=models_override,
+            ),
+            env=effective_env,
         )
 
     # 2. Portable mode marker next to app_root
     if app_root is not None:
         resolved_app_root = app_root.expanduser().resolve()
         if (resolved_app_root / PORTABLE_MARKER).exists():
-            return _build_unified_paths(
-                channel=validated_channel,
-                mode="portable",
-                base=resolved_app_root / "data",
-                models_override=models_override,
+            return _enforce_paths_isolation(
+                _build_unified_paths(
+                    channel=validated_channel,
+                    mode="portable",
+                    base=resolved_app_root / "data",
+                    models_override=models_override,
+                ),
+                env=effective_env,
             )
 
     # 3. Source-run sandbox (.local/wield-dev/ or temp fallback)
@@ -168,48 +341,53 @@ def resolve_paths(
                 "use channel='wield-dev' or set WIELD_HOME explicitly."
             )
         if validated_channel == "wield-dev-test":
-            return _build_unified_paths(
-                channel=validated_channel,
-                mode="source_dev",
-                base=resolved_temp / "wield-dev-test",
-                models_override=models_override,
+            return _enforce_paths_isolation(
+                _build_unified_paths(
+                    channel=validated_channel,
+                    mode="source_dev",
+                    base=resolved_temp / "wield-dev-test",
+                    models_override=models_override,
+                ),
+                env=effective_env,
             )
         source_base = (
             (effective_repo / ".local" / "wield-dev")
             if effective_repo is not None
             else (resolved_temp / "wield-source-dev")
         )
-        return _build_unified_paths(
-            channel=validated_channel,
-            mode="source_dev",
-            base=source_base,
-            models_override=models_override,
+        return _enforce_paths_isolation(
+            _build_unified_paths(
+                channel=validated_channel,
+                mode="source_dev",
+                base=source_base,
+                models_override=models_override,
+            ),
+            env=effective_env,
         )
 
-    # 4. Standard OS directories (with rehearsal channel isolated in temp_dir)
+    # 4. Standard OS directories (with rehearsal channel strictly isolated in temp_dir)
     if validated_channel == "wield-dev-test":
-        return _build_unified_paths(
+        return _enforce_paths_isolation(
+            _build_unified_paths(
+                channel=validated_channel,
+                mode="system",
+                base=resolved_temp / "wield-dev-test",
+                models_override=models_override,
+            ),
+            env=effective_env,
+        )
+
+    local_base = user_data_path(appname=validated_channel, appauthor=False, roaming=False).resolve()
+    documents_base = resolve_user_documents_root(effective_env) / validated_channel
+    return _enforce_paths_isolation(
+        _build_unified_paths(
             channel=validated_channel,
             mode="system",
-            base=resolved_temp / "wield-dev-test",
+            base=local_base,
             models_override=models_override,
-        )
-
-    roaming_base = user_data_path(appname=validated_channel, appauthor=False, roaming=True)
-    local_base = user_data_path(appname=validated_channel, appauthor=False, roaming=False)
-    return WieldPaths(
-        channel=validated_channel,
-        mode="system",
-        root=roaming_base,
-        config=roaming_base / "config",
-        secrets=roaming_base / "secrets",
-        workspace=roaming_base / "workspace",
-        models=models_override if models_override is not None else (local_base / "models"),
-        cache=local_base / "cache",
-        bin=local_base / "bin",
-        envs=local_base / "envs",
-        run=local_base / "run",
-        logs=local_base / "logs",
+            documents_base=documents_base,
+        ),
+        env=effective_env,
     )
 
 

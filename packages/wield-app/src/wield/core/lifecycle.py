@@ -40,9 +40,9 @@ _ERROR_ALREADY_EXISTS = 183
 _SYNCHRONIZE = 0x00100000
 
 CHANNEL_DISPLAY_NAMES: Mapping[Channel, str] = {
-    "wield": "Wield",
-    "wield-dev": "Wield Dev",
-    "wield-dev-test": "Wield Dev Test",
+    "wield": "WIELD",
+    "wield-dev": "WIELD Dev",
+    "wield-dev-test": "WIELD Dev Test",
 }
 
 CHANNEL_AUMIDS: Mapping[Channel, str] = {
@@ -863,7 +863,7 @@ def create_placeholder_window(
             heading.setStyleSheet("font-size: 20px; font-weight: 600;")
             layout.addWidget(heading)
 
-            subtitle = QLabel("Wield Integrated Extensible Local Dock — Native Qt Widgets Shell", root)
+            subtitle = QLabel("WIELD Integrated Extensible Local Dock — Native Qt Widgets Shell", root)
             subtitle.setStyleSheet("color: #666666; font-size: 13px;")
             layout.addWidget(subtitle)
 
@@ -877,6 +877,7 @@ def create_placeholder_window(
                 f"Channel: {paths.channel}",
                 f"Storage Mode: {paths.mode}",
                 f"Data Root: {paths.root}",
+                f"Documents Root: {paths.documents}",
             ):
                 row_lbl = QLabel(label_text, card)
                 row_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -893,7 +894,7 @@ def create_placeholder_window(
             btn_row.addWidget(hide_btn)
 
             quit_btn = QPushButton("退出", root)
-            quit_btn.setAccessibleName("退出 Wield")
+            quit_btn.setAccessibleName(f"退出 {title}")
             quit_btn.clicked.connect(on_request_quit)
             btn_row.addWidget(quit_btn)
 
@@ -1051,13 +1052,14 @@ def run_gui_app(
     server.start()
 
     if QSystemTrayIcon.isSystemTrayAvailable():
+        display_name = channel_display_name(paths.channel)
         tray = QSystemTrayIcon(icon, app)
-        tray.setToolTip(f"{channel_display_name(paths.channel)} {effective_version}")
+        tray.setToolTip(f"{display_name} {effective_version}")
         menu = QMenu()
-        open_action = menu.addAction("打开主窗口")
+        open_action = menu.addAction(f"打开 {display_name}")
         open_action.triggered.connect(window.present)
         menu.addSeparator()
-        quit_action = menu.addAction("退出")
+        quit_action = menu.addAction(f"退出 {display_name}")
         quit_action.triggered.connect(_graceful_quit)
         tray.setContextMenu(menu)
 

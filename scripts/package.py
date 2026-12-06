@@ -149,7 +149,7 @@ class ChannelSpec:
 CHANNEL_SPECS: Mapping[str, ChannelSpec] = {
     "wield": ChannelSpec(
         channel="wield",
-        display_name="Wield",
+        display_name="WIELD",
         uninstall_id="io.github.chialecode.wield",
         uninstall_reg_key=r"Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.chialecode.wield",
         exe_name="wield.exe",
@@ -160,7 +160,7 @@ CHANNEL_SPECS: Mapping[str, ChannelSpec] = {
     ),
     "wield-dev": ChannelSpec(
         channel="wield-dev",
-        display_name="Wield Dev",
+        display_name="WIELD Dev",
         uninstall_id="io.github.chialecode.wield-dev",
         uninstall_reg_key=r"Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.chialecode.wield-dev",
         exe_name="wield-dev.exe",
@@ -171,7 +171,7 @@ CHANNEL_SPECS: Mapping[str, ChannelSpec] = {
     ),
     "wield-dev-test": ChannelSpec(
         channel="wield-dev-test",
-        display_name="Wield Dev Test",
+        display_name="WIELD Dev Test",
         uninstall_id="io.github.chialecode.wield-dev-test",
         uninstall_reg_key=r"Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.chialecode.wield-dev-test",
         exe_name="wield-dev-test.exe",
@@ -1030,12 +1030,69 @@ def _dir_top_meta(path: Path) -> dict[str, Any]:
     return {"exists": True, "entries": entries}
 
 
+class _WinGUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+_FOLDERID_DOCUMENTS = _WinGUID(
+    0xFDD39AD0,
+    0x238F,
+    0x46AF,
+    (ctypes.c_ubyte * 8)(0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7),
+)
+
+
+def _resolve_user_documents_root() -> Path | None:
+    """Resolve user Documents directory via Win32 `SHGetKnownFolderPath` (or `Path.home()/Documents`)."""
+    override = os.environ.get("WIELD_DOCUMENTS_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    if sys.platform == "win32":
+        try:
+            shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+            ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+            sh_get = shell32.SHGetKnownFolderPath
+            sh_get.argtypes = [
+                ctypes.POINTER(_WinGUID),
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            sh_get.restype = ctypes.c_long
+            co_free = ole32.CoTaskMemFree
+            co_free.argtypes = [ctypes.c_void_p]
+            co_free.restype = None
+
+            path_ptr = ctypes.c_void_p()
+            hr = int(sh_get(ctypes.byref(_FOLDERID_DOCUMENTS), 0, None, ctypes.byref(path_ptr)))
+            try:
+                if hr == 0 and path_ptr.value:
+                    raw_path = ctypes.wstring_at(path_ptr.value).strip()
+                    if raw_path:
+                        return Path(raw_path)
+            finally:
+                if path_ptr.value:
+                    co_free(path_ptr)
+        except OSError:
+            pass
+    userprofile = os.environ.get("USERPROFILE", "").strip()
+    if userprofile:
+        return Path(userprofile) / "Documents"
+    return Path.home() / "Documents"
+
+
 def snapshot_channel_state(channel: str) -> dict[str, Any]:
     """Capture a deterministic snapshot of HKCU registry, shortcuts, install dir, and data roots."""
     spec = get_channel_spec(channel)
     appdata = Path(os.environ["APPDATA"]) if os.environ.get("APPDATA") else None
     local_appdata = Path(os.environ["LOCALAPPDATA"]) if os.environ.get("LOCALAPPDATA") else None
     userprofile = Path(os.environ["USERPROFILE"]) if os.environ.get("USERPROFILE") else None
+    docs_root = _resolve_user_documents_root()
 
     reg_entry = read_hkcu_uninstall_entry(spec)
     install_dir: Path | None = None
@@ -1060,6 +1117,7 @@ def snapshot_channel_state(channel: str) -> dict[str, Any]:
         "desktop_shortcut": _shortcut_meta(desk_lnk) if desk_lnk is not None else {"exists": False},
         "roaming_data": _dir_top_meta(appdata / spec.channel) if appdata is not None else {"exists": False},
         "local_data": _dir_top_meta(local_appdata / spec.channel) if local_appdata is not None else {"exists": False},
+        "documents_data": _dir_top_meta(docs_root / spec.channel) if docs_root is not None else {"exists": False},
     }
 
 
@@ -1680,7 +1738,7 @@ def run_dev_install(
                 receipt.skipped = True
                 receipt.reason = "window_open"
                 receipt.guidance = (
-                    "Close the Wield Dev window or hide it to the tray, then re-run "
+                    f"Close the {spec.display_name} window or hide it to the tray, then re-run "
                     "`python -B scripts/package.py --install-only`."
                 )
                 _verify_release_untouched()
@@ -1695,15 +1753,15 @@ def run_dev_install(
             if quit_rc == 3:
                 receipt.quitMs = max(0, int(round((io_ops.monotonic() - quit_start) * 1000.0)))
                 receipt.reason = "quit_busy"
-                receipt.error = "Wield Dev reported busy during --quit-for-update (exit 3)."
-                receipt.guidance = "Wait for active tasks in Wield Dev to finish and retry installation."
+                receipt.error = f"{spec.display_name} reported busy during --quit-for-update (exit 3)."
+                receipt.guidance = f"Wait for active tasks in {spec.display_name} to finish and retry installation."
                 _verify_release_untouched()
                 return _finish(1)
             if quit_rc not in (0,):
                 receipt.quitMs = max(0, int(round((io_ops.monotonic() - quit_start) * 1000.0)))
                 receipt.reason = "quit_unreachable"
-                receipt.error = f"Unable to signal Wield Dev control pipe for graceful quit (exit {quit_rc})."
-                receipt.guidance = "Quit Wield Dev manually from the system tray and retry."
+                receipt.error = f"Unable to signal {spec.display_name} control pipe for graceful quit (exit {quit_rc})."
+                receipt.guidance = f"Quit {spec.display_name} manually from the system tray and retry."
                 _verify_release_untouched()
                 return _finish(1)
 
@@ -1713,8 +1771,10 @@ def run_dev_install(
             receipt.quitMs = max(0, int(round((io_ops.monotonic() - quit_start) * 1000.0)))
             if io_ops.is_running(spec, install_dir):
                 receipt.reason = "quit_timeout"
-                receipt.error = "Wield Dev did not finish exiting within 30 seconds (never force-killed)."
-                receipt.guidance = "Close Wield Dev manually and re-run `python -B scripts/package.py --install-only`."
+                receipt.error = f"{spec.display_name} did not finish exiting within 30 seconds (never force-killed)."
+                receipt.guidance = (
+                    f"Close {spec.display_name} manually and re-run `python -B scripts/package.py --install-only`."
+                )
                 _verify_release_untouched()
                 return _finish(1)
 
@@ -1918,9 +1978,40 @@ def run_rehearsal(*, root: Path) -> dict[str, Any]:
 
             reg_v1 = read_hkcu_uninstall_entry(spec)
             exe_v1 = read_exe_product_version(install_dir / spec.exe_name)
-            if not reg_v1 or reg_v1.get("DisplayVersion") != v1 or exe_v1 != v1:
-                raise PackageError(f"v1 version double-check failed: reg={reg_v1}, exe={exe_v1}")
+            if (
+                not reg_v1
+                or reg_v1.get("DisplayName") != spec.display_name
+                or reg_v1.get("DisplayVersion") != v1
+                or exe_v1 != v1
+            ):
+                raise PackageError(f"v1 registry/version double-check failed: reg={reg_v1}, exe={exe_v1}")
+
+            # Verify installed thin-core Python resolves unified %LOCALAPPDATA% + <Documents> paths
+            isolated_docs = tmp_root / "isolated-docs"
+            isolated_docs.mkdir(parents=True, exist_ok=True)
+            path_probe = (
+                "import os; from pathlib import Path; "
+                "from wield.core.paths import resolve_paths; "
+                "dev = resolve_paths(channel='wield-dev', "
+                "env={'WIELD_DOCUMENTS_DIR': os.environ['WIELD_DOCUMENTS_DIR']}, source_run=False); "
+                "assert dev.root.name == 'wield-dev'; "
+                "assert dev.config.parent == dev.root == dev.secrets.parent == dev.workspace.parent == dev.run.parent; "
+                "assert dev.documents == (Path(os.environ['WIELD_DOCUMENTS_DIR']).resolve() / 'wield-dev'); "
+                "assert dev.exports == (dev.documents / 'exports')"
+            )
+            probe_env = _clean_user_app_env({"WIELD_DOCUMENTS_DIR": str(isolated_docs)})
+            probe_res = _run_quiet(
+                [str(install_dir / "app" / ".venv" / "Scripts" / "python.exe"), "-I", "-X", "utf8", "-c", path_probe],
+                cwd=install_dir,
+                env=probe_env,
+                timeout=30.0,
+            )
+            if probe_res.returncode != 0:
+                raise PackageError(
+                    f"Installed unified path probe failed (rc={probe_res.returncode}): {probe_res.stderr.strip()[:300]}"
+                )
             summary["checks"]["first_install_v1"] = "passed"
+            summary["checks"]["installed_unified_paths_probe"] = "passed"
 
             # Step 2: Launch installed wield-dev-test.exe --background in tray (isolated WIELD_HOME & WIELD_MODELS_DIR)
             run_env = _clean_user_app_env(
@@ -1956,6 +2047,8 @@ def run_rehearsal(*, root: Path) -> dict[str, Any]:
                 raise PackageError(f"Expected windowOpen=false in --background mode, got {win_state}")
             if inst_state.get("version") != v1 or inst_state.get("channel") != spec.channel:
                 raise PackageError(f"Unexpected running-instance.json: {inst_state}")
+            if not (user_home / "documents" / "exports").is_dir():
+                raise PackageError("Expected documents/exports directory to be initialized by tray app")
             summary["checks"]["background_tray_v1"] = "passed"
 
             # Step 3: Delete Start Menu shortcut, then run v2 silent upgrade over LIVE running v1 instance!
@@ -1977,8 +2070,13 @@ def run_rehearsal(*, root: Path) -> dict[str, Any]:
 
             reg_v2 = read_hkcu_uninstall_entry(spec)
             exe_v2 = read_exe_product_version(install_dir / spec.exe_name)
-            if not reg_v2 or reg_v2.get("DisplayVersion") != v2 or exe_v2 != v2:
-                raise PackageError(f"v2 version double-check failed: reg={reg_v2}, exe={exe_v2}")
+            if (
+                not reg_v2
+                or reg_v2.get("DisplayName") != spec.display_name
+                or reg_v2.get("DisplayVersion") != v2
+                or exe_v2 != v2
+            ):
+                raise PackageError(f"v2 registry/version double-check failed: reg={reg_v2}, exe={exe_v2}")
             cfg_lines_v2 = [line.strip() for line in pyvenv_cfg.read_text(encoding="utf-8").splitlines()]
             if expected_home not in cfg_lines_v2:
                 raise PackageError("pyvenv.cfg home mismatch after v2 upgrade")
@@ -1995,10 +2093,15 @@ def run_rehearsal(*, root: Path) -> dict[str, Any]:
                 raise PackageError("Foreign Uninstall.exe was modified despite exit code 7")
             summary["checks"]["foreign_uninstaller_exit_7"] = "passed"
 
-            # Step 5: Write user-data & models sentinel files, then run full Uninstall.exe /S
+            # Step 5: Write app-data, user-documents & models sentinels, then run full Uninstall.exe /S
             user_sentinel = user_home / "config" / "sentinel.txt"
             user_sentinel.parent.mkdir(parents=True, exist_ok=True)
             user_sentinel.write_text("preserve-me-user-data\n", encoding="utf-8", newline="\n")
+            docs_sentinel = user_home / "documents" / "exports" / "sentinel.srt"
+            docs_sentinel.parent.mkdir(parents=True, exist_ok=True)
+            docs_sentinel.write_text(
+                "1\n00:00:00,000 --> 00:00:01,000\npreserve-documents\n", encoding="utf-8", newline="\n"
+            )
             model_sentinel = models_dir / "sentinel.bin"
             model_sentinel.parent.mkdir(parents=True, exist_ok=True)
             model_sentinel.write_bytes(b"PRESERVE-MODELS-SENTINEL")
@@ -2024,10 +2127,12 @@ def run_rehearsal(*, root: Path) -> dict[str, Any]:
             if sm_shortcut.exists() or desk_shortcut.exists():
                 raise PackageError("Shortcuts remained after full uninstall")
             if not user_sentinel.is_file() or user_sentinel.read_text(encoding="utf-8") != "preserve-me-user-data\n":
-                raise PackageError("User data sentinel was damaged or removed during uninstall!")
+                raise PackageError("App data sentinel was damaged or removed during uninstall!")
+            if not docs_sentinel.is_file() or "preserve-documents" not in docs_sentinel.read_text(encoding="utf-8"):
+                raise PackageError("User documents sentinel was damaged or removed during uninstall!")
             if not model_sentinel.is_file() or model_sentinel.read_bytes() != b"PRESERVE-MODELS-SENTINEL":
                 raise PackageError("Models directory sentinel was damaged or removed during uninstall!")
-            summary["checks"]["full_uninstall_preserves_data_and_models"] = "passed"
+            summary["checks"]["full_uninstall_preserves_data_docs_and_models"] = "passed"
 
             # Step 6: Verify ZERO changes to real `wield` and `wield-dev` snapshots
             real_wield_after = snapshot_channel_state("wield")

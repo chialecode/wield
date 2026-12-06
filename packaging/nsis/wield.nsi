@@ -1,22 +1,24 @@
-; Wield Thin-Core Per-User Windows Installer (NSIS 3.13)
-; Enforces all Wield packaging contracts (docs/dev-rules/engineering.md section 4.1):
+; WIELD Thin-Core Per-User Windows Installer (NSIS 3.13)
+; Enforces all WIELD packaging contracts (docs/dev-rules/engineering.md section 4.1, DEC-024):
 ; - Pinned NSIS v3.13 (`makensis -WX`, zero warnings)
 ; - RequestExecutionLevel user (per-user, no UAC), SetCompressor /SOLID lzma
 ; - Strict lowercase channels: wield / wield-dev / wield-dev-test
+; - ALL-CAPS display names: WIELD / WIELD Dev / WIELD Dev Test
 ; - CLI flags: /S, /D=<dir> (unquoted last arg), /RELAUNCH, /NODESKTOP, /UPDATE
 ; - Foreign Uninstall.exe rejection -> exit code 7
 ; - Running instance graceful quit via `--quit-for-update` + 30s mutex & exe write-unlock wait
 ;   (NEVER force-kills!) -> exit codes 3 (busy), 4 (timeout/locked), 5 (cannot request quit)
 ; - Over-install runs prior `Uninstall.exe /S /UPDATE _?=$INSTDIR` first; checks `IfErrors`
 ;   after writing new files -> exit code 8 WITHOUT overwriting prior Uninstall.exe or registry
-; - Start Menu shortcut created ONLY on first install or /D= relocation; silent over-install
-;   NEVER creates, overwrites, or deletes the Start Menu shortcut
-; - Full uninstall preserves user data directories and <WIELD_MODELS_DIR>
+; - Start Menu shortcut created ONLY on first install, /D= relocation, or interactive install;
+;   silent over-install NEVER creates, overwrites, or deletes the Start Menu shortcut
+; - Full uninstall preserves unified app data (%LOCALAPPDATA%\<channel>),
+;   user documents (<Documents>\<channel>), and <WIELD_MODELS_DIR>
 
 Unicode true
 
 !if "${NSIS_VERSION}" != "v3.13"
-  !error "NSIS v3.13 is required to compile Wield installer (got ${NSIS_VERSION})"
+  !error "NSIS v3.13 is required to compile WIELD installer (got ${NSIS_VERSION})"
 !endif
 
 !ifndef WIELD_CHANNEL
@@ -568,18 +570,27 @@ write_ok:
   WriteRegDWORD HKCU "${WIELD_UNINSTALL_REGKEY}" "EstimatedSize" ${WIELD_ESTIMATED_KB}
 
   ; 6. Start Menu shortcut discipline:
-  ;    Create ONLY on first install or /D= relocation.
-  ;    Silent over-install NEVER creates, overwrites, or deletes the Start Menu shortcut.
+  ;    Create ONLY on first install, /D= relocation, or interactive (non-silent) install.
+  ;    Silent over-install NEVER creates, overwrites, or deletes the Start Menu shortcut
+  ;    (preserving any prior mixed-case or user-customized Start Menu shortcut intact).
   ${If} $IsUpdate == "0"
   ${OrIf} $IsRelocation == "1"
+    Delete "$SMPROGRAMS\${WIELD_DISPLAY_NAME}.lnk"
     CreateShortcut "$SMPROGRAMS\${WIELD_DISPLAY_NAME}.lnk" "$INSTDIR\${WIELD_EXE_NAME}" "" "$INSTDIR\${WIELD_EXE_NAME}" 0
+  ${Else}
+    ${IfNot} ${Silent}
+      Delete "$SMPROGRAMS\${WIELD_DISPLAY_NAME}.lnk"
+      CreateShortcut "$SMPROGRAMS\${WIELD_DISPLAY_NAME}.lnk" "$INSTDIR\${WIELD_EXE_NAME}" "" "$INSTDIR\${WIELD_EXE_NAME}" 0
+    ${EndIf}
   ${EndIf}
 
-  ; 7. Desktop shortcut (skipped when /NODESKTOP is passed; created on first install, relocation, or dev updates)
+  ; 7. Desktop shortcut (skipped when /NODESKTOP is passed; created on first install, relocation, or dev updates).
+  ;    Delete first so NTFS updates any prior mixed-case filename to exact ALL-CAPS ${WIELD_DISPLAY_NAME}.lnk.
   ${If} $FlagNoDesktop != "1"
     ${If} $IsUpdate == "0"
     ${OrIf} $IsRelocation == "1"
     ${OrIf} "${WIELD_CREATE_DESKTOP_ON_UPDATE}" == "1"
+      Delete "$DESKTOP\${WIELD_DISPLAY_NAME}.lnk"
       CreateShortcut "$DESKTOP\${WIELD_DISPLAY_NAME}.lnk" "$INSTDIR\${WIELD_EXE_NAME}" "" "$INSTDIR\${WIELD_EXE_NAME}" 0
     ${EndIf}
   ${EndIf}
@@ -648,7 +659,8 @@ Section "Uninstall"
   ${EndIf}
 
   ; Full uninstall: remove shortcuts, autostart value, protocol key, uninstall registry key, and Uninstall.exe
-  ; User data (%APPDATA%\<channel>, %LOCALAPPDATA%\<channel>) and <WIELD_MODELS_DIR> are ALWAYS preserved.
+  ; Unified app data (%LOCALAPPDATA%\<channel>), user documents (<Documents>\<channel>),
+  ; and <WIELD_MODELS_DIR> are ALWAYS preserved.
   Delete "$SMPROGRAMS\${WIELD_DISPLAY_NAME}.lnk"
   Delete "$DESKTOP\${WIELD_DISPLAY_NAME}.lnk"
   DeleteRegValue HKCU "${WIELD_AUTOSTART_REGKEY}" "${WIELD_UNINSTALL_ID}"

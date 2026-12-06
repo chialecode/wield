@@ -15,6 +15,10 @@ from wield.entrypoint import main
 
 
 def test_channel_identifiers_pipe_and_mutex_isolation() -> None:
+    assert lifecycle.channel_display_name("wield") == "WIELD"
+    assert lifecycle.channel_display_name("wield-dev") == "WIELD Dev"
+    assert lifecycle.channel_display_name("wield-dev-test") == "WIELD Dev Test"
+
     assert lifecycle.mutex_name_for_channel("wield") == "Local\\WieldSingleInstance-wield"
     assert lifecycle.mutex_name_for_channel("wield-dev") == "Local\\WieldSingleInstance-wield-dev"
     assert lifecycle.mutex_name_for_channel("wield-dev-test") == "Local\\WieldSingleInstance-wield-dev-test"
@@ -329,6 +333,7 @@ win = lifecycle.create_placeholder_window(
 try:
     win.show()
     QCoreApplication.processEvents()
+    assert win.windowTitle() == "WIELD Dev Test"
     assert window_states[-1] is True, window_states
     win.close()
     QCoreApplication.processEvents()

@@ -48,17 +48,18 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
 <a id="channels"></a>
 ## 3. 全小写双通道隔离与 Local-First 数据根目录
 
-所有机器侧标识——安装目录、卸载注册表键、可执行名、命名管道前缀、单实例互斥量、OS 密钥库命名空间、CLI/配置通道标识——统一使用全小写 **`wield`**（正式通道）、**`wield-dev`**（开发通道）与 **`wield-dev-test`**（安装演练测试身份）；界面标题可保留 `Wield` / `Wield Dev`。双通道与测试身份物理隔离，**绝不共享配置、数据库、凭据、运行态发现文件或单实例锁**。
+所有机器侧标识——安装目录、应用数据目录、用户文档目录、卸载注册表键、可执行名、命名管道前缀、单实例互斥量、OS 密钥库命名空间、CLI/配置通道标识——统一使用严格全小写 **`wield`**（正式通道）、**`wield-dev`**（开发通道）与 **`wield-dev-test`**（安装演练测试身份）；安装后与界面显示名称统一采用全大写品牌名 **`WIELD`** / **`WIELD Dev`** / **`WIELD Dev Test`**（[DEC-024](../decisions.md#dec-024)）。双通道与测试身份物理隔离，**绝不共享配置、数据库、凭据、运行态发现文件、用户文档或单实例锁**。
 
 | 运行形态 / 通道 | 安装目录（Windows） | 卸载注册表项（`HKCU`） | 数据、运行态与隔离边界 |
 | :--- | :--- | :--- | :--- |
-| **正式通道（`wield`）** | `%LOCALAPPDATA%\Programs\wield` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.chialecode.wield` | 配置/密钥/工作区位于 `%APPDATA%\wield\`，运行时与缓存位于 `%LOCALAPPDATA%\wield\{bin,envs,run,logs}`；模型默认引导至非系统盘 `<WIELD_MODELS_DIR>`（支持共享与外部只读挂载） |
-| **开发通道（`wield-dev`）** | `%LOCALAPPDATA%\Programs\wield-dev` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.chialecode.wield-dev` | 配置/密钥/工作区位于 `%APPDATA%\wield-dev\`，运行时与缓存位于 `%LOCALAPPDATA%\wield-dev\{bin,envs,run,logs}`；绝不触碰正式通道 `wield` |
-| **源码运行（未安装）** | 不适用 | 不适用 | 默认隔离在 Git 忽略的 `<repoRoot>/.local/wield-dev/`（仓库外回退 `<systemTemp>/wield-source-dev/`）；禁止源码运行直接读写已安装的正式版 `wield` 数据与凭据 |
-| **绿色便携（`.wield-portable`）** | 任意解压目录 | 不写入注册表 | 全部四分数据域收敛至 `<root>\data\{config,secrets,workspace,models,cache,bin,envs,run,logs}` |
-| **安装演练（`wield-dev-test`）** | 系统临时目录 | `HKCU\...\Uninstall\io.github.chialecode.wield-dev-test`（演练完毕自动卸载清理） | 全部数据与快捷方式隔离在临时目录，演练前后须做真实 `wield`/`wield-dev` 注册表与数据快照零变化比对 |
+| **正式通道（`wield` / `WIELD`）** | `%LOCALAPPDATA%\Programs\wield` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.chialecode.wield`（`DisplayName=WIELD`） | 全部应用数据统一收敛至 `%LOCALAPPDATA%\wield\{config,secrets,workspace,cache,bin,envs,run,logs}`（不拆分 `%APPDATA%`）；用户文档与默认导出落于 `<Documents>\wield\`（`exports/`，经 Win32 `SHGetKnownFolderPath(FOLDERID_Documents)` 解析）；模型默认 `<WIELD_MODELS_DIR>` 或 `%LOCALAPPDATA%\wield\models`（支持非系统盘与外部只读挂载） |
+| **开发通道（`wield-dev` / `WIELD Dev`）** | `%LOCALAPPDATA%\Programs\wield-dev` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.chialecode.wield-dev`（`DisplayName=WIELD Dev`） | 全部应用数据统一收敛至 `%LOCALAPPDATA%\wield-dev\{config,secrets,workspace,cache,bin,envs,run,logs}`；用户文档与默认导出落于 `<Documents>\wield-dev\`（`exports/`）；模型默认 `<WIELD_MODELS_DIR>` 或 `%LOCALAPPDATA%\wield-dev\models`；受通道隔离硬守卫约束，绝不触碰正式通道 `wield` |
+| **源码运行（未安装）** | 不适用 | 不适用 | 默认隔离在 Git 忽略的 `<repoRoot>/.local/wield-dev/`（含 `documents/exports/`，仓库外回退 `<systemTemp>/wield-source-dev/`）；禁止源码运行直接读写已安装的正式版 `wield` 应用数据、用户文档与凭据 |
+| **绿色便携（`.wield-portable`）** | 任意解压目录 | 不写入注册表 | 全部应用数据与用户文档统一收敛至 `<root>\data\{config,secrets,workspace,models,cache,bin,envs,run,logs,documents}`（默认导出位于 `documents\exports`） |
+| **安装演练（`wield-dev-test` / `WIELD Dev Test`）** | 系统临时目录 | `HKCU\...\Uninstall\io.github.chialecode.wield-dev-test`（`DisplayName=WIELD Dev Test`，演练完毕自动卸载清理） | 全部应用数据、用户文档（`<temp_dir>/wield-dev-test/documents`）与快捷方式隔离在临时目录，绝不触碰真实 `<Documents>`；演练前后须做真实 `wield`/`wield-dev` 注册表、应用数据与用户文档快照零变化比对 |
 
-- 目录解析优先级严格遵循：**`WIELD_HOME` 环境变量 > 同级 `.wield-portable` 标记 > 通道对应标准系统目录**。
+- 目录解析优先级严格遵循：**`WIELD_HOME` 环境变量（含 `<WIELD_HOME>/documents`） > 同级 `.wield-portable` 标记 > 源码运行沙盒（`.local/wield-dev/`） > 通道对应标准系统目录**（标准系统模式支持 `WIELD_DOCUMENTS_DIR` 隔离测试覆写 `<Documents>` 根）。
+- **通道隔离硬守卫**：`wield-dev`、`wield-dev-test` 与源码运行模式经 `assert_channel_path_isolated` 校验（解析软链、`..` 与大小写变体），严禁指向正式通道 `%LOCALAPPDATA%\wield` 或 `<Documents>\wield` 及其任意子目录。
 - 所有非 SQLite 配置与运行发现文件（`config.toml`、`run/gateway.json`、`models_manifest.json`）强制使用**同目录临时文件 → `flush` → `os.replace`**原子写入，杜绝半截损坏文件。
 
 <a id="packaging"></a>
@@ -76,15 +77,15 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
    - 检测到通道单实例互斥量时，通过 `<身份> --quit-for-update` 经本用户控制面管道请实例保存后退出（最多等 30 秒，绝不强杀）；忙碌、超时或无法请求分别以退出码 **`3`（忙碌）**、**`4`（超时）**、**`5`（无法请求）**中止。
    - **必须等到可执行映像真实可写解锁**：互斥量释放早于进程句柄关闭，安装器在同一 30 秒窗口内须进一步确认目标 `.exe` 能以写方式打开，否则同样以退出码 `4` 结束。
 5. **安全覆写、退出码 `8` 与快捷方式纪律**：
-   - 覆盖升级先以 `/S /UPDATE` 调用旧卸载器清除旧清单文件再写入新文件，避免废文件残留；完整卸载清理程序文件、快捷方式、卸载项与 `Uninstall.exe`，**默认保留全部用户数据目录与 `<WIELD_MODELS_DIR>` 模型目录**。
+   - 覆盖升级先以 `/S /UPDATE` 调用旧卸载器清除旧清单文件再写入新文件，避免废文件残留；完整卸载清理程序文件、快捷方式、卸载项与 `Uninstall.exe`，**默认同时保留应用数据目录（`%LOCALAPPDATA%\<channel>`）、用户文档目录（`<Documents>\<channel>`）与 `<WIELD_MODELS_DIR>` 模型目录**。
    - 静默写入如遇任一文件写失败（被占用或无权限），安装器必须在写后检测并以退出码 **`8`** 中止，不写新卸载器与新卸载项，保持旧卸载项完好以便解除占用后重试。
-   - **开始菜单快捷方式铁律**：仅在首次安装（及 `/D=` 换目录重装）时创建；**静默覆盖重装绝不创建、覆写或触碰开始菜单快捷方式**（尊重用户删除或自定义）。
+   - **开始菜单快捷方式铁律**：仅在首次安装、`/D=` 换目录重装或交互式安装时创建（使用全大写显示名 `WIELD.lnk` / `WIELD Dev.lnk` / `WIELD Dev Test.lnk`）；**静默覆盖重装绝不创建、覆写或触碰开始菜单快捷方式**（尊重用户删除或既有快捷方式，`DisplayName` 注册表项与开发通道桌面快捷方式则同步使用 `WIELD Dev`）。
 
 ### 4.2 开发版自动安装协议（`scripts/package.py --install`）
 
 凡需用户审核或实机测试的 PR（尤其是 `risk:high` 或界面/行为/安装改动），先在干净 PR 分支执行 `python -B scripts/package.py --install` 并记录回执；合并进 `main` 后再同步执行一次（设 `WIELD_DEV_AUTO_INSTALL=0` 或 `CI=true` 时跳过）：
 
-1. **只碰 `wield-dev` 且首次自动安装**：读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.chialecode.wield-dev`；无卸载项即静默完成首次安装；支持干净 PR 分支与 `main`，绝不触碰 `wield` 与测试身份。
+1. **只碰 `wield-dev`（`WIELD Dev`）且首次自动安装**：读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.chialecode.wield-dev`；无卸载项即静默完成首次安装；支持干净 PR 分支与 `main`，绝不触碰 `wield`（`WIELD`）与测试身份。
 2. **窗口开着时推迟**：已安装的 `wield-dev` 存在可见顶层窗口（最小化也算，隐藏至托盘不算）时，每 2 秒轮询等待关窗或进托盘，最多等 10 分钟；超时则跳过（不算失败）并在回执记 `reason=window_open`。
 3. **优雅退出 + 静默安装 + 双核对 + 后台回托盘**：仅在托盘运行时经控制管道请求 `--quit-for-update`（最多 30 秒且等进程彻底退出，绝不强杀）→ `/S` 安装（10 分钟超时终止安装器）→ 核对卸载项 `DisplayVersion` 与可执行文件版本资源均等于新包 → 成功后**总是以 `--background` 静默拉起至托盘**（不弹主窗不抢焦点；处于 Agent 作业对象内时优先借桌面外壳 `explorer.exe` 启动或 `CREATE_BREAKAWAY_FROM_JOB` 防随沙箱结束）。
 4. **camelCase 回执**：写入 `artifacts/package/install-dev.json`，统一字段含 `identity`、`installed`、`skipped`、`reason`、`error`、`firstInstall`、`oldVersion`、`newVersion`、`installLocation`、`wasRunning`、`windowOpen`、`deferred`、`deferMs`、`quitMs`、`relaunched`、`background`、`inJob`、`branch`、`gitSha`、`dirty`、`elapsedMs`、`at`。

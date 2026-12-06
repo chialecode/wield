@@ -1,5 +1,6 @@
-; Wield Thin GUI Launcher (NSIS 3.13)
+; WIELD Thin GUI Launcher (NSIS 3.13)
 ; Compiles channel launcher: wield.exe / wield-dev.exe / wield-dev-test.exe
+; Display names (passed via -DWIELD_DISPLAY_NAME): WIELD / WIELD Dev / WIELD Dev Test
 ;
 ; Responsibilities:
 ; 1. Zero console window flash (GUI subsystem launcher -> pythonw.exe -I -X utf8)
@@ -12,7 +13,7 @@
 Unicode true
 
 !if "${NSIS_VERSION}" != "v3.13"
-  !error "NSIS v3.13 is required to compile Wield launcher (got ${NSIS_VERSION})"
+  !error "NSIS v3.13 is required to compile WIELD launcher (got ${NSIS_VERSION})"
 !endif
 
 !ifndef WIELD_CHANNEL
