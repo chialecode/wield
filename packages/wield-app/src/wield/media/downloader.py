@@ -1271,12 +1271,20 @@ class AssetDownloader:
         uv_executable: Path | str | None,
     ) -> AssetDownloadProgress:
         index_url = self.resolve_url_for(spec, url_override=url_override)
+        torch_backend = recipe.torch_backend.strip()
+        has_custom_index = bool(
+            (url_override and url_override.strip()) or self._custom_download_urls.get(spec.asset_id)
+        )
+        urls_to_check = [index_url]
+        if torch_backend:
+            urls_to_check.extend(["https://download.pytorch.org/whl", "https://pypi.org/simple"])
         try:
-            assert_url_allowed_by_privacy_lock(
-                index_url,
-                privacy_lock=privacy_lock,
-                allowed_lan_hosts=self._allowed_lan_hosts,
-            )
+            for candidate_url in urls_to_check:
+                assert_url_allowed_by_privacy_lock(
+                    candidate_url,
+                    privacy_lock=privacy_lock,
+                    allowed_lan_hosts=self._allowed_lan_hosts,
+                )
         except OfflinePrivacyBlockedError as exc:
             self._emit_progress(
                 progress_callback,
@@ -1362,16 +1370,33 @@ class AssetDownloader:
             raise AssetDownloadError(f"Isolated env created without python executable: {venv_python}")
 
         if recipe.env_packages:
-            install_cmd = [
-                uv_exe,
-                "pip",
-                "install",
-                "--python",
-                str(venv_python),
-                "--index-url",
-                index_url,
-                *recipe.env_packages,
-            ]
+            if torch_backend:
+                # CRITICAL: Use `uv --torch-backend` rather than `--extra-index-url` because
+                # `uv` gives `--extra-index-url` higher priority than `--index-url` and silently
+                # installs CPU-only PyTorch wheels from PyPI.
+                install_cmd = [
+                    uv_exe,
+                    "pip",
+                    "install",
+                    "--python",
+                    str(venv_python),
+                    "--torch-backend",
+                    torch_backend,
+                ]
+                if has_custom_index:
+                    install_cmd.extend(["--default-index", index_url])
+                install_cmd.extend(recipe.env_packages)
+            else:
+                install_cmd = [
+                    uv_exe,
+                    "pip",
+                    "install",
+                    "--python",
+                    str(venv_python),
+                    "--index-url",
+                    index_url,
+                    *recipe.env_packages,
+                ]
             install_res = subprocess.run(
                 install_cmd,
                 env=sub_env,

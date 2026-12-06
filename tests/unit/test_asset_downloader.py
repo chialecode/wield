@@ -216,7 +216,10 @@ def test_curated_asset_catalog_uses_official_sources_checksums_and_clean_env() -
         "qwen3-asr-0.6b-int8",
         "paraformer-zh-int8",
         "whisper-large-v3-turbo-int8",
+        "qwen3-asr-1.7b-hf",
+        "qwen3-forced-aligner-0.6b-hf",
         "asr-env-cpu",
+        "asr-env-torch-cuda",
     }.issubset(ids)
 
     sha_re = re.compile(r"^[0-9a-f]{64}$")
@@ -243,14 +246,55 @@ def test_curated_asset_catalog_uses_official_sources_checksums_and_clean_env() -
     assert get_asset_spec("silero-vad-v5").default_recommended is True
     assert get_asset_spec("silero-vad-v5").official_url.startswith("https://huggingface.co/csukuangfj/vad/")
     assert len(list_assets(AssetKind.BINARY_TOOL)) == 2
-    assert len(list_assets(AssetKind.ASR_MODEL)) == 7
+    assert len(list_assets(AssetKind.ASR_MODEL)) == 9
+    assert len(list_assets(AssetKind.COMPONENT_ENV)) == 2
 
-    asr_env_recipe = ASSET_INSTALL_RECIPES["asr-env-cpu"]
-    assert any(pkg.startswith("sherpa-onnx") for pkg in asr_env_recipe.env_packages)
-    assert any(pkg.startswith("numpy") for pkg in asr_env_recipe.env_packages)
-    for pkg in asr_env_recipe.env_packages:
-        pkg_name = pkg.split("==")[0].split(">=")[0].strip().lower()
-        assert pkg_name not in FORBIDDEN_COMPONENT_PACKAGES
+    # Verify curated Qwen3-ASR 1.7B HF + ForcedAligner 0.6B HF + Torch CUDA env metadata.
+    qwen3_17b = get_asset_spec("qwen3-asr-1.7b-hf")
+    assert qwen3_17b.engine == "qwen3_asr_torch"
+    assert qwen3_17b.hf_repo_id == "Qwen/Qwen3-ASR-1.7B-hf"
+    assert qwen3_17b.license_spdx == "Apache-2.0"
+    assert qwen3_17b.size_bytes == 4_087_628_216
+    assert qwen3_17b.default_recommended is False
+    qwen3_17b_recipe = ASSET_INSTALL_RECIPES["qwen3-asr-1.7b-hf"]
+    assert len(qwen3_17b_recipe.hf_files) == 7
+    assert {f.rel_path: f.sha256 for f in qwen3_17b_recipe.hf_files}["model.safetensors"] == (
+        "2db53c7d81bd9b8cbc6a074e89be2c968a0d373fb4ee68bb1b1e14f7042dfee1"
+    )
+
+    aligner = get_asset_spec("qwen3-forced-aligner-0.6b-hf")
+    assert aligner.engine == "qwen3_forced_aligner"
+    assert aligner.hf_repo_id == "Qwen/Qwen3-ForcedAligner-0.6B-hf"
+    assert aligner.license_spdx == "Apache-2.0"
+    assert aligner.size_bytes == 1_847_225_867
+    assert aligner.default_recommended is False
+    aligner_recipe = ASSET_INSTALL_RECIPES["qwen3-forced-aligner-0.6b-hf"]
+    assert len(aligner_recipe.hf_files) == 6
+    assert {f.rel_path: f.sha256 for f in aligner_recipe.hf_files}["model.safetensors"] == (
+        "00568245ceca5af1991d28562a75fe1ddc9bfeb041c27fda66947ea05c47fb86"
+    )
+
+    assert {
+        "qwen-asr",
+        "soynlp",
+        "qwen-omni-utils",
+        "librosa",
+        "soundfile",
+        "soxr",
+    }.issubset(FORBIDDEN_COMPONENT_PACKAGES)
+
+    for env_id in ("asr-env-cpu", "asr-env-torch-cuda"):
+        env_recipe = ASSET_INSTALL_RECIPES[env_id]
+        assert any(pkg.startswith("sherpa-onnx") for pkg in env_recipe.env_packages)
+        assert any(pkg.startswith("numpy") for pkg in env_recipe.env_packages)
+        for pkg in env_recipe.env_packages:
+            pkg_name = pkg.split("==")[0].split(">=")[0].strip().lower()
+            assert pkg_name not in FORBIDDEN_COMPONENT_PACKAGES
+
+    torch_env_recipe = ASSET_INSTALL_RECIPES["asr-env-torch-cuda"]
+    assert torch_env_recipe.torch_backend == "auto"
+    assert "torch>=2.6" in torch_env_recipe.env_packages
+    assert "transformers>=5.13.0" in torch_env_recipe.env_packages
 
 
 def test_resolve_asset_target_path_honors_models_dir_and_custom_urls(tmp_path: Path) -> None:

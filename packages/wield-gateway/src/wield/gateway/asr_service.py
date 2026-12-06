@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 import json
+import logging
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -18,6 +19,7 @@ from wield.gateway.env_manager import ComponentEnvManager
 from wield.gateway.events_sse import GatewayEventBus
 from wield.gateway.telemetry import utc_now_iso
 from wield.gateway.vram_arbitrator import (
+    ArbitratorSlotState,
     ManagedSlotProcess,
     PerSlotJobManager,
     SlotPriority,
@@ -41,6 +43,8 @@ from wield.sdk.media_types import (
     TranscriptStatus,
 )
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_MODEL_ID_BY_ENGINE: Mapping[AsrEngineKind, str] = {
     AsrEngineKind.SENSEVOICE: "sensevoice-small-int8",
     AsrEngineKind.PARAFORMER: "paraformer-zh-int8",
@@ -48,12 +52,41 @@ DEFAULT_MODEL_ID_BY_ENGINE: Mapping[AsrEngineKind, str] = {
     AsrEngineKind.FIRERED_ASR2_AED: "firered-asr2-aed-int8",
     AsrEngineKind.FUNASR_NANO: "funasr-nano-int8",
     AsrEngineKind.QWEN3_ASR: "qwen3-asr-0.6b-int8",
+    AsrEngineKind.QWEN3_ASR_TORCH: "qwen3-asr-1.7b-hf",
     AsrEngineKind.WHISPER: "whisper-large-v3-turbo-int8",
     AsrEngineKind.TRANSDUCER: "",
     AsrEngineKind.COHERE_TRANSCRIBE: "",
 }
 
+DEFAULT_FORCED_ALIGNER_MODEL_ID = "qwen3-forced-aligner-0.6b-hf"
+QWEN3_TORCH_ENV_NAME = "asr-torch-cuda"
+QWEN3_TORCH_VRAM_NO_ALIGNER_MIB = 5120.0
+QWEN3_TORCH_VRAM_WITH_ALIGNER_MIB = 7168.0
+QWEN3_TORCH_BASE_MIN_AVAIL_MIB = 5200.0
+QWEN3_TORCH_ALIGNER_MIN_AVAIL_MIB = 7200.0
+
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _is_hf_safetensors_dir(directory: Path) -> bool:
+    """Return True iff `directory` contains a Transformers safetensors checkpoint (`config.json` + `*.safetensors`)."""
+    if not directory.is_dir():
+        return False
+    if not (directory / "config.json").is_file():
+        return False
+    return any(p.is_file() for p in directory.glob("*.safetensors"))
+
+
+@dataclass(frozen=True, slots=True)
+class AsrWorkerLaunchPlan:
+    """Resolved worker command, isolated env, VRAM estimate, and optional aligner downgrade note."""
+
+    argv: tuple[str, ...]
+    env: Mapping[str, str]
+    env_name: str
+    estimated_vram_mib: float
+    aligner_dir: Path | None = None
+    aligner_skipped_reason: str = ""
 
 
 def _sanitize_hf_repo_for_dir(repo_id: str) -> str:
@@ -213,36 +246,37 @@ class SubprocessAsrWorkerRunner:
                 return candidate
         return vad_dir
 
-    def _resolve_model_dir(self, request: AsrJobRequest, overrides: RuntimeConfigOverrides | None = None) -> Path:
-        if self._model_dir_override is not None:
-            return self._model_dir_override
-        effective_overrides = overrides if overrides is not None else self._load_runtime_overrides()
-        models_root = self._resolve_models_root(effective_overrides)
-        model_id = request.model_id.strip() or DEFAULT_MODEL_ID_BY_ENGINE.get(request.engine, "sensevoice-small-int8")
-        if not model_id or "\x00" in model_id or ".." in model_id or ":" in model_id:
-            raise ValueError(f"Unsafe or empty ASR model_id: {model_id!r}")
+    def _resolve_named_asr_dir(
+        self,
+        model_id: str,
+        overrides: RuntimeConfigOverrides,
+    ) -> Path:
+        models_root = self._resolve_models_root(overrides)
+        cleaned_id = model_id.strip()
+        if not cleaned_id or "\x00" in cleaned_id or ".." in cleaned_id or ":" in cleaned_id:
+            raise ValueError(f"Unsafe or empty ASR model_id: {cleaned_id!r}")
 
-        custom_rel = effective_overrides.custom_asr_targets.get(model_id)
+        custom_rel = overrides.custom_asr_targets.get(cleaned_id)
         if custom_rel:
             return _resolve_relative_under_models(models_root, custom_rel)
 
         asr_root = (models_root / "asr").resolve()
         hf_root = (asr_root / "hf").resolve()
 
-        normalized_id = model_id.replace("\\", "/").strip("/")
+        normalized_id = cleaned_id.replace("\\", "/").strip("/")
         if normalized_id.startswith("hf/"):
             hf_tail = normalized_id[len("hf/") :]
             if not hf_tail or "/" in hf_tail:
                 hf_tail = _sanitize_hf_repo_for_dir(hf_tail)
             candidate_hf = (hf_root / hf_tail).resolve()
             if not candidate_hf.is_relative_to(hf_root):
-                raise ValueError(f"Unsafe HF model_id: {model_id!r}")
+                raise ValueError(f"Unsafe HF model_id: {cleaned_id!r}")
             return candidate_hf
 
         if "/" not in normalized_id:
             direct = (asr_root / normalized_id).resolve()
             if not direct.is_relative_to(asr_root):
-                raise ValueError(f"Unsafe ASR model_id: {model_id!r}")
+                raise ValueError(f"Unsafe ASR model_id: {cleaned_id!r}")
             if direct.is_dir():
                 return direct
             hf_direct = (hf_root / normalized_id).resolve()
@@ -254,11 +288,39 @@ class SubprocessAsrWorkerRunner:
         slug = _sanitize_hf_repo_for_dir(normalized_id)
         hf_slug_dir = (hf_root / slug).resolve()
         if not hf_slug_dir.is_relative_to(hf_root):
-            raise ValueError(f"Unsafe HF model_id: {model_id!r}")
+            raise ValueError(f"Unsafe HF model_id: {cleaned_id!r}")
         return hf_slug_dir
 
-    def build_command(self, request: AsrJobRequest) -> tuple[list[str], dict[str, str]]:
-        """Build isolated `python -I -X utf8 asr_worker.py ...` command and sanitized env."""
+    def _resolve_model_dir(self, request: AsrJobRequest, overrides: RuntimeConfigOverrides | None = None) -> Path:
+        if self._model_dir_override is not None:
+            return self._model_dir_override
+        effective_overrides = overrides if overrides is not None else self._load_runtime_overrides()
+        model_id = request.model_id.strip() or DEFAULT_MODEL_ID_BY_ENGINE.get(request.engine, "sensevoice-small-int8")
+        return self._resolve_named_asr_dir(model_id, effective_overrides)
+
+    def _resolve_env_name(self, request: AsrJobRequest) -> str:
+        if request.engine == AsrEngineKind.QWEN3_ASR_TORCH:
+            return QWEN3_TORCH_ENV_NAME
+        return self._env_name
+
+    def _resolve_aligner_dir(
+        self,
+        request: AsrJobRequest,
+        overrides: RuntimeConfigOverrides,
+    ) -> Path | None:
+        if request.engine != AsrEngineKind.QWEN3_ASR_TORCH:
+            return None
+        config_enabled = overrides.use_forced_aligner if overrides.use_forced_aligner is not None else True
+        if not (request.use_forced_aligner and config_enabled):
+            return None
+        aligner_id = request.aligner_model_id.strip() or DEFAULT_FORCED_ALIGNER_MODEL_ID
+        candidate = self._resolve_named_asr_dir(aligner_id, overrides)
+        if _is_hf_safetensors_dir(candidate):
+            return candidate
+        return None
+
+    def plan_worker_launch(self, request: AsrJobRequest) -> AsrWorkerLaunchPlan:
+        """Resolve isolated env, optional forced aligner, VRAM reservation, and worker argv."""
         overrides = self._load_runtime_overrides()
         ffmpeg_path = self._resolve_ffmpeg(overrides)
         model_dir = self._resolve_model_dir(request, overrides)
@@ -266,6 +328,44 @@ class SubprocessAsrWorkerRunner:
         num_threads = (
             overrides.asr_num_threads if overrides.asr_num_threads is not None else self._config.asr_num_threads
         )
+        env_name = self._resolve_env_name(request)
+
+        aligner_dir: Path | None = None
+        aligner_skipped_reason = ""
+        estimated_vram_mib = self._config.asr_slot_vram_estimate_mib
+
+        if request.engine == AsrEngineKind.QWEN3_ASR_TORCH:
+            aligner_dir = self._resolve_aligner_dir(request, overrides)
+            vram_status = self._arbitrator.status_snapshot()
+            gpu_available = vram_status.telemetry.available and vram_status.budget.total_vram_mib > 0.0
+            if gpu_available:
+                evictable_mib = sum(
+                    slot.estimated_vram_mib
+                    for slot in vram_status.slots
+                    if (
+                        slot.state == ArbitratorSlotState.IDLE
+                        and slot.active_leases == 0
+                        and slot.residency != SlotResidency.PINNED
+                    )
+                )
+                available_vram_mb = vram_status.budget.net_available_mib + evictable_mib
+                if aligner_dir is not None:
+                    if QWEN3_TORCH_BASE_MIN_AVAIL_MIB <= available_vram_mb < QWEN3_TORCH_ALIGNER_MIN_AVAIL_MIB:
+                        aligner_skipped_reason = (
+                            f"Skipping Qwen3-ForcedAligner: available VRAM {available_vram_mb:.1f} MiB is between "
+                            f"{QWEN3_TORCH_BASE_MIN_AVAIL_MIB:.0f} and {QWEN3_TORCH_ALIGNER_MIN_AVAIL_MIB:.0f} MiB; "
+                            f"reserving {QWEN3_TORCH_VRAM_NO_ALIGNER_MIB:.0f} MiB for Qwen3-ASR-1.7B only."
+                        )
+                        logger.info("%s", aligner_skipped_reason)
+                        aligner_dir = None
+                        estimated_vram_mib = QWEN3_TORCH_VRAM_NO_ALIGNER_MIB
+                    else:
+                        estimated_vram_mib = QWEN3_TORCH_VRAM_WITH_ALIGNER_MIB
+                else:
+                    estimated_vram_mib = QWEN3_TORCH_VRAM_NO_ALIGNER_MIB
+            else:
+                # CPU-only or quiet headless environment without GPU telemetry: reserve 0 VRAM.
+                estimated_vram_mib = 0.0
 
         worker_args: list[str] = [
             "--media",
@@ -283,23 +383,40 @@ class SubprocessAsrWorkerRunner:
             "--num-threads",
             str(num_threads),
         ]
+        if request.engine == AsrEngineKind.QWEN3_ASR_TORCH:
+            worker_args.extend(["--device", "auto"])
+            if aligner_dir is not None:
+                worker_args.extend(["--aligner-dir", str(aligner_dir)])
         if request.vad_enabled:
             worker_args.extend(["--vad-model", str(self._resolve_vad_model(overrides))])
         else:
             worker_args.append("--no-vad")
 
         argv, env = self._env_manager.build_worker_command(
-            self._env_name,
+            env_name,
             self._worker_script,
             worker_args,
             python_override=self._python_override,
         )
         if self._python_override is None and not Path(argv[0]).is_file():
+            missing_asset = "asr-env-torch-cuda" if env_name == QWEN3_TORCH_ENV_NAME else "asr-env-cpu"
             raise FileNotFoundError(
                 f"Isolated ASR runtime environment not installed ({argv[0]}); "
-                "install 'asr-env-cpu' in Model Hub before running offline transcription."
+                f"install '{missing_asset}' in Model Hub before running offline transcription."
             )
-        return argv, env
+        return AsrWorkerLaunchPlan(
+            argv=tuple(argv),
+            env=env,
+            env_name=env_name,
+            estimated_vram_mib=estimated_vram_mib,
+            aligner_dir=aligner_dir,
+            aligner_skipped_reason=aligner_skipped_reason,
+        )
+
+    def build_command(self, request: AsrJobRequest) -> tuple[list[str], dict[str, str]]:
+        """Build isolated `python -I -X utf8 asr_worker.py ...` command and sanitized env."""
+        plan = self.plan_worker_launch(request)
+        return list(plan.argv), dict(plan.env)
 
     async def run(
         self,
@@ -309,7 +426,9 @@ class SubprocessAsrWorkerRunner:
         on_segment: Callable[[TranscriptSegment, int, int, float], None],
         on_progress: Callable[[int, int, float], None],
     ) -> AsrWorkerRunResult:
-        argv, env = self.build_command(request)
+        plan = self.plan_worker_launch(request)
+        argv = list(plan.argv)
+        env = dict(plan.env)
         model_id = request.model_id or DEFAULT_MODEL_ID_BY_ENGINE.get(request.engine, "sensevoice-small-int8")
         proc_holder: list[ManagedSlotProcess] = []
         loop = asyncio.get_running_loop()
@@ -325,7 +444,7 @@ class SubprocessAsrWorkerRunner:
 
         acquire = self._arbitrator.acquire_slot(
             model_id=f"{request.engine.value}:{model_id}",
-            estimated_vram_mib=self._config.asr_slot_vram_estimate_mib,
+            estimated_vram_mib=plan.estimated_vram_mib,
             capability=CapabilitySlot.ASR_BATCH,
             priority=SlotPriority.P2_BATCH_MEDIA,
             residency=SlotResidency.JIT_TTL,
@@ -468,6 +587,8 @@ class AsrService:
             engine=request.engine,
             model_id=effective_model_id,
             vad_enabled=request.vad_enabled,
+            use_forced_aligner=request.use_forced_aligner,
+            aligner_model_id=request.aligner_model_id,
         )
         initial = AsrJobProgress(
             job_id=job_id,

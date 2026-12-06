@@ -23,7 +23,9 @@ import pytest
 from wield.core.config import CustomAsrModelEntry, NetworkConfig
 from wield.core.paths import WieldPaths, resolve_paths
 from wield.media.asset_catalog import (
+    ASSET_INSTALL_RECIPES,
     AssetFileEntry,
+    AssetInstallRecipe,
     build_hf_file_url,
     make_custom_hf_asset_spec,
 )
@@ -32,6 +34,7 @@ from wield.media.downloader import (
     AssetChecksumError,
     AssetDownloadCancelledError,
     AssetDownloader,
+    AssetDownloadError,
     OfflineGuardedTransport,
     OfflinePrivacyBlockedError,
     UnsafeArchiveError,
@@ -45,7 +48,13 @@ from wield.media.network import (
     test_endpoint_connectivity,
     validate_proxy_url,
 )
-from wield.sdk.model_types import AssetDownloadProgress, AssetInstallStatus, HfRepoFileEntry
+from wield.sdk.model_types import (
+    AssetDownloadProgress,
+    AssetInstallStatus,
+    AssetKind,
+    HfRepoFileEntry,
+    ManagedAssetSpec,
+)
 
 
 def _make_paths(tmp_path: Path) -> WieldPaths:
@@ -682,3 +691,83 @@ def test_proxy_validation_redaction_bypass_detection_and_subprocess_env(
     assert len(seen_envs) == 2
     assert seen_envs[1]["HTTPS_PROXY"] == "http://127.0.0.1:8080"
     assert "127.0.0.1" in seen_envs[1]["NO_PROXY"]
+
+
+def test_component_env_torch_cuda_uses_torch_backend_never_extra_index_and_blocks_banned_pkgs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_cmds: list[list[str]] = []
+    seen_envs: list[dict[str, str]] = []
+
+    def _fake_uv(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        raw_env = kwargs.get("env")
+        assert isinstance(raw_env, dict)
+        seen_envs.append(dict(raw_env))
+        if cmd[1] == "venv":
+            env_dir = Path(cmd[-1])
+            py_path = AssetDownloader._venv_python_in_dir(env_dir)
+            py_path.parent.mkdir(parents=True, exist_ok=True)
+            py_path.write_bytes(b"fake-python")
+            (env_dir / "pyvenv.cfg").write_text("home = fake\n", encoding="utf-8", newline="\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_uv)
+    paths = _make_paths(tmp_path)
+    dl = AssetDownloader(
+        paths,
+        privacy_lock=False,
+        network_config_getter=lambda: NetworkConfig(proxy_mode="custom", proxy_url="socks5h://127.0.0.1:1080"),
+    )
+
+    # 1. Privacy lock blocks `asr-env-torch-cuda` with zero subprocesses spawned (even with loopback override).
+    with pytest.raises(OfflinePrivacyBlockedError):
+        dl.download_asset("asr-env-torch-cuda", privacy_lock=True, uv_executable="uv")
+    with pytest.raises(OfflinePrivacyBlockedError):
+        dl.download_asset(
+            "asr-env-torch-cuda",
+            privacy_lock=True,
+            url_override="http://127.0.0.1:9999/simple",
+            uv_executable="uv",
+        )
+    assert seen_cmds == []
+
+    # 2. Normal install emits `--torch-backend auto`, NEVER `--extra-index-url` or `--index-url` for PyTorch!
+    res = dl.download_asset("asr-env-torch-cuda", uv_executable="uv")
+    assert res.status == AssetInstallStatus.INSTALLED
+    assert len(seen_cmds) == 2
+    pip_cmd = seen_cmds[1]
+    assert pip_cmd[:3] == ["uv", "pip", "install"]
+    assert "--torch-backend" in pip_cmd
+    assert pip_cmd[pip_cmd.index("--torch-backend") + 1] == "auto"
+    assert "--extra-index-url" not in pip_cmd
+    assert "--index-url" not in pip_cmd
+    assert "torch>=2.6" in pip_cmd
+    assert "transformers>=5.13.0" in pip_cmd
+    assert seen_envs[1]["HTTPS_PROXY"] == "socks5h://127.0.0.1:1080"
+    assert "127.0.0.1" in seen_envs[1]["NO_PROXY"]
+
+    # 3. Every Red Line #2 banned package caught by the probe is hard-blocked before spawning `uv`.
+    seen_cmds.clear()
+    for banned_pkg in ("qwen-asr>=0.0.6", "soynlp", "qwen-omni-utils", "librosa>=1.0", "soundfile", "soxr", "av"):
+        bad_id = f"bad-env-{banned_pkg.split('>')[0]}"
+        bad_spec = ManagedAssetSpec(
+            asset_id=bad_id,
+            kind=AssetKind.COMPONENT_ENV,
+            display_name="Bad Env",
+            engine="torch-cuda",
+            official_url="https://download.pytorch.org/whl",
+            relative_target=f"envs/{bad_id}",
+        )
+        bad_recipe = AssetInstallRecipe(
+            asset_id=bad_id,
+            archive_format="component_env",
+            required_rel_paths=("pyvenv.cfg",),
+            torch_backend="auto",
+            env_packages=("torch>=2.6", banned_pkg),
+        )
+        monkeypatch.setitem(ASSET_INSTALL_RECIPES, bad_id, bad_recipe)
+        with pytest.raises(AssetDownloadError, match="forbidden package"):
+            dl.download_asset(bad_spec, uv_executable="uv")
+    assert seen_cmds == []

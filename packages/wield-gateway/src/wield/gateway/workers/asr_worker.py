@@ -48,10 +48,59 @@ SUPPORTED_ASR_ENGINES: tuple[str, ...] = (
     "firered_asr2_aed",
     "funasr_nano",
     "qwen3_asr",
+    "qwen3_asr_torch",
     "whisper",
     "transducer",
     "cohere_transcribe",
 )
+
+_QWEN3_TORCH_LANGUAGE_MAP: dict[str, str] = {
+    "zh": "Chinese",
+    "zh-cn": "Chinese",
+    "zh_cn": "Chinese",
+    "zh-hans": "Chinese",
+    "zh-tw": "Chinese",
+    "zh-hant": "Chinese",
+    "chinese": "Chinese",
+    "cmn": "Chinese",
+    "en": "English",
+    "en-us": "English",
+    "en-gb": "English",
+    "english": "English",
+    "yue": "Cantonese",
+    "cantonese": "Cantonese",
+    "ja": "Japanese",
+    "jp": "Japanese",
+    "japanese": "Japanese",
+    "ko": "Korean",
+    "kr": "Korean",
+    "korean": "Korean",
+    "fr": "French",
+    "de": "German",
+    "es": "Spanish",
+    "pt": "Portuguese",
+    "ru": "Russian",
+    "it": "Italian",
+    "ar": "Arabic",
+    "th": "Thai",
+    "vi": "Vietnamese",
+    "id": "Indonesian",
+    "tr": "Turkish",
+    "hi": "Hindi",
+    "ms": "Malay",
+    "nl": "Dutch",
+    "sv": "Swedish",
+    "da": "Danish",
+    "fi": "Finnish",
+    "pl": "Polish",
+    "cs": "Czech",
+    "fil": "Filipino",
+    "fa": "Persian",
+    "el": "Greek",
+    "hu": "Hungarian",
+    "mk": "Macedonian",
+    "ro": "Romanian",
+}
 
 _SENSEVOICE_TAG_RE = re.compile(r"<\|[^|>]+\|>")
 
@@ -854,6 +903,211 @@ def create_whisper_engine(
     return _SherpaOfflineRecognizerAdapter(recognizer)
 
 
+def normalize_qwen3_torch_language(language: str) -> str | None:
+    """Normalize an ISO / user language string for Transformers `Qwen3ASRProcessor`."""
+    cleaned = language.strip()
+    if not cleaned:
+        return None
+    lower = cleaned.lower()
+    if lower == "auto":
+        return None
+    mapped = _QWEN3_TORCH_LANGUAGE_MAP.get(lower)
+    if mapped is not None:
+        return mapped
+    return cleaned.title()
+
+
+def _resolve_hf_torch_model_dir(model_dir: Path) -> Path:
+    """Locate a local Transformers safetensors checkpoint directory (`config.json` + `*.safetensors`)."""
+    for directory in _iter_model_dirs(model_dir):
+        if (directory / "config.json").is_file() and any(p.is_file() for p in directory.glob("*.safetensors")):
+            return directory
+    raise FileNotFoundError(
+        f"Could not find Transformers safetensors checkpoint (config.json + *.safetensors) inside {model_dir}"
+    )
+
+
+class _Qwen3AsrTorchAdapter:
+    """Transformers-native `Qwen3ASRForConditionalGeneration` + optional `Qwen3ASRForTokenClassification` adapter."""
+
+    def __init__(
+        self,
+        *,
+        torch_mod: Any,
+        numpy_mod: Any,
+        processor: Any,
+        model: Any,
+        aligner_processor: Any | None = None,
+        aligner_model: Any | None = None,
+        language: str = "zh",
+        prompt: str = "",
+    ) -> None:
+        self._torch = torch_mod
+        self._np = numpy_mod
+        self._processor = processor
+        self._model = model
+        self._aligner_processor = aligner_processor
+        self._aligner_model = aligner_model
+        self._language = language
+        self._prompt = prompt
+
+    def recognize(self, samples: Any, sample_rate: int = SAMPLE_RATE) -> AsrRecognitionResult:
+        del sample_rate  # Upstream ffmpeg pipe always streams 16 kHz mono float32 PCM.
+        arr = self._np.asarray(samples, dtype=self._np.float32)
+        if getattr(arr, "ndim", 1) > 1:
+            arr = arr.reshape(-1)
+        if getattr(arr, "size", len(arr)) <= 0:
+            return AsrRecognitionResult(text="")
+
+        norm_lang = normalize_qwen3_torch_language(self._language)
+        prompt_val = self._prompt.strip() or None
+        inputs = self._processor.apply_transcription_request(
+            audio=arr,
+            language=norm_lang,
+            prompt=prompt_val,
+        )
+        inputs = inputs.to(self._model.device, self._model.dtype)
+
+        with self._torch.inference_mode():
+            output_ids = self._model.generate(**inputs, max_new_tokens=512)
+
+        prompt_len = int(inputs["input_ids"].shape[1])
+        generated_ids = output_ids[:, prompt_len:]
+        decoded_batch = self._processor.decode(generated_ids, return_format="parsed")
+        parsed = decoded_batch[0] if decoded_batch else {}
+        if isinstance(parsed, dict):
+            text = str(parsed.get("transcription") or parsed.get("text") or "").strip()
+            detected_lang = str(parsed.get("language") or norm_lang or "")
+        else:
+            text = str(parsed or "").strip()
+            detected_lang = str(norm_lang or "")
+
+        tokens: tuple[str, ...] = ()
+        timestamps: tuple[float, ...] = ()
+        durations: tuple[float, ...] = ()
+
+        if self._aligner_processor is not None and self._aligner_model is not None and text:
+            effective_lang = detected_lang or norm_lang
+            # CRITICAL (Red Line #2): pass language=None for Japanese/Korean so Transformers
+            # uses pure-stdlib unicodedata splitting with zero nagisa and zero GPL soynlp!
+            align_lang = (
+                None
+                if (effective_lang or "").strip().lower() in {"ja", "japanese", "ko", "korean"}
+                else (effective_lang or None)
+            )
+            aligner_inputs, word_lists = self._aligner_processor.prepare_forced_aligner_inputs(
+                audio=arr,
+                transcript=text,
+                language=align_lang,
+            )
+            aligner_inputs = aligner_inputs.to(self._aligner_model.device, self._aligner_model.dtype)
+            with self._torch.inference_mode():
+                logits = self._aligner_model(**aligner_inputs).logits
+            aligned_batch = self._aligner_processor.decode_forced_alignment(
+                logits=logits,
+                input_ids=aligner_inputs["input_ids"],
+                word_lists=word_lists,
+                timestamp_token_id=self._aligner_model.config.timestamp_token_id,
+            )
+            items = aligned_batch[0] if aligned_batch else []
+            tok_list: list[str] = []
+            ts_list: list[float] = []
+            dur_list: list[float] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                tok_text = str(item.get("text", "")).strip()
+                if not tok_text:
+                    continue
+                start_sec = max(0.0, float(item.get("start_time", 0.0)))
+                end_sec = max(start_sec, float(item.get("end_time", start_sec)))
+                tok_list.append(tok_text)
+                ts_list.append(start_sec)
+                dur_list.append(max(0.0, end_sec - start_sec))
+            tokens = tuple(tok_list)
+            timestamps = tuple(ts_list)
+            durations = tuple(dur_list)
+
+        return AsrRecognitionResult(
+            text=text,
+            tokens=tokens,
+            timestamps=timestamps,
+            durations=durations,
+            language=detected_lang,
+            confidence=None,
+        )
+
+
+def create_qwen3_asr_torch_engine(
+    model_dir: Path,
+    *,
+    aligner_dir: Path | None = None,
+    language: str = "zh",
+    device: str = "auto",
+    prompt: str = "",
+) -> AsrEngineAdapter:
+    """Create the Transformers-native PyTorch `Qwen3-ASR-*-hf` engine (100% offline, lazy imports)."""
+    resolved_model_dir = _resolve_hf_torch_model_dir(model_dir)
+    torch = importlib.import_module("torch")
+    transformers = importlib.import_module("transformers")
+    np = importlib.import_module("numpy")
+
+    cleaned_device = device.strip().lower() if device else "auto"
+    if cleaned_device in {"", "auto"}:
+        resolved_device = "cuda" if torch.cuda.is_available() else "cpu"
+    else:
+        resolved_device = cleaned_device
+
+    is_cuda = resolved_device.startswith("cuda")
+    bf16_checker = getattr(getattr(torch, "cuda", None), "is_bf16_supported", None)
+    if is_cuda and callable(bf16_checker) and bool(bf16_checker()):
+        dtype = torch.bfloat16
+    elif is_cuda:
+        dtype = torch.float16
+    else:
+        dtype = torch.float32
+
+    processor = transformers.AutoProcessor.from_pretrained(str(resolved_model_dir), local_files_only=True)
+    model = transformers.Qwen3ASRForConditionalGeneration.from_pretrained(
+        str(resolved_model_dir),
+        dtype=dtype,
+        device_map=resolved_device,
+        local_files_only=True,
+    )
+    eval_fn = getattr(model, "eval", None)
+    if callable(eval_fn):
+        eval_fn()
+
+    aligner_processor: Any | None = None
+    aligner_model: Any | None = None
+    if aligner_dir is not None and aligner_dir.exists():
+        resolved_aligner_dir = _resolve_hf_torch_model_dir(aligner_dir)
+        aligner_processor = transformers.AutoProcessor.from_pretrained(
+            str(resolved_aligner_dir),
+            local_files_only=True,
+        )
+        aligner_model = transformers.Qwen3ASRForTokenClassification.from_pretrained(
+            str(resolved_aligner_dir),
+            dtype=dtype,
+            device_map=resolved_device,
+            local_files_only=True,
+        )
+        aligner_eval = getattr(aligner_model, "eval", None)
+        if callable(aligner_eval):
+            aligner_eval()
+
+    return _Qwen3AsrTorchAdapter(
+        torch_mod=torch,
+        numpy_mod=np,
+        processor=processor,
+        model=model,
+        aligner_processor=aligner_processor,
+        aligner_model=aligner_model,
+        language=language,
+        prompt=prompt,
+    )
+
+
 def create_asr_engine(
     engine_kind: str,
     *,
@@ -861,8 +1115,11 @@ def create_asr_engine(
     language: str = "zh",
     num_threads: int = 4,
     provider: str = "cpu",
+    aligner_dir: Path | None = None,
+    device: str = "auto",
+    prompt: str = "",
 ) -> AsrEngineAdapter:
-    """Dispatch `AsrEngineKind` (and safe aliases) to its `sherpa-onnx` offline adapter."""
+    """Dispatch `AsrEngineKind` (and safe aliases) to its offline ASR adapter."""
     normalized = engine_kind.strip().lower().replace("-", "_")
     if normalized in {"sensevoice", "sense_voice"}:
         return create_sensevoice_engine(
@@ -903,6 +1160,14 @@ def create_asr_engine(
             model_dir,
             num_threads=num_threads,
             provider=provider,
+        )
+    if normalized == "qwen3_asr_torch":
+        return create_qwen3_asr_torch_engine(
+            model_dir,
+            aligner_dir=aligner_dir,
+            language=language,
+            device=device,
+            prompt=prompt,
         )
     if normalized == "whisper":
         return create_whisper_engine(
@@ -1041,6 +1306,14 @@ def parse_worker_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--model-id", type=str, default="")
     parser.add_argument("--language", type=str, default="zh")
     parser.add_argument("--provider", type=str, default="cpu")
+    parser.add_argument("--device", type=str, default="auto", help="Compute device for PyTorch ASR engines")
+    parser.add_argument(
+        "--aligner-dir",
+        type=Path,
+        default=None,
+        help="Optional Transformers forced aligner model directory (Qwen3-ForcedAligner)",
+    )
+    parser.add_argument("--prompt", type=str, default="", help="Optional context prompt for LLM-based ASR engines")
     parser.add_argument("--num-threads", type=int, default=4)
     parser.add_argument("--total-ms", type=int, default=0)
     parser.add_argument("--no-vad", action="store_true", help="Disable Silero VAD and use fixed windows")
@@ -1062,6 +1335,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             language=args.language,
             num_threads=max(1, int(args.num_threads)),
             provider=args.provider,
+            aligner_dir=args.aligner_dir,
+            device=args.device,
+            prompt=args.prompt,
         )
         vad_driver: VadDriverProtocol
         if args.no_vad:

@@ -199,11 +199,18 @@ def test_pure_python_network_proxy_validation_and_dynamic_asr_options(tmp_path: 
     assert resolve_connectivity_probe_url("") == "https://huggingface.co"
     assert resolve_connectivity_probe_url("http://127.0.0.1:8080/") == "http://127.0.0.1:8080"
 
-    # Dynamic ASR options list all 7 curated SOTA models + custom HF entries
+    # Dynamic ASR options list all curated selectable models + custom HF entries
+    from wield.tools.settings_center import parse_asr_engine
+
     curated_asr_ids = [spec.asset_id for spec in MANAGED_ASSETS if spec.kind == AssetKind.ASR_MODEL]
-    assert len(curated_asr_ids) == 7
+    assert len(curated_asr_ids) == 9
+    selectable_curated_ids = [
+        spec.asset_id
+        for spec in MANAGED_ASSETS
+        if spec.kind == AssetKind.ASR_MODEL and parse_asr_engine(spec.engine) is not None
+    ]
     base_options = list_asr_model_options(WieldConfig())
-    assert [opt.model_id for opt in base_options] == curated_asr_ids
+    assert [opt.model_id for opt in base_options] == selectable_curated_ids
 
     custom_entry = CustomAsrModelEntry(
         asset_id="hf-rumble-2-flash",
@@ -215,7 +222,7 @@ def test_pure_python_network_proxy_validation_and_dynamic_asr_options(tmp_path: 
     )
     cfg_with_custom = WieldConfig(custom_asr_models=[custom_entry])
     all_options = list_asr_model_options(cfg_with_custom)
-    assert len(all_options) == 8
+    assert len(all_options) == len(selectable_curated_ids) + 1
     assert all_options[-1].model_id == "hf-rumble-2-flash"
     assert all_options[-1].engine == "qwen3_asr"
     assert all_options[-1].is_custom is True

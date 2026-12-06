@@ -1,24 +1,43 @@
-"""Quiet offline unit tests for all 9 `sherpa-onnx` ASR engine builders & gateway model-dir resolution."""
+"""Quiet offline unit tests for all 10 ASR engine builders, PyTorch CUDA slot & gateway model-dir resolution."""
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Collection, Mapping
+import contextlib
 import importlib
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from wield.gateway import (
+    BUILTIN_COMPONENT_ENVS,
+    FORBIDDEN_ASR_ENV_PACKAGES,
     ComponentEnvManager,
     GatewayConfig,
+    GlobalVramReading,
     HardwareTelemetryProvider,
+    InsufficientVramError,
     PerSlotJobManager,
+    ProcessGpuMemory,
     VramArbitrator,
+    build_asr_torch_cuda_env_spec,
+    build_install_command,
+    validate_env_packages,
 )
-from wield.gateway.asr_service import DEFAULT_MODEL_ID_BY_ENGINE, SubprocessAsrWorkerRunner
+from wield.gateway.asr_service import (
+    DEFAULT_MODEL_ID_BY_ENGINE,
+    QWEN3_TORCH_VRAM_NO_ALIGNER_MIB,
+    QWEN3_TORCH_VRAM_WITH_ALIGNER_MIB,
+    SubprocessAsrWorkerRunner,
+)
+from wield.gateway.env_manager import CommandOutput
 from wield.gateway.workers import asr_worker
-from wield.sdk.media_types import AsrEngineKind, AsrJobRequest
+from wield.sdk.media_types import AsrEngineKind, AsrJobRequest, TranscriptSegment
 
 
 def _install_stub_sherpa(
@@ -378,3 +397,512 @@ def test_asr_service_default_model_map_and_custom_hf_model_dir_resolution(tmp_pa
     req_bad = AsrJobRequest(job_id="j5", media_path="a.ts", engine=AsrEngineKind.SENSEVOICE, model_id="../../etc")
     with pytest.raises(ValueError, match="Unsafe"):
         runner._resolve_model_dir(req_bad)
+
+
+def test_env_manager_asr_torch_cuda_spec_torch_backend_and_banned_packages(tmp_path: Path) -> None:
+    spec = build_asr_torch_cuda_env_spec()
+    assert spec.env_name == "asr-torch-cuda"
+    assert spec.torch_backend == "auto"
+    assert "torch>=2.6" in spec.packages
+    assert "transformers>=5.13.0" in spec.packages
+    assert "sherpa-onnx>=2.0.3" in spec.packages
+    assert BUILTIN_COMPONENT_ENVS["asr-torch-cuda"] == spec
+
+    assert {
+        "qwen-asr",
+        "soynlp",
+        "qwen-omni-utils",
+        "librosa",
+        "soundfile",
+        "soxr",
+    }.issubset(FORBIDDEN_ASR_ENV_PACKAGES)
+    for banned in ("qwen-asr==0.0.6", "soynlp", "qwen_omni_utils", "librosa>=1.0", "soundfile", "soxr"):
+        with pytest.raises(ValueError, match="Forbidden package"):
+            validate_env_packages(["torch>=2.6", banned])
+
+    # `build_install_command` emits `--torch-backend auto` and NEVER `--extra-index-url` for PyTorch!
+    cmd = build_install_command(
+        "uv", tmp_path / "python", spec, extra_index_url="https://download.pytorch.org/whl/cu128"
+    )
+    assert cmd[:5] == ["uv", "pip", "install", "--python", str(tmp_path / "python")]
+    assert "--torch-backend" in cmd
+    assert cmd[cmd.index("--torch-backend") + 1] == "auto"
+    assert "--extra-index-url" not in cmd
+
+    # Passing a PyTorch URL as `--extra-index-url` on a non-torch_backend spec is also hard-rejected!
+    with pytest.raises(ValueError, match="torch_backend"):
+        build_install_command(
+            "uv",
+            tmp_path / "python",
+            BUILTIN_COMPONENT_ENVS["asr-cpu"],
+            extra_index_url="https://download.pytorch.org/whl/cu128",
+        )
+
+    # ComponentEnvManager.ensure_env("asr-torch-cuda") invokes uv with `--torch-backend auto`.
+    invoked: list[list[str]] = []
+
+    def _fake_runner(argv: list[str], cwd: Path | None, env: dict[str, str]) -> CommandOutput:
+        del cwd, env
+        invoked.append(list(argv))
+        if len(argv) >= 3 and argv[1] == "venv":
+            env_dir = Path(argv[2])
+            env_dir.mkdir(parents=True, exist_ok=True)
+            (env_dir / "pyvenv.cfg").write_text("home = placeholder\n", encoding="utf-8", newline="\n")
+            exe = env_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+            exe.parent.mkdir(parents=True, exist_ok=True)
+            exe.write_text("", encoding="utf-8")
+        return CommandOutput(0, "ok", "")
+
+    mgr = ComponentEnvManager(envs_dir=tmp_path / "envs", uv_executable="uv", command_runner=_fake_runner)
+    py_exe = mgr.ensure_env("asr-torch-cuda", privacy_lock=False)
+    assert py_exe.is_file()
+    assert len(invoked) == 2
+    assert "--torch-backend" in invoked[1]
+    assert invoked[1][invoked[1].index("--torch-backend") + 1] == "auto"
+    assert "--extra-index-url" not in invoked[1]
+    marker = json.loads((tmp_path / "envs" / "asr-torch-cuda" / ".wield-env-ready.json").read_text(encoding="utf-8"))
+    assert marker["torch_backend"] == "auto"
+
+
+def test_qwen3_asr_torch_engine_transcription_forced_alignment_and_ja_ko_stdlib_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Language normalization checks
+    assert asr_worker.normalize_qwen3_torch_language("zh") == "Chinese"
+    assert asr_worker.normalize_qwen3_torch_language("zh-cn") == "Chinese"
+    assert asr_worker.normalize_qwen3_torch_language("en") == "English"
+    assert asr_worker.normalize_qwen3_torch_language("yue") == "Cantonese"
+    assert asr_worker.normalize_qwen3_torch_language("ja") == "Japanese"
+    assert asr_worker.normalize_qwen3_torch_language("ko") == "Korean"
+    assert asr_worker.normalize_qwen3_torch_language("") is None
+    assert asr_worker.normalize_qwen3_torch_language("auto") is None
+    assert asr_worker.normalize_qwen3_torch_language("spanish") == "Spanish"
+
+    model_dir = tmp_path / "qwen3-asr-1.7b-hf"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"model_type": "qwen3_asr"}', encoding="utf-8")
+    (model_dir / "model.safetensors").write_bytes(b"weights")
+
+    aligner_dir = tmp_path / "qwen3-forced-aligner-0.6b-hf"
+    aligner_dir.mkdir()
+    (aligner_dir / "config.json").write_text('{"model_type": "qwen3_asr"}', encoding="utf-8")
+    (aligner_dir / "model.safetensors").write_bytes(b"aligner-weights")
+
+    trace: dict[str, Any] = {
+        "from_pretrained": [],
+        "transcription_calls": [],
+        "generate_calls": [],
+        "aligner_input_calls": [],
+        "decode_align_calls": [],
+    }
+
+    class _FakeArray:
+        def __init__(self, data: list[float]) -> None:
+            self._data = list(data)
+            self.ndim = 1
+            self.size = len(self._data)
+            self.shape = (len(self._data),)
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+        def reshape(self, *_args: int) -> _FakeArray:
+            return self
+
+    class _FakeTensor2D:
+        def __init__(self, rows: list[list[int]]) -> None:
+            self.rows = rows
+            self.shape = (len(rows), len(rows[0]) if rows else 0)
+
+        def __getitem__(self, key: tuple[slice, slice]) -> _FakeTensor2D:
+            row_slice, col_slice = key
+            return _FakeTensor2D([row[col_slice] for row in self.rows[row_slice]])
+
+    class _FakeBatchEncoding(dict[str, Any]):
+        def to(self, device: object, dtype: object) -> _FakeBatchEncoding:
+            self["moved_device"] = device
+            self["moved_dtype"] = dtype
+            return self
+
+    class _FakeAsrProcessor:
+        def apply_transcription_request(
+            self,
+            *,
+            audio: object,
+            language: str | None = None,
+            prompt: str | None = None,
+        ) -> _FakeBatchEncoding:
+            trace["transcription_calls"].append({"audio_len": len(audio), "language": language, "prompt": prompt})  # type: ignore[arg-type]
+            return _FakeBatchEncoding({"input_ids": _FakeTensor2D([[10, 11, 12]])})
+
+        def decode(self, generated_ids: _FakeTensor2D, *, return_format: str = "text") -> list[dict[str, str]]:
+            assert return_format == "parsed"
+            assert generated_ids.rows == [[101, 102]]
+            lang_resp = trace.get("mock_detected_lang", "Chinese")
+            text_resp = trace.get("mock_text", "你好 世界")
+            return [{"language": lang_resp, "transcription": text_resp}]
+
+    class _FakeAlignerProcessor:
+        def prepare_forced_aligner_inputs(
+            self,
+            *,
+            audio: object,
+            transcript: str,
+            language: str | None = None,
+        ) -> tuple[_FakeBatchEncoding, list[list[str]]]:
+            trace["aligner_input_calls"].append(
+                {"audio_len": len(audio), "transcript": transcript, "language": language}  # type: ignore[arg-type]
+            )
+            return _FakeBatchEncoding({"input_ids": _FakeTensor2D([[1, 151705, 151705]])}), [["你好", "世界"]]
+
+        def decode_forced_alignment(
+            self,
+            *,
+            logits: object,
+            input_ids: object,
+            word_lists: list[list[str]],
+            timestamp_token_id: int,
+        ) -> list[list[dict[str, object]]]:
+            trace["decode_align_calls"].append(
+                {
+                    "logits": logits,
+                    "input_ids": input_ids,
+                    "word_lists": word_lists,
+                    "timestamp_token_id": timestamp_token_id,
+                }
+            )
+            return [
+                [
+                    {"text": "你好", "start_time": 0.16, "end_time": 0.56},
+                    {"text": "世界", "start_time": 0.64, "end_time": 1.12},
+                ]
+            ]
+
+    class _FakeAsrModel:
+        def __init__(self, device: str, dtype: str) -> None:
+            self.device = device
+            self.dtype = dtype
+            self.eval_called = False
+
+        def eval(self) -> None:
+            self.eval_called = True
+
+        def generate(self, **kwargs: object) -> _FakeTensor2D:
+            trace["generate_calls"].append(dict(kwargs))
+            return _FakeTensor2D([[10, 11, 12, 101, 102]])
+
+    class _FakeAlignerModel:
+        def __init__(self, device: str, dtype: str) -> None:
+            self.device = device
+            self.dtype = dtype
+            self.config = SimpleNamespace(timestamp_token_id=151705)
+            self.eval_called = False
+
+        def eval(self) -> None:
+            self.eval_called = True
+
+        def __call__(self, **kwargs: object) -> SimpleNamespace:
+            del kwargs
+            return SimpleNamespace(logits="fake-logits")
+
+    class _FakeAutoProcessor:
+        @staticmethod
+        def from_pretrained(path_str: str, *, local_files_only: bool = False) -> object:
+            trace["from_pretrained"].append(("AutoProcessor", path_str, local_files_only))
+            if Path(path_str) == aligner_dir:
+                return _FakeAlignerProcessor()
+            return _FakeAsrProcessor()
+
+    class _FakeConditionalGen:
+        @staticmethod
+        def from_pretrained(
+            path_str: str,
+            *,
+            dtype: str,
+            device_map: str,
+            local_files_only: bool = False,
+        ) -> _FakeAsrModel:
+            trace["from_pretrained"].append(
+                ("Qwen3ASRForConditionalGeneration", path_str, dtype, device_map, local_files_only)
+            )
+            return _FakeAsrModel(device=device_map, dtype=dtype)
+
+    class _FakeTokenCls:
+        @staticmethod
+        def from_pretrained(
+            path_str: str,
+            *,
+            dtype: str,
+            device_map: str,
+            local_files_only: bool = False,
+        ) -> _FakeAlignerModel:
+            trace["from_pretrained"].append(
+                ("Qwen3ASRForTokenClassification", path_str, dtype, device_map, local_files_only)
+            )
+            return _FakeAlignerModel(device=device_map, dtype=dtype)
+
+    fake_torch = SimpleNamespace(
+        bfloat16="bf16",
+        float16="fp16",
+        float32="fp32",
+        cuda=SimpleNamespace(is_available=lambda: True, is_bf16_supported=lambda: True),
+        inference_mode=contextlib.nullcontext,
+    )
+    fake_transformers = SimpleNamespace(
+        AutoProcessor=_FakeAutoProcessor,
+        Qwen3ASRForConditionalGeneration=_FakeConditionalGen,
+        Qwen3ASRForTokenClassification=_FakeTokenCls,
+    )
+    fake_numpy = SimpleNamespace(
+        float32="f32",
+        asarray=lambda data, dtype=None: _FakeArray(list(data)),
+    )
+
+    orig_import = importlib.import_module
+
+    def _fake_import(name: str, package: str | None = None) -> object:
+        if name == "torch":
+            return fake_torch
+        if name == "transformers":
+            return fake_transformers
+        if name == "numpy":
+            return fake_numpy
+        return orig_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _fake_import)
+
+    # 2. Chinese recognition WITH optional forced aligner + exact timeline mapping
+    engine = asr_worker.create_asr_engine(
+        "qwen3-asr-torch",
+        model_dir=model_dir,
+        aligner_dir=aligner_dir,
+        language="zh",
+        device="auto",
+        prompt="专业术语",
+    )
+    rec = engine.recognize([0.1] * 8000, sample_rate=16000)
+    assert rec.text == "你好 世界"
+    assert rec.language == "Chinese"
+    assert rec.tokens == ("你好", "世界")
+    assert rec.timestamps == (0.16, 0.64)
+    assert rec.durations == pytest.approx((0.40, 0.48))
+
+    assert ("AutoProcessor", str(model_dir), True) in trace["from_pretrained"]
+    assert ("Qwen3ASRForConditionalGeneration", str(model_dir), "bf16", "cuda", True) in trace["from_pretrained"]
+    assert ("Qwen3ASRForTokenClassification", str(aligner_dir), "bf16", "cuda", True) in trace["from_pretrained"]
+    assert trace["transcription_calls"][-1] == {"audio_len": 8000, "language": "Chinese", "prompt": "专业术语"}
+    assert trace["generate_calls"][-1]["max_new_tokens"] == 512
+    assert trace["aligner_input_calls"][-1]["language"] == "Chinese"
+    assert trace["decode_align_calls"][-1]["timestamp_token_id"] == 151705
+
+    mapped = asr_worker.map_segment_to_timeline(
+        segment_index=0,
+        seg_start_sample=16_000,  # 1.000 s
+        seg_num_samples=24_000,  # 1.500 s -> seg_end = 2.500 s
+        result=rec,
+        sample_rate=16_000,
+    )
+    assert mapped is not None
+    assert mapped["tokens"] == [
+        {"text": "你好", "start_ms": 1160, "end_ms": 1560},
+        {"text": "世界", "start_ms": 1640, "end_ms": 2120},
+    ]
+
+    # 3. Japanese & Korean MUST pass language=None to forced aligner (stdlib unicodedata; zero nagisa / GPL soynlp!).
+    for lang_code, detected in (("ja", "Japanese"), ("ko", "Korean")):
+        trace["mock_detected_lang"] = detected
+        trace["mock_text"] = "テスト" if lang_code == "ja" else "테스트"
+        ja_ko_engine = asr_worker.create_qwen3_asr_torch_engine(
+            model_dir,
+            aligner_dir=aligner_dir,
+            language=lang_code,
+            device="cuda",
+        )
+        ja_ko_engine.recognize([0.05] * 4000)
+        assert trace["aligner_input_calls"][-1]["language"] is None
+
+    # 4. CLI accepts --engine qwen3_asr_torch --aligner-dir ... --device ...
+    cli = asr_worker.parse_worker_args(
+        [
+            "--media",
+            "clip.ts",
+            "--ffmpeg",
+            "ffmpeg",
+            "--model-dir",
+            str(model_dir),
+            "--engine",
+            "qwen3_asr_torch",
+            "--aligner-dir",
+            str(aligner_dir),
+            "--device",
+            "cuda",
+        ]
+    )
+    assert cli.engine == "qwen3_asr_torch"
+    assert cli.aligner_dir == aligner_dir
+    assert cli.device == "cuda"
+    assert "torch" not in sys.modules
+
+
+def test_subprocess_runner_routes_qwen3_torch_env_aligner_and_vram_arbitration(tmp_path: Path) -> None:
+    assert DEFAULT_MODEL_ID_BY_ENGINE[AsrEngineKind.QWEN3_ASR_TORCH] == "qwen3-asr-1.7b-hf"
+
+    models_root = tmp_path / "models"
+    asr_dir = models_root / "asr" / "qwen3-asr-1.7b-hf"
+    asr_dir.mkdir(parents=True)
+    (asr_dir / "config.json").write_text("{}", encoding="utf-8")
+    (asr_dir / "model.safetensors").write_bytes(b"asr")
+
+    aligner_dir = models_root / "asr" / "qwen3-forced-aligner-0.6b-hf"
+    aligner_dir.mkdir(parents=True)
+    (aligner_dir / "config.json").write_text("{}", encoding="utf-8")
+    (aligner_dir / "model.safetensors").write_bytes(b"aligner")
+
+    envs_dir = tmp_path / "envs"
+    for env_name in ("asr-cpu", "asr-torch-cuda"):
+        env_root = envs_dir / env_name
+        py_exe = env_root / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+        py_exe.parent.mkdir(parents=True)
+        py_exe.write_bytes(b"fake-py")
+        (env_root / "pyvenv.cfg").write_text("home = placeholder\n", encoding="utf-8")
+
+    fake_ffmpeg = tmp_path / "ffmpeg.exe"
+    fake_ffmpeg.write_bytes(b"ff")
+    config_file = tmp_path / "config.toml"
+    config_file.write_text("[asr]\nuse_forced_aligner = true\n", encoding="utf-8", newline="\n")
+
+    class _StubTelemetry:
+        def __init__(self, total_mib: float, used_mib: float) -> None:
+            self.total_mib = total_mib
+            self.used_mib = used_mib
+
+        def read_global_vram_mib(self) -> GlobalVramReading:
+            return GlobalVramReading(
+                total_mib=self.total_mib,
+                used_mib=self.used_mib,
+                free_mib=max(0.0, self.total_mib - self.used_mib),
+                gpu_name="Synthetic Test GPU",
+                available=True,
+                backend="nvml+pdh",
+            )
+
+        def read_process_vram_mib(self, pids: Collection[int]) -> Mapping[int, ProcessGpuMemory]:
+            del pids
+            return {}
+
+    cfg = GatewayConfig(
+        data_dir=tmp_path,
+        models_dir=models_root,
+        envs_dir=envs_dir,
+        config_file=config_file,
+        ffmpeg_path=fake_ffmpeg,
+    )
+    env_mgr = ComponentEnvManager(envs_dir=envs_dir)
+    req_torch = AsrJobRequest(job_id="q1", media_path="clip.ts", engine=AsrEngineKind.QWEN3_ASR_TORCH)
+    req_cpu = AsrJobRequest(job_id="c1", media_path="clip.ts", engine=AsrEngineKind.SENSEVOICE)
+
+    # 1. 12 GB GPU (net avail = 12288 - 1000 - 1228.8 = 10059.2 >= 7200) -> env=asr-torch-cuda, --aligner-dir, 7168 MiB
+    arb_12g = VramArbitrator(job_backend=PerSlotJobManager(), telemetry=_StubTelemetry(12288.0, 1000.0))
+    runner_12g = SubprocessAsrWorkerRunner(config=cfg, vram_arbitrator=arb_12g, env_manager=env_mgr)
+    plan_12g = runner_12g.plan_worker_launch(req_torch)
+    assert plan_12g.env_name == "asr-torch-cuda"
+    assert "asr-torch-cuda" in plan_12g.argv[0]
+    assert "--aligner-dir" in plan_12g.argv
+    assert plan_12g.argv[plan_12g.argv.index("--aligner-dir") + 1] == str(aligner_dir.resolve())
+    assert plan_12g.estimated_vram_mib == QWEN3_TORCH_VRAM_WITH_ALIGNER_MIB
+    assert plan_12g.aligner_skipped_reason == ""
+
+    # ONNX CPU engine stays routed to `envs/asr-cpu` without `--aligner-dir` and 0 VRAM.
+    plan_cpu = runner_12g.plan_worker_launch(req_cpu)
+    assert plan_cpu.env_name == "asr-cpu"
+    assert "asr-cpu" in plan_cpu.argv[0]
+    assert "--aligner-dir" not in plan_cpu.argv
+    assert plan_cpu.estimated_vram_mib == 0.0
+
+    # 2. Disabling `use_forced_aligner` via config.toml omits `--aligner-dir` and reserves 5120 MiB.
+    config_file.write_text("[asr]\nuse_forced_aligner = false\n", encoding="utf-8", newline="\n")
+    plan_no_aligner_cfg = runner_12g.plan_worker_launch(req_torch)
+    assert "--aligner-dir" not in plan_no_aligner_cfg.argv
+    assert plan_no_aligner_cfg.estimated_vram_mib == QWEN3_TORCH_VRAM_NO_ALIGNER_MIB
+    config_file.write_text("[asr]\nuse_forced_aligner = true\n", encoding="utf-8", newline="\n")
+
+    # 3. 8 GB GPU (total=8192, used=800, margin=1024 -> net_avail=6368 in [5200, 7200)) gracefully skips aligner!
+    arb_8g = VramArbitrator(job_backend=PerSlotJobManager(), telemetry=_StubTelemetry(8192.0, 800.0))
+    runner_8g = SubprocessAsrWorkerRunner(config=cfg, vram_arbitrator=arb_8g, env_manager=env_mgr)
+    plan_8g = runner_8g.plan_worker_launch(req_torch)
+    assert plan_8g.env_name == "asr-torch-cuda"
+    assert "--aligner-dir" not in plan_8g.argv
+    assert plan_8g.estimated_vram_mib == QWEN3_TORCH_VRAM_NO_ALIGNER_MIB
+    assert "Skipping Qwen3-ForcedAligner" in plan_8g.aligner_skipped_reason
+
+    # 4. End-to-end `run()` reserves GPU VRAM in VramArbitrator under a real Per-Slot Job Object and cleans up!
+    fake_worker = tmp_path / "stub_torch_worker.py"
+    fake_worker.write_text(
+        "\n".join(
+            [
+                "import json",
+                "seg = {'index': 0, 'start_ms': 100, 'end_ms': 900, 'text': '端到端测试', 'tokens': []}",
+                "payload = {'type': 'segment', 'segment': seg, 'processed_ms': 900,",
+                "           'total_ms': 1000, 'progress_ratio': 0.9}",
+                "print(json.dumps(payload, ensure_ascii=False), flush=True)",
+                "print(json.dumps({'type': 'done', 'segment_count': 1, 'duration_ms': 1000}), flush=True)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    reserved_vram: list[float] = []
+    orig_acquire = arb_8g.acquire_slot
+
+    def _spy_acquire(*args: Any, **kwargs: Any) -> Any:
+        reserved_vram.append(float(kwargs["estimated_vram_mib"]))
+        return orig_acquire(*args, **kwargs)
+
+    arb_8g.acquire_slot = _spy_acquire
+    runner_exec = SubprocessAsrWorkerRunner(
+        config=cfg,
+        vram_arbitrator=arb_8g,
+        env_manager=env_mgr,
+        worker_script=fake_worker,
+        python_override=Path(sys.executable),
+    )
+    seen_segs: list[TranscriptSegment] = []
+
+    async def _exec() -> None:
+        res = await runner_exec.run(
+            req_torch,
+            cancel_event=asyncio.Event(),
+            on_segment=lambda seg, _p, _t, _r: seen_segs.append(seg),
+            on_progress=lambda _p, _t, _r: None,
+        )
+        assert res.segment_count == 1
+        assert len(seen_segs) == 1
+        assert seen_segs[0].text == "端到端测试"
+
+    asyncio.run(_exec())
+    assert reserved_vram == [QWEN3_TORCH_VRAM_NO_ALIGNER_MIB]
+    assert arb_8g.status_snapshot().active_slot_ids == ()
+
+    # 5. Insufficient VRAM (< 5120 MiB) raises InsufficientVramError cleanly without spawning worker.
+    arb_4g = VramArbitrator(job_backend=PerSlotJobManager(), telemetry=_StubTelemetry(4096.0, 500.0))
+    runner_4g = SubprocessAsrWorkerRunner(
+        config=cfg,
+        vram_arbitrator=arb_4g,
+        env_manager=env_mgr,
+        worker_script=fake_worker,
+        python_override=Path(sys.executable),
+    )
+    with pytest.raises(InsufficientVramError):
+        asyncio.run(
+            runner_4g.run(
+                req_torch,
+                cancel_event=asyncio.Event(),
+                on_segment=lambda *_args: None,
+                on_progress=lambda *_args: None,
+            )
+        )
+
+    assert "torch" not in sys.modules

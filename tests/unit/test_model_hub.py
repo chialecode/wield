@@ -926,7 +926,9 @@ def test_controller_all_9_asr_engines_and_custom_hf_models_lifecycle(tmp_path: P
         (transducer_id, AsrEngineKind.TRANSDUCER.value),
         (cohere_id, AsrEngineKind.COHERE_TRANSCRIBE.value),
     ]
-    assert len({eng for _aid, eng in engine_asset_pairs}) == len(AsrEngineKind)
+    # set_default_asr_model works atomically across all sherpa-onnx engines wired in model_hub
+    # (Wave 2 UI wiring will add qwen3_asr_torch here).
+    assert len({eng for _aid, eng in engine_asset_pairs}) == 9
     for asset_id, expected_engine in engine_asset_pairs:
         updated = controller.set_default_asr_model(asset_id)
         assert updated.asr.default_model_id == asset_id

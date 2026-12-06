@@ -91,6 +91,8 @@ class AsrJobCreateRequest(BaseModel):
     engine: AsrEngineKind = AsrEngineKind.SENSEVOICE
     model_id: str = ""
     vad_enabled: bool = True
+    use_forced_aligner: bool = True
+    aligner_model_id: str = ""
     media_key: str = ""
 
 
@@ -284,6 +286,8 @@ def create_gateway_app(
             engine=body.engine,
             model_id=body.model_id,
             vad_enabled=body.vad_enabled,
+            use_forced_aligner=body.use_forced_aligner,
+            aligner_model_id=body.aligner_model_id,
         )
         try:
             progress = asr_service.submit_job(req, media_key=body.media_key)

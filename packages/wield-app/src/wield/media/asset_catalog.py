@@ -96,6 +96,8 @@ _RUNTIME_HF_EXTENSIONS: frozenset[str] = frozenset(
         ".fst",
         ".far",
         ".mvn",
+        ".safetensors",
+        ".jinja",
     }
 )
 _WHISPER_SIZE_PREFIXES: tuple[str, ...] = (
@@ -136,6 +138,12 @@ FORBIDDEN_COMPONENT_PACKAGES: frozenset[str] = frozenset(
         "soundcard",
         "jieba",
         "onnxruntime-gpu",
+        "qwen-asr",
+        "soynlp",
+        "qwen-omni-utils",
+        "librosa",
+        "soundfile",
+        "soxr",
     }
 )
 
@@ -160,6 +168,7 @@ class AssetInstallRecipe:
     flatten_member_names: frozenset[str] = frozenset()
     env_packages: tuple[str, ...] = ()
     hf_files: tuple[AssetFileEntry, ...] = ()
+    torch_backend: str = ""
 
 
 MANAGED_ASSETS: tuple[ManagedAssetSpec, ...] = (
@@ -345,6 +354,42 @@ MANAGED_ASSETS: tuple[ManagedAssetSpec, ...] = (
         hf_repo_id="csukuangfj/sherpa-onnx-whisper-turbo",
     ),
     ManagedAssetSpec(
+        asset_id="qwen3-asr-1.7b-hf",
+        kind=AssetKind.ASR_MODEL,
+        display_name="Qwen3-ASR 1.7B HF (GPU PyTorch · SOTA Multilingual)",
+        engine="qwen3_asr_torch",
+        version="2026-07-22",
+        license_spdx="Apache-2.0",
+        size_bytes=4_087_628_216,
+        official_url="https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf",
+        sha256="",
+        relative_target="models/asr/qwen3-asr-1.7b-hf",
+        description=(
+            "Official Transformers-native Qwen3-ASR 1.7B BF16 checkpoint for isolated PyTorch CUDA "
+            "slots (high-accuracy Mandarin, Cantonese, dialects, and 30+ languages; zero qwen-asr)."
+        ),
+        default_recommended=False,
+        hf_repo_id="Qwen/Qwen3-ASR-1.7B-hf",
+    ),
+    ManagedAssetSpec(
+        asset_id="qwen3-forced-aligner-0.6b-hf",
+        kind=AssetKind.ASR_MODEL,
+        display_name="Qwen3-ForcedAligner 0.6B HF (GPU Word-Level Timestamps)",
+        engine="qwen3_forced_aligner",
+        version="2026-06-26",
+        license_spdx="Apache-2.0",
+        size_bytes=1_847_225_867,
+        official_url="https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B-hf",
+        sha256="",
+        relative_target="models/asr/qwen3-forced-aligner-0.6b-hf",
+        description=(
+            "Optional Transformers-native forced aligner companion for Qwen3-ASR 1.7B providing "
+            "word/character-level millisecond subtitle timestamps (pure stdlib tokenizer fallback)."
+        ),
+        default_recommended=False,
+        hf_repo_id="Qwen/Qwen3-ForcedAligner-0.6B-hf",
+    ),
+    ManagedAssetSpec(
         asset_id="asr-env-cpu",
         kind=AssetKind.COMPONENT_ENV,
         display_name="Isolated ASR Runtime Env (CPU, sherpa-onnx)",
@@ -360,6 +405,23 @@ MANAGED_ASSETS: tuple[ManagedAssetSpec, ...] = (
             "(zero av, zero faster-whisper, zero CUDA conflicts)."
         ),
         default_recommended=True,
+    ),
+    ManagedAssetSpec(
+        asset_id="asr-env-torch-cuda",
+        kind=AssetKind.COMPONENT_ENV,
+        display_name="Isolated ASR Runtime Env (PyTorch CUDA, Qwen3-ASR)",
+        engine="torch-cuda",
+        version="torch-cu-transformers5",
+        license_spdx="Apache-2.0 / BSD-3-Clause",
+        size_bytes=2_180_000_000,
+        official_url="https://download.pytorch.org/whl",
+        sha256="",
+        relative_target="envs/asr-torch-cuda",
+        description=(
+            "Optional isolated uv Python 3.12 PyTorch CUDA environment (torch + transformers>=5.13.0 + "
+            "accelerate + safetensors + CPU sherpa-onnx VAD; zero qwen-asr, zero av, zero GPL/LGPL)."
+        ),
+        default_recommended=False,
     ),
 )
 
@@ -567,11 +629,119 @@ ASSET_INSTALL_RECIPES: Mapping[str, AssetInstallRecipe] = {
             ),
         ),
     ),
+    "qwen3-asr-1.7b-hf": AssetInstallRecipe(
+        asset_id="qwen3-asr-1.7b-hf",
+        archive_format="hf_repo",
+        required_rel_paths=(
+            "chat_template.jinja",
+            "config.json",
+            "generation_config.json",
+            "model.safetensors",
+            "processor_config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+        ),
+        hf_files=(
+            AssetFileEntry(
+                rel_path="chat_template.jinja",
+                size_bytes=1_434,
+                sha256="f50e6b694fbf4a683206e37869990d68333fe95d285730f084c838a34b0d98c2",
+            ),
+            AssetFileEntry(
+                rel_path="config.json",
+                size_bytes=2_399,
+                sha256="117ac8e63e2af7cae3665e5a632d6eb03f5f384915519ceb6403c15ec6533f63",
+            ),
+            AssetFileEntry(
+                rel_path="generation_config.json",
+                size_bytes=165,
+                sha256="9939fc9388b79bd70757f938b87381e817173d6a6158f5af6506c0b73e775c3c",
+            ),
+            AssetFileEntry(
+                rel_path="model.safetensors",
+                size_bytes=4_076_193_080,
+                sha256="2db53c7d81bd9b8cbc6a074e89be2c968a0d373fb4ee68bb1b1e14f7042dfee1",
+            ),
+            AssetFileEntry(
+                rel_path="processor_config.json",
+                size_bytes=487,
+                sha256="bc0b230081b44e629dd5b9045b78495615c1831b4b9f4cffe97bd37e82a6156a",
+            ),
+            AssetFileEntry(
+                rel_path="tokenizer.json",
+                size_bytes=11_429_653,
+                sha256="fe1fad59be22a41ee293363fcf95fdedbc7c93f3b49270b1d2e18bd1399a7a05",
+            ),
+            AssetFileEntry(
+                rel_path="tokenizer_config.json",
+                size_bytes=998,
+                sha256="945e980986de2ca7768f3326bfdbb4fbea3406f972b8ae0be233089f2b253c11",
+            ),
+        ),
+    ),
+    "qwen3-forced-aligner-0.6b-hf": AssetInstallRecipe(
+        asset_id="qwen3-forced-aligner-0.6b-hf",
+        archive_format="hf_repo",
+        required_rel_paths=(
+            "chat_template.jinja",
+            "config.json",
+            "model.safetensors",
+            "processor_config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+        ),
+        hf_files=(
+            AssetFileEntry(
+                rel_path="chat_template.jinja",
+                size_bytes=551,
+                sha256="59b5ae119bda7c00089bba5f49af775791ea67c7aeb7d2b828cddda9463121bf",
+            ),
+            AssetFileEntry(
+                rel_path="config.json",
+                size_bytes=248_029,
+                sha256="82ac390b36a8f80c5a0c4e202367debd149e5d8c30abe4cf5eed439101b1c5ce",
+            ),
+            AssetFileEntry(
+                rel_path="model.safetensors",
+                size_bytes=1_835_545_960,
+                sha256="00568245ceca5af1991d28562a75fe1ddc9bfeb041c27fda66947ea05c47fb86",
+            ),
+            AssetFileEntry(
+                rel_path="processor_config.json",
+                size_bytes=487,
+                sha256="bc0b230081b44e629dd5b9045b78495615c1831b4b9f4cffe97bd37e82a6156a",
+            ),
+            AssetFileEntry(
+                rel_path="tokenizer.json",
+                size_bytes=11_429_842,
+                sha256="cadfb9cbd9ff8f4e309075ec6a71b063295ff796afb4b5dbc0fd2873fbb301f2",
+            ),
+            AssetFileEntry(
+                rel_path="tokenizer_config.json",
+                size_bytes=998,
+                sha256="945e980986de2ca7768f3326bfdbb4fbea3406f972b8ae0be233089f2b253c11",
+            ),
+        ),
+    ),
     "asr-env-cpu": AssetInstallRecipe(
         asset_id="asr-env-cpu",
         archive_format="component_env",
         required_rel_paths=("pyvenv.cfg",),
         env_packages=("sherpa-onnx==2.0.3", "numpy>=2.0,<3"),
+    ),
+    "asr-env-torch-cuda": AssetInstallRecipe(
+        asset_id="asr-env-torch-cuda",
+        archive_format="component_env",
+        required_rel_paths=("pyvenv.cfg",),
+        torch_backend="auto",
+        env_packages=(
+            "torch>=2.6",
+            "transformers>=5.13.0",
+            "accelerate>=1.1.0",
+            "safetensors>=0.8.0",
+            "sherpa-onnx>=2.0.3",
+            "numpy>=2.0",
+        ),
     ),
 }
 
@@ -806,6 +976,17 @@ def detect_sherpa_engine_from_files(file_paths: Sequence[str], repo_id: str = ""
             return "sensevoice"
         if "paraformer" in repo_lower:
             return "paraformer"
+
+    has_config_json = "config.json" in basenames
+    has_safetensors = any(name.endswith(".safetensors") for name in basenames)
+    is_hf_native_slug = (
+        repo_lower.endswith("-hf") or repo_lower.endswith("_hf") or "-hf-" in repo_lower or "-hf/" in repo_lower
+    )
+    if has_config_json and has_safetensors and is_hf_native_slug:
+        if "forcedaligner" in repo_lower or "forced-aligner" in repo_lower or "forced_aligner" in repo_lower:
+            return "qwen3_forced_aligner"
+        if "qwen3-asr" in repo_lower or "qwen3_asr" in repo_lower:
+            return "qwen3_asr_torch"
 
     return ""
 
