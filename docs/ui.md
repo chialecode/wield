@@ -6,7 +6,7 @@
 
 - **绝对零 WebView（Zero WebView）**：全站 100% 采用 `PySide6-Essentials`（Qt Widgets）纯原生控件渲染，物理禁止 `QtWebEngine`、`WebView2` 或 HTML 混合壳（[DEC-009](decisions.md#dec-009)）。
 - **效率坞心智、非启动器**：界面重心是**主工作台效率坞（Main Dock）+ 系统托盘 Quick Access 浮层 + 模块专属全局热键 + 剪贴板数据总线**，不做 uTools / Raycast 式全局搜索启动器或鼠标超级面板（[DEC-008](decisions.md#dec-008)）。
-- **低噪耐看的 Win11 Fluent 层次**：依靠 Mica/Acrylic 背景层次、克制的半透明卡片表面与 `1px` 细描边划分区域，不堆叠厚重阴影或高饱和荧光色块；每个局部工具区仅保留一个强调色主按钮。
+- **克制极简、少描边的中性桌面层次**：优先使用柔和明度分层（活动栏 → 侧边栏 → 主画布）与留白划分区域，避免层叠 `1px` 线框与高饱和色块；选中态统一采用无描边柔和中性灰圆角胶囊，单一低饱和强调色仅保留给主操作按钮（CTA）与细进度条；错误与删除采用克制暗玫瑰红，危险操作常态保持无描边中性幽灵态、仅悬停浮现柔和红调。
 - **状态诚实显式、零静默假死**：纯离线隐私锁、GPU 显存水位（绿/黄/红护栏与 Sysmem 溢出预警）、本地模型 JIT 加载、热键冲突标红、缺字体告警与降级回退均以清晰的图标 + 文本 + 无障碍名称呈现，严禁用无提示转圈或空白掩盖错误。
 
 <a id="tokens"></a>
@@ -18,22 +18,27 @@
 
 - **系统样式**：Windows 11 默认启用 Qt 6.12 原生 `windows11` 样式；Windows 10 自动降级为 `Fusion` + 自定义高对比调色板（外观保持克制一致）。
 - **主题模式**：提供 `跟随系统`（默认）/ `浅色（Light）` / `深色（Dark）` 三档，通过 Qt 6.8+ `QGuiApplication.styleHints().setColorScheme(...)` 无闪烁热切换，并同步刷新 `DWMWA_USE_IMMERSIVE_DARK_MODE (20)` 与图标缓存。
-- **强调色同步**：`accent.primary` 默认读取 Windows 注册表 `HKCU\Software\Microsoft\Windows\DWM\AccentColor`（支持在设置中回退为 Wield 默认钴蓝），并在暗/亮模式下自动校正亮度以满足 WCAG AA 对比度。
+- **强调色策略（默认中性克制，系统强调色可选开启）**：`follow_system_accent` 默认关闭（`false`），使用低饱和克制钴蓝（浅色 `#3B66B8` / 深色 `#6B92DC`）且仅用于单一主操作 CTA 与细播放进度条，避免高饱和系统强调色（如鲜红）涂满整个工作台；用户在配置中显式开启 `follow_system_accent = true` 时才读取 `HKCU\Software\Microsoft\Windows\DWM\AccentColor`，并在暗/亮模式下执行色度限幅（`temper_system_accent`）与 WCAG AA（`>= 4.5:1`）对比度校正。
 
 ### 1.2 核心语义视觉令牌
 
 | 令牌分组 | 语义令牌名 | 浅色基准（Light） | 深色基准（Dark） | 适用范围 |
 | :--- | :--- | :--- | :--- | :--- |
-| **背景与材质** | `surface.backdrop` | 透明（承接 Mica Alt / Mica） | 透明（承接深色 Mica Alt / Mica） | 主窗口底层壳体（Win10 退回实底 `#F3F3F3` / `#202020`） |
-| **背景与材质** | `surface.canvas` | `rgba(255, 255, 255, 0.72)` | `rgba(36, 36, 36, 0.72)` | 主工作区卡片、对话画布、转码队列区 |
-| **背景与材质** | `surface.elevated` | `#FFFFFF` | `#2C2C2C` | 浮层面板、Quick Access 卡片、气泡与菜单 |
-| **背景与材质** | `surface.subtle` | `rgba(0, 0, 0, 0.04)` | `rgba(255, 255, 255, 0.05)` | 悬停底色、折叠思考块底色、代码块顶栏 |
-| **文字与线条** | `text.primary` | `#1A1A1A` | `#F3F3F3` | 正文、标题与主按钮文字（对比度 `>= 7:1`） |
-| **文字与线条** | `text.secondary` | `#5C5C5C` | `#B3B3B3` | 元信息、时间戳、副标题与次级标签（对比度 `>= 4.5:1`） |
-| **文字与线条** | `text.muted` | `#767676` | `#8A8A8A` | 占位符与禁用状态提示 |
-| **文字与线条** | `border.hairline` | `rgba(0, 0, 0, 0.08)` | `rgba(255, 255, 255, 0.09)` | 导航分隔线、卡片与输入框 `1px` 细描边 |
-| **状态与安全** | `status.ok / warn / err` | `#107C10` / `#9D5D00` / `#C42B1C` | `#6CCB5F` / `#FCE100` / `#FF99A4` | 显存绿/黄/红护栏、网关连通态、热键冲突与错误提示 |
-| **状态与安全** | `status.offlineLock` | `#0F766E`（深青锁标） | `#2DD4BF`（亮青锁标） | 全局一键纯离线隐私锁激活态（顶栏/状态栏全局联动变色） |
+| **背景与材质** | `surface.backdrop` | 透明（Win10/离屏退回 `#F5F5F6`） | 透明（Win10/离屏退回 `#141416`） | 主窗口底层壳体（承接 Mica Alt / Mica） |
+| **背景与材质** | `surface.rail` | `#F5F5F6` | `#161618` | 左侧图标活动栏、顶栏与状态栏 |
+| **背景与材质** | `surface.sidebar` | `#FAFAFB` | `#1B1B1E` | 左右可折叠侧边栏 |
+| **背景与材质** | `surface.canvas` | `#FFFFFF` | `#141416` | 主工作区画布、控制栏底面 |
+| **背景与材质** | `surface.elevated` | `#FFFFFF` | `#222226` | 浮层面板、卡片、下拉列表与菜单 |
+| **背景与材质** | `surface.subtle` | `rgba(0, 0, 0, 0.035)` | `rgba(255, 255, 255, 0.04)` | 无描边输入框、字幕条与轻按钮底色 |
+| **背景与材质** | `surface.hover` | `rgba(0, 0, 0, 0.045)` | `rgba(255, 255, 255, 0.06)` | 列表项、幽灵按钮与图标按钮悬停态 |
+| **背景与材质** | `surface.selected` | `rgba(0, 0, 0, 0.075)` | `rgba(255, 255, 255, 0.10)` | 活动栏胶囊、侧边栏筛选/列表与字幕行中性选中态 |
+| **文字与线条** | `text.primary` | `#1A1A1A` | `#F3F3F3` | 正文、标题与选中项文字（对比度 `>= 7:1`） |
+| **文字与线条** | `text.secondary` | `#5C5C5C` | `#A1A1AA` | 元信息、时间戳、副标题与次级标签（对比度 `>= 4.5:1`） |
+| **文字与线条** | `text.muted` | `#767676` | `#82828E` | 占位符与禁用状态提示 |
+| **文字与线条** | `border.hairline` | `rgba(0, 0, 0, 0.06)` | `rgba(255, 255, 255, 0.06)` | 极轻区域分隔线（不用于按钮或列表项围框） |
+| **强调与状态** | `accent.primary` | `#3B66B8`（克制低饱和钴蓝） | `#6B92DC`（克制低饱和钴蓝） | 仅用于单一主操作 CTA 与细播放进度条 |
+| **强调与状态** | `status.ok / warn / err` | `#107C10` / `#9D5D00` / `#B35656` | `#6CCB5F` / `#E5B84B` / `#D48A8A` | 显存护栏、网关连通态与克制暗玫瑰红错误提示（`status.errHoverBg` 仅悬停危险按钮浮现） |
+| **强调与状态** | `status.offlineLock` | `#0F766E`（深青锁标） | `#2DD4BF`（亮青锁标） | 全局一键纯离线隐私锁激活态（顶栏/状态栏柔和青底联动） |
 
 ### 1.3 排版、图标与工作台流式富文本视觉规范
 
@@ -58,7 +63,7 @@
 | **高频轻浮窗**<br>*(Quick Chat / 划词翻译 / 托盘 Quick Access)* | Acrylic (`3`) 实时高斯模糊 | `DWMWCP_ROUND (2)` | 紧凑无厚重标题栏、支持置顶钉选与 `Esc` 快速收起；不抢夺无关窗口的长期焦点 |
 | **Windows 10 兼容降级** | 静默跳过 `DWMWA_SYSTEMBACKDROP_TYPE` 与圆角调用 | 纯色高质底面 + `1px` 细描边 | `WM_NCCALCSIZE`、`WM_NCHITTEST`、Aero Snap 与暗黑标题栏仍保持完整可用 |
 
-- **最小窗口尺寸与标题栏热区**：Main Dock 最小尺寸 `960×640`（逻辑像素），标题栏高度 `40px`，空白区返回 `HTCAPTION` 支持拖拽与双击最大化；非活动态窗口标题与边框自动降低对比度以符合 Win11 焦点视觉习惯。
+- **最小窗口尺寸、标题栏热区与原生子 HWND 隔离**：Main Dock 最小尺寸 `960×640`（逻辑像素），标题栏高度 `40px`，八向缩放外缘热区 `8px`（逻辑像素），空白标题栏返回 `HTCAPTION` 支持原生 Aero Snap 拖拽与双击最大化/还原，同时在客户端层保留 `QWindow.startSystemMove()` / `startSystemResize()` 兜底；构造 `QApplication` 前必须启用 `Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings`，内嵌 `mpv` 视频视口延迟申请 `WA_NativeWindow` 并启用 `WA_DontCreateNativeAncestors`，确保标题栏、侧边栏、状态栏及 `8px` 外缘缩放区绝不被任何子 `HWND` 遮挡吞噬 `WM_NCHITTEST`；非活动态窗口标题自动降低对比度。
 
 <a id="capture-hidpi"></a>
 ## 3. Per-Monitor V2 混合 HiDPI 截屏、标注与活贴图规范
@@ -114,7 +119,7 @@ Main Dock 采用 100% 纯原生 `PySide6-Essentials` Qt Widgets 实现的 **5 �
   5. **可选底部控制 / 命令栏（紧贴主面板正下方，按模块按需显隐）**：承载与主画布强关联的高频操作条——如字幕工坊的播放/暂停、进度拖拽、等宽时间戳、倍速/音量控制与 AI 字幕识别命令栏，或大模型工作台的输入指令栏。
 - **原生宿主与固定独立清单协同（[DEC-010](decisions.md#dec-010)、[DEC-022](decisions.md#dec-022)）**：
   - 字幕工坊等主流程 UI 面板直接原生渲染在 Main Dock 5 区壳内（严禁跨进程 `HWND` 嵌入其他 Qt 进程窗口），而重型 ASR 推理、`ffmpeg` 抽音轨与 `mpv.exe` 解码全部隔离在带 Windows Job Object 的独立子进程中；
-  - 仅当 `ToolManifest.standalone != "dock_only"` 时，顶栏才展示 `[拆离独立窗]`、`[生成桌面快捷方式]`、`[CLI / URI 触发查看]` 快捷动作（V1 全面开放拆离与无主窗直达）；管理型模块（`model_hub` 模型与组件下载中心、大模型完整工作台、设置热键中心、P1/P2 延伸面板）强制 `dock_only`，顶栏保持极简，**设置页严禁出现“任意工具独立运行开关”**。
+  - MVP-1 阶段默认隐藏尚未启用的顶栏 `[拆离]` / `[快捷方式]` / `[CLI/URI]` 占位按钮以保持顶栏极简；待 V1 开放拆离与直达（`show_standalone_actions=True`）时，仅对 `ToolManifest.standalone != "dock_only"` 且支持独立拆离窗的模块展示上述快捷动作，管理型模块（`model_hub`、`settings_center`、大模型完整工作台等）始终强制 `dock_only`，**设置页严禁出现“任意工具独立运行开关”**。
 - **底部常驻全局状态栏（`28px`，经 L1 SSE `<50ms` 全窗热同步）**：常显网关地址/状态灯、**一键纯离线隐私锁切换按钮**（开启时全局变青绿并带锁标）、当前驻留模型摘要、GPU 显存水位条（叠加 Sysmem 溢出预警图标）、**一键释放显存（Panic Free VRAM）**按钮及活跃后台任务计数。
 - **关闭主窗行为与品牌标识**：关闭 Main Dock 默认隐藏到托盘（保持 L0 热态守护与 L1 网关存活，同时按需优雅停止并回收内嵌 `mpv.exe` 播放子进程）；顶栏品牌标统一采用全大写 **`WIELD`** 且**不堆叠 `DEV` 横幅**（通道身份 `WIELD` / `WIELD Dev` 与版本号统一展示在窗口/应用标题、「设置 → 关于」与托盘提示，见 [DEC-024](decisions.md#dec-024)）。
 

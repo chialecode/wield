@@ -28,7 +28,7 @@ import time
 from typing import Any
 
 import httpx
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QCoreApplication, QObject, Qt, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 import shiboken6
@@ -122,6 +122,7 @@ class WieldDesktopShell(QObject):
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
+        QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings, True)
         self._base_paths = paths
         self._base_paths.ensure_dirs()
         self._launcher_exe = launcher_exe if launcher_exe is not None else resolve_launcher_exe()
@@ -138,6 +139,7 @@ class WieldDesktopShell(QObject):
 
         self._theme = WieldTheme(
             mode=self._config.theme,
+            use_system_accent=bool(self._config.follow_system_accent),
             chrome_backend=chrome_backend,
             parent=self,
         )
@@ -355,6 +357,8 @@ class WieldDesktopShell(QObject):
 
     def _apply_config_to_studio(self, cfg: WieldConfig) -> None:
         self._config = cfg.model_copy(deep=True)
+        if bool(self._config.follow_system_accent) != self._theme.use_system_accent:
+            self._theme.set_use_system_accent(bool(self._config.follow_system_accent))
         self._effective_paths = compute_effective_paths(self._base_paths, self._config)
         with contextlib.suppress(OSError):
             self._effective_paths.models.mkdir(parents=True, exist_ok=True)

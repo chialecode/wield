@@ -45,8 +45,8 @@ from wield.tools.subtitle_studio.file_model import parse_theme_color
 from wield.ui_kit.theme import WieldTheme
 
 CROSS_SEARCH_DEBOUNCE_MS = 200
-SUBTITLE_ROW_MIN_HEIGHT = 50
-SEARCH_HIT_ROW_HEIGHT = 60
+SUBTITLE_ROW_MIN_HEIGHT = 54
+SEARCH_HIT_ROW_HEIGHT = 62
 
 
 class SubtitleRoles(IntEnum):
@@ -244,11 +244,11 @@ class SubtitleItemDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex) -> QSize:
         text = str(index.data(int(SubtitleRoles.SUBTITLE_TEXT)) or "")
-        avail_w = max(140, option.rect.width() - 28) if option.rect.width() > 40 else 260
-        fm = QFontMetrics(self._text_font(option.font, False))
+        avail_w = max(140, option.rect.width() - 32) if option.rect.width() > 40 else 260
+        fm = QFontMetrics(self._text_font(option.font, True))
         bounds = fm.boundingRect(QRect(0, 0, avail_w, 1000), Qt.TextFlag.TextWordWrap, text)
-        height = max(SUBTITLE_ROW_MIN_HEIGHT, bounds.height() + 30)
-        return QSize(avail_w + 28, height)
+        height = max(SUBTITLE_ROW_MIN_HEIGHT, bounds.height() + 38)
+        return QSize(avail_w + 32, height)
 
     def paint(
         self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex
@@ -271,26 +271,26 @@ class SubtitleItemDelegate(QStyledItemDelegate):
 
         if is_active or is_selected:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(parse_theme_color(tokens.accent_subtle))
-            painter.drawRoundedRect(card_rect, 6.0, 6.0)
+            painter.setBrush(parse_theme_color(tokens.surface_selected))
+            painter.drawRoundedRect(card_rect, 8.0, 8.0)
             if is_active:
                 painter.setBrush(parse_theme_color(tokens.accent_primary))
-                bar_h = max(16.0, card_rect.height() - 12.0)
+                bar_h = max(14.0, card_rect.height() - 18.0)
                 bar_y = card_rect.y() + (card_rect.height() - bar_h) / 2.0
-                painter.drawRoundedRect(QRectF(card_rect.x() + 1.0, bar_y, 3.0, bar_h), 1.5, 1.5)
+                painter.drawRoundedRect(QRectF(card_rect.x() + 2.0, bar_y, 2.0, bar_h), 1.0, 1.0)
         elif is_hovered:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(parse_theme_color(tokens.surface_subtle))
-            painter.drawRoundedRect(card_rect, 6.0, 6.0)
+            painter.setBrush(parse_theme_color(tokens.surface_hover))
+            painter.drawRoundedRect(card_rect, 8.0, 8.0)
 
         left = int(card_rect.x()) + 12
-        width = max(40, int(card_rect.width()) - 20)
+        width = max(40, int(card_rect.width()) - 22)
 
         # Monospace timestamp line
         ts_font = self._mono_font(option.font)
         painter.setFont(ts_font)
-        painter.setPen(QColor(tokens.accent_primary if is_active else tokens.text_secondary))
-        ts_rect = QRect(left, int(card_rect.y()) + 5, width, 16)
+        painter.setPen(QColor(tokens.text_primary if is_active else tokens.text_muted))
+        ts_rect = QRect(left, int(card_rect.y()) + 6, width, 16)
         ts_prefix = "▶ " if is_active else ""
         painter.drawText(
             ts_rect,
@@ -302,7 +302,7 @@ class SubtitleItemDelegate(QStyledItemDelegate):
         txt_font = self._text_font(option.font, is_active)
         painter.setFont(txt_font)
         painter.setPen(QColor(tokens.text_primary))
-        txt_rect = QRect(left, int(card_rect.y()) + 22, width, max(18, int(card_rect.height()) - 26))
+        txt_rect = QRect(left, int(card_rect.y()) + 24, width, max(18, int(card_rect.height()) - 28))
         painter.drawText(
             txt_rect,
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
@@ -386,12 +386,12 @@ class SearchHitDelegate(QStyledItemDelegate):
         card_rect = QRectF(rect.x() + 4, rect.y() + 2, max(0, rect.width() - 8), max(0, rect.height() - 4))
         if is_selected:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(parse_theme_color(tokens.accent_subtle))
-            painter.drawRoundedRect(card_rect, 6.0, 6.0)
+            painter.setBrush(parse_theme_color(tokens.surface_selected))
+            painter.drawRoundedRect(card_rect, 8.0, 8.0)
         elif is_hovered:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(parse_theme_color(tokens.surface_subtle))
-            painter.drawRoundedRect(card_rect, 6.0, 6.0)
+            painter.setBrush(parse_theme_color(tokens.surface_hover))
+            painter.drawRoundedRect(card_rect, 8.0, 8.0)
 
         left = int(card_rect.x()) + 10
         right = int(card_rect.right()) - 10
@@ -415,15 +415,15 @@ class SearchHitDelegate(QStyledItemDelegate):
         painter.setPen(QColor(tokens.text_secondary))
         elided_name = name_fm.elidedText(hit.display_name, Qt.TextElideMode.ElideMiddle, name_w)
         painter.drawText(
-            QRect(left, int(card_rect.y()) + 6, name_w, 18),
+            QRect(left, int(card_rect.y()) + 7, name_w, 18),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             elided_name,
         )
 
         painter.setFont(ts_font)
-        painter.setPen(QColor(tokens.accent_primary))
+        painter.setPen(QColor(tokens.text_muted))
         painter.drawText(
-            QRect(right - ts_w, int(card_rect.y()) + 6, ts_w, 18),
+            QRect(right - ts_w, int(card_rect.y()) + 7, ts_w, 18),
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
             ts_text,
         )
@@ -436,7 +436,7 @@ class SearchHitDelegate(QStyledItemDelegate):
         painter.setPen(QColor(tokens.text_primary))
         elided_snip = snip_fm.elidedText(hit.text, Qt.TextElideMode.ElideRight, width)
         painter.drawText(
-            QRect(left, int(card_rect.y()) + 28, width, 22),
+            QRect(left, int(card_rect.y()) + 29, width, 22),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             elided_snip,
         )
@@ -530,8 +530,8 @@ class SubtitleRightSidebar(QWidget):
         # ---- Tab 1: Current Recording Subtitle Timeline ----
         tab1 = QWidget(self._tabs)
         t1_layout = QVBoxLayout(tab1)
-        t1_layout.setContentsMargins(8, 8, 8, 8)
-        t1_layout.setSpacing(6)
+        t1_layout.setContentsMargins(10, 10, 10, 10)
+        t1_layout.setSpacing(8)
 
         self._timeline_filter = QLineEdit(tab1)
         self._timeline_filter.setObjectName("SubtitleSearchInput")
@@ -601,8 +601,8 @@ class SubtitleRightSidebar(QWidget):
         # ---- Tab 2: Cross-File Full-Library FTS5 Search ----
         tab2 = QWidget(self._tabs)
         t2_layout = QVBoxLayout(tab2)
-        t2_layout.setContentsMargins(8, 8, 8, 8)
-        t2_layout.setSpacing(6)
+        t2_layout.setContentsMargins(10, 10, 10, 10)
+        t2_layout.setSpacing(8)
 
         self._cross_search_input = QLineEdit(tab2)
         self._cross_search_input.setObjectName("SubtitleSearchInput")

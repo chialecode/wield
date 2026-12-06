@@ -152,8 +152,16 @@ class _Win32Bindings:
 
         self.user32.IsWindow.argtypes = [wintypes.HWND]
         self.user32.IsWindow.restype = wintypes.BOOL
+        self.user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        self.user32.IsWindowVisible.restype = wintypes.BOOL
         self.user32.IsZoomed.argtypes = [wintypes.HWND]
         self.user32.IsZoomed.restype = wintypes.BOOL
+        winfunctype_ctor: Any = getattr(ctypes, "WINFUNCTYPE", None)
+        if winfunctype_ctor is None:
+            raise OSError("ctypes.WINFUNCTYPE is only available on Windows")
+        self.ENUM_CHILD_PROC: Any = winfunctype_ctor(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        self.user32.EnumChildWindows.argtypes = [wintypes.HWND, self.ENUM_CHILD_PROC, wintypes.LPARAM]
+        self.user32.EnumChildWindows.restype = wintypes.BOOL
         self.user32.GetWindowRect.argtypes = [wintypes.HWND, POINTER(wintypes.RECT)]
         self.user32.GetWindowRect.restype = wintypes.BOOL
         self.user32.ClientToScreen.argtypes = [wintypes.HWND, POINTER(wintypes.POINT)]
@@ -518,6 +526,26 @@ class WindowsChromeBackend:
         if not ok:
             return False
         return bool(hc.dwFlags & HCF_HIGHCONTRASTON)
+
+    def list_child_window_rects(self, hwnd: int) -> list[tuple[int, PhysicalRect]]:
+        if self._bindings is None or not self.is_valid_window(hwnd):
+            return []
+        b = self._bindings
+        children: list[tuple[int, PhysicalRect]] = []
+
+        def _enum_cb(child_hwnd: int, _lparam: int) -> int:
+            if child_hwnd and b.user32.IsWindowVisible(child_hwnd):
+                r = b.wintypes.RECT()
+                if b.user32.GetWindowRect(child_hwnd, byref(r)):
+                    if r.right >= r.left and r.bottom >= r.top:
+                        children.append(
+                            (int(child_hwnd), PhysicalRect(int(r.left), int(r.top), int(r.right), int(r.bottom)))
+                        )
+            return 1
+
+        cb = b.ENUM_CHILD_PROC(_enum_cb)
+        b.user32.EnumChildWindows(hwnd, cb, 0)
+        return children
 
 
 def create_window_chrome_backend() -> WindowChromeBackend:

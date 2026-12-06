@@ -13,12 +13,17 @@ from typing import TYPE_CHECKING, cast
 import pytest
 
 from wield.platform import (
+    HTBOTTOM,
+    HTBOTTOMLEFT,
     HTBOTTOMRIGHT,
     HTCAPTION,
     HTCLIENT,
     HTLEFT,
     HTMAXBUTTON,
+    HTRIGHT,
+    HTTOP,
     HTTOPLEFT,
+    HTTOPRIGHT,
     NullWindowChromeBackend,
     PhysicalRect,
 )
@@ -39,10 +44,18 @@ if TYPE_CHECKING:
 class _FakeHitTestBackend(NullWindowChromeBackend):
     """Test double simulating a live Win11 HWND geometry at 150% DPI for `WM_NCHITTEST` verification."""
 
-    def __init__(self, win_rect: PhysicalRect, *, dpi: int = 144, maximized: bool = False) -> None:
+    def __init__(
+        self,
+        win_rect: PhysicalRect,
+        *,
+        dpi: int = 144,
+        maximized: bool = False,
+        client_origin: tuple[int, int] | None = None,
+    ) -> None:
         self._win_rect = win_rect
         self._dpi = dpi
         self._maximized = maximized
+        self._client_origin = client_origin
 
     @property
     def is_supported(self) -> bool:
@@ -59,6 +72,8 @@ class _FakeHitTestBackend(NullWindowChromeBackend):
         return self._win_rect
 
     def get_client_origin_screen(self, hwnd: int) -> tuple[int, int] | None:
+        if self._client_origin is not None:
+            return self._client_origin
         return (self._win_rect.left, self._win_rect.top)
 
     def get_window_dpi(self, hwnd: int) -> int:
@@ -208,7 +223,20 @@ def test_fixed_standalone_titlebar_actions_respect_manifest(qapp) -> None:
     from wield.workbench import MainDockWindow
 
     theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
-    win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+
+    # MVP-1 default: titlebar hides inactive standalone placeholder buttons to stay ultra-clean
+    default_win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+    _register_standard_modules(default_win)
+    default_win.show()
+    qapp.processEvents()
+    assert default_win.active_module_id == "subtitle_studio"
+    assert default_win.show_standalone_actions is False
+    assert default_win.standalone_actions_visible is False
+    default_win.close()
+    default_win.deleteLater()
+
+    # V1 opt-in (`show_standalone_actions=True`): strictly gated by fixed ToolManifest
+    win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend(), show_standalone_actions=True)
     _register_standard_modules(win)
     win.show()
     qapp.processEvents()
@@ -553,14 +581,238 @@ def test_frameless_hit_test_returns_htmaxbutton_9_on_maximize_button(qapp) -> No
     assert win.compute_hit_test_for_hwnd(1, close_pt) == HTCLIENT
 
     # Empty center of titlebar drags window (HTCAPTION)
+    assert win.resize_border == 8
     assert win.compute_hit_test_for_hwnd(1, (100 + round(450 * dpr), 100 + round(20 * dpr))) == HTCAPTION
-    # Unmaximized resize hotzones
+    # Unmaximized 8-way resize hotzones (all 4 corners + all 4 edges)
     assert win.compute_hit_test_for_hwnd(1, (100, 100)) == HTTOPLEFT
-    assert win.compute_hit_test_for_hwnd(1, (102, 500)) == HTLEFT
+    assert win.compute_hit_test_for_hwnd(1, (100 + 1919, 100)) == HTTOPRIGHT
+    assert win.compute_hit_test_for_hwnd(1, (100, 100 + 1199)) == HTBOTTOMLEFT
     assert win.compute_hit_test_for_hwnd(1, (100 + 1919, 100 + 1199)) == HTBOTTOMRIGHT
+    assert win.compute_hit_test_for_hwnd(1, (102, 500)) == HTLEFT
+    assert win.compute_hit_test_for_hwnd(1, (100 + 1916, 500)) == HTRIGHT
+    assert win.compute_hit_test_for_hwnd(1, (700, 104)) == HTTOP
+    assert win.compute_hit_test_for_hwnd(1, (700, 100 + 1196)) == HTBOTTOM
 
     win.close()
     win.deleteLater()
+
+    # Maximized oversized WS_THICKFRAME rect (-12,-12) aligns titlebar top to client_origin (0,0)
+    max_backend = _FakeHitTestBackend(
+        PhysicalRect(-12, -12, 1932, 1212),
+        dpi=144,
+        maximized=True,
+        client_origin=(0, 0),
+    )
+    max_win = MainDockWindow(theme=theme, chrome_backend=max_backend)
+    _register_standard_modules(max_win)
+    max_win.resize(1280, 800)
+    max_win.show()
+    qapp.processEvents()
+    # 38 logical px (= 57 physical px at 150% DPI) is still inside the 40px titlebar!
+    assert max_win.compute_hit_test_for_hwnd(1, (round(450 * dpr), round(38 * dpr))) == HTCAPTION
+    assert max_win.compute_hit_test_for_hwnd(1, (round(450 * dpr), round(45 * dpr))) == HTCLIENT
+    max_win.close()
+    max_win.deleteLater()
+
+
+@pytest.mark.gui
+def test_frameless_native_siblings_guard_and_client_drag_resize_fallback(qapp, monkeypatch: pytest.MonkeyPatch) -> None:
+    from PySide6.QtCore import QCoreApplication, QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    from wield.core.lifecycle import configure_qt_application_attributes
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench import MainDockWindow
+
+    configure_qt_application_attributes()
+    assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings) is True
+
+    theme = WieldTheme(mode="light", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+    _register_standard_modules(win)
+    win.resize(1280, 800)
+    win.show()
+    qapp.processEvents()
+
+    assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings) is True
+
+    wh = win.windowHandle()
+    assert wh is not None
+    moves: list[bool] = []
+    resizes: list[Qt.Edge] = []
+    monkeypatch.setattr(wh, "startSystemMove", lambda: moves.append(True) or True)
+    monkeypatch.setattr(wh, "startSystemResize", lambda edges: resizes.append(edges) or True)
+
+    # 1. Left-click on empty titlebar triggers belt-and-suspenders startSystemMove()
+    press_tb = QMouseEvent(
+        QEvent.Type.MouseButtonPress,
+        QPointF(420.0, 20.0),
+        QPointF(420.0, 20.0),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    assert win._handle_client_mouse_press(press_tb.position().toPoint(), press_tb) is True
+    assert moves == [True]
+
+    # 2. Left double-click on empty titlebar calls toggle_maximize_restore()
+    toggled: list[bool] = []
+    monkeypatch.setattr(win, "toggle_maximize_restore", lambda: toggled.append(True))
+    dbl_tb = QMouseEvent(
+        QEvent.Type.MouseButtonDblClick,
+        QPointF(420.0, 20.0),
+        QPointF(420.0, 20.0),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    assert win._handle_client_mouse_dblclick(dbl_tb.position().toPoint(), dbl_tb) is True
+    assert toggled == [True]
+
+    # 3. Left-click on all 8 unmaximized 8px border zones calls startSystemResize(edges)
+    edge_samples = (
+        (2.0, 2.0, Qt.Edge.TopEdge | Qt.Edge.LeftEdge),
+        (1277.0, 2.0, Qt.Edge.TopEdge | Qt.Edge.RightEdge),
+        (2.0, 797.0, Qt.Edge.BottomEdge | Qt.Edge.LeftEdge),
+        (1277.0, 797.0, Qt.Edge.BottomEdge | Qt.Edge.RightEdge),
+        (2.0, 400.0, Qt.Edge.LeftEdge),
+        (1277.0, 400.0, Qt.Edge.RightEdge),
+        (420.0, 2.0, Qt.Edge.TopEdge),
+        (420.0, 797.0, Qt.Edge.BottomEdge),
+    )
+    for x, y, expected_edge in edge_samples:
+        ev = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            QPointF(x, y),
+            QPointF(x, y),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        assert win._handle_client_mouse_press(ev.position().toPoint(), ev) is True
+        assert resizes[-1] == expected_edge
+
+    win.close()
+    win.deleteLater()
+
+
+@pytest.mark.windows
+@pytest.mark.hardware
+def test_real_win11_frameless_zero_blocking_child_hwnds_and_nchittest(tmp_path) -> None:
+    """Real Windows 11 desktop verification: 0 child HWNDs cover titlebar/edges & WM_NCHITTEST works."""
+    if sys.platform != "win32":
+        pytest.skip("Windows-only real desktop Win32 WM_NCHITTEST verification")
+
+    import subprocess
+
+    script = f"""
+import ctypes, os, sys
+from pathlib import Path
+from PySide6.QtCore import QCoreApplication, Qt
+from PySide6.QtWidgets import QApplication
+from wield.core.lifecycle import configure_qt_application_attributes
+from wield.core.paths import resolve_paths
+from wield.platform import (
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTMAXBUTTON,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, WM_NCHITTEST,
+    WindowsChromeBackend, pack_lparam_screen_pos,
+)
+from wield.workbench.app_shell import WieldDesktopShell
+
+configure_qt_application_attributes()
+assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings) is True
+app = QApplication([])
+paths = resolve_paths(channel="wield-dev-test", env={{"WIELD_HOME": str(Path({str(tmp_path)!r}) / "home")}})
+paths.ensure_dirs()
+backend = WindowsChromeBackend()
+shell = WieldDesktopShell(
+    paths=paths,
+    hide_on_close=False,
+    chrome_backend=backend,
+    auto_start_gateway=False,
+)
+dock = shell.main_dock
+dock.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+dock.resize(1280, 800)
+dock.move(80, 80)
+dock.show()
+app.processEvents()
+app.processEvents()
+
+try:
+    hwnd = int(dock.winId())
+    win_rect = backend.get_window_rect(hwnd)
+    assert win_rect is not None
+    dpi = backend.get_window_dpi(hwnd)
+    dpr = max(1.0, dpi / 96.0)
+    border_px = max(1, round(dock.resize_border * dpr))
+    titlebar_px = max(1, round(40 * dpr))
+
+    # 1. Idle: ZERO native child HWNDs inside MainDockWindow!
+    idle_children = backend.list_child_window_rects(hwnd)
+    assert idle_children == [], f"Expected 0 child HWNDs at idle, found {{idle_children}}"
+
+    # 2. Even after lazily allocating mpv native video surface, ZERO child HWNDs cover titlebar or 8px edges!
+    vid_wid = shell.subtitle_studio.main_widget.native_wid_if_valid()
+    app.processEvents()
+    assert vid_wid is not None and vid_wid > 0
+    active_children = backend.list_child_window_rects(hwnd)
+    assert len(active_children) <= 1, f"Sibling promotion regressed! child HWNDs={{active_children}}"
+    for child_hwnd, crect in active_children:
+        assert crect.top >= win_rect.top + titlebar_px, (
+            f"Child {{child_hwnd}} covers titlebar: {{crect}} vs {{win_rect}}"
+        )
+        assert crect.left >= win_rect.left + border_px, f"Child {{child_hwnd}} covers left edge"
+        assert crect.right <= win_rect.right - border_px, f"Child {{child_hwnd}} covers right edge"
+        assert crect.bottom <= win_rect.bottom - border_px, f"Child {{child_hwnd}} covers bottom edge"
+
+    # 3. Live SendMessageW(hwnd, WM_NCHITTEST, ...) returns HTCAPTION, HTMAXBUTTON, and all 8 resize edges!
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+    user32.SendMessageW.restype = ctypes.c_ssize_t
+
+    def hit(px: int, py: int) -> int:
+        return int(user32.SendMessageW(hwnd, WM_NCHITTEST, 0, pack_lparam_screen_pos(px, py)))
+
+    mid_x = (win_rect.left + win_rect.right) // 2
+    mid_y = (win_rect.top + win_rect.bottom) // 2
+    assert hit(win_rect.left + 1, win_rect.top + 1) == HTTOPLEFT
+    assert hit(win_rect.right - 2, win_rect.top + 1) == HTTOPRIGHT
+    assert hit(win_rect.left + 1, win_rect.bottom - 2) == HTBOTTOMLEFT
+    assert hit(win_rect.right - 2, win_rect.bottom - 2) == HTBOTTOMRIGHT
+    assert hit(win_rect.left + 2, mid_y) == HTLEFT
+    assert hit(win_rect.right - 2, mid_y) == HTRIGHT
+    assert hit(mid_x, win_rect.top + 2) == HTTOP
+    assert hit(mid_x, win_rect.bottom - 2) == HTBOTTOM
+    assert hit(mid_x, win_rect.top + round(22 * dpr)) == HTCAPTION
+
+    client_origin = backend.get_client_origin_screen(hwnd) or (win_rect.left, win_rect.top)
+    max_btn = dock._max_button_widget
+    max_pt = max_btn.mapTo(dock, max_btn.rect().center())
+    max_phys = (client_origin[0] + round(max_pt.x() * dpr), client_origin[1] + round(max_pt.y() * dpr))
+    assert hit(*max_phys) == HTMAXBUTTON
+finally:
+    shell.close_all(shutdown_gateway=False)
+    app.processEvents()
+"""
+    env = dict(os.environ)
+    env.pop("QT_QPA_PLATFORM", None)
+    env.pop("WIELD_QUIET", None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONUTF8"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout=30.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Real Win11 WM_NCHITTEST probe failed:\n{proc.stdout}\n{proc.stderr}"
 
 
 @pytest.mark.gui

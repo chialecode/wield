@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPaintEvent
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
 from wield.ui_kit.icons import ColorResolver, make_tinted_icon
@@ -26,7 +26,7 @@ def make_theme_icon_resolver(
     *,
     normal_attr: str = "text_secondary",
     active_attr: str = "text_primary",
-    checked_attr: str = "accent_primary",
+    checked_attr: str = "text_primary",
     disabled_attr: str = "text_muted",
     checked_getter: Callable[[], bool] | None = None,
 ) -> ColorResolver:
@@ -61,12 +61,14 @@ class WieldIconButton(QToolButton):
         icon_size: int = 16,
         min_hit_size: int = 32,
         object_name: str = "WieldIconButton",
+        active_attr: str = "text_primary",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._theme = theme
         self._icon_name = icon_name
         self._icon_size = icon_size
+        self._active_attr = active_attr
 
         self.setObjectName(object_name)
         self.setAutoRaise(False)
@@ -97,8 +99,8 @@ class WieldIconButton(QToolButton):
         resolver = make_theme_icon_resolver(
             self._theme,
             normal_attr="text_secondary",
-            active_attr="text_primary",
-            checked_attr="accent_primary",
+            active_attr=self._active_attr,
+            checked_attr="text_primary",
             disabled_attr="text_muted",
             checked_getter=self.isChecked if self.isCheckable() else None,
         )
@@ -113,7 +115,7 @@ class WieldIconButton(QToolButton):
 
 
 class WieldActivityRailButton(QPushButton):
-    """52px activity rail module switch button with Win11 Fluent left accent indicator pill."""
+    """52px activity rail module switch button styled as a calm borderless neutral pill."""
 
     def __init__(
         self,
@@ -156,7 +158,7 @@ class WieldActivityRailButton(QPushButton):
             self._theme,
             normal_attr="text_secondary",
             active_attr="text_primary",
-            checked_attr="accent_primary",
+            checked_attr="text_primary",
             disabled_attr="text_muted",
             checked_getter=self.isChecked,
         )
@@ -168,19 +170,6 @@ class WieldActivityRailButton(QPushButton):
 
     def _on_toggled(self, _checked: bool) -> None:
         self.update()
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        super().paintEvent(event)
-        if not self.isChecked():
-            return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(self._theme.tokens.accent_primary))
-        bar_height = 20.0
-        y = (self.height() - bar_height) / 2.0
-        painter.drawRoundedRect(QRectF(1.0, y, 3.0, bar_height), 1.5, 1.5)
-        painter.end()
 
 
 class WieldPaneHeader(QFrame):

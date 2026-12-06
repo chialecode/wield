@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, Qt, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QPalette
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -66,12 +66,17 @@ def should_ignore_playback_shortcut(focus_widget: QWidget | None, event: QKeyEve
 
 
 class _NativeVideoSurface(QWidget):
-    """Native child HWND host for arm's-length `mpv.exe --wid` playback (zero WebView / QtMultimedia)."""
+    """Lazy native child HWND host for arm's-length `mpv.exe --wid` playback (zero WebView / QtMultimedia).
+
+    Defers `WA_NativeWindow` until an actual desktop `mpv` session requests `--wid`, and strictly
+    pairs `WA_DontCreateNativeAncestors` + `AA_DontCreateNativeWidgetSiblings` so sibling/ancestor
+    chrome widgets (titlebar, sidebars, status bar) are NEVER promoted to native child `HWND`s.
+    """
 
     def __init__(self, *, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("SubtitleVideoSurface")
-        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors, True)
         self.setAutoFillBackground(True)
         self.setMinimumSize(320, 220)
@@ -106,10 +111,21 @@ class _NativeVideoSurface(QWidget):
         self._overlay_meta.setPalette(meta_pal)
         layout.addWidget(self._overlay_meta)
 
+    def has_native_window(self) -> bool:
+        """Return True iff this surface already owns a valid native desktop window handle."""
+        if not self.testAttribute(Qt.WidgetAttribute.WA_NativeWindow):
+            return False
+        wid = int(self.internalWinId())
+        return wid > 0 and is_valid_native_window(wid)
+
     def native_wid_if_valid(self) -> int | None:
-        """Return native OS window handle iff running on a real desktop display (never offscreen)."""
+        """Lazily allocate & return native OS window handle iff on a real desktop display."""
         if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
             return None
+        QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors, True)
+        if not self.testAttribute(Qt.WidgetAttribute.WA_NativeWindow):
+            self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
         wid = int(self.winId())
         return wid if is_valid_native_window(wid) else None
 
@@ -181,15 +197,15 @@ class SubtitlePlayerPanel(QWidget):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(8)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(10)
 
-        # ---- Top Media Info Bar ----
+        # ---- Top Media Info Bar (borderless quiet header) ----
         self._info_bar = QFrame(self)
         self._info_bar.setObjectName("SubtitleMediaInfoBar")
-        self._info_bar.setFixedHeight(38)
+        self._info_bar.setFixedHeight(32)
         info_layout = QHBoxLayout(self._info_bar)
-        info_layout.setContentsMargins(10, 0, 10, 0)
+        info_layout.setContentsMargins(4, 0, 4, 0)
         info_layout.setSpacing(10)
 
         self._media_title = QLabel("未选择录播", self._info_bar)
@@ -204,7 +220,7 @@ class SubtitlePlayerPanel(QWidget):
         self._media_status_badge = QLabel("○ 未转写", self._info_bar)
         self._media_status_badge.setObjectName("SubtitleStatusPill")
         self._media_status_badge.setProperty("transcriptStatus", "untranscribed")
-        info_layout.addWidget(self._media_status_badge, 0)
+        info_layout.addWidget(self._media_status_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         layout.addWidget(self._info_bar)
 
@@ -234,7 +250,7 @@ class SubtitlePlayerPanel(QWidget):
         self._viewport_frame = QFrame(self)
         self._viewport_frame.setObjectName("SubtitleViewportFrame")
         vp_layout = QVBoxLayout(self._viewport_frame)
-        vp_layout.setContentsMargins(1, 1, 1, 1)
+        vp_layout.setContentsMargins(0, 0, 0, 0)
         vp_layout.setSpacing(0)
 
         self._viewport_stack = QStackedWidget(self._viewport_frame)
@@ -287,13 +303,13 @@ class SubtitlePlayerPanel(QWidget):
         vp_layout.addWidget(self._viewport_stack)
         layout.addWidget(self._viewport_frame, 1)
 
-        # ---- Live Active-Subtitle Caption Strip ----
+        # ---- Live Active-Subtitle Caption Strip (borderless tonal strip) ----
         self._caption_strip = QFrame(self)
         self._caption_strip.setObjectName("SubtitleCaptionStrip")
-        self._caption_strip.setMinimumHeight(64)
-        self._caption_strip.setMaximumHeight(112)
+        self._caption_strip.setMinimumHeight(68)
+        self._caption_strip.setMaximumHeight(116)
         cap_layout = QHBoxLayout(self._caption_strip)
-        cap_layout.setContentsMargins(14, 10, 14, 10)
+        cap_layout.setContentsMargins(16, 12, 16, 12)
         cap_layout.setSpacing(12)
 
         self._caption_time = QLabel("[--:--:--]", self._caption_strip)
@@ -396,7 +412,7 @@ class SubtitlePlayerPanel(QWidget):
 
     def _refresh_viewport_overlay(self) -> None:
         # When real desktop mpv renders onto a native HWND, hide the placeholder overlay cleanly.
-        real_native_mpv = (not self._uses_injected_player) and (self.native_wid_if_valid() is not None)
+        real_native_mpv = (not self._uses_injected_player) and self._video_surface.has_native_window()
         if real_native_mpv and self._snapshot.state in {
             PlaybackState.LOADING,
             PlaybackState.PLAYING,
@@ -417,10 +433,10 @@ class SubtitlePlayerPanel(QWidget):
         state_map = {
             PlaybackState.IDLE: "就绪",
             PlaybackState.LOADING: "正在加载媒体...",
-            PlaybackState.PLAYING: "▶ 正在播放",
-            PlaybackState.PAUSED: "⏸ 已暂停",
-            PlaybackState.ENDED: "⏹ 播放结束",
-            PlaybackState.ERROR: "▲ 播放异常",
+            PlaybackState.PLAYING: "正在播放",
+            PlaybackState.PAUSED: "已暂停",
+            PlaybackState.ENDED: "播放结束",
+            PlaybackState.ERROR: "播放异常",
         }
         state_text = state_map.get(self._snapshot.state, "就绪")
         pos = format_time_hms(self._snapshot.position_ms)
