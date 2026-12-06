@@ -166,9 +166,22 @@ def test_main_dock_geometry_regions_and_registration_contract(qapp) -> None:
     assert win.activity_rail.width() == ACTIVITY_RAIL_WIDTH == 52
     assert win.status_bar.height() == STATUS_BAR_HEIGHT == 28
 
-    # Zero DEV banner in titlebar (docs/ui.md#layout)
+    # ALL-CAPS brand title and zero DEV banner in titlebar (docs/ui.md#layout, DEC-024)
+    assert win._brand_title_label.text() == "WIELD"
+    assert win.windowTitle() == "WIELD — 字幕工坊"
     for label in win.titlebar.findChildren(QLabel):
         assert "DEV" not in label.text().upper()
+
+    # Optional dev channel window title prefix keeps titlebar brand strictly ALL-CAPS "WIELD"
+    dev_win = MainDockWindow(
+        theme=theme,
+        chrome_backend=NullWindowChromeBackend(),
+        window_title_prefix="WIELD Dev",
+    )
+    assert dev_win.windowTitle() == "WIELD Dev"
+    assert dev_win._brand_title_label.text() == "WIELD"
+    dev_win.close()
+    dev_win.deleteLater()
 
     assert win.registered_module_ids() == ("subtitle_studio", "model_hub", "settings_center")
     assert win.active_module_id == "subtitle_studio"

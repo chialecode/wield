@@ -128,6 +128,7 @@ class MainDockWindow(WieldFramelessChrome):
         chrome_backend: WindowChromeBackend | None = None,
         backdrop: BackdropKind = "mica_alt",
         hide_on_close: bool = False,
+        window_title_prefix: str = "WIELD",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(
@@ -138,7 +139,8 @@ class MainDockWindow(WieldFramelessChrome):
             hide_on_close=hide_on_close,
             parent=parent,
         )
-        self.setWindowTitle("Wield")
+        self._window_title_prefix = window_title_prefix.strip() or "WIELD"
+        self.setWindowTitle(self._window_title_prefix)
         self.setMinimumSize(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
         self.resize(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
 
@@ -178,7 +180,7 @@ class MainDockWindow(WieldFramelessChrome):
         self._brand_icon_label.setFixedSize(18, 18)
         tb_layout.addWidget(self._brand_icon_label, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._brand_title_label = QLabel("Wield", self._titlebar)
+        self._brand_title_label = QLabel("WIELD", self._titlebar)
         self._brand_title_label.setObjectName("WieldBrandTitle")
         tb_layout.addWidget(self._brand_title_label, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -353,7 +355,7 @@ class MainDockWindow(WieldFramelessChrome):
         main_layout.setSpacing(0)
         self._main_stack = QStackedWidget(self._main_panel_frame)
         self._default_empty_main = WieldEmptyState(
-            "Wield 原生工作台已就绪",
+            "WIELD 原生工作台已就绪",
             "通过 register_module() 挂载字幕工坊、模型与组件中心或设置模块。",
             icon_name="wield_brand",
             theme=self._theme,
@@ -680,7 +682,7 @@ class MainDockWindow(WieldFramelessChrome):
         btn.blockSignals(False)
 
         self._module_title_label.setText(reg.title)
-        self.setWindowTitle(f"Wield — {reg.title}")
+        self.setWindowTitle(f"{self._window_title_prefix} — {reg.title}")
 
         # Fixed Selective Standalone enforcement (Hard Redline #4, docs/ui.md#layout):
         # ONLY show standalone titlebar controls for fixed standalone manifests that support
