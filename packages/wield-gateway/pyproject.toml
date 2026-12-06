@@ -12,8 +12,13 @@ dependencies = [
   "wield-sdk",
   "fastapi>=0.115,<1",
   "uvicorn>=0.32,<1",
-  "httpx>=0.27,<1",
+  "httpx>=0.28,<1",
+  "httpx-sse>=0.4,<1",
   "pydantic>=2.9,<3",
+  "psutil>=6.1",
+  "filelock>=3.16",
+  "python-multipart>=0.0.18",
+  "nvidia-ml-py>=12.560; sys_platform == 'win32'",
 ]
 
 [tool.uv.sources]

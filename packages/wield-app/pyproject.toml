@@ -11,6 +11,14 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
   "wield-sdk",
   "platformdirs>=4.3,<5",
+  "PySide6-Essentials>=6.8.3",
+  "httpx>=0.28,<1",
+  "httpx-sse>=0.4,<1",
+  "tomlkit>=0.13",
+  "psutil>=6.1",
+  "filelock>=3.16",
+  "watchfiles>=1.0",
+  "comtypes>=1.4; sys_platform == 'win32'",
 ]
 
 [project.scripts]

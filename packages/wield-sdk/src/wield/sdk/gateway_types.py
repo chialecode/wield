@@ -7,10 +7,29 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
+from wield.sdk.events import GatewayEventKind
+
 DEFAULT_GATEWAY_HOST = "127.0.0.1"
 DEFAULT_GATEWAY_PORT = 11480
 GATEWAY_HEALTH_PATH = "/healthz"
 GATEWAY_EVENTS_PATH = "/internal/events"
+GATEWAY_VRAM_STATUS_PATH = "/internal/vram/status"
+GATEWAY_VRAM_PANIC_FREE_PATH = "/internal/vram/panic-free"
+GATEWAY_PRIVACY_LOCK_PATH = "/internal/privacy-lock"
+GATEWAY_ASR_JOBS_PATH = "/internal/asr/jobs"
+GATEWAY_ASSETS_PATH = "/internal/assets"
+
+SSE_EVENT_KINDS: tuple[GatewayEventKind, ...] = (
+    GatewayEventKind.ASR_JOB_STARTED,
+    GatewayEventKind.ASR_SEGMENT_READY,
+    GatewayEventKind.ASR_JOB_COMPLETED,
+    GatewayEventKind.ASR_JOB_FAILED,
+    GatewayEventKind.ASSET_DOWNLOAD_PROGRESS,
+    GatewayEventKind.ASSET_DOWNLOAD_COMPLETED,
+    GatewayEventKind.ASSET_DOWNLOAD_FAILED,
+    GatewayEventKind.VRAM_UPDATED,
+    GatewayEventKind.PRIVACY_LOCK_CHANGED,
+)
 
 HealthStatus = Literal["ok", "degraded"]
 LaunchOrigin = Literal["core", "standalone", "cli"]
@@ -71,7 +90,7 @@ class GatewayHealth:
         raw_status = str(payload.get("status", "degraded"))
         status: HealthStatus = "ok" if raw_status == "ok" else "degraded"
         raw_pid = payload.get("pid", 0)
-        pid = int(raw_pid) if isinstance(raw_pid, int | str) else 0
+        pid = int(raw_pid) if isinstance(raw_pid, int | str) and not isinstance(raw_pid, bool) else 0
         return cls(
             status=status,
             version=str(payload.get("version", "")),
@@ -124,10 +143,36 @@ class GatewayDiscovery:
         raw_ctime = payload.get("create_time", 0.0)
         return cls(
             host=str(payload.get("host", DEFAULT_GATEWAY_HOST)),
-            port=int(raw_port) if isinstance(raw_port, int | str) else DEFAULT_GATEWAY_PORT,
-            pid=int(raw_pid) if isinstance(raw_pid, int | str) else 0,
-            create_time=float(raw_ctime) if isinstance(raw_ctime, int | float | str) else 0.0,
+            port=int(raw_port)
+            if isinstance(raw_port, int | str) and not isinstance(raw_port, bool)
+            else DEFAULT_GATEWAY_PORT,
+            pid=int(raw_pid) if isinstance(raw_pid, int | str) and not isinstance(raw_pid, bool) else 0,
+            create_time=float(raw_ctime)
+            if isinstance(raw_ctime, int | float | str) and not isinstance(raw_ctime, bool)
+            else 0.0,
             instance_id=str(payload.get("instance_id", "")),
             channel=str(payload.get("channel", "wield-dev")),
             launched_by=launched_by,
         )
+
+
+__all__ = [
+    "CapabilitySlot",
+    "DEFAULT_GATEWAY_HOST",
+    "DEFAULT_GATEWAY_PORT",
+    "GATEWAY_ASR_JOBS_PATH",
+    "GATEWAY_ASSETS_PATH",
+    "GATEWAY_EVENTS_PATH",
+    "GATEWAY_HEALTH_PATH",
+    "GATEWAY_PRIVACY_LOCK_PATH",
+    "GATEWAY_VRAM_PANIC_FREE_PATH",
+    "GATEWAY_VRAM_STATUS_PATH",
+    "GatewayDiscovery",
+    "GatewayEventKind",
+    "GatewayHealth",
+    "HealthStatus",
+    "LaunchOrigin",
+    "RoutingPolicy",
+    "SSE_EVENT_KINDS",
+    "SlotResidency",
+]

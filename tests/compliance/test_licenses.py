@@ -167,6 +167,17 @@ CROSS_PLATFORM_LOCKED_LICENSES: Mapping[tuple[str, str], DistributionLicenseReco
         version="0.4.6",
         classifiers=("License :: OSI Approved :: BSD License",),
     ),
+    ("comtypes", "1.5.0"): DistributionLicenseRecord(
+        name="comtypes",
+        version="1.5.0",
+        license_expression="MIT",
+    ),
+    ("nvidia-ml-py", "13.615.71"): DistributionLicenseRecord(
+        name="nvidia-ml-py",
+        version="13.615.71",
+        license_header="BSD",
+        classifiers=("License :: OSI Approved :: BSD License",),
+    ),
 }
 
 
