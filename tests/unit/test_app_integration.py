@@ -658,6 +658,43 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
     # Verify SQLite WAL checkpoint left a valid readable workspace database.
     assert (paths.workspace / "workspace.db").is_file()
 
+    # 3. Verify AA_DontCreateNativeWidgetSiblings + restrained default accent (not hijacked by #E81123).
+    from PySide6.QtCore import Qt
+
+    from wield.ui_kit.tokens import DEFAULT_ACCENT_DARK, DEFAULT_ACCENT_LIGHT
+
+    assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings) is True
+
+    class _RedAccentBackend(NullWindowChromeBackend):
+        def read_system_accent_hex(self) -> str | None:
+            return "#E81123"
+
+    paths_red = _make_paths(tmp_path / "run_red")
+    save_config(WieldConfig(theme="light", follow_system_accent=False), config_path_for(paths_red))
+    shell_red = WieldDesktopShell(
+        paths=paths_red,
+        version="0.1.0-dev.202612061400",
+        launcher_exe=fake_launcher,
+        hide_on_close=True,
+        chrome_backend=_RedAccentBackend(),
+        backdrop="none",
+        auto_start_gateway=False,
+    )
+    try:
+        assert shell_red.config.follow_system_accent is False
+        assert shell_red.theme.use_system_accent is False
+        assert shell_red.theme.tokens.accent_primary == DEFAULT_ACCENT_LIGHT
+        assert shell_red.main_dock.standalone_actions_visible is False
+        assert (
+            shell_red.subtitle_studio.main_widget.video_surface.testAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+            is False
+        )
+        shell_red.theme.set_mode("dark", app=app)
+        assert shell_red.theme.tokens.accent_primary == DEFAULT_ACCENT_DARK
+    finally:
+        shell_red.close_all(shutdown_gateway=False)
+        QCoreApplication.processEvents()
+
 
 @pytest.mark.gui
 def test_wield_desktop_shell_end_to_end_offscreen(tmp_path: Path) -> None:

@@ -245,7 +245,14 @@ class GlobalStatusBar(QFrame):
             )
 
         self._panic_vram_button.setIcon(
-            make_tinted_icon("vram", make_theme_icon_resolver(self._theme, normal_attr="text_secondary"))
+            make_tinted_icon(
+                "vram",
+                make_theme_icon_resolver(
+                    self._theme,
+                    normal_attr="text_secondary",
+                    active_attr="status_err",
+                ),
+            )
         )
 
         for btn in (self._left_pane_btn, self._bottom_pane_btn, self._right_pane_btn):
@@ -254,7 +261,7 @@ class GlobalStatusBar(QFrame):
                 self._theme,
                 normal_attr="text_secondary",
                 active_attr="text_primary",
-                checked_attr="accent_primary",
+                checked_attr="text_primary",
                 checked_getter=btn.isChecked,
             )
             btn.setIcon(make_tinted_icon(icon_name, resolver))

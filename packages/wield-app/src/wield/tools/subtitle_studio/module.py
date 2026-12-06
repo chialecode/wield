@@ -46,56 +46,103 @@ MODULE_ICON = "subtitle_studio"
 
 
 def compile_subtitle_studio_qss(tokens: WieldColorTokens) -> str:
-    """Compile Subtitle Studio module QSS strictly from `WieldColorTokens` (zero hardcoded hexes)."""
+    """Compile calm, border-light Subtitle Studio QSS strictly from `WieldColorTokens`."""
     t = tokens
     return f"""
 QLineEdit#SubtitleSearchInput,
 QComboBox#SubtitleComboBox {{
-    background-color: {t.surface_elevated};
+    background-color: {t.surface_subtle};
     color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 6px;
-    padding: 4px 8px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 5px 10px;
     font-size: 13px;
+}}
+
+QLineEdit#SubtitleSearchInput:hover,
+QComboBox#SubtitleComboBox:hover {{
+    background-color: {t.surface_hover};
 }}
 
 QLineEdit#SubtitleSearchInput:focus,
 QComboBox#SubtitleComboBox:focus {{
+    background-color: {t.surface_elevated};
+    border: 1px solid {t.border_strong};
+}}
+
+QComboBox#SubtitleFlatComboBox {{
+    background: transparent;
+    color: {t.text_secondary};
+    border: none;
+    border-radius: 7px;
+    padding: 4px 8px;
+    font-size: 12px;
+}}
+
+QComboBox#SubtitleFlatComboBox:hover {{
+    background-color: {t.surface_hover};
+    color: {t.text_primary};
+}}
+
+QComboBox#SubtitleFlatComboBox:focus {{
     border: 2px solid {t.accent_primary};
 }}
 
-QComboBox#SubtitleComboBox::drop-down {{
+QComboBox#SubtitleComboBox::drop-down,
+QComboBox#SubtitleFlatComboBox::drop-down {{
     border: none;
     width: 16px;
 }}
 
-QComboBox#SubtitleComboBox QAbstractItemView {{
+QComboBox#SubtitleComboBox QAbstractItemView,
+QComboBox#SubtitleFlatComboBox QAbstractItemView {{
     background-color: {t.surface_elevated};
     color: {t.text_primary};
-    border: 1px solid {t.border_strong};
-    selection-background-color: {t.accent_subtle};
+    border: 1px solid {t.border_hairline};
+    border-radius: 8px;
+    selection-background-color: {t.surface_selected};
     selection-color: {t.text_primary};
 }}
 
 QPushButton#SubtitleFilterChip {{
-    background-color: {t.surface_subtle};
+    background: transparent;
     color: {t.text_secondary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 5px;
-    padding: 2px 6px;
+    border: none;
+    border-radius: 7px;
+    padding: 3px 8px;
     font-size: 12px;
+    font-weight: 500;
 }}
 
 QPushButton#SubtitleFilterChip:hover {{
+    background-color: {t.surface_hover};
     color: {t.text_primary};
-    border: 1px solid {t.border_strong};
 }}
 
 QPushButton#SubtitleFilterChip:checked {{
-    background-color: {t.accent_subtle};
-    color: {t.accent_primary};
-    border: 1px solid {t.accent_primary};
+    background-color: {t.surface_selected};
+    color: {t.text_primary};
+    border: none;
     font-weight: 600;
+}}
+
+QPushButton#SubtitleGhostButton {{
+    background: transparent;
+    color: {t.text_secondary};
+    border: none;
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+QPushButton#SubtitleGhostButton:hover {{
+    background-color: {t.surface_hover};
+    color: {t.text_primary};
+}}
+
+QPushButton#SubtitleGhostButton:disabled {{
+    color: {t.text_muted};
 }}
 
 QListView#SubtitleFileListView,
@@ -112,13 +159,12 @@ QFrame#SubtitleSidebarFooter {{
 }}
 
 QFrame#SubtitleMediaInfoBar {{
-    background-color: {t.surface_elevated};
-    border: 1px solid {t.border_hairline};
-    border-radius: 8px;
+    background: transparent;
+    border: none;
 }}
 
 QLabel#SubtitleMediaTitle {{
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 600;
     color: {t.text_primary};
     background: transparent;
@@ -126,40 +172,44 @@ QLabel#SubtitleMediaTitle {{
 
 QLabel#SubtitleStatusPill {{
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
     padding: 2px 8px;
-    border-radius: 4px;
+    border-radius: 6px;
     background-color: {t.surface_subtle};
     color: {t.text_secondary};
-    border: 1px solid {t.border_hairline};
+    border: none;
 }}
 
 QLabel#SubtitleStatusPill[transcriptStatus="completed"] {{
     color: {t.status_ok};
-    border: 1px solid {t.status_ok};
 }}
 
 QLabel#SubtitleStatusPill[transcriptStatus="running"] {{
     color: {t.accent_primary};
     background-color: {t.accent_subtle};
-    border: 1px solid {t.accent_primary};
 }}
 
 QLabel#SubtitleStatusPill[transcriptStatus="failed"] {{
     color: {t.status_err};
-    border: 1px solid {t.status_err};
+    background-color: {t.status_err_hover_bg};
 }}
 
 QFrame#SubtitleNoticeBar {{
-    background-color: {t.surface_elevated};
-    border: 1px solid {t.status_warn};
+    background-color: {t.surface_subtle};
+    border: none;
     border-radius: 8px;
 }}
 
 QFrame#SubtitleViewportFrame {{
-    background-color: {t.surface_solid_backdrop};
-    border: 1px solid {t.border_hairline};
-    border-radius: 8px;
+    background-color: {t.surface_video_stage};
+    border: none;
+    border-radius: 10px;
+}}
+
+QWidget#SubtitleVideoSurface {{
+    background-color: {t.surface_video_stage};
+    border: none;
+    border-radius: 10px;
 }}
 
 QLabel#SubtitleViewportOverlayTitle {{
@@ -177,23 +227,24 @@ QLabel#SubtitleViewportOverlayMeta {{
 }}
 
 QFrame#SubtitleCaptionStrip {{
-    background-color: {t.surface_elevated};
-    border: 1px solid {t.border_hairline};
-    border-radius: 8px;
+    background-color: {t.surface_subtle};
+    border: none;
+    border-radius: 10px;
 }}
 
 QLabel#SubtitleCaptionTime {{
     font-family: {MONO_FONT_FAMILY};
     font-size: 12px;
     font-weight: 600;
-    color: {t.accent_primary};
-    background-color: {t.accent_subtle};
-    border-radius: 5px;
-    padding: 4px 8px;
+    color: {t.text_secondary};
+    background-color: {t.surface_selected};
+    border: none;
+    border-radius: 6px;
+    padding: 3px 8px;
 }}
 
 QLabel#SubtitleCaptionText {{
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 600;
     color: {t.text_primary};
     background: transparent;
@@ -206,34 +257,42 @@ QLabel#SubtitleCaptionText[empty="true"] {{
 }}
 
 QFrame#SubtitleControlBar {{
-    background-color: {t.surface_elevated};
+    background-color: {t.surface_canvas};
 }}
 
 QPushButton#SubtitleTransportButton,
 QToolButton#SubtitleExportButton {{
-    background-color: {t.surface_subtle};
-    color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 6px;
-    padding: 3px 6px;
+    background: transparent;
+    color: {t.text_secondary};
+    border: none;
+    border-radius: 7px;
+    padding: 4px 8px;
     font-size: 12px;
+    font-weight: 500;
+}}
+
+QToolButton#SubtitleExportButton::menu-indicator {{
+    image: none;
+    width: 0px;
 }}
 
 QPushButton#SubtitleTransportButton:hover,
 QToolButton#SubtitleExportButton:hover {{
-    border: 1px solid {t.border_strong};
+    background-color: {t.surface_hover};
+    color: {t.text_primary};
 }}
 
 QPushButton#SubtitleTransportButton:checked {{
-    background-color: {t.accent_subtle};
-    color: {t.accent_primary};
-    border: 1px solid {t.accent_primary};
+    background-color: {t.surface_selected};
+    color: {t.text_primary};
+    border: none;
 }}
 
 QPushButton#SubtitleTransportButton:focus,
 QToolButton#SubtitleExportButton:focus,
 QPushButton#SubtitleWarnButton:focus,
-QPushButton#SubtitleFollowButton:focus {{
+QPushButton#SubtitleFollowButton:focus,
+QPushButton#SubtitleGhostButton:focus {{
     border: 2px solid {t.accent_primary};
     outline: none;
 }}
@@ -241,19 +300,23 @@ QPushButton#SubtitleFollowButton:focus {{
 QPushButton#SubtitleWarnButton {{
     background-color: {t.surface_subtle};
     color: {t.status_warn};
-    border: 1px solid {t.status_warn};
-    border-radius: 6px;
-    padding: 3px 7px;
+    border: none;
+    border-radius: 7px;
+    padding: 4px 10px;
     font-size: 12px;
     font-weight: 600;
+}}
+
+QPushButton#SubtitleWarnButton:hover {{
+    background-color: {t.surface_hover};
 }}
 
 QPushButton#SubtitlePrimaryCta {{
     background-color: {t.accent_primary};
     color: {t.accent_text};
-    border: 1px solid transparent;
-    border-radius: 6px;
-    padding: 4px 10px;
+    border: none;
+    border-radius: 7px;
+    padding: 5px 14px;
     font-size: 12px;
     font-weight: 600;
 }}
@@ -272,50 +335,79 @@ QPushButton#SubtitlePrimaryCta:focus {{
 }}
 
 QPushButton#SubtitlePrimaryCta[transcribing="true"] {{
-    background-color: {t.status_err};
-    color: {t.accent_text};
+    background-color: {t.surface_selected};
+    color: {t.text_primary};
+    border: none;
+}}
+
+QPushButton#SubtitlePrimaryCta[transcribing="true"]:hover {{
+    background-color: {t.status_err_hover_bg};
+    color: {t.status_err};
 }}
 
 QSlider#SubtitleTimelineSlider::groove:horizontal,
 QSlider#SubtitleVolumeSlider::groove:horizontal {{
     height: 4px;
-    background-color: {t.border_strong};
+    background-color: {t.surface_selected};
     border-radius: 2px;
 }}
 
-QSlider#SubtitleTimelineSlider::sub-page:horizontal,
+QSlider#SubtitleTimelineSlider::sub-page:horizontal {{
+    background-color: {t.accent_primary};
+    border-radius: 2px;
+}}
+
 QSlider#SubtitleVolumeSlider::sub-page:horizontal {{
-    background-color: {t.accent_primary};
+    background-color: {t.text_secondary};
     border-radius: 2px;
 }}
 
-QSlider#SubtitleTimelineSlider::handle:horizontal,
-QSlider#SubtitleVolumeSlider::handle:horizontal {{
+QSlider#SubtitleTimelineSlider::handle:horizontal {{
     background-color: {t.accent_primary};
-    border: 2px solid {t.surface_elevated};
+    border: none;
     width: 12px;
     height: 12px;
-    margin: -5px 0;
-    border-radius: 7px;
+    margin: -4px 0;
+    border-radius: 6px;
+}}
+
+QSlider#SubtitleVolumeSlider::handle:horizontal {{
+    background-color: {t.text_secondary};
+    border: none;
+    width: 10px;
+    height: 10px;
+    margin: -3px 0;
+    border-radius: 5px;
 }}
 
 QTabWidget#SubtitleRightTabs::pane {{
     border: none;
+    border-top: 1px solid {t.border_hairline};
     background: transparent;
+}}
+
+QTabWidget#SubtitleRightTabs QTabBar {{
+    background: transparent;
+    border: none;
+    qproperty-drawBase: 0;
 }}
 
 QTabWidget#SubtitleRightTabs QTabBar::tab {{
     background: transparent;
     color: {t.text_secondary};
-    padding: 8px 14px;
-    font-size: 13px;
-    font-weight: 600;
+    border: none;
     border-bottom: 2px solid transparent;
+    padding: 9px 14px;
+    margin-right: 4px;
+    font-size: 13px;
+    font-weight: 500;
 }}
 
 QTabWidget#SubtitleRightTabs QTabBar::tab:selected {{
-    color: {t.accent_primary};
-    border-bottom: 2px solid {t.accent_primary};
+    color: {t.text_primary};
+    font-weight: 600;
+    border: none;
+    border-bottom: 2px solid {t.text_primary};
 }}
 
 QTabWidget#SubtitleRightTabs QTabBar::tab:hover {{
@@ -323,23 +415,27 @@ QTabWidget#SubtitleRightTabs QTabBar::tab:hover {{
 }}
 
 QPushButton#SubtitleFollowButton {{
-    background-color: {t.accent_subtle};
-    color: {t.accent_primary};
-    border: 1px solid {t.accent_primary};
-    border-radius: 5px;
-    padding: 2px 8px;
+    background-color: {t.surface_selected};
+    color: {t.text_primary};
+    border: none;
+    border-radius: 6px;
+    padding: 3px 10px;
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
+}}
+
+QPushButton#SubtitleFollowButton:hover {{
+    background-color: {t.surface_hover};
 }}
 
 QFrame#SubtitleProgressBox {{
     background-color: {t.surface_subtle};
-    border: 1px solid {t.border_hairline};
-    border-radius: 6px;
+    border: none;
+    border-radius: 8px;
 }}
 
 QProgressBar#SubtitleAsrProgressBar {{
-    background-color: {t.border_hairline};
+    background-color: {t.surface_selected};
     border: none;
     border-radius: 3px;
 }}
@@ -548,7 +644,9 @@ class SubtitleStudioModule(QObject):
         self, media_key: str, *, autoplay: bool = False, seek_ms: int | None = None
     ) -> MediaFileEntry | None:
         self._player_panel.clear_notice()
-        wid = self._player_panel.native_wid_if_valid()
+        wid: int | None = None
+        if not self._controller.uses_injected_player and self._controller.check_readiness().is_playback_ready:
+            wid = self._player_panel.native_wid_if_valid()
         entry = self._controller.open_media(media_key, autoplay=autoplay, seek_ms=seek_ms, wid=wid)
         if entry is not None:
             self.media_changed.emit(entry.media_key)

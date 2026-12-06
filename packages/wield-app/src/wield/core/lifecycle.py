@@ -964,6 +964,22 @@ def create_placeholder_window(
     return WieldPlaceholderWindow()
 
 
+def configure_qt_application_attributes() -> None:
+    """Configure global Qt application attributes required BEFORE instantiating `QApplication`.
+
+    Enforces:
+    - `AA_DontCreateNativeWidgetSiblings`: prevents embedded native video surfaces (`WA_NativeWindow`)
+      from promoting sibling/ancestor chrome widgets (titlebar, sidebars, status bar) into native
+      Win32 child `HWND`s that swallow `WM_NCHITTEST` drag, 8-way resize, and Win11 Snap Layouts.
+    - `PassThrough` HiDPI rounding policy for crisp fractional scaling (125% / 150% / 175%).
+    """
+    from PySide6.QtCore import QCoreApplication, Qt
+    from PySide6.QtGui import QGuiApplication
+
+    QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings, True)
+    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+
+
 def run_gui_app(
     *,
     paths: WieldPaths,
@@ -998,11 +1014,9 @@ def run_gui_app(
     set_process_aumid(channel_aumid(paths.channel))
     paths.ensure_dirs()
 
-    from PySide6.QtCore import Qt
-    from PySide6.QtGui import QGuiApplication
+    configure_qt_application_attributes()
     from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication.instance()
     if not isinstance(app, QApplication):
         app = QApplication([channel_display_name(paths.channel)])

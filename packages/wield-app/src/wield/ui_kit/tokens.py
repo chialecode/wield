@@ -3,18 +3,27 @@
 Kept strictly free of `PySide6` imports so token calculations, contrast checks, and QSS
 compilation can be imported and unit-tested on minimal headless Linux CI runners without
 `libEGL.so.1` or any Qt GUI dependency.
+
+Visual direction (`docs/ui.md#tokens`):
+- Calm, minimal, border-light, neutral monochrome-first desktop workbench.
+- Tonal surface layering (`rail` -> `sidebar` -> `canvas`) and generous spacing replace
+  stacked `1px` wireframes.
+- Restrained low-saturation slate-cobalt accent (`#3B66B8` light / `#6B92DC` dark) reserved
+  for the primary CTA and slim playback progress bar; Windows DWM accent following is opt-in
+  (`follow_system_accent=False` by default) and gently chroma-clamped when enabled.
 """
 
 from __future__ import annotations
 
+import colorsys
 from dataclasses import dataclass
 from typing import Literal
 
 ThemeMode = Literal["system", "light", "dark"]
 ResolvedTheme = Literal["light", "dark"]
 
-DEFAULT_ACCENT_LIGHT = "#1D5FD6"  # Wield cobalt blue (contrast >= 5.7:1 on #FFFFFF)
-DEFAULT_ACCENT_DARK = "#60A5FA"  # Wield cobalt blue lightened for dark mode (contrast >= 6.5:1 on #202020)
+DEFAULT_ACCENT_LIGHT = "#3B66B8"  # Restrained slate-cobalt (contrast ~5.56:1 on #FFFFFF)
+DEFAULT_ACCENT_DARK = "#6B92DC"  # Restrained slate-cobalt for dark canvas (contrast ~5.93:1 on #141416)
 
 UI_FONT_FAMILY = '"Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif'
 MONO_FONT_FAMILY = '"Cascadia Code", "Consolas", monospace'
@@ -63,6 +72,25 @@ def _blend_rgb(rgb: tuple[int, int, int], target: tuple[int, int, int], t: float
     )
 
 
+def temper_system_accent(accent_hex: str, *, dark: bool) -> str:
+    """Gently clamp extreme chroma/red saturation on user/system accent colors so UI stays calm."""
+    try:
+        r, g, b = _parse_hex_rgb(accent_hex)
+    except ValueError:
+        return DEFAULT_ACCENT_DARK if dark else DEFAULT_ACCENT_LIGHT
+
+    h, lightness, sat = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+    # Clamp screaming crimson/red/orange hues tighter than calm blues/teals.
+    is_warm_red = h < 0.08 or h > 0.90
+    max_sat = (0.44 if dark else 0.46) if is_warm_red else (0.62 if dark else 0.58)
+    clamped_sat = min(sat, max_sat)
+    if clamped_sat == sat:
+        return _format_hex_rgb(r, g, b)
+
+    nr, ng, nb = colorsys.hls_to_rgb(h, lightness, clamped_sat)
+    return _format_hex_rgb(round(nr * 255.0), round(ng * 255.0), round(nb * 255.0))
+
+
 def calibrate_accent_for_wcag_aa(
     accent_hex: str,
     *,
@@ -70,7 +98,7 @@ def calibrate_accent_for_wcag_aa(
     min_ratio: float = 4.5,
 ) -> str:
     """Adjust `accent_hex` luminance until it meets WCAG AA (`>= 4.5:1`) against theme surface."""
-    surface_bg = "#202020" if dark else "#FFFFFF"
+    surface_bg = "#222226" if dark else "#FFFFFF"
     try:
         rgb = _parse_hex_rgb(accent_hex)
     except ValueError:
@@ -96,11 +124,11 @@ def calibrate_accent_for_wcag_aa(
 def _derive_hover_pressed(hex_color: str, *, dark: bool) -> tuple[str, str]:
     rgb = _parse_hex_rgb(hex_color)
     if dark:
-        hover = _format_hex_rgb(*_blend_rgb(rgb, (255, 255, 255), 0.14))
-        pressed = _format_hex_rgb(*_blend_rgb(rgb, (0, 0, 0), 0.16))
+        hover = _format_hex_rgb(*_blend_rgb(rgb, (255, 255, 255), 0.12))
+        pressed = _format_hex_rgb(*_blend_rgb(rgb, (0, 0, 0), 0.14))
     else:
-        hover = _format_hex_rgb(*_blend_rgb(rgb, (0, 0, 0), 0.12))
-        pressed = _format_hex_rgb(*_blend_rgb(rgb, (0, 0, 0), 0.24))
+        hover = _format_hex_rgb(*_blend_rgb(rgb, (0, 0, 0), 0.10))
+        pressed = _format_hex_rgb(*_blend_rgb(rgb, (0, 0, 0), 0.20))
     return hover, pressed
 
 
@@ -119,10 +147,13 @@ class WieldColorTokens:
     surface_canvas: str
     surface_elevated: str
     surface_subtle: str
+    surface_hover: str
+    surface_selected: str
     surface_rail: str
     surface_sidebar: str
     surface_titlebar: str
     surface_statusbar: str
+    surface_video_stage: str
     text_primary: str
     text_secondary: str
     text_muted: str
@@ -131,6 +162,8 @@ class WieldColorTokens:
     status_ok: str
     status_warn: str
     status_err: str
+    status_err_muted: str
+    status_err_hover_bg: str
     status_offline_lock: str
     status_offline_lock_bg: str
     status_offline_lock_border: str
@@ -150,10 +183,13 @@ class WieldColorTokens:
             "surface.canvas": self.surface_canvas,
             "surface.elevated": self.surface_elevated,
             "surface.subtle": self.surface_subtle,
+            "surface.hover": self.surface_hover,
+            "surface.selected": self.surface_selected,
             "surface.rail": self.surface_rail,
             "surface.sidebar": self.surface_sidebar,
             "surface.titlebar": self.surface_titlebar,
             "surface.statusbar": self.surface_statusbar,
+            "surface.videoStage": self.surface_video_stage,
             "text.primary": self.text_primary,
             "text.secondary": self.text_secondary,
             "text.muted": self.text_muted,
@@ -162,6 +198,8 @@ class WieldColorTokens:
             "status.ok": self.status_ok,
             "status.warn": self.status_warn,
             "status.err": self.status_err,
+            "status.errMuted": self.status_err_muted,
+            "status.errHoverBg": self.status_err_hover_bg,
             "status.offlineLock": self.status_offline_lock,
             "status.offlineLockBg": self.status_offline_lock_bg,
             "status.offlineLockBorder": self.status_offline_lock_border,
@@ -178,6 +216,8 @@ REQUIRED_SEMANTIC_TOKEN_KEYS: tuple[str, ...] = (
     "surface.canvas",
     "surface.elevated",
     "surface.subtle",
+    "surface.hover",
+    "surface.selected",
     "text.primary",
     "text.secondary",
     "text.muted",
@@ -185,6 +225,8 @@ REQUIRED_SEMANTIC_TOKEN_KEYS: tuple[str, ...] = (
     "status.ok",
     "status.warn",
     "status.err",
+    "status.errMuted",
+    "status.errHoverBg",
     "status.offlineLock",
     "accent.primary",
 )
@@ -197,25 +239,33 @@ def build_color_tokens(
     backdrop_enabled: bool = False,
     high_contrast: bool = False,
 ) -> WieldColorTokens:
-    """Build calibrated `WieldColorTokens` for Light or Dark mode."""
+    """Build calibrated calm neutral-first `WieldColorTokens` for Light or Dark mode."""
     dark = resolved == "dark"
-    raw_accent = accent_hex if accent_hex else (DEFAULT_ACCENT_DARK if dark else DEFAULT_ACCENT_LIGHT)
-    accent_primary = calibrate_accent_for_wcag_aa(raw_accent, dark=dark)
+    if accent_hex:
+        tempered = temper_system_accent(accent_hex, dark=dark)
+        accent_primary = calibrate_accent_for_wcag_aa(tempered, dark=dark)
+    else:
+        default_raw = DEFAULT_ACCENT_DARK if dark else DEFAULT_ACCENT_LIGHT
+        accent_primary = calibrate_accent_for_wcag_aa(default_raw, dark=dark)
+
     accent_hover, accent_pressed = _derive_hover_pressed(accent_primary, dark=dark)
     accent_text = "#FFFFFF" if contrast_ratio("#FFFFFF", accent_primary) >= 4.5 else "#111111"
 
     if dark:
-        solid_backdrop = "#141414" if high_contrast else "#202020"
+        solid_backdrop = "#101012" if high_contrast else "#141416"
         surface_backdrop = "transparent" if (backdrop_enabled and not high_contrast) else solid_backdrop
-        surface_canvas = "#1E1E1E" if high_contrast else "rgba(36, 36, 36, 0.72)"
-        surface_elevated = "#2C2C2C"
-        surface_subtle = "rgba(255, 255, 255, 0.05)"
-        surface_rail = "#191919" if high_contrast else "rgba(24, 24, 24, 0.84)"
-        surface_sidebar = "#222222" if high_contrast else "rgba(30, 30, 30, 0.80)"
-        surface_titlebar = "#181818" if high_contrast else "rgba(24, 24, 24, 0.86)"
-        surface_statusbar = "#181818" if high_contrast else "rgba(22, 22, 22, 0.90)"
-        border_hairline = "#FFFFFF" if high_contrast else "rgba(255, 255, 255, 0.09)"
-        border_strong = "#FFFFFF" if high_contrast else "rgba(255, 255, 255, 0.16)"
+        surface_rail = "#121214" if high_contrast else "#161618"
+        surface_sidebar = "#18181B" if high_contrast else "#1B1B1E"
+        surface_canvas = "#101012" if high_contrast else "#141416"
+        surface_elevated = "#222226"
+        surface_titlebar = "#121214" if high_contrast else "#161618"
+        surface_statusbar = "#121214" if high_contrast else "#161618"
+        surface_subtle = "rgba(255, 255, 255, 0.04)"
+        surface_hover = "rgba(255, 255, 255, 0.06)"
+        surface_selected = "rgba(255, 255, 255, 0.10)"
+        border_hairline = "#FFFFFF" if high_contrast else "rgba(255, 255, 255, 0.06)"
+        border_strong = "#FFFFFF" if high_contrast else "rgba(255, 255, 255, 0.13)"
+        status_err = "#D48A8A"
         offline_lock = "#2DD4BF"
         return WieldColorTokens(
             resolved_theme="dark",
@@ -224,41 +274,49 @@ def build_color_tokens(
             surface_canvas=surface_canvas,
             surface_elevated=surface_elevated,
             surface_subtle=surface_subtle,
+            surface_hover=surface_hover,
+            surface_selected=surface_selected,
             surface_rail=surface_rail,
             surface_sidebar=surface_sidebar,
             surface_titlebar=surface_titlebar,
             surface_statusbar=surface_statusbar,
+            surface_video_stage="#0E0E10",
             text_primary="#F3F3F3",
-            text_secondary="#B3B3B3",
-            text_muted="#8A8A8A",
+            text_secondary="#A1A1AA",
+            text_muted="#82828E",
             border_hairline=border_hairline,
             border_strong=border_strong,
             status_ok="#6CCB5F",
-            status_warn="#FCE100",
-            status_err="#FF99A4",
+            status_warn="#E5B84B",
+            status_err=status_err,
+            status_err_muted=status_err,
+            status_err_hover_bg=_rgba_from_hex(status_err, 0.14),
             status_offline_lock=offline_lock,
-            status_offline_lock_bg=_rgba_from_hex(offline_lock, 0.16),
-            status_offline_lock_border=_rgba_from_hex(offline_lock, 0.55),
+            status_offline_lock_bg=_rgba_from_hex(offline_lock, 0.14),
+            status_offline_lock_border=_rgba_from_hex(offline_lock, 0.36),
             accent_primary=accent_primary,
             accent_hover=accent_hover,
             accent_pressed=accent_pressed,
-            accent_subtle=_rgba_from_hex(accent_primary, 0.18),
+            accent_subtle=_rgba_from_hex(accent_primary, 0.15),
             accent_text=accent_text,
-            close_hover_bg="#C42B1C",
+            close_hover_bg="#C94A4A",
             close_hover_text="#FFFFFF",
         )
 
-    solid_backdrop = "#FFFFFF" if high_contrast else "#F3F3F3"
+    solid_backdrop = "#FFFFFF" if high_contrast else "#F5F5F6"
     surface_backdrop = "transparent" if (backdrop_enabled and not high_contrast) else solid_backdrop
-    surface_canvas = "#FFFFFF" if high_contrast else "rgba(255, 255, 255, 0.72)"
+    surface_rail = "#F5F5F6"
+    surface_sidebar = "#FFFFFF" if high_contrast else "#FAFAFB"
+    surface_canvas = "#FFFFFF"
     surface_elevated = "#FFFFFF"
-    surface_subtle = "rgba(0, 0, 0, 0.04)"
-    surface_rail = "#F5F5F5" if high_contrast else "rgba(238, 240, 244, 0.88)"
-    surface_sidebar = "#FAFAFA" if high_contrast else "rgba(246, 247, 250, 0.84)"
-    surface_titlebar = "#F0F0F0" if high_contrast else "rgba(243, 243, 243, 0.90)"
-    surface_statusbar = "#F0F0F0" if high_contrast else "rgba(240, 242, 246, 0.92)"
-    border_hairline = "#1A1A1A" if high_contrast else "rgba(0, 0, 0, 0.08)"
-    border_strong = "#1A1A1A" if high_contrast else "rgba(0, 0, 0, 0.16)"
+    surface_titlebar = "#F5F5F6"
+    surface_statusbar = "#F5F5F6"
+    surface_subtle = "rgba(0, 0, 0, 0.035)"
+    surface_hover = "rgba(0, 0, 0, 0.045)"
+    surface_selected = "rgba(0, 0, 0, 0.075)"
+    border_hairline = "#1A1A1A" if high_contrast else "rgba(0, 0, 0, 0.06)"
+    border_strong = "#1A1A1A" if high_contrast else "rgba(0, 0, 0, 0.13)"
+    status_err = "#B35656"
     offline_lock = "#0F766E"
     return WieldColorTokens(
         resolved_theme="light",
@@ -267,10 +325,13 @@ def build_color_tokens(
         surface_canvas=surface_canvas,
         surface_elevated=surface_elevated,
         surface_subtle=surface_subtle,
+        surface_hover=surface_hover,
+        surface_selected=surface_selected,
         surface_rail=surface_rail,
         surface_sidebar=surface_sidebar,
         surface_titlebar=surface_titlebar,
         surface_statusbar=surface_statusbar,
+        surface_video_stage="#111113",
         text_primary="#1A1A1A",
         text_secondary="#5C5C5C",
         text_muted="#767676",
@@ -278,25 +339,27 @@ def build_color_tokens(
         border_strong=border_strong,
         status_ok="#107C10",
         status_warn="#9D5D00",
-        status_err="#C42B1C",
+        status_err=status_err,
+        status_err_muted=status_err,
+        status_err_hover_bg=_rgba_from_hex(status_err, 0.10),
         status_offline_lock=offline_lock,
-        status_offline_lock_bg=_rgba_from_hex(offline_lock, 0.12),
-        status_offline_lock_border=_rgba_from_hex(offline_lock, 0.50),
+        status_offline_lock_bg=_rgba_from_hex(offline_lock, 0.10),
+        status_offline_lock_border=_rgba_from_hex(offline_lock, 0.30),
         accent_primary=accent_primary,
         accent_hover=accent_hover,
         accent_pressed=accent_pressed,
         accent_subtle=_rgba_from_hex(accent_primary, 0.12),
         accent_text=accent_text,
-        close_hover_bg="#C42B1C",
+        close_hover_bg="#C94A4A",
         close_hover_text="#FFFFFF",
     )
 
 
 def compile_wield_qss(tokens: WieldColorTokens) -> str:
-    """Compile semantic `WieldColorTokens` into global QSS for the 5-region native workbench."""
+    """Compile semantic `WieldColorTokens` into calm, border-light global QSS for the 5-region workbench."""
     t = tokens
     return f"""
-/* Wield Native Zero-WebView Fluent Theme ({t.resolved_theme}) */
+/* Wield Native Zero-WebView Calm Neutral Theme ({t.resolved_theme}) */
 
 QWidget {{
     font-family: {UI_FONT_FAMILY};
@@ -317,7 +380,7 @@ QWidget#WieldRootSurface[windowActive="false"] QLabel#WieldModuleTitle {{
     color: {t.text_muted};
 }}
 
-/* ---- 40px Custom Frameless Titlebar ---- */
+/* ---- 40px Custom Frameless Titlebar (minimal, border-light) ---- */
 QFrame#WieldTitleBar {{
     background-color: {t.surface_titlebar};
     border-bottom: 1px solid {t.border_hairline};
@@ -342,7 +405,7 @@ QLabel#WieldTitleDivider {{
 
 QLabel#WieldModuleTitle {{
     font-size: 13px;
-    font-weight: 600;
+    font-weight: 500;
     color: {t.text_secondary};
     background: transparent;
 }}
@@ -352,8 +415,8 @@ QLabel#WieldPrivacyBadge {{
     font-weight: 600;
     color: {t.status_offline_lock};
     background-color: {t.status_offline_lock_bg};
-    border: 1px solid {t.status_offline_lock_border};
-    border-radius: 4px;
+    border: none;
+    border-radius: 5px;
     padding: 2px 8px;
 }}
 
@@ -361,22 +424,22 @@ QToolButton#WieldIconButton,
 QPushButton#WieldTitleActionButton {{
     background: transparent;
     color: {t.text_secondary};
-    border: 1px solid transparent;
-    border-radius: 6px;
+    border: none;
+    border-radius: 7px;
     padding: 4px 6px;
     font-size: 12px;
 }}
 
 QToolButton#WieldIconButton:hover,
 QPushButton#WieldTitleActionButton:hover {{
-    background-color: {t.surface_subtle};
+    background-color: {t.surface_hover};
     color: {t.text_primary};
 }}
 
 QToolButton#WieldIconButton:checked {{
-    background-color: {t.accent_subtle};
-    color: {t.accent_primary};
-    border: 1px solid {t.border_hairline};
+    background-color: {t.surface_selected};
+    color: {t.text_primary};
+    border: none;
 }}
 
 QToolButton#WieldIconButton:disabled,
@@ -384,7 +447,31 @@ QPushButton#WieldTitleActionButton:disabled {{
     color: {t.text_muted};
 }}
 
+QToolButton#WieldDangerIconButton,
+QPushButton#WieldDangerButton {{
+    background: transparent;
+    color: {t.text_secondary};
+    border: none;
+    border-radius: 7px;
+    padding: 4px 8px;
+    font-size: 13px;
+}}
+
+QToolButton#WieldDangerIconButton:hover,
+QPushButton#WieldDangerButton:hover {{
+    background-color: {t.status_err_hover_bg};
+    color: {t.status_err};
+    border: none;
+}}
+
+QToolButton#WieldDangerIconButton:disabled,
+QPushButton#WieldDangerButton:disabled {{
+    color: {t.text_muted};
+}}
+
 QToolButton#WieldIconButton:focus,
+QToolButton#WieldDangerIconButton:focus,
+QPushButton#WieldDangerButton:focus,
 QPushButton#WieldTitleActionButton:focus,
 QPushButton#WieldRailButton:focus,
 QPushButton#WieldChromeButton:focus,
@@ -407,7 +494,7 @@ QPushButton#WieldCloseButton {{
 
 QPushButton#WieldChromeButton:hover,
 QPushButton#WieldChromeButton[ncHovered="true"] {{
-    background-color: {t.surface_subtle};
+    background-color: {t.surface_hover};
 }}
 
 QPushButton#WieldCloseButton:hover {{
@@ -415,7 +502,7 @@ QPushButton#WieldCloseButton:hover {{
     color: {t.close_hover_text};
 }}
 
-/* ---- Region 1: 52px Left Icon Activity Rail ---- */
+/* ---- Region 1: 52px Left Icon Activity Rail (neutral monochrome pill) ---- */
 QFrame#WieldActivityRail {{
     background-color: {t.surface_rail};
     border-right: 1px solid {t.border_hairline};
@@ -429,17 +516,18 @@ QFrame#WieldRailDivider {{
 
 QPushButton#WieldRailButton {{
     background: transparent;
-    border: 1px solid transparent;
-    border-radius: 8px;
+    border: none;
+    border-radius: 10px;
     padding: 0px;
 }}
 
 QPushButton#WieldRailButton:hover {{
-    background-color: {t.surface_subtle};
+    background-color: {t.surface_hover};
 }}
 
 QPushButton#WieldRailButton:checked {{
-    background-color: {t.accent_subtle};
+    background-color: {t.surface_selected};
+    border: none;
 }}
 
 /* ---- Regions 2, 3, 4, 5: Sidebars, Main Panel, Bottom Bar ---- */
@@ -449,7 +537,7 @@ QSplitter#WieldMainSplitter::handle {{
 }}
 
 QSplitter#WieldMainSplitter::handle:hover {{
-    background-color: {t.accent_primary};
+    background-color: {t.border_strong};
 }}
 
 QFrame#WieldLeftSidebar {{
@@ -467,7 +555,7 @@ QFrame#WieldMainPanel {{
 }}
 
 QFrame#WieldBottomBar {{
-    background-color: {t.surface_elevated};
+    background-color: {t.surface_canvas};
     border-top: 1px solid {t.border_hairline};
 }}
 
@@ -487,12 +575,12 @@ QLabel#WieldPaneHeaderTitle {{
 QFrame#WieldCard {{
     background-color: {t.surface_elevated};
     border: 1px solid {t.border_hairline};
-    border-radius: 8px;
+    border-radius: 10px;
 }}
 
 QFrame#WieldSubtlePanel {{
     background-color: {t.surface_subtle};
-    border: 1px solid {t.border_hairline};
+    border: none;
     border-radius: 8px;
 }}
 
@@ -525,8 +613,8 @@ QLabel#WieldMonoText {{
 QPushButton#WieldPrimaryButton {{
     background-color: {t.accent_primary};
     color: {t.accent_text};
-    border: 1px solid transparent;
-    border-radius: 6px;
+    border: none;
+    border-radius: 7px;
     padding: 6px 14px;
     font-size: 13px;
     font-weight: 600;
@@ -543,17 +631,21 @@ QPushButton#WieldPrimaryButton:pressed {{
 QPushButton#WieldSubtleButton {{
     background-color: {t.surface_subtle};
     color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 6px;
+    border: none;
+    border-radius: 7px;
     padding: 6px 12px;
     font-size: 13px;
 }}
 
 QPushButton#WieldSubtleButton:hover {{
-    border: 1px solid {t.border_strong};
+    background-color: {t.surface_hover};
 }}
 
-/* ---- 28px Global Status Bar ---- */
+QPushButton#WieldSubtleButton:disabled {{
+    color: {t.text_muted};
+}}
+
+/* ---- 28px Global Status Bar (quiet, borderless) ---- */
 QFrame#WieldStatusBar {{
     background-color: {t.surface_statusbar};
     border-top: 1px solid {t.border_hairline};
@@ -568,13 +660,13 @@ QFrame#WieldStatusSep {{
     background-color: {t.border_hairline};
     max-width: 1px;
     min-width: 1px;
-    margin: 5px 2px;
+    margin: 6px 2px;
 }}
 
 QLabel#WieldStatusGateway {{
     font-family: {MONO_FONT_FAMILY};
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
     color: {t.text_secondary};
     background: transparent;
 }}
@@ -610,30 +702,31 @@ QLabel#WieldStatusVramLabel[vramLevel="err"] {{
 }}
 
 QPushButton#WieldPrivacyLockButton {{
-    background-color: {t.surface_subtle};
+    background: transparent;
     color: {t.text_secondary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 4px;
+    border: none;
+    border-radius: 5px;
     padding: 1px 8px;
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
 }}
 
 QPushButton#WieldPrivacyLockButton:hover {{
     color: {t.text_primary};
-    border: 1px solid {t.border_strong};
+    background-color: {t.surface_hover};
 }}
 
 QPushButton#WieldPrivacyLockButton[privacyLock="true"] {{
     background-color: {t.status_offline_lock_bg};
     color: {t.status_offline_lock};
-    border: 1px solid {t.status_offline_lock_border};
+    border: none;
+    font-weight: 600;
 }}
 
 QProgressBar#WieldVramBar {{
-    background-color: {t.surface_subtle};
-    border: 1px solid {t.border_hairline};
-    border-radius: 4px;
+    background-color: {t.surface_selected};
+    border: none;
+    border-radius: 3px;
     text-align: center;
 }}
 
@@ -652,57 +745,56 @@ QProgressBar#WieldVramBar[vramLevel="err"]::chunk {{
 
 QPushButton#WieldPanicVramButton,
 QPushButton#WieldStatusJobsButton {{
-    background-color: transparent;
+    background: transparent;
     color: {t.text_secondary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 4px;
+    border: none;
+    border-radius: 5px;
     padding: 1px 7px;
     font-size: 12px;
 }}
 
 QPushButton#WieldPanicVramButton:hover {{
     color: {t.status_err};
-    border: 1px solid {t.status_err};
-    background-color: {t.surface_subtle};
+    background-color: {t.status_err_hover_bg};
 }}
 
 QPushButton#WieldStatusJobsButton:hover {{
     color: {t.text_primary};
-    border: 1px solid {t.border_strong};
-    background-color: {t.surface_subtle};
+    background-color: {t.surface_hover};
 }}
 
 QPushButton#WieldStatusJobsButton[hasActiveJobs="true"] {{
-    background-color: {t.accent_subtle};
-    color: {t.accent_primary};
-    border: 1px solid {t.accent_primary};
+    background-color: {t.surface_selected};
+    color: {t.text_primary};
+    border: none;
+    font-weight: 600;
 }}
 
 QToolButton#WieldStatusPaneButton {{
     background: transparent;
-    border: 1px solid transparent;
-    border-radius: 4px;
+    border: none;
+    border-radius: 5px;
     padding: 1px;
 }}
 
 QToolButton#WieldStatusPaneButton:hover {{
-    background-color: {t.surface_subtle};
+    background-color: {t.surface_hover};
 }}
 
 QToolButton#WieldStatusPaneButton:checked {{
-    background-color: {t.accent_subtle};
+    background-color: {t.surface_selected};
 }}
 
-/* ---- Scrollbars & Inputs ---- */
+/* ---- Scrollbars, Menus & Tooltips ---- */
 QScrollBar:vertical {{
     background: transparent;
-    width: 8px;
+    width: 7px;
     margin: 2px;
 }}
 
 QScrollBar::handle:vertical {{
     background: {t.border_strong};
-    border-radius: 4px;
+    border-radius: 3px;
     min-height: 28px;
 }}
 
@@ -714,10 +806,28 @@ QScrollBar::sub-page:vertical {{
     height: 0px;
 }}
 
+QMenu {{
+    background-color: {t.surface_elevated};
+    color: {t.text_primary};
+    border: 1px solid {t.border_hairline};
+    border-radius: 8px;
+    padding: 4px;
+}}
+
+QMenu::item {{
+    padding: 6px 14px;
+    border-radius: 5px;
+}}
+
+QMenu::item:selected {{
+    background-color: {t.surface_selected};
+    color: {t.text_primary};
+}}
+
 QToolTip {{
     background-color: {t.surface_elevated};
     color: {t.text_primary};
-    border: 1px solid {t.border_strong};
+    border: 1px solid {t.border_hairline};
     border-radius: 6px;
     padding: 4px 8px;
     font-size: 12px;

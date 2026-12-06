@@ -199,6 +199,8 @@ class SubtitleLeftSidebar(QWidget):
             tooltip="移除当前选中的录播目录",
             icon_size=15,
             min_hit_size=32,
+            object_name="WieldDangerIconButton",
+            active_attr="status_err",
             parent=self._header,
         )
         self._header.add_action_widget(self._rescan_btn)
@@ -208,8 +210,8 @@ class SubtitleLeftSidebar(QWidget):
         # Controls container
         controls = QWidget(self)
         ctrl_layout = QVBoxLayout(controls)
-        ctrl_layout.setContentsMargins(8, 8, 8, 6)
-        ctrl_layout.setSpacing(6)
+        ctrl_layout.setContentsMargins(10, 10, 10, 8)
+        ctrl_layout.setSpacing(8)
 
         # Root folder selector + Add folder button
         self._root_combo = QComboBox(controls)
@@ -285,22 +287,22 @@ class SubtitleLeftSidebar(QWidget):
         self._list_view.setAccessibleName("录播文件列表")
         root_layout.addWidget(self._list_view, 1)
 
-        # Footer quick actions
+        # Footer quick actions (borderless quiet actions)
         footer = QFrame(self)
         footer.setObjectName("SubtitleSidebarFooter")
         footer_layout = QHBoxLayout(footer)
-        footer_layout.setContentsMargins(8, 6, 8, 8)
+        footer_layout.setContentsMargins(10, 8, 10, 10)
         footer_layout.setSpacing(6)
 
         self._batch_btn = QPushButton("批量识别筛选结果", footer)
-        self._batch_btn.setObjectName("WieldSubtleButton")
+        self._batch_btn.setObjectName("SubtitleGhostButton")
         self._batch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._batch_btn.setMinimumSize(32, 32)
         self._batch_btn.setAccessibleName("批量识别筛选结果")
         self._batch_btn.setToolTip("将当前筛选出的录播批量加入离线 AI 字幕识别队列")
 
         self._enqueue_btn = QPushButton("加入队列", footer)
-        self._enqueue_btn.setObjectName("WieldSubtleButton")
+        self._enqueue_btn.setObjectName("SubtitleGhostButton")
         self._enqueue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._enqueue_btn.setMinimumSize(32, 32)
         self._enqueue_btn.setAccessibleName("将选中录播加入识别队列")

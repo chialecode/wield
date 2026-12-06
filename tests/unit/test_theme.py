@@ -89,43 +89,58 @@ def test_color_tokens_cover_every_required_doc_token_in_light_and_dark() -> None
         for key in REQUIRED_SEMANTIC_TOKEN_KEYS:
             assert key in mapping and mapping[key], f"Missing semantic token {key!r}"
 
-    # Verify exact docs/ui.md#tokens values
-    assert light_solid.surface_backdrop == "#F3F3F3"
+    # Verify exact calm neutral-first docs/ui.md#tokens values
+    assert light_solid.surface_backdrop == "#F5F5F6"
     assert light_mica.surface_backdrop == "transparent"
-    assert light_solid.surface_canvas == "rgba(255, 255, 255, 0.72)"
+    assert light_solid.surface_rail == "#F5F5F6"
+    assert light_solid.surface_sidebar == "#FAFAFB"
+    assert light_solid.surface_canvas == "#FFFFFF"
     assert light_solid.surface_elevated == "#FFFFFF"
-    assert light_solid.surface_subtle == "rgba(0, 0, 0, 0.04)"
+    assert light_solid.surface_subtle == "rgba(0, 0, 0, 0.035)"
+    assert light_solid.surface_hover == "rgba(0, 0, 0, 0.045)"
+    assert light_solid.surface_selected == "rgba(0, 0, 0, 0.075)"
     assert light_solid.text_primary == "#1A1A1A"
     assert light_solid.text_secondary == "#5C5C5C"
     assert light_solid.text_muted == "#767676"
-    assert light_solid.border_hairline == "rgba(0, 0, 0, 0.08)"
+    assert light_solid.border_hairline == "rgba(0, 0, 0, 0.06)"
     assert light_solid.status_ok == "#107C10"
     assert light_solid.status_warn == "#9D5D00"
-    assert light_solid.status_err == "#C42B1C"
+    assert light_solid.status_err == "#B35656"
+    assert light_solid.status_err_muted == "#B35656"
     assert light_solid.status_offline_lock == "#0F766E"
+    assert light_solid.close_hover_bg == "#C94A4A"
 
-    assert dark_solid.surface_backdrop == "#202020"
+    assert dark_solid.surface_backdrop == "#141416"
     assert dark_mica.surface_backdrop == "transparent"
-    assert dark_solid.surface_canvas == "rgba(36, 36, 36, 0.72)"
-    assert dark_solid.surface_elevated == "#2C2C2C"
-    assert dark_solid.surface_subtle == "rgba(255, 255, 255, 0.05)"
+    assert dark_solid.surface_rail == "#161618"
+    assert dark_solid.surface_sidebar == "#1B1B1E"
+    assert dark_solid.surface_canvas == "#141416"
+    assert dark_solid.surface_elevated == "#222226"
+    assert dark_solid.surface_subtle == "rgba(255, 255, 255, 0.04)"
+    assert dark_solid.surface_hover == "rgba(255, 255, 255, 0.06)"
+    assert dark_solid.surface_selected == "rgba(255, 255, 255, 0.10)"
     assert dark_solid.text_primary == "#F3F3F3"
-    assert dark_solid.text_secondary == "#B3B3B3"
-    assert dark_solid.text_muted == "#8A8A8A"
-    assert dark_solid.border_hairline == "rgba(255, 255, 255, 0.09)"
+    assert dark_solid.text_secondary == "#A1A1AA"
+    assert dark_solid.text_muted == "#82828E"
+    assert dark_solid.border_hairline == "rgba(255, 255, 255, 0.06)"
     assert dark_solid.status_ok == "#6CCB5F"
-    assert dark_solid.status_warn == "#FCE100"
-    assert dark_solid.status_err == "#FF99A4"
+    assert dark_solid.status_warn == "#E5B84B"
+    assert dark_solid.status_err == "#D48A8A"
+    assert dark_solid.status_err_muted == "#D48A8A"
     assert dark_solid.status_offline_lock == "#2DD4BF"
+    assert dark_solid.close_hover_bg == "#C94A4A"
 
 
 def test_text_and_calibrated_accent_meet_wcag_aa_and_aaa_targets() -> None:
+    import colorsys
+
     from wield.ui_kit.tokens import (
         DEFAULT_ACCENT_DARK,
         DEFAULT_ACCENT_LIGHT,
         build_color_tokens,
         calibrate_accent_for_wcag_aa,
         contrast_ratio,
+        temper_system_accent,
     )
 
     light = build_color_tokens("light")
@@ -134,19 +149,27 @@ def test_text_and_calibrated_accent_meet_wcag_aa_and_aaa_targets() -> None:
     # docs/ui.md#tokens: primary text >= 7:1, secondary text >= 4.5:1
     assert contrast_ratio(light.text_primary, "#FFFFFF") >= 7.0
     assert contrast_ratio(light.text_secondary, "#FFFFFF") >= 4.5
-    assert contrast_ratio(dark.text_primary, "#202020") >= 7.0
-    assert contrast_ratio(dark.text_secondary, "#202020") >= 4.5
+    assert contrast_ratio(dark.text_primary, "#141416") >= 7.0
+    assert contrast_ratio(dark.text_secondary, "#141416") >= 4.5
+    assert contrast_ratio(light.status_err, "#FFFFFF") >= 4.5
+    assert contrast_ratio(dark.status_err, "#141416") >= 4.5
 
-    # Extreme Windows DWM accents are calibrated to >= 4.5:1 in both Light & Dark
+    # Extreme Windows DWM accents are tempered and calibrated to >= 4.5:1 in both Light & Dark
     for sample in ("#0078D4", "#FFFF99", "#0D1117", "#E81123", "#107C10", "#FFB900"):
-        cal_light = calibrate_accent_for_wcag_aa(sample, dark=False)
-        cal_dark = calibrate_accent_for_wcag_aa(sample, dark=True)
+        cal_light = calibrate_accent_for_wcag_aa(temper_system_accent(sample, dark=False), dark=False)
+        cal_dark = calibrate_accent_for_wcag_aa(temper_system_accent(sample, dark=True), dark=True)
         assert contrast_ratio(cal_light, "#FFFFFF") >= 4.5
-        assert contrast_ratio(cal_dark, "#202020") >= 4.5
+        assert contrast_ratio(cal_dark, "#141416") >= 4.5
 
-    # Cobalt-blue defaults when no system accent exists
-    assert light.accent_primary == DEFAULT_ACCENT_LIGHT
-    assert dark.accent_primary == DEFAULT_ACCENT_DARK
+    # Screaming crimson (#E81123) gets its chroma gently clamped when tempered
+    tempered_red = temper_system_accent("#E81123", dark=False)
+    r, g, b = int(tempered_red[1:3], 16), int(tempered_red[3:5], 16), int(tempered_red[5:7], 16)
+    _, _, sat = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+    assert sat <= 0.48, f"Expected tempered red saturation <= 0.48, got {sat:.2f}"
+
+    # Calm low-saturation slate-cobalt defaults when no system accent exists
+    assert light.accent_primary == DEFAULT_ACCENT_LIGHT == "#3B66B8"
+    assert dark.accent_primary == DEFAULT_ACCENT_DARK == "#6B92DC"
     assert parse_dwm_accent_abgr(0xFFD47800) == "#0078D4"
 
 
@@ -159,8 +182,12 @@ def test_compiled_qss_contains_semantic_tokens_and_privacy_lock_rules() -> None:
         assert tokens.text_primary in qss
         assert tokens.surface_canvas in qss
         assert tokens.surface_elevated in qss
+        assert tokens.surface_hover in qss
+        assert tokens.surface_selected in qss
         assert tokens.status_offline_lock in qss
+        assert tokens.status_err_hover_bg in qss
         assert tokens.accent_primary in qss
+        assert "#WieldDangerButton" in qss
         assert 'privacyLock="true"' in qss
         assert "Segoe UI Variable Text" in qss
         assert "Cascadia Code" in qss
@@ -329,6 +356,32 @@ def test_wield_theme_switches_modes_and_reads_system_accent(qapp, monkeypatch: p
     assert sys_resolved in ("light", "dark")
     if hints is not None and hasattr(hints, "setColorScheme"):
         assert recorded_schemes[-1] == Qt.ColorScheme.Unknown
+
+
+@pytest.mark.gui
+def test_default_theme_not_hijacked_by_bright_red_system_accent(qapp) -> None:
+    from wield.core.config import WieldConfig
+    from wield.ui_kit.theme import DEFAULT_ACCENT_DARK, DEFAULT_ACCENT_LIGHT, WieldTheme, contrast_ratio
+
+    # Config defaults follow_system_accent to False so bright red Windows DWM accents never hijack UI
+    assert WieldConfig().follow_system_accent is False
+
+    red_backend = _StubChromeBackend(accent_hex="#E81123", win11=True)
+    light_theme = WieldTheme(mode="light", chrome_backend=red_backend)
+    assert light_theme.use_system_accent is False
+    assert light_theme.tokens.accent_primary == DEFAULT_ACCENT_LIGHT
+    assert light_theme.tokens.accent_primary != "#E81123"
+
+    dark_theme = WieldTheme(mode="dark", chrome_backend=red_backend)
+    assert dark_theme.use_system_accent is False
+    assert dark_theme.tokens.accent_primary == DEFAULT_ACCENT_DARK
+
+    # Opting into follow_system_accent applies a chroma-clamped, WCAG-AA-safe accent (never raw #E81123)
+    light_theme.set_use_system_accent(True, app=qapp)
+    assert light_theme.use_system_accent is True
+    assert light_theme.tokens.accent_primary != "#E81123"
+    assert light_theme.tokens.accent_primary != DEFAULT_ACCENT_LIGHT
+    assert contrast_ratio(light_theme.tokens.accent_primary, "#FFFFFF") >= 4.5
 
 
 @pytest.mark.gui
