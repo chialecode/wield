@@ -1,0 +1,609 @@
+"""L1 offline Mandarin ASR job queue, Per-Slot worker runner, and SSE event emitter."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import shutil
+import threading
+from typing import Protocol
+import uuid
+
+from wield.gateway.config import GatewayConfig
+from wield.gateway.env_manager import ComponentEnvManager
+from wield.gateway.events_sse import GatewayEventBus
+from wield.gateway.telemetry import utc_now_iso
+from wield.gateway.vram_arbitrator import (
+    ManagedSlotProcess,
+    PerSlotJobManager,
+    SlotPriority,
+    VramArbitrator,
+    spawn_slot_process,
+)
+from wield.gateway.workers import ASR_WORKER_SCRIPT
+from wield.sdk.events import (
+    AsrJobCompletedEvent,
+    AsrJobFailedEvent,
+    AsrJobStartedEvent,
+    AsrSegmentReadyEvent,
+    GatewayEventKind,
+)
+from wield.sdk.gateway_types import CapabilitySlot, SlotResidency
+from wield.sdk.media_types import (
+    AsrEngineKind,
+    AsrJobProgress,
+    AsrJobRequest,
+    TranscriptSegment,
+    TranscriptStatus,
+)
+
+DEFAULT_MODEL_ID_BY_ENGINE: Mapping[AsrEngineKind, str] = {
+    AsrEngineKind.SENSEVOICE: "sensevoice-small-int8",
+    AsrEngineKind.PARAFORMER: "paraformer-zh-int8",
+    AsrEngineKind.WHISPER: "whisper-large-v3-turbo",
+}
+
+
+class AsrJobCancelledError(RuntimeError):
+    """Raised internally when an active ASR worker is cancelled or panic-evicted."""
+
+
+@dataclass(frozen=True, slots=True)
+class AsrWorkerRunResult:
+    """Final completion summary produced by an `AsrWorkerRunner`."""
+
+    segment_count: int
+    duration_ms: int
+
+
+class AsrWorkerRunner(Protocol):
+    """Pluggable runner executing an ASR request and streaming incremental segments."""
+
+    async def run(
+        self,
+        request: AsrJobRequest,
+        *,
+        cancel_event: asyncio.Event,
+        on_segment: Callable[[TranscriptSegment, int, int, float], None],
+        on_progress: Callable[[int, int, float], None],
+    ) -> AsrWorkerRunResult: ...
+
+
+def parse_worker_ndjson_line(line: str) -> dict[str, object] | None:
+    """Parse a single NDJSON line emitted by `workers/asr_worker.py`."""
+    stripped = line.strip()
+    if not stripped:
+        return None
+    raw = json.loads(stripped)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected JSON object from ASR worker, got {type(raw).__name__}")
+    return {str(k): v for k, v in raw.items()}
+
+
+def _coerce_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        return int(value)
+    return default
+
+
+def _coerce_float(value: object, default: float = 0.0) -> float:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int | float):
+        return float(value)
+    if isinstance(value, str):
+        return float(value)
+    return default
+
+
+class SubprocessAsrWorkerRunner:
+    """Runs `workers/asr_worker.py` inside isolated `envs/asr-*` and a Per-Slot Job Object."""
+
+    def __init__(
+        self,
+        *,
+        config: GatewayConfig,
+        vram_arbitrator: VramArbitrator,
+        env_manager: ComponentEnvManager,
+        worker_script: Path | None = None,
+        env_name: str = "asr-cpu",
+        python_override: Path | None = None,
+        vad_model_override: Path | None = None,
+        model_dir_override: Path | None = None,
+        ffmpeg_override: Path | None = None,
+        line_timeout_sec: float = 30.0,
+    ) -> None:
+        self._config = config
+        self._arbitrator = vram_arbitrator
+        self._env_manager = env_manager
+        self._worker_script = worker_script if worker_script is not None else ASR_WORKER_SCRIPT
+        self._env_name = env_name
+        self._python_override = python_override
+        self._vad_model_override = vad_model_override
+        self._model_dir_override = model_dir_override
+        self._ffmpeg_override = ffmpeg_override
+        self._line_timeout_sec = line_timeout_sec
+
+    def _resolve_ffmpeg(self) -> Path:
+        if self._ffmpeg_override is not None:
+            return self._ffmpeg_override
+        if self._config.ffmpeg_path is not None:
+            return self._config.ffmpeg_path
+        bin_dir = self._config.bin_dir or (self._config.data_dir / "bin" if self._config.data_dir else None)
+        if bin_dir is not None:
+            for rel in ("ffmpeg/ffmpeg.exe", "ffmpeg/ffmpeg", "ffmpeg.exe", "ffmpeg"):
+                candidate = bin_dir / rel
+                if candidate.is_file():
+                    return candidate
+        found = shutil.which("ffmpeg")
+        if found:
+            return Path(found)
+        raise FileNotFoundError("ffmpeg executable not found; install FFmpeg via Model Hub or configure tool_paths.")
+
+    def _resolve_models_root(self) -> Path:
+        if self._config.models_dir is not None:
+            return self._config.models_dir
+        if self._config.data_dir is not None:
+            return self._config.data_dir / "models"
+        return Path(".local") / self._config.channel / "models"
+
+    def _resolve_vad_model(self) -> Path:
+        if self._vad_model_override is not None:
+            return self._vad_model_override
+        vad_dir = self._resolve_models_root() / "vad"
+        for name in ("silero_vad_v5.onnx", "silero_vad.onnx"):
+            candidate = vad_dir / name
+            if candidate.is_file():
+                return candidate
+        return vad_dir
+
+    def _resolve_model_dir(self, request: AsrJobRequest) -> Path:
+        if self._model_dir_override is not None:
+            return self._model_dir_override
+        model_id = request.model_id or DEFAULT_MODEL_ID_BY_ENGINE.get(request.engine, "sensevoice-small-int8")
+        return self._resolve_models_root() / "asr" / model_id
+
+    def build_command(self, request: AsrJobRequest) -> tuple[list[str], dict[str, str]]:
+        """Build isolated `python -I -X utf8 asr_worker.py ...` command and sanitized env."""
+        ffmpeg_path = self._resolve_ffmpeg()
+        model_dir = self._resolve_model_dir(request)
+        model_id = request.model_id or DEFAULT_MODEL_ID_BY_ENGINE.get(request.engine, "sensevoice-small-int8")
+
+        worker_args: list[str] = [
+            "--media",
+            request.media_path,
+            "--ffmpeg",
+            str(ffmpeg_path),
+            "--model-dir",
+            str(model_dir),
+            "--engine",
+            request.engine.value,
+            "--model-id",
+            model_id,
+            "--language",
+            request.language or "zh",
+            "--num-threads",
+            str(self._config.asr_num_threads),
+        ]
+        if request.vad_enabled:
+            worker_args.extend(["--vad-model", str(self._resolve_vad_model())])
+        else:
+            worker_args.append("--no-vad")
+
+        return self._env_manager.build_worker_command(
+            self._env_name,
+            self._worker_script,
+            worker_args,
+            python_override=self._python_override,
+        )
+
+    async def run(
+        self,
+        request: AsrJobRequest,
+        *,
+        cancel_event: asyncio.Event,
+        on_segment: Callable[[TranscriptSegment, int, int, float], None],
+        on_progress: Callable[[int, int, float], None],
+    ) -> AsrWorkerRunResult:
+        argv, env = self.build_command(request)
+        model_id = request.model_id or DEFAULT_MODEL_ID_BY_ENGINE.get(request.engine, "sensevoice-small-int8")
+        proc_holder: list[ManagedSlotProcess] = []
+        loop = asyncio.get_running_loop()
+
+        def _spawn(slot_id: str) -> int:
+            job_backend = self._arbitrator.job_backend
+            if isinstance(job_backend, PerSlotJobManager):
+                proc = job_backend.spawn_process_in_slot(slot_id, argv, env=env)
+            else:
+                proc = spawn_slot_process(argv, env=env)
+            proc_holder.append(proc)
+            return proc.pid
+
+        acquire = self._arbitrator.acquire_slot(
+            model_id=f"{request.engine.value}:{model_id}",
+            estimated_vram_mib=self._config.asr_slot_vram_estimate_mib,
+            capability=CapabilitySlot.ASR_BATCH,
+            priority=SlotPriority.P2_BATCH_MEDIA,
+            residency=SlotResidency.JIT_TTL,
+            allow_reuse=False,
+            spawn_fn=_spawn,
+        )
+        slot_id = acquire.slot.slot_id
+        proc = proc_holder[0]
+        stop_flag = threading.Event()
+
+        def _cancel_watcher() -> None:
+            stop_flag.set()
+            self._arbitrator.evict_slot(slot_id)
+            proc.terminate_job(1)
+
+        cancel_task: asyncio.Task[None] | None = None
+
+        async def _watch_cancel() -> None:
+            await cancel_event.wait()
+            _cancel_watcher()
+
+        def _read_stream() -> AsrWorkerRunResult:
+            segment_count = 0
+            duration_ms = 0
+            worker_error: str | None = None
+
+            while not stop_flag.is_set():
+                try:
+                    line = proc.read_stdout_line(timeout_sec=min(0.25, self._line_timeout_sec))
+                except TimeoutError:
+                    if proc.is_exited():
+                        break
+                    continue
+                if line is None:
+                    break
+                msg = parse_worker_ndjson_line(line)
+                if msg is None:
+                    continue
+                msg_type = str(msg.get("type", ""))
+                if msg_type == "segment":
+                    raw_seg = msg.get("segment")
+                    if isinstance(raw_seg, Mapping):
+                        segment = TranscriptSegment.from_dict(raw_seg)
+                        processed_ms = _coerce_int(msg.get("processed_ms"), segment.end_ms)
+                        total_ms = _coerce_int(msg.get("total_ms"), 0)
+                        ratio = _coerce_float(msg.get("progress_ratio"), 0.0)
+                        segment_count += 1
+                        duration_ms = max(duration_ms, segment.end_ms, processed_ms)
+                        loop.call_soon_threadsafe(on_segment, segment, processed_ms, total_ms, ratio)
+                elif msg_type == "progress":
+                    processed_ms = _coerce_int(msg.get("processed_ms"), 0)
+                    total_ms = _coerce_int(msg.get("total_ms"), 0)
+                    ratio = _coerce_float(msg.get("progress_ratio"), 0.0)
+                    duration_ms = max(duration_ms, processed_ms)
+                    loop.call_soon_threadsafe(on_progress, processed_ms, total_ms, ratio)
+                elif msg_type == "done":
+                    segment_count = _coerce_int(msg.get("segment_count"), segment_count)
+                    duration_ms = max(duration_ms, _coerce_int(msg.get("duration_ms"), duration_ms))
+                    break
+                elif msg_type == "error":
+                    worker_error = str(msg.get("message", "ASR worker reported an unknown error"))
+                    break
+
+            if stop_flag.is_set():
+                raise AsrJobCancelledError("ASR job cancelled")
+
+            if worker_error is not None:
+                raise RuntimeError(worker_error)
+
+            exit_code = proc.wait(timeout_sec=5.0)
+            if exit_code != 0:
+                stderr_text = proc.drain_stderr()
+                raise RuntimeError(f"ASR worker exited with code {exit_code}: {stderr_text or 'no stderr output'}")
+            return AsrWorkerRunResult(segment_count=segment_count, duration_ms=duration_ms)
+
+        try:
+            cancel_task = asyncio.create_task(_watch_cancel())
+            return await asyncio.to_thread(_read_stream)
+        finally:
+            stop_flag.set()
+            if cancel_task is not None and not cancel_task.done():
+                cancel_task.cancel()
+                try:
+                    await cancel_task
+                except asyncio.CancelledError:
+                    pass
+            # Deterministic Per-Slot teardown so zero worker/ffmpeg orphans survive.
+            self._arbitrator.evict_slot(slot_id)
+            proc.close()
+
+
+@dataclass(slots=True)
+class _AsrJobRecord:
+    request: AsrJobRequest
+    media_key: str
+    progress: AsrJobProgress
+    segments: list[TranscriptSegment] = field(default_factory=list)
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    terminal_emitted: bool = False
+    cancel_reason: str = ""
+
+
+class AsrService:
+    """Serial offline ASR job orchestrator emitting real-time SSE events."""
+
+    def __init__(
+        self,
+        *,
+        event_bus: GatewayEventBus,
+        worker_runner: AsrWorkerRunner,
+    ) -> None:
+        self._event_bus = event_bus
+        self._runner = worker_runner
+        self._jobs: dict[str, _AsrJobRecord] = {}
+        self._order: list[str] = []
+        self._queue: asyncio.Queue[str] | None = None
+        self._consumer_task: asyncio.Task[None] | None = None
+        self._active_job_id: str | None = None
+
+    def _ensure_started(self) -> None:
+        if self._queue is None:
+            self._queue = asyncio.Queue()
+        if self._consumer_task is None or self._consumer_task.done():
+            self._consumer_task = asyncio.create_task(self._consume_loop(), name="wield-asr-consumer")
+
+    def submit_job(self, request: AsrJobRequest, *, media_key: str = "") -> AsrJobProgress:
+        """Validate and enqueue a new offline ASR job, returning its initial `QUEUED` snapshot."""
+        if not request.media_path.strip():
+            raise ValueError("media_path must not be empty")
+
+        job_id = request.job_id.strip() or f"asr-{uuid.uuid4().hex[:12]}"
+        if job_id in self._jobs:
+            raise FileExistsError(f"ASR job_id {job_id!r} already exists")
+
+        effective_model_id = request.model_id or DEFAULT_MODEL_ID_BY_ENGINE.get(request.engine, "sensevoice-small-int8")
+        normalized_req = AsrJobRequest(
+            job_id=job_id,
+            media_path=request.media_path,
+            language=request.language or "zh",
+            engine=request.engine,
+            model_id=effective_model_id,
+            vad_enabled=request.vad_enabled,
+        )
+        initial = AsrJobProgress(
+            job_id=job_id,
+            status=TranscriptStatus.QUEUED,
+            progress_ratio=0.0,
+            processed_ms=0,
+            total_ms=0,
+            latest_segment=None,
+            error_message="",
+        )
+        record = _AsrJobRecord(
+            request=normalized_req,
+            media_key=media_key or request.media_path,
+            progress=initial,
+        )
+        self._jobs[job_id] = record
+        self._order.append(job_id)
+
+        self._ensure_started()
+        assert self._queue is not None
+        self._queue.put_nowait(job_id)
+        return initial
+
+    def get_job(self, job_id: str) -> AsrJobProgress | None:
+        rec = self._jobs.get(job_id)
+        return rec.progress if rec is not None else None
+
+    def get_job_segments(self, job_id: str) -> tuple[TranscriptSegment, ...] | None:
+        rec = self._jobs.get(job_id)
+        if rec is None:
+            return None
+        return tuple(rec.segments)
+
+    def list_jobs(self) -> list[AsrJobProgress]:
+        return [self._jobs[job_id].progress for job_id in self._order if job_id in self._jobs]
+
+    def _emit_terminal_failure(self, rec: _AsrJobRecord, *, error_message: str, cancelled: bool) -> None:
+        if rec.terminal_emitted:
+            return
+        rec.terminal_emitted = True
+        rec.progress = AsrJobProgress(
+            job_id=rec.request.job_id,
+            status=TranscriptStatus.CANCELLED if cancelled else TranscriptStatus.FAILED,
+            progress_ratio=rec.progress.progress_ratio,
+            processed_ms=rec.progress.processed_ms,
+            total_ms=rec.progress.total_ms,
+            latest_segment=rec.progress.latest_segment,
+            error_message=error_message,
+        )
+        self._event_bus.publish(
+            GatewayEventKind.ASR_JOB_FAILED,
+            AsrJobFailedEvent(
+                timestamp_utc=utc_now_iso(),
+                job_id=rec.request.job_id,
+                error_message=error_message,
+                cancelled=cancelled,
+                event_type=GatewayEventKind.ASR_JOB_FAILED,
+            ),
+        )
+
+    def cancel_job(self, job_id: str, *, reason: str = "Job cancelled by request") -> AsrJobProgress | None:
+        """Cancel a queued or running ASR job and broadcast `asr.job.failed` (`cancelled=True`)."""
+        rec = self._jobs.get(job_id)
+        if rec is None:
+            return None
+        if rec.progress.status in {
+            TranscriptStatus.COMPLETED,
+            TranscriptStatus.FAILED,
+            TranscriptStatus.CANCELLED,
+        }:
+            return rec.progress
+
+        rec.cancel_reason = reason
+        rec.cancel_event.set()
+        self._emit_terminal_failure(rec, error_message=reason, cancelled=True)
+        return rec.progress
+
+    def cancel_all_active(self, *, reason: str = "Panic Free VRAM triggered") -> list[str]:
+        """Cancel all queued and running ASR jobs (called during `Panic Free VRAM`)."""
+        cancelled_ids: list[str] = []
+        for job_id in list(self._order):
+            rec = self._jobs.get(job_id)
+            if rec is None:
+                continue
+            if rec.progress.status in {TranscriptStatus.QUEUED, TranscriptStatus.RUNNING}:
+                self.cancel_job(job_id, reason=reason)
+                cancelled_ids.append(job_id)
+        return cancelled_ids
+
+    async def _consume_loop(self) -> None:
+        assert self._queue is not None
+        while True:
+            job_id = await self._queue.get()
+            try:
+                rec = self._jobs.get(job_id)
+                if rec is None or rec.cancel_event.is_set() or rec.terminal_emitted:
+                    continue
+                await self._run_single_job(rec)
+            finally:
+                self._queue.task_done()
+
+    async def _run_single_job(self, rec: _AsrJobRecord) -> None:
+        req = rec.request
+        self._active_job_id = req.job_id
+        rec.progress = AsrJobProgress(
+            job_id=req.job_id,
+            status=TranscriptStatus.RUNNING,
+            progress_ratio=0.0,
+            processed_ms=0,
+            total_ms=0,
+            latest_segment=None,
+            error_message="",
+        )
+        self._event_bus.publish(
+            GatewayEventKind.ASR_JOB_STARTED,
+            AsrJobStartedEvent(
+                timestamp_utc=utc_now_iso(),
+                job_id=req.job_id,
+                media_path=req.media_path,
+                language=req.language,
+                engine=req.engine,
+                model_id=req.model_id,
+                total_ms=0,
+                event_type=GatewayEventKind.ASR_JOB_STARTED,
+            ),
+        )
+
+        def _on_segment(segment: TranscriptSegment, processed_ms: int, total_ms: int, progress_ratio: float) -> None:
+            if rec.cancel_event.is_set() or rec.terminal_emitted:
+                return
+            rec.segments.append(segment)
+            effective_total = max(total_ms, rec.progress.total_ms)
+            effective_processed = max(processed_ms, segment.end_ms, rec.progress.processed_ms)
+            rec.progress = AsrJobProgress(
+                job_id=req.job_id,
+                status=TranscriptStatus.RUNNING,
+                progress_ratio=progress_ratio,
+                processed_ms=effective_processed,
+                total_ms=effective_total,
+                latest_segment=segment,
+                error_message="",
+            )
+            self._event_bus.publish(
+                GatewayEventKind.ASR_SEGMENT_READY,
+                AsrSegmentReadyEvent(
+                    timestamp_utc=utc_now_iso(),
+                    job_id=req.job_id,
+                    segment=segment,
+                    progress_ratio=progress_ratio,
+                    processed_ms=effective_processed,
+                    total_ms=effective_total,
+                    event_type=GatewayEventKind.ASR_SEGMENT_READY,
+                ),
+            )
+
+        def _on_progress(processed_ms: int, total_ms: int, progress_ratio: float) -> None:
+            if rec.cancel_event.is_set() or rec.terminal_emitted:
+                return
+            rec.progress = AsrJobProgress(
+                job_id=req.job_id,
+                status=TranscriptStatus.RUNNING,
+                progress_ratio=max(progress_ratio, rec.progress.progress_ratio),
+                processed_ms=max(processed_ms, rec.progress.processed_ms),
+                total_ms=max(total_ms, rec.progress.total_ms),
+                latest_segment=rec.progress.latest_segment,
+                error_message="",
+            )
+
+        try:
+            result = await self._runner.run(
+                req,
+                cancel_event=rec.cancel_event,
+                on_segment=_on_segment,
+                on_progress=_on_progress,
+            )
+            if rec.cancel_event.is_set() or rec.terminal_emitted:
+                self._emit_terminal_failure(
+                    rec,
+                    error_message=rec.cancel_reason or "Job cancelled",
+                    cancelled=True,
+                )
+                return
+
+            final_duration = max(result.duration_ms, rec.progress.processed_ms, rec.progress.total_ms)
+            rec.terminal_emitted = True
+            rec.progress = AsrJobProgress(
+                job_id=req.job_id,
+                status=TranscriptStatus.COMPLETED,
+                progress_ratio=1.0,
+                processed_ms=final_duration,
+                total_ms=final_duration,
+                latest_segment=rec.progress.latest_segment,
+                error_message="",
+            )
+            self._event_bus.publish(
+                GatewayEventKind.ASR_JOB_COMPLETED,
+                AsrJobCompletedEvent(
+                    timestamp_utc=utc_now_iso(),
+                    job_id=req.job_id,
+                    media_key=rec.media_key,
+                    segment_count=max(result.segment_count, len(rec.segments)),
+                    duration_ms=final_duration,
+                    engine=req.engine,
+                    model_id=req.model_id,
+                    event_type=GatewayEventKind.ASR_JOB_COMPLETED,
+                ),
+            )
+        except (AsrJobCancelledError, asyncio.CancelledError):
+            self._emit_terminal_failure(
+                rec,
+                error_message=rec.cancel_reason or "Job cancelled",
+                cancelled=True,
+            )
+        except Exception as exc:
+            self._emit_terminal_failure(
+                rec,
+                error_message=str(exc),
+                cancelled=False,
+            )
+        finally:
+            if self._active_job_id == req.job_id:
+                self._active_job_id = None
+
+    async def shutdown(self) -> None:
+        """Cancel pending/running jobs and stop the background consumer task cleanly."""
+        self.cancel_all_active(reason="Gateway shutting down")
+        task = self._consumer_task
+        self._consumer_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass

@@ -1,14 +1,51 @@
-"""Minimal headless FastAPI factory for the L1 Wield local AI gateway."""
+"""Headless FastAPI factory for the L1 Wield local AI gateway control plane.
+
+Architecture hard rules:
+- Zero GUI imports (`PySide6`, `PyQt6`, `shiboken6`, `tkinter`, etc.).
+- Zero CUDA / local AI runtime imports (`torch`, `onnxruntime`, `sherpa_onnx`, etc.).
+- All loopback HTTP clients enforce `trust_env=False` and `OfflineGuardedTransport`.
+"""
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 import os
+from pathlib import Path
 
-from fastapi import FastAPI
-from pydantic import BaseModel, ConfigDict
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 
-from wield.gateway.config import GatewayConfig
-from wield.sdk.gateway_types import GATEWAY_HEALTH_PATH, GatewayHealth, HealthStatus
+from wield.gateway.asr_service import AsrService, AsrWorkerRunner, SubprocessAsrWorkerRunner
+from wield.gateway.config import (
+    OFFLINE_PRIVACY_ERROR_CODE,
+    GatewayConfig,
+    OfflinePrivacyBlockedError,
+    PrivacyLockController,
+    create_guarded_async_client,
+)
+from wield.gateway.env_manager import ComponentEnvManager
+from wield.gateway.events_sse import GatewayEventBus, format_sse_comment, format_sse_event
+from wield.gateway.telemetry import HardwareTelemetryProvider, TelemetryBackend, utc_now_iso
+from wield.gateway.vram_arbitrator import PerSlotJobManager, VramArbitrator
+from wield.sdk.events import (
+    GatewayEventKind,
+    PrivacyLockChangedEvent,
+    SlotStateChangedEvent,
+    VramTelemetryEvent,
+)
+from wield.sdk.gateway_types import (
+    GATEWAY_ASR_JOBS_PATH,
+    GATEWAY_EVENTS_PATH,
+    GATEWAY_HEALTH_PATH,
+    GATEWAY_PRIVACY_LOCK_PATH,
+    GATEWAY_VRAM_PANIC_FREE_PATH,
+    GATEWAY_VRAM_STATUS_PATH,
+    GatewayHealth,
+    HealthStatus,
+)
+from wield.sdk.media_types import AsrEngineKind, AsrJobRequest
 
 
 class GatewayHealthResponse(BaseModel):
@@ -24,16 +61,147 @@ class GatewayHealthResponse(BaseModel):
     instance_id: str = ""
 
 
-def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
+class PrivacyLockUpdateRequest(BaseModel):
+    """HTTP request schema for `POST /internal/privacy-lock`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    enabled: bool
+    reason: str = ""
+
+
+class AsrJobCreateRequest(BaseModel):
+    """HTTP request schema for `POST /internal/asr/jobs`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    job_id: str = ""
+    media_path: str = Field(min_length=1)
+    language: str = "zh"
+    engine: AsrEngineKind = AsrEngineKind.SENSEVOICE
+    model_id: str = ""
+    vad_enabled: bool = True
+    media_key: str = ""
+
+
+def _parse_last_event_id(header_val: str | None, query_val: int | None) -> int | None:
+    if query_val is not None:
+        return query_val
+    if header_val is None or not header_val.strip():
+        return None
+    try:
+        return int(header_val.strip())
+    except ValueError:
+        return None
+
+
+def _default_envs_dir(cfg: GatewayConfig) -> Path:
+    if cfg.envs_dir is not None:
+        return cfg.envs_dir
+    if cfg.data_dir is not None:
+        return cfg.data_dir / "envs"
+    return Path(".local") / cfg.channel / "envs"
+
+
+def create_gateway_app(
+    config: GatewayConfig | None = None,
+    *,
+    telemetry_provider: TelemetryBackend | None = None,
+    vram_arbitrator: VramArbitrator | None = None,
+    env_manager: ComponentEnvManager | None = None,
+    asr_worker_runner: AsrWorkerRunner | None = None,
+    event_bus: GatewayEventBus | None = None,
+) -> FastAPI:
     """Create the headless L1 gateway FastAPI application without binding a socket."""
     effective_config = config if config is not None else GatewayConfig()
+    privacy_lock = PrivacyLockController(
+        enabled=effective_config.privacy_lock,
+        allowed_lan_ips=effective_config.allowed_lan_ips,
+    )
+    bus = event_bus if event_bus is not None else GatewayEventBus(channel=effective_config.channel)
+    telemetry = telemetry_provider if telemetry_provider is not None else HardwareTelemetryProvider()
+
+    def _on_arbitrator_event(
+        event_kind: GatewayEventKind,
+        payload: SlotStateChangedEvent | VramTelemetryEvent,
+    ) -> None:
+        bus.publish(event_kind, payload)
+
+    arbitrator = (
+        vram_arbitrator
+        if vram_arbitrator is not None
+        else VramArbitrator(
+            job_backend=PerSlotJobManager(),
+            telemetry=telemetry,
+            on_event=_on_arbitrator_event,
+        )
+    )
+    comp_env_manager = (
+        env_manager
+        if env_manager is not None
+        else ComponentEnvManager(
+            envs_dir=_default_envs_dir(effective_config),
+            runtime_python_dir=effective_config.runtime_python_dir,
+            uv_executable=effective_config.uv_path,
+        )
+    )
+    runner = (
+        asr_worker_runner
+        if asr_worker_runner is not None
+        else SubprocessAsrWorkerRunner(
+            config=effective_config,
+            vram_arbitrator=arbitrator,
+            env_manager=comp_env_manager,
+        )
+    )
+    asr_service = AsrService(event_bus=bus, worker_runner=runner)
+    guarded_client = create_guarded_async_client(
+        privacy_lock_getter=privacy_lock.is_enabled,
+        allowed_lan_ips=effective_config.allowed_lan_ips,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await asr_service.shutdown()
+            arbitrator.panic_free_vram()
+            bus.close()
+            await guarded_client.aclose()
+            if isinstance(telemetry, HardwareTelemetryProvider):
+                telemetry.close()
+
     app = FastAPI(
         title="Wield Local AI Gateway",
         version=effective_config.version,
         docs_url=None,
         redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
     )
     app.state.config = effective_config
+    app.state.privacy_lock = privacy_lock
+    app.state.event_bus = bus
+    app.state.telemetry = telemetry
+    app.state.vram_arbitrator = arbitrator
+    app.state.env_manager = comp_env_manager
+    app.state.asr_service = asr_service
+    app.state.guarded_client = guarded_client
+
+    @app.exception_handler(OfflinePrivacyBlockedError)
+    async def _offline_privacy_handler(
+        _request: Request,
+        exc: OfflinePrivacyBlockedError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "error": OFFLINE_PRIVACY_ERROR_CODE,
+                "detail": str(exc),
+                "host": exc.host,
+            },
+        )
 
     @app.get(GATEWAY_HEALTH_PATH, response_model=GatewayHealthResponse)
     async def healthz() -> GatewayHealthResponse:
@@ -42,7 +210,7 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
             status="ok",
             version=cfg.version,
             channel=cfg.channel,
-            privacy_lock=cfg.privacy_lock,
+            privacy_lock=privacy_lock.is_enabled(),
             pid=os.getpid(),
             instance_id=cfg.instance_id,
         )
@@ -54,5 +222,124 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
             pid=contract.pid,
             instance_id=contract.instance_id,
         )
+
+    @app.get(GATEWAY_EVENTS_PATH)
+    async def stream_events(
+        request: Request,
+        last_event_id_header: str | None = Header(default=None, alias="Last-Event-ID"),
+        last_event_id: int | None = Query(default=None),
+        max_events: int | None = Query(default=None, ge=1),
+        heartbeat_seconds: float = Query(default=15.0, gt=0.0, le=120.0),
+    ) -> StreamingResponse:
+        effective_last_id = _parse_last_event_id(last_event_id_header, last_event_id)
+        subscription = bus.open_subscription(last_event_id=effective_last_id)
+
+        async def _event_stream() -> AsyncIterator[str]:
+            sent = 0
+            try:
+                while True:
+                    timed_out, event = await subscription.next_event(timeout=heartbeat_seconds)
+                    if timed_out:
+                        if await request.is_disconnected():
+                            break
+                        yield format_sse_comment("keepalive")
+                        continue
+                    if event is None:
+                        break
+                    yield format_sse_event(event)
+                    sent += 1
+                    if max_events is not None and sent >= max_events:
+                        break
+            finally:
+                subscription.close()
+
+        return StreamingResponse(
+            _event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.post(GATEWAY_ASR_JOBS_PATH, status_code=202)
+    async def create_asr_job(body: AsrJobCreateRequest) -> dict[str, object]:
+        req = AsrJobRequest(
+            job_id=body.job_id,
+            media_path=body.media_path,
+            language=body.language,
+            engine=body.engine,
+            model_id=body.model_id,
+            vad_enabled=body.vad_enabled,
+        )
+        try:
+            progress = asr_service.submit_job(req, media_key=body.media_key)
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return progress.to_dict()
+
+    @app.get(GATEWAY_ASR_JOBS_PATH)
+    async def list_asr_jobs() -> dict[str, object]:
+        return {"jobs": [prog.to_dict() for prog in asr_service.list_jobs()]}
+
+    @app.get(f"{GATEWAY_ASR_JOBS_PATH}/{{job_id}}")
+    async def get_asr_job(job_id: str) -> dict[str, object]:
+        progress = asr_service.get_job(job_id)
+        if progress is None:
+            raise HTTPException(status_code=404, detail=f"ASR job {job_id!r} not found")
+        segments = asr_service.get_job_segments(job_id) or ()
+        payload = progress.to_dict()
+        payload["segments"] = [seg.to_dict() for seg in segments]
+        return payload
+
+    @app.delete(f"{GATEWAY_ASR_JOBS_PATH}/{{job_id}}")
+    async def cancel_asr_job(job_id: str) -> dict[str, object]:
+        progress = asr_service.cancel_job(job_id)
+        if progress is None:
+            raise HTTPException(status_code=404, detail=f"ASR job {job_id!r} not found")
+        return progress.to_dict()
+
+    @app.get(GATEWAY_VRAM_STATUS_PATH)
+    async def get_vram_status() -> dict[str, object]:
+        return arbitrator.status_snapshot().to_dict()
+
+    @app.post(GATEWAY_VRAM_PANIC_FREE_PATH)
+    async def panic_free_vram() -> dict[str, object]:
+        cancelled_jobs = asr_service.cancel_all_active(reason="Panic Free VRAM triggered")
+        panic_result = arbitrator.panic_free_vram()
+        post_status = arbitrator.status_snapshot()
+        bus.publish(
+            GatewayEventKind.VRAM_UPDATED,
+            post_status.telemetry.to_vram_event(active_slots=post_status.active_slot_ids),
+        )
+        payload = panic_result.to_dict()
+        payload["cancelled_job_ids"] = cancelled_jobs
+        payload["status"] = post_status.to_dict()
+        return payload
+
+    @app.get(GATEWAY_PRIVACY_LOCK_PATH)
+    async def get_privacy_lock() -> dict[str, object]:
+        return privacy_lock.snapshot()
+
+    @app.post(GATEWAY_PRIVACY_LOCK_PATH)
+    async def update_privacy_lock(body: PrivacyLockUpdateRequest) -> dict[str, object]:
+        changed, current_enabled = privacy_lock.set_enabled(body.enabled, reason=body.reason)
+        bus.publish(
+            GatewayEventKind.PRIVACY_LOCK_CHANGED,
+            PrivacyLockChangedEvent(
+                timestamp_utc=utc_now_iso(),
+                enabled=current_enabled,
+                reason=body.reason,
+                event_type=GatewayEventKind.PRIVACY_LOCK_CHANGED,
+            ),
+        )
+        return {
+            "enabled": current_enabled,
+            "reason": body.reason,
+            "changed": changed,
+        }
 
     return app
