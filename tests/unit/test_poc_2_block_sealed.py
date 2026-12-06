@@ -166,6 +166,56 @@ def test_block_sealed_inline_think_and_bracket_math_and_unclosed_eof() -> None:
     assert end3.sealed_blocks[0].unclosed is True
 
 
+def test_immediate_sealed_blocks_reuse_preallocated_active_id_zero_orphans() -> None:
+    """Single-line immediate-sealed blocks spanning >=2 chunks must never orphan an active_id."""
+    mod = _load_probe_module()
+    BlockKind = mod.BlockKind
+
+    # 1. Explicit multi-chunk single-line ATX heading, $$...$$, \[...\], and <think>...</think>
+    #    (both newline-terminated and mid-line </think> followed immediately by answer text).
+    chunk_sequences: list[tuple[str, list[str], list[Any]]] = [
+        ("atx_heading", ["# Wield ", "Streaming ", "Title\n"], [BlockKind.PARAGRAPH]),
+        ("single_line_dollars", ["$$E = ", "mc^2", "$$\n"], [BlockKind.MATH]),
+        ("single_line_brackets", [r"\[x + ", r"y = z", "\\]\n"], [BlockKind.MATH]),
+        ("single_line_think_nl", ["<think>fast ", "plan", "</think>\n"], [BlockKind.THINK]),
+        (
+            "single_line_think_inline_tail",
+            ["<think>quick ", "note", "</think>Answer", "!\n"],
+            [BlockKind.THINK, BlockKind.PARAGRAPH],
+        ),
+        (
+            "stream_document_3tok_batches",
+            [
+                "".join(mod.tokenize_for_sse_simulation(mod.STREAM_DOCUMENT_SAMPLE)[i : i + 3])
+                for i in range(0, len(mod.tokenize_for_sse_simulation(mod.STREAM_DOCUMENT_SAMPLE)), 3)
+            ],
+            [],
+        ),
+    ]
+
+    for label, chunks, expected_kinds in chunk_sequences:
+        splitter = mod.StreamingBlockSplitter()
+        active_ids: set[int] = set()
+        sealed_ids: set[int] = set()
+        for chunk in chunks:
+            delta = splitter.feed(chunk)
+            for sb in delta.sealed_blocks:
+                assert sb.block_id not in sealed_ids, f"{label}: duplicate sealed id {sb.block_id}"
+                sealed_ids.add(sb.block_id)
+            if delta.active_block is not None:
+                active_ids.add(delta.active_block.block_id)
+        end_delta = splitter.finish()
+        for sb in end_delta.sealed_blocks:
+            assert sb.block_id not in sealed_ids, f"{label}: duplicate sealed id {sb.block_id}"
+            sealed_ids.add(sb.block_id)
+
+        orphans = active_ids - sealed_ids
+        assert orphans == set(), f"{label}: orphaned active_ids={sorted(orphans)}, sealed_ids={sorted(sealed_ids)}"
+        assert sealed_ids == set(range(1, len(sealed_ids) + 1)), f"{label}: non-contiguous sealed_ids={sealed_ids}"
+        if expected_kinds:
+            assert [b.kind for b in splitter.sealed_blocks] == expected_kinds
+
+
 def test_frame_throttled_coalescer_33ms_and_512_char_threshold() -> None:
     mod = _load_probe_module()
     c = mod.FrameThrottledCoalescer(interval_ms=33.0, max_chars=512)

@@ -23,7 +23,7 @@
 - **真实显示器配置**：4K 物理分辨率 `3840×2160` @ **`150%` DPI 缩放**（逻辑 `2560×1440`，`DPR = 1.5`，`PassThrough` 策略），刷新率 **`160.001 Hz`**。
 - **可复现探针与单元测试**：
   - 独立探针脚本：[poc_2_streaming_markdown_ziamath.py](../../probes/poc_2_streaming_markdown_ziamath.py)（PEP 723 内联依赖，零触碰主工作区 `pyproject.toml`/`uv.lock`）；
-  - 纯 Python 离线单元测试：[test_poc_2_block_sealed.py](../../tests/unit/test_poc_2_block_sealed.py)（11 项用例，零 Qt / 零重依赖，兼容 `ubuntu-24.04` CI）。
+  - 纯 Python 离线单元测试：[test_poc_2_block_sealed.py](../../tests/unit/test_poc_2_block_sealed.py)（12 项用例，零 Qt / 零重依赖，兼容 `ubuntu-24.04` CI）。
 - **复现命令**：
   - 真机桌面模式：`uv run --no-project probes/poc_2_streaming_markdown_ziamath.py --json`
   - 安静无头模式：`uv run --no-project probes/poc_2_streaming_markdown_ziamath.py --offscreen --json`

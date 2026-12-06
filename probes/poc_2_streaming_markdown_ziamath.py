@@ -173,11 +173,13 @@ class StreamingBlockSplitter:
         language: str = "",
         unclosed: bool = False,
     ) -> None:
+        block_id = self._active_id if self._active_id is not None else self._alloc_id()
+        self._active_id = None
         cleaned = content.strip() if kind in {BlockKind.PARAGRAPH, BlockKind.THINK, BlockKind.MATH} else content
         if not cleaned and kind not in {BlockKind.CODE, BlockKind.THINK}:
             return
         block = RenderBlock(
-            block_id=self._alloc_id(),
+            block_id=block_id,
             kind=kind,
             content=cleaned,
             sealed=True,
@@ -326,7 +328,6 @@ class StreamingBlockSplitter:
             if close_idx != -1:
                 inner = rest[:close_idx]
                 after = rest[close_idx + len("</think>") :]
-                self._active_id = None
                 self._emit_immediate_sealed(BlockKind.THINK, inner, newly_sealed)
                 if after.strip():
                     self._process_complete_line(after, newly_sealed)
@@ -344,7 +345,6 @@ class StreamingBlockSplitter:
         if stripped.startswith("$$"):
             rest = stripped[2:]
             if rest.endswith("$$") and len(rest) >= 2:
-                self._active_id = None
                 self._emit_immediate_sealed(BlockKind.MATH, rest[:-2], newly_sealed)
                 return
             if self._active_id is None:
@@ -360,7 +360,6 @@ class StreamingBlockSplitter:
         if stripped.startswith(r"\["):
             rest = stripped[2:]
             if rest.endswith(r"\]") and len(rest) >= 2:
-                self._active_id = None
                 self._emit_immediate_sealed(BlockKind.MATH, rest[:-2], newly_sealed)
                 return
             if self._active_id is None:
@@ -375,7 +374,6 @@ class StreamingBlockSplitter:
 
         # 4. Single-line ATX heading freezes immediately on newline.
         if _ATX_HEADING_RE.match(line):
-            self._active_id = None
             self._emit_immediate_sealed(BlockKind.PARAGRAPH, line, newly_sealed)
             return
 
@@ -417,7 +415,6 @@ class StreamingBlockSplitter:
                 rest = stripped[len("<think>") :]
                 idx = rest.find("</think>")
                 if idx != -1:
-                    self._active_id = None
                     self._emit_immediate_sealed(BlockKind.THINK, rest[:idx], newly_sealed)
                     self._pending_line = rest[idx + len("</think>") :]
 
@@ -2264,9 +2261,11 @@ def _run_qt_benchmarks(args: argparse.Namespace) -> dict[str, Any]:
 
         selection_ok = selection_checks > 0 and selection_preserved_checks == selection_checks
         focus_ok = selection_checks > 0 and focus_preserved_checks == selection_checks
+        orphaned_active_widgets = len(widgets_by_id) - len(sealed_widgets)
         passed = (
             ui_thread_cpu_pct < 5.0
             and sealed_reparse_total == 0
+            and orphaned_active_widgets == 0
             and selection_ok
             and focus_ok
             and compiled_math_count == math_block_count
@@ -2289,6 +2288,7 @@ def _run_qt_benchmarks(args: argparse.Namespace) -> dict[str, Any]:
             "process_cpu_single_core_pct": round(proc_single_core_pct, 2),
             "process_cpu_total_system_pct": round(proc_total_system_pct, 2),
             "sealed_blocks_count": len(sealed_widgets),
+            "orphaned_active_widgets": orphaned_active_widgets,
             "sealed_block_kinds": {
                 kind.value: sum(1 for b in splitter.sealed_blocks if b.kind is kind) for kind in BlockKind
             },
