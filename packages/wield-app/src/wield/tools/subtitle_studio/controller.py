@@ -15,6 +15,8 @@ from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import threading
 import time
 from typing import Literal, Protocol, runtime_checkable
@@ -271,6 +273,53 @@ def default_export_dir(paths: WieldPaths | None) -> Path:
         resolved = getattr(paths, "exports", paths.workspace / "exports")
         return Path(resolved)
     return Path.cwd() / "exports"
+
+
+def reveal_path_in_file_manager(
+    path: Path | str,
+    *,
+    platform: str | None = None,
+    runner: Callable[[list[str]], object] | None = None,
+    open_dir_fallback: Callable[[Path], bool] | None = None,
+) -> bool:
+    """Reveal and select `path` in the OS file manager (Windows Explorer `/select,<path>`).
+
+    Always spawns `explorer.exe` via an argv list (`shell=False`) with zero shell interpolation
+    or manual quote-wrapping. Falls back to opening the parent folder on non-Windows hosts or
+    when the target file no longer exists on disk.
+    """
+    raw = str(path).strip()
+    if not raw or "\x00" in raw:
+        return False
+    target = Path(raw).expanduser()
+    target_platform = platform if platform is not None else sys.platform
+
+    if target_platform == "win32" and target.is_file():
+        norm = os.path.normpath(str(target))
+        argv = ["explorer.exe", f"/select,{norm}"]
+        if runner is not None:
+            runner(argv)
+            return True
+        if os.environ.get("WIELD_QUIET", "").strip() == "1":
+            return False
+        try:
+            subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+            return True
+        except OSError:
+            pass
+
+    folder = target if target.is_dir() else target.parent
+    if not folder.exists():
+        return False
+    if open_dir_fallback is not None:
+        return bool(open_dir_fallback(folder))
+    return False
 
 
 def resolve_media_store_db_path(store: MediaStore) -> Path | None:
@@ -1941,6 +1990,7 @@ __all__ = [
     "inspect_studio_dependencies",
     "parse_sse_lines",
     "resolve_media_store_db_path",
+    "reveal_path_in_file_manager",
     "scan_filesystem_media_records",
     "status_display_label",
     "status_symbol_glyph",

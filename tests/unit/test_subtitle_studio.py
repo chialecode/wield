@@ -63,6 +63,7 @@ from wield.tools.subtitle_studio.controller import (
     format_time_hms,
     inspect_studio_dependencies,
     parse_sse_lines,
+    reveal_path_in_file_manager,
     status_display_label,
     status_symbol_glyph,
     step_speed,
@@ -170,6 +171,8 @@ def test_subtitle_studio_architecture_zero_hex_zero_webview_and_pep420_namespace
     assert len(py_files) == 8
 
     forbidden_mods = {
+        "ctypes",
+        "winreg",
         "qtwebengine",
         "qtwebenginecore",
         "qtwebenginewidgets",
@@ -242,6 +245,73 @@ def test_formatting_speed_stepping_and_segment_binary_search() -> None:
     assert find_adjacent_segment(segs, 6_000, 1) == segs[2]
     assert find_adjacent_segment(segs, 4_000, -1) == segs[0]
     assert find_adjacent_segment(segs, 4_000, 1) == segs[1]
+
+
+def test_reveal_path_in_file_manager_uses_safe_argv_without_shell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media_dir = tmp_path / "中文 录播 目录"
+    media_dir.mkdir()
+    sample = media_dir / "2026-12-07 直播 & 测试.mp4"
+    sample.write_bytes(b"mp4-sample")
+
+    # 1. Injectable runner receives exact ["explorer.exe", "/select,<normpath>"] with zero quote-wrapping
+    captured_argv: list[list[str]] = []
+    assert reveal_path_in_file_manager(sample, platform="win32", runner=captured_argv.append) is True
+    assert captured_argv == [["explorer.exe", f"/select,{os.path.normpath(str(sample))}"]]
+    assert '"' not in captured_argv[0][1]
+
+    # 2. Default subprocess.Popen path (with WIELD_QUIET cleared) enforces shell=False and argv list
+    import subprocess
+
+    popen_calls: list[tuple[object, dict[str, object]]] = []
+
+    def _fake_popen(argv: object, **kwargs: object) -> object:
+        popen_calls.append((argv, kwargs))
+        return object()
+
+    monkeypatch.delenv("WIELD_QUIET", raising=False)
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    assert reveal_path_in_file_manager(sample, platform="win32") is True
+    assert len(popen_calls) == 1
+    assert popen_calls[0][0] == ["explorer.exe", f"/select,{os.path.normpath(str(sample))}"]
+    assert popen_calls[0][1].get("shell") is False
+
+    # 3. WIELD_QUIET=1 never spawns real explorer.exe when no runner is injected
+    popen_calls.clear()
+    monkeypatch.setenv("WIELD_QUIET", "1")
+    assert reveal_path_in_file_manager(sample, platform="win32") is False
+    assert popen_calls == []
+
+    # 4. Non-Windows or missing file falls back cleanly to opening the parent directory
+    fallback_dirs: list[Path] = []
+    assert (
+        reveal_path_in_file_manager(
+            sample,
+            platform="linux",
+            open_dir_fallback=lambda d: fallback_dirs.append(d) or True,
+        )
+        is True
+    )
+    assert fallback_dirs == [media_dir]
+
+    missing = media_dir / "deleted_clip.ts"
+    fallback_dirs.clear()
+    assert (
+        reveal_path_in_file_manager(
+            missing,
+            platform="win32",
+            runner=captured_argv.append,
+            open_dir_fallback=lambda d: fallback_dirs.append(d) or True,
+        )
+        is True
+    )
+    assert fallback_dirs == [media_dir]
+
+    # 5. Empty or null-byte paths are rejected
+    assert reveal_path_in_file_manager("", platform="win32", runner=captured_argv.append) is False
+    assert reveal_path_in_file_manager("bad\x00path.mp4", platform="win32", runner=captured_argv.append) is False
 
 
 def test_http_asr_gateway_client_and_sse_parser_enforce_trust_env_false() -> None:
@@ -1159,13 +1229,54 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         assert rgba_col.isValid() and 0 < rgba_col.alpha() < 255
         assert (rgba_col.red(), rgba_col.green(), rgba_col.blue()) != (0, 0, 0)
 
-        # Control bar displays active ASR model cleanly without visual clutter
-        assert "SenseVoiceSmall" in module.bottom_bar.asr_model_label.text()
+        # Control bar displays compact active ASR model cleanly (full name in tooltip) without overlapping buttons!
+        assert module.bottom_bar.asr_model_label.full_text() == "SenseVoice"
+        assert module.bottom_bar.asr_model_label.text().startswith("Sense")
+        assert "SenseVoiceSmall" in module.bottom_bar.asr_model_label.toolTip()
         module.controller._config.asr.default_engine = "firered_asr2_ctc"
         module.controller._config.asr.default_model_id = "firered-asr2-ctc-int8"
         module.refresh_readiness()
+        win.resize(1280, 800)
         qapp.processEvents()
-        assert "FireRedASR2-CTC" in module.bottom_bar.asr_model_label.text()
+        qapp.processEvents()
+        assert module.bottom_bar.asr_model_label.full_text() == "FireRed2-CTC"
+        assert module.bottom_bar.asr_model_label.text().startswith("Fire")
+        assert "FireRedASR2-CTC INT8" in module.bottom_bar.asr_model_label.toolTip()
+        lbl = module.bottom_bar.asr_model_label
+        assert lbl.fontMetrics().horizontalAdvance(lbl.text()) <= lbl.contentsRect().width() + 1
+
+        def _assert_zero_row2_overlap(case_name: str) -> None:
+            bar_rect = module.bottom_bar.rect()
+            visible_widgets = [w for w in module.bottom_bar.row2_widgets if w.isVisibleTo(module.bottom_bar)]
+            for idx_a, wa in enumerate(visible_widgets):
+                ra = wa.geometry()
+                assert ra.left() >= bar_rect.left() and ra.right() <= bar_rect.right(), (
+                    f"{case_name}: {wa.objectName()} clipped outside bar ({ra} vs {bar_rect})"
+                )
+                for wb in visible_widgets[idx_a + 1 :]:
+                    rb = wb.geometry()
+                    assert not ra.intersects(rb), (
+                        f"{case_name}: overlap between {wa.objectName()} ({ra}) and {wb.objectName()} ({rb})"
+                    )
+
+        _assert_zero_row2_overlap("1280x800-firered-ready")
+
+        # Even when "装组件" warning button is ALSO visible alongside FireRedASR2-CTC INT8 at 1280x800, ZERO overlap!
+        module.bottom_bar.set_readiness(
+            DependencyReadiness(
+                missing_for_asr=("firered-asr2-ctc-int8",),
+                active_asr_display_name="FireRedASR2-CTC INT8",
+                active_asr_engine="FireRedASR2-CTC",
+                active_asr_model_id="firered-asr2-ctc-int8",
+            ),
+            allow_injected_gateway=False,
+        )
+        qapp.processEvents()
+        qapp.processEvents()
+        assert module.bottom_bar.missing_deps_button.isVisibleTo(module.bottom_bar) is True
+        _assert_zero_row2_overlap("1280x800-firered-missing-deps")
+        module.refresh_readiness()
+        qapp.processEvents()
 
         # Control bar accessibility & >=32x32 hit targets
         for btn in module.bottom_bar.findChildren(QAbstractButton):
@@ -1251,6 +1362,100 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         missing_module.main_widget.missing_mpv_button.click()
         assert requested_targets == ["model_hub"]
         missing_module.close()
+    finally:
+        module.close()
+        win.close()
+        win.deleteLater()
+        store.close()
+
+
+@pytest.mark.gui
+def test_file_list_right_click_context_menu_selects_row_and_wires_actions(
+    qapp,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QMenu
+
+    from wield.tools.subtitle_studio.module import SubtitleStudioModule
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench import MainDockWindow
+
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    store = MediaStore(paths.workspace / "workspace.db")
+    media_root = tmp_path / "clips"
+    media_root.mkdir()
+    clip_a = media_root / "01_开场演示.mp4"
+    clip_b = media_root / "02_右键菜单测试.ts"
+    clip_a.write_bytes(b"a")
+    clip_b.write_bytes(b"b")
+    store.scan_directory(media_root)
+
+    revealed_paths: list[Path] = []
+    opened_folders: list[Path] = []
+    copied_paths: list[str] = []
+    fake_gw = _FakeAsrGatewayClient()
+
+    theme = WieldTheme(mode="light", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+    module = SubtitleStudioModule(
+        media_store=store,
+        theme=theme,
+        paths=paths,
+        player=MockMediaPlayerBackend(),
+        gateway_client=fake_gw,
+        reveal_file_handler=lambda p: revealed_paths.append(p) or True,
+        open_folder_handler=lambda d: opened_folders.append(d) or True,
+        copy_path_handler=copied_paths.append,
+    )
+    module.register_on(win)
+    win.show()
+    qapp.processEvents()
+
+    try:
+        list_view = module.left_sidebar.list_view
+        assert list_view.contextMenuPolicy() == Qt.ContextMenuPolicy.CustomContextMenu
+        idx_b = module.left_sidebar.file_model.index(1, 0)
+        assert idx_b.isValid()
+        row_rect = list_view.visualRect(idx_b)
+        assert not row_rect.isEmpty()
+
+        popped_menus: list[QMenu] = []
+
+        def _capture_exec(menu: QMenu, _global_pos: object) -> None:
+            popped_menus.append(menu)
+
+        monkeypatch.setattr(module.left_sidebar, "_exec_context_menu", _capture_exec)
+        module.left_sidebar._on_context_menu(row_rect.center())
+        qapp.processEvents()
+
+        # Right-clicking an unselected row selects it immediately
+        sel_model = list_view.selectionModel()
+        assert sel_model is not None and sel_model.isSelected(idx_b) is True
+        assert len(popped_menus) == 1
+
+        menu = popped_menus[0]
+        action_map = {act.text(): act for act in menu.actions() if not act.isSeparator()}
+        assert "在资源管理器中显示" in action_map
+        assert "打开所在文件夹" in action_map
+        assert "复制文件路径" in action_map
+        assert "开始 AI 字幕识别" in action_map
+        assert any(act.isSeparator() for act in menu.actions())
+
+        # Trigger every context menu action safely without spawning real Explorer or touching real clipboard
+        action_map["在资源管理器中显示"].trigger()
+        action_map["打开所在文件夹"].trigger()
+        action_map["复制文件路径"].trigger()
+        action_map["开始 AI 字幕识别"].trigger()
+        qapp.processEvents()
+
+        assert revealed_paths == [clip_b.resolve()]
+        assert opened_folders == [media_root.resolve()]
+        assert copied_paths == [os.path.normpath(str(clip_b.resolve()))]
+        assert len(fake_gw.submitted) == 1
+        assert Path(fake_gw.submitted[0][0].media_path).resolve() == clip_b.resolve()
     finally:
         module.close()
         win.close()

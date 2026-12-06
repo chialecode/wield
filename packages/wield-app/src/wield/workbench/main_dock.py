@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QKeySequence, QShortcut, QShowEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -286,7 +286,10 @@ class MainDockWindow(WieldFramelessChrome):
         )
 
         # ---- Body: Activity Rail + 4-pane Splitter ----
-        body_row = QWidget(self)
+        self._body_row = QWidget(self)
+        self._body_row.setObjectName("WieldBodyRow")
+        self._body_row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        body_row = self._body_row
         body_layout = QHBoxLayout(body_row)
         body_layout.setContentsMargins(0, 0, 0, 0)
         body_layout.setSpacing(0)
@@ -327,6 +330,8 @@ class MainDockWindow(WieldFramelessChrome):
         # Horizontal QSplitter holding Left Sidebar | (Main Panel + Bottom Bar) | Right Sidebar
         self._splitter = QSplitter(Qt.Orientation.Horizontal, body_row)
         self._splitter.setObjectName("WieldMainSplitter")
+        self._splitter.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._splitter.setOpaqueResize(True)
         self._splitter.setHandleWidth(1)
         self._splitter.setChildrenCollapsible(False)
         self._splitter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -344,6 +349,8 @@ class MainDockWindow(WieldFramelessChrome):
 
         # Center Column: Region 3 (Main Panel) + Region 5 (Optional Bottom Bar)
         self._center_container = QWidget(self._splitter)
+        self._center_container.setObjectName("WieldCenterContainer")
+        self._center_container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._center_container.setMinimumWidth(360)
         center_layout = QVBoxLayout(self._center_container)
         center_layout.setContentsMargins(0, 0, 0, 0)
@@ -492,6 +499,17 @@ class MainDockWindow(WieldFramelessChrome):
         self._refresh_chrome_icons()
         repolish_widget(self._titlebar)
         repolish_widget(self._activity_rail)
+        repolish_widget(self._body_row)
+        repolish_widget(self._splitter)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self._body_row.update()
+        self._splitter.update()
+        for idx in range(self._splitter.count()):
+            handle = self._splitter.handle(idx)
+            if handle is not None:
+                handle.update()
 
     def _on_window_maximized_changed(self, maximized: bool) -> None:
         if maximized:

@@ -6,7 +6,8 @@ from collections.abc import Callable
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import QFileDialog, QWidget
 
 from wield.core.config import ConfigManager, WieldConfig
@@ -27,6 +28,7 @@ from wield.tools.subtitle_studio.controller import (
     ExportFormat,
     SubtitleStudioController,
     default_export_dir,
+    reveal_path_in_file_manager,
 )
 from wield.tools.subtitle_studio.left_sidebar import SubtitleLeftSidebar
 from wield.tools.subtitle_studio.player_panel import (
@@ -43,6 +45,15 @@ from wield.workbench.main_dock import MainDockWindow, ModuleRegistration, RailPo
 MODULE_ID = "subtitle_studio"
 MODULE_TITLE = "字幕工坊"
 MODULE_ICON = "subtitle_studio"
+
+
+def _default_open_directory(folder: Path) -> bool:
+    if os.environ.get("WIELD_QUIET", "").strip() == "1":
+        return False
+    target = folder.expanduser().resolve()
+    if not target.exists():
+        return False
+    return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))))
 
 
 def compile_subtitle_studio_qss(tokens: WieldColorTokens) -> str:
@@ -266,7 +277,7 @@ QToolButton#SubtitleExportButton {{
     color: {t.text_secondary};
     border: none;
     border-radius: 7px;
-    padding: 4px 8px;
+    padding: 4px 6px;
     font-size: 12px;
     font-weight: 500;
 }}
@@ -315,7 +326,7 @@ QLabel#SubtitleAsrModelLabel {{
     font-size: 12px;
     color: {t.text_muted};
     background: transparent;
-    padding: 0px 6px;
+    padding: 0px 4px;
 }}
 
 QPushButton#SubtitlePrimaryCta {{
@@ -323,7 +334,7 @@ QPushButton#SubtitlePrimaryCta {{
     color: {t.accent_text};
     border: none;
     border-radius: 7px;
-    padding: 5px 14px;
+    padding: 5px 10px;
     font-size: 12px;
     font-weight: 600;
 }}
@@ -485,10 +496,16 @@ class SubtitleStudioModule(QObject):
         gateway_client: AsrGatewayClient | None = None,
         readiness_checker: Callable[[], DependencyReadiness] | None = None,
         controller: SubtitleStudioController | None = None,
+        reveal_file_handler: Callable[[Path], bool] | None = None,
+        open_folder_handler: Callable[[Path], bool] | None = None,
+        copy_path_handler: Callable[[str], None] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._theme = theme
+        self._reveal_file_handler = reveal_file_handler
+        self._open_folder_handler = open_folder_handler
+        self._copy_path_handler = copy_path_handler
         self._controller = (
             controller
             if controller is not None
@@ -578,6 +595,9 @@ class SubtitleStudioModule(QObject):
     def _wire_ui_actions(self) -> None:
         # Left sidebar -> controller
         self._left_sidebar.media_selected.connect(self.open_media)
+        self._left_sidebar.reveal_in_explorer_requested.connect(self.reveal_media_in_explorer)
+        self._left_sidebar.open_containing_folder_requested.connect(self.open_media_folder)
+        self._left_sidebar.copy_file_path_requested.connect(self.copy_media_path)
         self._left_sidebar.transcribe_single_requested.connect(self._on_transcribe_single)
         self._left_sidebar.batch_transcribe_requested.connect(self._on_enqueue_batch)
         self._left_sidebar.enqueue_selected_requested.connect(self._on_enqueue_batch)
@@ -662,6 +682,48 @@ class SubtitleStudioModule(QObject):
         if entry is not None:
             self.media_changed.emit(entry.media_key)
         return entry
+
+    def reveal_media_in_explorer(self, media_key: str) -> bool:
+        """Reveal and select the local media file in Windows Explorer (or open parent folder)."""
+        target = self._controller.media_store.get_media_path(media_key)
+        if target is None:
+            self._player_panel.set_notice("未找到该录播的本地文件路径。")
+            return False
+        if self._reveal_file_handler is not None:
+            return bool(self._reveal_file_handler(target))
+        fallback = self._open_folder_handler if self._open_folder_handler is not None else _default_open_directory
+        ok = reveal_path_in_file_manager(target, open_dir_fallback=fallback)
+        if not ok and not target.exists() and not target.parent.exists():
+            self._player_panel.set_notice(f"文件及所在目录不存在：{target}")
+        return ok
+
+    def open_media_folder(self, media_key: str) -> bool:
+        """Open the containing directory of `media_key` via OS file manager."""
+        target = self._controller.media_store.get_media_path(media_key)
+        if target is None:
+            self._player_panel.set_notice("未找到该录播的本地文件夹。")
+            return False
+        folder = target if target.is_dir() else target.parent
+        if not folder.exists():
+            self._player_panel.set_notice(f"所在文件夹不存在：{folder}")
+            return False
+        handler = self._open_folder_handler if self._open_folder_handler is not None else _default_open_directory
+        return bool(handler(folder))
+
+    def copy_media_path(self, media_key: str) -> str | None:
+        """Copy normalized local path of `media_key` to clipboard on explicit user click."""
+        target = self._controller.media_store.get_media_path(media_key)
+        if target is None:
+            return None
+        normalized = os.path.normpath(str(target))
+        if self._copy_path_handler is not None:
+            self._copy_path_handler(normalized)
+        elif os.environ.get("WIELD_QUIET", "").strip() != "1":
+            clipboard = QGuiApplication.clipboard()
+            if clipboard is not None:
+                clipboard.setText(normalized)
+        self._player_panel.set_notice(f"已复制路径：{target.name}")
+        return normalized
 
     def export_subtitles(
         self,

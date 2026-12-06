@@ -103,6 +103,8 @@ def test_color_tokens_cover_every_required_doc_token_in_light_and_dark() -> None
     assert light_solid.text_secondary == "#5C5C5C"
     assert light_solid.text_muted == "#767676"
     assert light_solid.border_hairline == "rgba(0, 0, 0, 0.06)"
+    assert light_solid.border_hairline_solid == "#EBEBEF"
+    assert light_solid.border_strong_solid == "#D6D6DE"
     assert light_solid.status_ok == "#107C10"
     assert light_solid.status_warn == "#9D5D00"
     assert light_solid.status_err == "#B35656"
@@ -123,12 +125,22 @@ def test_color_tokens_cover_every_required_doc_token_in_light_and_dark() -> None
     assert dark_solid.text_secondary == "#A1A1AA"
     assert dark_solid.text_muted == "#82828E"
     assert dark_solid.border_hairline == "rgba(255, 255, 255, 0.06)"
+    assert dark_solid.border_hairline_solid == "#252529"
+    assert dark_solid.border_strong_solid == "#3A3A40"
     assert dark_solid.status_ok == "#6CCB5F"
     assert dark_solid.status_warn == "#E5B84B"
     assert dark_solid.status_err == "#D48A8A"
     assert dark_solid.status_err_muted == "#D48A8A"
     assert dark_solid.status_offline_lock == "#2DD4BF"
     assert dark_solid.close_hover_bg == "#C94A4A"
+
+    # High contrast solid hairlines stay sharp opaque monochrome
+    light_hc = build_color_tokens("light", high_contrast=True)
+    dark_hc = build_color_tokens("dark", high_contrast=True)
+    assert light_hc.border_hairline_solid == "#111111"
+    assert light_hc.border_strong_solid == "#111111"
+    assert dark_hc.border_hairline_solid == "#FFFFFF"
+    assert dark_hc.border_strong_solid == "#FFFFFF"
 
 
 def test_text_and_calibrated_accent_meet_wcag_aa_and_aaa_targets() -> None:
@@ -187,6 +199,9 @@ def test_compiled_qss_contains_semantic_tokens_and_privacy_lock_rules() -> None:
         assert tokens.status_offline_lock in qss
         assert tokens.status_err_hover_bg in qss
         assert tokens.accent_primary in qss
+        assert tokens.border_hairline_solid in qss
+        assert tokens.border_strong_solid in qss
+        assert "QSplitter#WieldMainSplitter" in qss
         assert "#WieldDangerButton" in qss
         assert 'privacyLock="true"' in qss
         assert "Segoe UI Variable Text" in qss
@@ -296,11 +311,15 @@ def test_chrome_backend_graceful_fallback_on_null_and_win10() -> None:
     res = null_backend.apply_window_chrome(12345, dark=True, backdrop="mica_alt")
     assert res.applied is False
     assert res.backdrop_applied == "none"
+    assert null_backend.set_child_window_rect(1, 2, 10, 20, 640, 360) is False
 
     # Simulated Windows 10 build (19045): is_windows_11 is False and invalid HWND degrades silently
     win10 = WindowsChromeBackend(bindings=None, build_number=19045)
     assert win10.is_windows_11 is False
     assert win10.apply_window_chrome(0, dark=True, backdrop="mica_alt").applied is False
+    assert win10.set_child_window_rect(0, 0, 10, 20, 640, 360) is False
+    assert win10.set_child_window_rect(100, 100, 10, 20, 640, 360) is False
+    assert win10.set_child_window_rect(100, 200, 10, 20, 0, 360) is False
 
 
 @pytest.mark.gui
