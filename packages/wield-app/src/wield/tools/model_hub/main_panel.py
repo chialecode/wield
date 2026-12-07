@@ -42,16 +42,19 @@ from wield.sdk.model_types import (
     HfSearchModelSummary,
 )
 from wield.tools.model_hub.controller import (
+    COMPANION_ALIGNER_HINT_ZH,
     HF_PRIVACY_LOCK_NOTICE,
     HF_SEARCH_PRESETS,
     PRIVACY_LOCK_BANNER_TEXT,
     AssetItemState,
     HfSearchState,
     asset_capability_zh,
+    asset_display_title,
     engine_display_name,
     format_bytes,
     format_count,
     format_speed,
+    is_companion_aligner_engine,
     license_pill_text,
     status_pill_text,
     status_semantic_tone,
@@ -299,6 +302,15 @@ QLabel#ModelHubCardMessage[tone="err"] {{
 }}
 QLabel#ModelHubCardMessage[tone="warn"] {{
     color: {t.status_warn};
+}}
+QLabel#ModelHubCompanionHint {{
+    font-size: 11px;
+    font-weight: 500;
+    color: {t.text_muted};
+    background-color: {selected_bg};
+    border: {hc_border};
+    border-radius: 6px;
+    padding: 4px 10px;
 }}
 QProgressBar#ModelHubProgressBar {{
     background-color: {selected_bg};
@@ -625,6 +637,15 @@ class AssetCardWidget(QFrame):
         self._set_default_btn.clicked.connect(lambda _checked=False: self.set_default_requested.emit(self._asset_id))
         actions_row.addWidget(self._set_default_btn)
 
+        self._companion_hint_label = QLabel(COMPANION_ALIGNER_HINT_ZH, self)
+        self._companion_hint_label.setObjectName("ModelHubCompanionHint")
+        self._companion_hint_label.setAccessibleName(COMPANION_ALIGNER_HINT_ZH)
+        self._companion_hint_label.setToolTip(
+            "可选配套对齐模型：开启「Qwen3-ForcedAligner 字级精准对齐」后将自动协同 Qwen3-ASR-1.7B 运行"
+        )
+        self._companion_hint_label.setVisible(False)
+        actions_row.addWidget(self._companion_hint_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self._locate_btn = _make_action_button(
             "指定本地路径...",
             object_name="ModelHubActionGhost",
@@ -672,6 +693,18 @@ class AssetCardWidget(QFrame):
     @property
     def asset_id(self) -> str:
         return self._asset_id
+
+    @property
+    def title_label(self) -> QLabel:
+        return self._title_label
+
+    @property
+    def desc_label(self) -> QLabel:
+        return self._desc_label
+
+    @property
+    def companion_hint_label(self) -> QLabel:
+        return self._companion_hint_label
 
     @property
     def meta_label(self) -> QLabel:
@@ -737,13 +770,14 @@ class AssetCardWidget(QFrame):
         prog = state.progress
         status = prog.status
 
-        self._title_label.setText(spec.display_name)
+        display_title = asset_display_title(spec)
+        self._title_label.setText(display_title)
 
         tone = status_semantic_tone(status)
         pill_text = status_pill_text(status)
         self._status_pill.setText(pill_text)
         self._status_pill.setProperty("tone", tone)
-        self._status_pill.setAccessibleName(f"{spec.display_name} 状态：{pill_text}")
+        self._status_pill.setAccessibleName(f"{display_title} 状态：{pill_text}")
         repolish_widget(self._status_pill)
 
         # Single quiet secondary-text metadata line (no competing bordered badges)
@@ -763,7 +797,10 @@ class AssetCardWidget(QFrame):
             meta_parts.append("推荐")
         if state.is_custom_hf:
             meta_parts.append("Hugging Face 自定义")
-        if state.is_default_asr:
+        is_companion = state.is_companion_aligner or is_companion_aligner_engine(spec.engine)
+        if is_companion:
+            meta_parts.append("配套对齐")
+        if state.is_default_asr and not is_companion:
             meta_parts.append("当前默认")
         if state.is_readonly:
             meta_parts.append("只读挂载")
@@ -852,7 +889,7 @@ class AssetCardWidget(QFrame):
         if show_download:
             dl_label = "继续下载" if state.has_partial else "下载"
             self._download_btn.setText(dl_label)
-            self._download_btn.setAccessibleName(f"{dl_label} {spec.display_name}")
+            self._download_btn.setAccessibleName(f"{dl_label} {display_title}")
             if state.is_blocked_by_privacy_lock:
                 self._download_btn.setEnabled(False)
                 self._download_btn.setToolTip("纯离线隐私锁已开启：已阻断外部下载，请使用本地路径")
@@ -864,10 +901,11 @@ class AssetCardWidget(QFrame):
 
         self._cancel_btn.setVisible(state.is_active_download)
         self._cancel_btn.setEnabled(status == AssetInstallStatus.DOWNLOADING)
-        self._cancel_btn.setAccessibleName(f"取消下载 {spec.display_name}")
+        self._cancel_btn.setAccessibleName(f"取消下载 {display_title}")
 
-        self._set_default_btn.setVisible(is_installed and is_asr_model)
-        if is_installed and is_asr_model:
+        can_set_default = is_installed and is_asr_model and not is_companion
+        self._set_default_btn.setVisible(can_set_default)
+        if can_set_default:
             if state.is_default_asr:
                 self._set_default_btn.setText("已设为默认")
                 self._set_default_btn.setEnabled(False)
@@ -875,15 +913,19 @@ class AssetCardWidget(QFrame):
             else:
                 self._set_default_btn.setText("设为默认")
                 self._set_default_btn.setEnabled(True)
-                self._set_default_btn.setToolTip(f"将 {spec.display_name} 设为默认 ASR 模型")
+                self._set_default_btn.setToolTip(f"将 {display_title} 设为默认 ASR 模型")
+
+        self._companion_hint_label.setVisible(is_companion)
+        if is_companion:
+            self._companion_hint_label.setText(COMPANION_ALIGNER_HINT_ZH)
 
         self._locate_btn.setVisible(is_binary_tool and not state.is_active_download)
         self._locate_btn.setEnabled(True)
-        self._locate_btn.setAccessibleName(f"为 {spec.display_name} 指定本地路径")
+        self._locate_btn.setAccessibleName(f"为 {display_title} 指定本地路径")
 
         self._open_dir_btn.setVisible(is_installed)
         self._open_dir_btn.setEnabled(is_installed)
-        self._open_dir_btn.setAccessibleName(f"打开 {spec.display_name} 所在目录")
+        self._open_dir_btn.setAccessibleName(f"打开 {display_title} 所在目录")
 
         show_delete = is_installed or state.has_partial or status == AssetInstallStatus.CORRUPTED or state.is_custom_hf
         self._delete_btn.setVisible(show_delete and not state.is_active_download)
@@ -894,8 +936,8 @@ class AssetCardWidget(QFrame):
             elif state.is_manual_override and not state.is_deletable:
                 self._delete_btn.setToolTip("当前使用外部手动指定路径，不会删除本机文件；可在右侧清除路径覆写")
             else:
-                self._delete_btn.setToolTip(f"删除 Wield 托管的 {spec.display_name} 本地文件")
-            self._delete_btn.setAccessibleName(f"删除 {spec.display_name}")
+                self._delete_btn.setToolTip(f"删除 Wield 托管的 {display_title} 本地文件")
+            self._delete_btn.setAccessibleName(f"删除 {display_title}")
 
 
 class HfSearchResultCard(QFrame):
@@ -1386,7 +1428,8 @@ class ModelHubMainPanel(QWidget):
         controls_layout.addWidget(chips_wrap)
 
         self._hf_status_label = QLabel(
-            "输入关键词、粘贴 owner/repo 仓库名，或点击上方快捷标签探索兼容 sherpa-onnx 的离线 ASR 模型。",
+            "输入关键词、粘贴 owner/repo 仓库名，或点击上方快捷标签探索兼容 sherpa-onnx 与 "
+            "Qwen3-ASR (PyTorch CUDA) 的离线模型。",
             controls,
         )
         self._hf_status_label.setObjectName("ModelHubHfStatusLabel")
@@ -1417,14 +1460,14 @@ class ModelHubMainPanel(QWidget):
         empty_layout.setContentsMargins(20, 20, 20, 20)
         empty_layout.setSpacing(6)
 
-        self._hf_empty_title = QLabel("发现更多 sherpa-onnx 离线语音模型", self._hf_empty_card)
+        self._hf_empty_title = QLabel("发现更多兼容的离线语音模型", self._hf_empty_card)
         self._hf_empty_title.setObjectName("ModelHubHfEmptyTitle")
         empty_layout.addWidget(self._hf_empty_title)
 
         self._hf_empty_desc = QLabel(
             "支持直接搜索关键词或粘贴 Hugging Face 仓库链接"
-            "（如 csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25）。\n"
-            "系统会自动识别兼容的 9 种 sherpa-onnx 引擎、过滤冗余 FP32 与示例音频，"
+            "（如 Qwen/Qwen3-ASR-1.7B-hf 或 csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25）。\n"
+            "系统会自动识别兼容的 sherpa-onnx 与 Qwen3-ASR (PyTorch CUDA) 引擎、过滤冗余 FP32 与示例音频，"
             "并在下载后自动注册至 ASR 模型列表。",
             self._hf_empty_card,
         )
@@ -1487,7 +1530,8 @@ class ModelHubMainPanel(QWidget):
         if is_hf:
             self._header_title.setText("Hugging Face 在线模型搜索")
             self._header_subtitle.setText(
-                "检索兼容 sherpa-onnx 的离线语音模型或直接粘贴 owner/repo，自动剔除冗余 FP32 与示例音频并校验 SHA-256"
+                "检索兼容 sherpa-onnx 与 Qwen3-ASR (PyTorch CUDA) 的离线语音模型或粘贴 owner/repo，"
+                "自动剔除冗余文件并校验 SHA-256"
             )
             self._sync_hf_controls_enabled()
         else:
@@ -1640,7 +1684,8 @@ class ModelHubMainPanel(QWidget):
             self._hf_status_label.setProperty("tone", "normal")
         else:
             self._hf_status_label.setText(
-                "输入关键词、粘贴 owner/repo 仓库名，或点击上方快捷标签探索兼容 sherpa-onnx 的离线 ASR 模型。"
+                "输入关键词、粘贴 owner/repo 仓库名，或点击上方快捷标签探索兼容 sherpa-onnx 与 "
+                "Qwen3-ASR (PyTorch CUDA) 的离线模型。"
             )
             self._hf_status_label.setProperty("tone", "normal")
         repolish_widget(self._hf_status_label)
@@ -1712,11 +1757,11 @@ class ModelHubMainPanel(QWidget):
                         "请尝试更简短的关键词（如 sherpa-onnx zh），或直接粘贴完整的 owner/repo 仓库地址。"
                     )
                 else:
-                    self._hf_empty_title.setText("发现更多 sherpa-onnx 离线语音模型")
+                    self._hf_empty_title.setText("发现更多兼容的离线语音模型")
                     self._hf_empty_desc.setText(
                         "支持直接搜索关键词或粘贴 Hugging Face 仓库链接"
-                        "（如 csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25）。\n"
-                        "系统会自动识别兼容的 9 种 sherpa-onnx 引擎、过滤冗余 FP32 与示例音频，"
+                        "（如 Qwen/Qwen3-ASR-1.7B-hf 或 csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25）。\n"
+                        "系统会自动识别兼容的 sherpa-onnx 与 Qwen3-ASR (PyTorch CUDA) 引擎、过滤冗余 FP32 与示例音频，"
                         "并在下载后自动注册至 ASR 模型列表。"
                     )
 

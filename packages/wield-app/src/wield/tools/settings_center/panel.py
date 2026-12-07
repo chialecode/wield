@@ -1337,7 +1337,7 @@ class SettingsCenterPanel(QWidget):
         engine_col.addWidget(self._field_label("默认识别模型与引擎", body))
         engine_col.addWidget(
             self._field_hint(
-                "动态列出全部精选普通话 / 多语种 INT8 模型及从模型中心下载的自定义 Hugging Face 模型，"
+                "动态列出全部精选普通话 / 多语种 INT8、Qwen3-ASR-1.7B (PyTorch CUDA 旗舰) 及自定义 Hugging Face 模型，"
                 "保存时同步更新 default_model_id 与 default_engine。",
                 body,
             )
@@ -1397,6 +1397,32 @@ class SettingsCenterPanel(QWidget):
         vad_col.addWidget(self._asr_vad_check)
         vad_col.addWidget(self._field_hint("在转写前过滤静音段与空白杂音，显著降低长录播字幕幻觉与漂移。", body))
         layout.addLayout(vad_col)
+
+        # Optional Qwen3-ForcedAligner word/character-level alignment toggle
+        aligner_col = QVBoxLayout()
+        aligner_col.setContentsMargins(0, 4, 0, 4)
+        aligner_col.setSpacing(4)
+        self._asr_forced_aligner_check = _CalmCheckBox(
+            "启用 Qwen3-ForcedAligner 字级精准对齐",
+            theme=self._theme,
+            parent=body,
+        )
+        self._asr_forced_aligner_check.setObjectName("SettingsCheck")
+        self._asr_forced_aligner_check.setMinimumHeight(34)
+        self._asr_forced_aligner_check.setAccessibleName("启用 Qwen3-ForcedAligner 字级精准对齐")
+        self._asr_forced_aligner_check.setToolTip(
+            "使用 Qwen3-ASR-1.7B 且模型中心已安装 Qwen3-ForcedAligner-0.6B 时自动启用字/词级精准对齐；"
+            "可用显存低于 7.2 GB 时自动平滑回退至 VAD 分段时间戳"
+        )
+        aligner_col.addWidget(self._asr_forced_aligner_check)
+        aligner_col.addWidget(
+            self._field_hint(
+                "当使用 Qwen3-ASR-1.7B 且已安装 Qwen3-ForcedAligner-0.6B 时自动启用字级精准时间戳；"
+                "若空闲显存 < 7.2 GB，将自动平滑回退至 VAD 分段时间戳以保障稳定运行。",
+                body,
+            )
+        )
+        layout.addLayout(aligner_col)
 
         # CPU inference thread count
         threads_row = QHBoxLayout()
@@ -1712,6 +1738,10 @@ class SettingsCenterPanel(QWidget):
         return self._asr_vad_check
 
     @property
+    def asr_forced_aligner_checkbox(self) -> QCheckBox:
+        return self._asr_forced_aligner_check
+
+    @property
     def asr_threads_spinbox(self) -> QSpinBox:
         return self._asr_threads_spin
 
@@ -2009,8 +2039,9 @@ class SettingsCenterPanel(QWidget):
         if 0 <= idx < len(self._asr_options):
             opt = self._asr_options[idx]
             origin = "自定义 HF" if opt.is_custom else "官方精选"
+            env_hint = "  ·  隔离 PyTorch CUDA 环境" if opt.engine == "qwen3_asr_torch" else ""
             self._asr_selected_meta_label.setText(
-                f"当前选定：引擎 {opt.engine}  ·  模型 ID {opt.model_id}  ·  {origin}"
+                f"当前选定：引擎 {opt.engine}  ·  模型 ID {opt.model_id}  ·  {origin}{env_hint}"
             )
         else:
             self._asr_selected_meta_label.setText("")
@@ -2061,6 +2092,7 @@ class SettingsCenterPanel(QWidget):
         self._rebuild_asr_model_combo(config)
         self._asr_language_combo.setCurrentText(config.asr.language)
         self._asr_vad_check.setChecked(bool(config.asr.vad_enabled))
+        self._asr_forced_aligner_check.setChecked(bool(config.asr.use_forced_aligner))
         self._asr_threads_spin.setValue(int(config.asr.num_threads))
 
     def reload_from_disk(self) -> None:
@@ -2171,6 +2203,7 @@ class SettingsCenterPanel(QWidget):
                 asr_model_id=selected_model_id or None,
                 asr_language=self._asr_language_combo.currentText(),
                 asr_vad_enabled=self._asr_vad_check.isChecked(),
+                asr_use_forced_aligner=self._asr_forced_aligner_check.isChecked(),
                 asr_num_threads=self._asr_threads_spin.value(),
             )
         except ValueError as exc:

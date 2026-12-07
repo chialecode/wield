@@ -86,6 +86,7 @@ DEFAULT_MODEL_ID_BY_ENGINE: dict[AsrEngineKind, str] = {
     AsrEngineKind.FIRERED_ASR2_AED: "firered-asr2-aed-int8",
     AsrEngineKind.FUNASR_NANO: "funasr-nano-int8",
     AsrEngineKind.QWEN3_ASR: "qwen3-asr-0.6b-int8",
+    AsrEngineKind.QWEN3_ASR_TORCH: "qwen3-asr-1.7b-hf",
     AsrEngineKind.WHISPER: "whisper-large-v3-turbo-int8",
     AsrEngineKind.TRANSDUCER: "",
     AsrEngineKind.COHERE_TRANSCRIBE: "",
@@ -98,6 +99,7 @@ ASR_ENGINE_DISPLAY_NAMES: dict[str, str] = {
     AsrEngineKind.FIRERED_ASR2_AED.value: "FireRedASR2-AED",
     AsrEngineKind.FUNASR_NANO.value: "Fun-ASR-Nano",
     AsrEngineKind.QWEN3_ASR.value: "Qwen3-ASR",
+    AsrEngineKind.QWEN3_ASR_TORCH.value: "Qwen3-ASR (PyTorch CUDA)",
     AsrEngineKind.WHISPER.value: "Whisper",
     AsrEngineKind.TRANSDUCER.value: "Transducer",
     AsrEngineKind.COHERE_TRANSCRIBE.value: "Cohere Transcribe",
@@ -109,15 +111,30 @@ _CURATED_SHORT_ASR_LABELS: dict[str, str] = {
     "firered-asr2-aed-int8": "FireRedASR2-AED INT8",
     "funasr-nano-int8": "Fun-ASR-Nano INT8",
     "qwen3-asr-0.6b-int8": "Qwen3-ASR 0.6B INT8",
+    "qwen3-asr-1.7b-hf": "Qwen3-ASR-1.7B (PyTorch CUDA)",
     "paraformer-zh-int8": "Paraformer-zh INT8",
     "whisper-large-v3-turbo-int8": "Whisper Turbo INT8",
 }
 
+_MISSING_ASR_DEP_LABELS_ZH: dict[str, str] = {
+    "ffmpeg-essentials": "FFmpeg (ffmpeg-essentials)",
+    "silero-vad-v5": "Silero VAD v5 (silero-vad-v5)",
+    "asr-env-cpu": "隔离 ASR CPU 环境 (envs/asr-cpu)",
+    "asr-env-torch-cuda": "隔离 ASR PyTorch CUDA 环境 (envs/asr-torch-cuda)",
+    "qwen3-asr-1.7b-hf": "Qwen3-ASR-1.7B 模型 (qwen3-asr-1.7b-hf)",
+}
+
 
 def asr_engine_display_name(engine: AsrEngineKind | str) -> str:
-    """Return concise human-readable label for any of the 9 supported offline ASR engines."""
+    """Return concise human-readable label for any of the 10 supported offline ASR engines."""
     key = engine.value if isinstance(engine, AsrEngineKind) else str(engine).strip().lower()
     return ASR_ENGINE_DISPLAY_NAMES.get(key, key or "ASR")
+
+
+def format_missing_asr_dependency_zh(dep_id: str) -> str:
+    """Return a user-friendly Chinese label for a missing ASR dependency identifier."""
+    cleaned = dep_id.strip()
+    return _MISSING_ASR_DEP_LABELS_ZH.get(cleaned, cleaned)
 
 
 def describe_active_asr_model(config: WieldConfig) -> tuple[str, str, str]:
@@ -428,6 +445,7 @@ class DependencyReadiness:
     active_asr_engine: str = ""
     active_asr_model_id: str = ""
     active_asr_display_name: str = ""
+    asr_readiness_hint: str = ""
 
     @property
     def is_playback_ready(self) -> bool:
@@ -518,6 +536,8 @@ def validate_asr_model_dir(model_dir: Path, engine: AsrEngineKind | str) -> bool
         eng = AsrEngineKind.FUNASR_NANO.value
     elif eng == "qwen3-asr":
         eng = AsrEngineKind.QWEN3_ASR.value
+    elif eng == "qwen3-asr-torch":
+        eng = AsrEngineKind.QWEN3_ASR_TORCH.value
 
     for directory in _iter_model_search_dirs(model_dir):
         if eng in {
@@ -585,6 +605,12 @@ def validate_asr_model_dir(model_dir: Path, engine: AsrEngineKind | str) -> bool
                 glob_patterns=("*decoder*.onnx",),
             )
             if has_cf and has_enc and has_dec and _has_tokenizer_dir(directory):
+                return True
+        elif eng == AsrEngineKind.QWEN3_ASR_TORCH.value:
+            has_config = _is_nonempty_file(directory / "config.json")
+            has_weights = any(_is_nonempty_file(p) for p in directory.glob("*.safetensors"))
+            has_tokenizer = _is_valid_tokenizer_dir(directory)
+            if has_config and has_weights and has_tokenizer:
                 return True
         elif eng == AsrEngineKind.TRANSDUCER.value:
             has_enc = _has_onnx_file(
@@ -658,23 +684,56 @@ def _resolve_asr_model_candidate_dir(
     return direct, config.asr.default_engine
 
 
+def _resolve_isolated_env_python(env_dir: Path) -> Path | None:
+    """Return isolated venv Python executable iff `pyvenv.cfg` and interpreter are both present."""
+    if not env_dir.is_dir() or not _is_nonempty_file(env_dir / "pyvenv.cfg"):
+        return None
+    if sys.platform == "win32":
+        candidates = (
+            env_dir / "Scripts" / "python.exe",
+            env_dir / "python.exe",
+        )
+    else:
+        candidates = (
+            env_dir / "bin" / "python",
+            env_dir / "bin" / "python3",
+            env_dir / "Scripts" / "python.exe",
+            env_dir / "python.exe",
+        )
+    for cand in candidates:
+        if _is_nonempty_file(cand):
+            return cand
+    return None
+
+
+def _build_asr_readiness_hint(missing_asr: Sequence[str]) -> str:
+    if not missing_asr:
+        return ""
+    readable = "、".join(format_missing_asr_dependency_zh(item) for item in missing_asr)
+    return f"缺少：{readable}；请前往「模型与组件中心」安装。"
+
+
 def inspect_studio_dependencies(
     paths: WieldPaths | None,
     config: WieldConfig,
     *,
     search_system_path: bool = False,
 ) -> DependencyReadiness:
-    """Inspect local availability of `mpv`, `ffmpeg`, VAD, configured ASR model (all 9 engines), and `asr-env-cpu`."""
+    """Inspect local availability of `mpv`, `ffmpeg`, VAD, configured ASR model (all 10 engines), and isolated env."""
     model_id, display_name, engine_label = describe_active_asr_model(config)
     missing_model_label = model_id or f"{config.asr.default_engine}-model"
+    default_uses_torch_cuda = config.asr.default_engine.strip().lower() == AsrEngineKind.QWEN3_ASR_TORCH.value
 
     if paths is None:
+        default_env_id = "asr-env-torch-cuda" if default_uses_torch_cuda else "asr-env-cpu"
+        missing_when_unconfigured = ("ffmpeg-essentials", "silero-vad-v5", missing_model_label, default_env_id)
         return DependencyReadiness(
             missing_for_playback=("mpv-win64",),
-            missing_for_asr=("ffmpeg-essentials", "silero-vad-v5", missing_model_label, "asr-env-cpu"),
+            missing_for_asr=missing_when_unconfigured,
             active_asr_engine=engine_label,
             active_asr_model_id=model_id,
             active_asr_display_name=display_name,
+            asr_readiness_hint=_build_asr_readiness_hint(missing_when_unconfigured),
         )
 
     effective_paths = paths
@@ -711,7 +770,11 @@ def inspect_studio_dependencies(
         except KeyError:
             pass
 
-    asr_env_python = downloader.resolve_component_env_python("asr-env-cpu")
+    effective_engine = (candidate_engine or config.asr.default_engine).strip().lower()
+    uses_torch_cuda_env = effective_engine == AsrEngineKind.QWEN3_ASR_TORCH.value
+    required_env_asset_id = "asr-env-torch-cuda" if uses_torch_cuda_env else "asr-env-cpu"
+    required_env_dir = effective_paths.envs / ("asr-torch-cuda" if uses_torch_cuda_env else "asr-cpu")
+    asr_env_python = _resolve_isolated_env_python(required_env_dir)
 
     missing_playback: list[str] = []
     if mpv_path is None:
@@ -725,7 +788,7 @@ def inspect_studio_dependencies(
     if asr_model_dir is None:
         missing_asr.append(missing_model_label)
     if asr_env_python is None:
-        missing_asr.append("asr-env-cpu")
+        missing_asr.append(required_env_asset_id)
 
     return DependencyReadiness(
         mpv_path=mpv_path,
@@ -739,6 +802,7 @@ def inspect_studio_dependencies(
         active_asr_engine=engine_label,
         active_asr_model_id=model_id,
         active_asr_display_name=display_name,
+        asr_readiness_hint=_build_asr_readiness_hint(missing_asr),
     )
 
 
@@ -1770,8 +1834,11 @@ class SubtitleStudioController:
         if not self._injected_gateway:
             readiness = self.check_readiness()
             if not readiness.is_asr_ready:
-                missing_str = ", ".join(readiness.missing_for_asr)
-                self._emit_error(f"离线语音识别依赖未就绪（缺少：{missing_str}），请前往「模型与组件中心」安装。")
+                detail = readiness.asr_readiness_hint or (
+                    f"缺少：{'、'.join(format_missing_asr_dependency_zh(item) for item in readiness.missing_for_asr)}；"
+                    "请前往「模型与组件中心」安装。"
+                )
+                self._emit_error(f"离线语音识别依赖未就绪（{detail}）")
                 return None
 
         with self._borrow_media_store() as store:
@@ -1824,6 +1891,7 @@ class SubtitleStudioController:
             engine=eff_engine,
             model_id=eff_model_id,
             vad_enabled=bool(self._config.asr.vad_enabled),
+            use_forced_aligner=bool(self._config.asr.use_forced_aligner),
         )
         try:
             progress = client.submit_asr_job(req, media_key=target_key)
@@ -2168,6 +2236,7 @@ __all__ = [
     "find_adjacent_segment",
     "format_duration_compact",
     "format_file_size",
+    "format_missing_asr_dependency_zh",
     "format_time_hms",
     "inspect_studio_dependencies",
     "parse_sse_lines",

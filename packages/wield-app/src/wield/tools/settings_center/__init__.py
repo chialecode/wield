@@ -66,9 +66,16 @@ ASR_ENGINE_OPTIONS: tuple[tuple[AsrEngineName, str], ...] = (
     ("firered_asr2_aed", "FireRedASR2-AED INT8（高精度编解码）"),
     ("funasr_nano", "Fun-ASR-Nano INT8（方言与口语 LLM-ASR）"),
     ("qwen3_asr", "Qwen3-ASR 0.6B INT8（多语种与高速语流）"),
+    ("qwen3_asr_torch", "Qwen3-ASR-1.7B (PyTorch CUDA 旗舰)"),
     ("paraformer", "Paraformer-zh INT8（中文长播稳健）"),
     ("whisper", "Whisper Large-v3-Turbo INT8（多语种可选）"),
 )
+
+_COMPANION_ALIGNER_ENGINE = "qwen3_forced_aligner"
+
+_CURATED_ASR_OPTION_LABELS: dict[str, str] = {
+    "qwen3-asr-1.7b-hf": "Qwen3-ASR-1.7B (PyTorch CUDA 旗舰)",
+}
 
 ASR_LANGUAGE_PRESETS: tuple[str, ...] = ("zh", "auto", "en", "ja", "ko", "yue")
 
@@ -152,6 +159,8 @@ def parse_asr_engine(engine: str) -> AsrEngineName | None:
         return "funasr_nano"
     if cleaned == "qwen3_asr":
         return "qwen3_asr"
+    if cleaned == "qwen3_asr_torch":
+        return "qwen3_asr_torch"
     if cleaned == "whisper":
         return "whisper"
     if cleaned == "transducer":
@@ -308,24 +317,27 @@ def load_legal_documents(
 
 
 def list_asr_model_options(config: WieldConfig | None = None) -> tuple[AsrModelOption, ...]:
-    """Build the ordered list of selectable ASR models (all curated models + user HF models)."""
+    """Build the ordered list of selectable primary ASR models (excluding companion aligners)."""
     options: list[AsrModelOption] = []
     seen_ids: set[str] = set()
 
     for spec in MANAGED_ASSETS:
         if spec.kind != AssetKind.ASR_MODEL:
             continue
+        if spec.engine.strip().lower() == _COMPANION_ALIGNER_ENGINE:
+            continue
         engine = parse_asr_engine(spec.engine)
         if engine is None or spec.asset_id in seen_ids:
             continue
         seen_ids.add(spec.asset_id)
         suffix = " · 推荐" if spec.default_recommended else ""
+        display_name = _CURATED_ASR_OPTION_LABELS.get(spec.asset_id, spec.display_name)
         options.append(
             AsrModelOption(
                 model_id=spec.asset_id,
                 engine=engine,
-                display_name=spec.display_name,
-                label=f"{spec.display_name}{suffix}",
+                display_name=display_name,
+                label=f"{display_name}{suffix}",
                 is_custom=False,
                 hf_repo_id=spec.hf_repo_id,
             )
@@ -335,6 +347,8 @@ def list_asr_model_options(config: WieldConfig | None = None) -> tuple[AsrModelO
     for entry in custom_entries:
         asset_id = entry.asset_id.strip()
         if not asset_id or asset_id in seen_ids:
+            continue
+        if entry.engine.strip().lower() == _COMPANION_ALIGNER_ENGINE:
             continue
         engine = parse_asr_engine(entry.engine)
         if engine is None:
@@ -423,6 +437,7 @@ def apply_settings_update(
     asr_model_id: str | None = None,
     asr_language: str | None = None,
     asr_vad_enabled: bool | None = None,
+    asr_use_forced_aligner: bool | None = None,
     asr_num_threads: int | None = None,
 ) -> WieldConfig:
     """Validate and atomically persist updated settings into `config.toml`."""
@@ -489,6 +504,11 @@ def apply_settings_update(
 
         if asr_model_id is not None:
             cleaned_mid = asr_model_id.strip()
+            if cleaned_mid and any(
+                spec.asset_id == cleaned_mid and spec.engine.strip().lower() == _COMPANION_ALIGNER_ENGINE
+                for spec in MANAGED_ASSETS
+            ):
+                raise ValueError(f"{cleaned_mid} 是可选配套对齐模型，不能设为默认主 ASR 模型。")
             inferred_engine = resolve_engine_for_model_id(cleaned_mid, custom_models=cfg.custom_asr_models)
             if cleaned_mid:
                 cfg.asr.default_model_id = cleaned_mid
@@ -518,6 +538,8 @@ def apply_settings_update(
             cfg.asr.language = asr_language.strip() or "zh"
         if asr_vad_enabled is not None:
             cfg.asr.vad_enabled = bool(asr_vad_enabled)
+        if asr_use_forced_aligner is not None:
+            cfg.asr.use_forced_aligner = bool(asr_use_forced_aligner)
         if asr_num_threads is not None:
             cfg.asr.num_threads = max(1, min(64, int(asr_num_threads)))
         return cfg

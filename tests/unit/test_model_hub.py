@@ -50,6 +50,7 @@ from wield.sdk.model_types import (
 )
 from wield.tools.model_hub.controller import (
     CATEGORY_ENTRIES,
+    COMPANION_ALIGNER_HINT_ZH,
     ESSENTIAL_SUBTITLE_BUNDLE_IDS,
     HF_PRIVACY_LOCK_NOTICE,
     PRIVACY_LOCK_BANNER_TEXT,
@@ -57,6 +58,7 @@ from wield.tools.model_hub.controller import (
     HfSearchState,
     ModelHubController,
     ModelHubListener,
+    asset_display_title,
     custom_hf_asset_id,
     format_bytes,
     format_speed,
@@ -914,7 +916,7 @@ def test_controller_all_9_asr_engines_and_custom_hf_models_lifecycle(tmp_path: P
     assert trans_state.progress.status == AssetInstallStatus.INSTALLED
     assert controller.resolved_open_directory(transducer_id) == trans_dir.resolve()
 
-    # set_default_asr_model works atomically across ALL 9 AsrEngineKind engines!
+    # set_default_asr_model works atomically across ALL 10 AsrEngineKind engines!
     engine_asset_pairs: list[tuple[str, str]] = [
         ("sensevoice-small-int8", AsrEngineKind.SENSEVOICE.value),
         ("paraformer-zh-int8", AsrEngineKind.PARAFORMER.value),
@@ -922,13 +924,12 @@ def test_controller_all_9_asr_engines_and_custom_hf_models_lifecycle(tmp_path: P
         ("firered-asr2-aed-int8", AsrEngineKind.FIRERED_ASR2_AED.value),
         ("funasr-nano-int8", AsrEngineKind.FUNASR_NANO.value),
         ("qwen3-asr-0.6b-int8", AsrEngineKind.QWEN3_ASR.value),
+        ("qwen3-asr-1.7b-hf", AsrEngineKind.QWEN3_ASR_TORCH.value),
         ("whisper-large-v3-turbo-int8", AsrEngineKind.WHISPER.value),
         (transducer_id, AsrEngineKind.TRANSDUCER.value),
         (cohere_id, AsrEngineKind.COHERE_TRANSCRIBE.value),
     ]
-    # set_default_asr_model works atomically across all sherpa-onnx engines wired in model_hub
-    # (Wave 2 UI wiring will add qwen3_asr_torch here).
-    assert len({eng for _aid, eng in engine_asset_pairs}) == 9
+    assert len({eng for _aid, eng in engine_asset_pairs}) == len(AsrEngineKind)
     for asset_id, expected_engine in engine_asset_pairs:
         updated = controller.set_default_asr_model(asset_id)
         assert updated.asr.default_model_id == asset_id
@@ -936,6 +937,25 @@ def test_controller_all_9_asr_engines_and_custom_hf_models_lifecycle(tmp_path: P
         assert controller.get_state(asset_id).is_default_asr is True
 
     assert len(config_events) == len(engine_asset_pairs)
+
+    # Companion aligner (qwen3-forced-aligner-0.6b-hf) MUST NOT be set as default standalone ASR model!
+    aligner_state = controller.get_state("qwen3-forced-aligner-0.6b-hf")
+    assert aligner_state.is_companion_aligner is True
+    assert aligner_state.is_default_asr is False
+    with pytest.raises(ValueError, match="配套对齐模型"):
+        controller.set_default_asr_model("qwen3-forced-aligner-0.6b-hf")
+
+    # Curated Qwen3 PyTorch CUDA flagship, companion aligner, and isolated CUDA env titles
+    assert asset_display_title(controller.get_state("qwen3-asr-1.7b-hf").spec) == "Qwen3-ASR-1.7B · PyTorch CUDA 旗舰"
+    assert (
+        asset_display_title(controller.get_state("qwen3-forced-aligner-0.6b-hf").spec)
+        == "Qwen3-ForcedAligner-0.6B · 可选精准字对齐"
+    )
+    assert (
+        asset_display_title(controller.get_state("asr-env-torch-cuda").spec)
+        == "隔离 ASR PyTorch CUDA 环境 · envs/asr-torch-cuda"
+    )
+    assert "asr-env-torch-cuda" in [st.spec.asset_id for st in controller.list_states("component_env")]
 
     # Deleting active default custom HF model removes disk dir, removes config entry, and resets default!
     controller.set_default_asr_model(transducer_id)
@@ -951,12 +971,16 @@ def test_controller_all_9_asr_engines_and_custom_hf_models_lifecycle(tmp_path: P
 def test_controller_hf_search_inspect_download_cancel_and_privacy_lock(tmp_path: Path) -> None:
     paths = _make_paths(tmp_path)
     asr_repo = "csukuangfj/sherpa-onnx-demo-qwen3-int8"
+    qwen3_torch_repo = "Qwen/Qwen3-ASR-0.6B-hf"
     generic_repo = "demo-org/custom-weights-pack"
 
     cf_bytes = b"CONV-FRONTEND-" * 512
     enc_bytes = b"QWEN3-ENCODER-" * 1024
     dec_bytes = b"QWEN3-DECODER-" * 1024
     vocab_bytes = b'{"a": 1}\n'
+    torch_cfg_bytes = b'{"model_type": "qwen3_asr"}\n'
+    torch_weight_bytes = b"SAFETENSORS-QWEN3-0.6B-" * 256
+    torch_tok_bytes = b'{"version": "1.0"}\n'
     generic_bytes = b"GENERIC-WEIGHTS-" * 256
 
     asr_tree = [
@@ -996,6 +1020,30 @@ def test_controller_hf_search_inspect_download_cancel_and_privacy_lock(tmp_path:
             "lfs": {"oid": _sha256(generic_bytes), "size": len(generic_bytes)},
         },
     ]
+    qwen3_torch_tree = [
+        {"type": "file", "path": "config.json", "size": len(torch_cfg_bytes)},
+        {
+            "type": "file",
+            "path": "model.safetensors",
+            "size": len(torch_weight_bytes),
+            "lfs": {"oid": _sha256(torch_weight_bytes), "size": len(torch_weight_bytes)},
+        },
+        {"type": "file", "path": "tokenizer.json", "size": len(torch_tok_bytes)},
+    ]
+    qwen3_torch_item = {
+        "id": qwen3_torch_repo,
+        "author": "Qwen",
+        "downloads": 42000,
+        "likes": 190,
+        "lastModified": "2026-07-22T09:00:00Z",
+        "tags": ["transformers", "license:apache-2.0"],
+        "cardData": {"license": "apache-2.0"},
+        "siblings": [
+            {"rfilename": "config.json"},
+            {"rfilename": "model.safetensors"},
+            {"rfilename": "tokenizer.json"},
+        ],
+    }
     search_items = [
         {
             "id": asr_repo,
@@ -1028,11 +1076,16 @@ def test_controller_hf_search_inspect_download_cancel_and_privacy_lock(tmp_path:
         f"/api/models/{asr_repo}/tree/main": json.dumps(asr_tree).encode("utf-8"),
         f"/api/models/{generic_repo}": json.dumps(search_items[1]).encode("utf-8"),
         f"/api/models/{generic_repo}/tree/main": json.dumps(generic_tree).encode("utf-8"),
+        f"/api/models/{qwen3_torch_repo}": json.dumps(qwen3_torch_item).encode("utf-8"),
+        f"/api/models/{qwen3_torch_repo}/tree/main": json.dumps(qwen3_torch_tree).encode("utf-8"),
         f"/{asr_repo}/resolve/main/conv_frontend.onnx": cf_bytes,
         f"/{asr_repo}/resolve/main/encoder.int8.onnx": enc_bytes,
         f"/{asr_repo}/resolve/main/decoder.int8.onnx": dec_bytes,
         f"/{asr_repo}/resolve/main/tokenizer/vocab.json": vocab_bytes,
         f"/{generic_repo}/resolve/main/weights.onnx": generic_bytes,
+        f"/{qwen3_torch_repo}/resolve/main/config.json": torch_cfg_bytes,
+        f"/{qwen3_torch_repo}/resolve/main/model.safetensors": torch_weight_bytes,
+        f"/{qwen3_torch_repo}/resolve/main/tokenizer.json": torch_tok_bytes,
     }
 
     with _serve_loopback(routes, chunk_step=2048) as srv:
@@ -1107,6 +1160,25 @@ def test_controller_hf_search_inspect_download_cancel_and_privacy_lock(tmp_path:
         generic_dir = paths.models / "hf" / sanitize_hf_repo_slug(generic_repo)
         assert (generic_dir / "weights.onnx").read_bytes() == generic_bytes
         assert all(entry.hf_repo_id != generic_repo for entry in load_config(config_path_for(paths)).custom_asr_models)
+
+        # 5b. Custom qwen3_asr_torch HF repo downloads, registers CustomAsrModelEntry, and sets default seamlessly!
+        torch_inspected = controller.inspect_hf_repo(qwen3_torch_repo)
+        assert torch_inspected.detected_engine == "qwen3_asr_torch"
+        assert controller.start_hf_repo_download(qwen3_torch_repo) is True
+        assert controller.wait_for_idle(timeout=5.0)
+        torch_custom_id = custom_hf_asset_id(qwen3_torch_repo)
+        torch_dir = paths.models / "asr" / "hf" / sanitize_hf_repo_slug(qwen3_torch_repo)
+        assert (torch_dir / "model.safetensors").read_bytes() == torch_weight_bytes
+        persisted_torch = load_config(config_path_for(paths))
+        assert any(
+            entry.asset_id == torch_custom_id
+            and entry.engine == "qwen3_asr_torch"
+            and entry.hf_repo_id == qwen3_torch_repo
+            for entry in persisted_torch.custom_asr_models
+        )
+        updated_torch_default = controller.set_default_asr_model(torch_custom_id)
+        assert updated_torch_default.asr.default_model_id == torch_custom_id
+        assert updated_torch_default.asr.default_engine == "qwen3_asr_torch"
 
         # 6. Cancel mid-flight HF download preserves staging partial cleanly
         srv.release_gate = threading.Event()
@@ -1183,17 +1255,50 @@ def _gui_case_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: P
     assert win.is_right_sidebar_visible() is True
     assert win.is_bottom_bar_visible() is False
 
-    # All 6 managed assets rendered with clean single status label & inline metadata line
+    # All managed assets rendered with clean single status label & inline metadata line
     assert len(hub.main_panel.visible_asset_ids()) == len(MANAGED_ASSETS)
     sv_card = hub.main_panel.card_for("sensevoice-small-int8")
     vad_card = hub.main_panel.card_for("silero-vad-v5")
     ff_card = hub.main_panel.card_for("ffmpeg-essentials")
+    qwen3_card = hub.main_panel.card_for("qwen3-asr-1.7b-hf")
+    aligner_card = hub.main_panel.card_for("qwen3-forced-aligner-0.6b-hf")
+    cuda_env_card = hub.main_panel.card_for("asr-env-torch-cuda")
     assert sv_card is not None and vad_card is not None and ff_card is not None
+    assert qwen3_card is not None and aligner_card is not None and cuda_env_card is not None
     assert "推荐" in sv_card.meta_label.text()
     assert "推荐" in vad_card.meta_label.text()
     assert "未安装" in sv_card.status_pill.text()
     assert "独立进程隔离" in ff_card.meta_label.text()
     assert sv_card.progress_bar.maximumHeight() == 4
+
+    # Qwen3-ASR-1.7B, companion ForcedAligner-0.6B, and isolated PyTorch CUDA env cards
+    assert qwen3_card.title_label.text() == "Qwen3-ASR-1.7B · PyTorch CUDA 旗舰"
+    assert "2026 PyTorch CUDA 旗舰 · 需安装隔离 CUDA 环境 · BF16 约 4.5–5.0 GB 显存" in qwen3_card.desc_label.text()
+    assert aligner_card.title_label.text() == "Qwen3-ForcedAligner-0.6B · 可选精准字对齐"
+    assert aligner_card.companion_hint_label.isVisibleTo(aligner_card) is True
+    assert aligner_card.companion_hint_label.text() == COMPANION_ALIGNER_HINT_ZH
+    assert aligner_card.set_default_button.isVisibleTo(aligner_card) is False
+    assert cuda_env_card.title_label.text() == "隔离 ASR PyTorch CUDA 环境 · envs/asr-torch-cuda"
+
+    # Even when qwen3-forced-aligner-0.6b-hf is INSTALLED on disk, "设为默认" stays strictly hidden!
+    aligner_dir = paths.models / "asr" / "qwen3-forced-aligner-0.6b-hf"
+    aligner_dir.mkdir(parents=True, exist_ok=True)
+    for rel_name in (
+        "chat_template.jinja",
+        "config.json",
+        "model.safetensors",
+        "processor_config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+    ):
+        (aligner_dir / rel_name).write_bytes(b"synthetic-aligner")
+    hub.controller.refresh_all()
+    qapp.processEvents()
+    aligner_installed_card = hub.main_panel.card_for("qwen3-forced-aligner-0.6b-hf")
+    assert aligner_installed_card is not None
+    assert "已就绪" in aligner_installed_card.status_pill.text()
+    assert aligner_installed_card.set_default_button.isVisibleTo(aligner_installed_card) is False
+    assert aligner_installed_card.companion_hint_label.isVisibleTo(aligner_installed_card) is True
 
     # Category filter buttons filter cards cleanly
     hub.left_sidebar.category_button("asr_model").click()
@@ -1606,10 +1711,15 @@ def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path)
     qapp = _create_offscreen_qapp()
     paths = _make_paths(tmp_path)
     repo_id = "csukuangfj2/sherpa-onnx-gui-qwen3-int8"
+    torch_repo_id = "Qwen/Qwen3-ASR-1.7B-hf"
+    aligner_repo_id = "Qwen/Qwen3-ForcedAligner-0.6B-hf"
     cf_bytes = b"GUI-CF-" * 256
     enc_bytes = b"GUI-ENC-" * 512
     dec_bytes = b"GUI-DEC-" * 512
     vocab_bytes = b'{"zh": 1}\n'
+    torch_cfg = b'{"model_type": "qwen3_asr"}\n'
+    torch_weights = b"GUI-TORCH-" * 256
+    torch_tok = b'{"version": "1.0"}\n'
 
     search_payload = [
         {
@@ -1626,7 +1736,35 @@ def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path)
                 {"rfilename": "decoder.int8.onnx"},
                 {"rfilename": "tokenizer/vocab.json"},
             ],
-        }
+        },
+        {
+            "id": torch_repo_id,
+            "author": "Qwen",
+            "downloads": 89_500,
+            "likes": 410,
+            "lastModified": "2026-07-22T08:00:00Z",
+            "tags": ["transformers", "license:apache-2.0"],
+            "cardData": {"license": "apache-2.0"},
+            "siblings": [
+                {"rfilename": "config.json"},
+                {"rfilename": "model.safetensors"},
+                {"rfilename": "tokenizer.json"},
+            ],
+        },
+        {
+            "id": aligner_repo_id,
+            "author": "Qwen",
+            "downloads": 31_200,
+            "likes": 175,
+            "lastModified": "2026-06-26T08:00:00Z",
+            "tags": ["transformers", "license:apache-2.0"],
+            "cardData": {"license": "apache-2.0"},
+            "siblings": [
+                {"rfilename": "config.json"},
+                {"rfilename": "model.safetensors"},
+                {"rfilename": "tokenizer.json"},
+            ],
+        },
     ]
     tree_payload = [
         {"type": "file", "path": "test_wavs/0.wav", "size": 4096},
@@ -1650,15 +1788,32 @@ def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path)
         },
         {"type": "file", "path": "tokenizer/vocab.json", "size": len(vocab_bytes)},
     ]
+    torch_tree_payload = [
+        {"type": "file", "path": "config.json", "size": len(torch_cfg)},
+        {
+            "type": "file",
+            "path": "model.safetensors",
+            "size": len(torch_weights),
+            "lfs": {"oid": _sha256(torch_weights), "size": len(torch_weights)},
+        },
+        {"type": "file", "path": "tokenizer.json", "size": len(torch_tok)},
+    ]
 
     routes: dict[str, bytes] = {
         "/api/models": json.dumps(search_payload).encode("utf-8"),
         f"/api/models/{repo_id}": json.dumps(search_payload[0]).encode("utf-8"),
         f"/api/models/{repo_id}/tree/main": json.dumps(tree_payload).encode("utf-8"),
+        f"/api/models/{torch_repo_id}": json.dumps(search_payload[1]).encode("utf-8"),
+        f"/api/models/{torch_repo_id}/tree/main": json.dumps(torch_tree_payload).encode("utf-8"),
+        f"/api/models/{aligner_repo_id}": json.dumps(search_payload[2]).encode("utf-8"),
+        f"/api/models/{aligner_repo_id}/tree/main": json.dumps(torch_tree_payload).encode("utf-8"),
         f"/{repo_id}/resolve/main/conv_frontend.onnx": cf_bytes,
         f"/{repo_id}/resolve/main/encoder.int8.onnx": enc_bytes,
         f"/{repo_id}/resolve/main/decoder.int8.onnx": dec_bytes,
         f"/{repo_id}/resolve/main/tokenizer/vocab.json": vocab_bytes,
+        f"/{torch_repo_id}/resolve/main/config.json": torch_cfg,
+        f"/{torch_repo_id}/resolve/main/model.safetensors": torch_weights,
+        f"/{torch_repo_id}/resolve/main/tokenizer.json": torch_tok,
     }
 
     with _serve_loopback(routes, chunk_step=2048) as srv:
@@ -1695,6 +1850,8 @@ def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path)
             "firered-asr2-aed-int8",
             "funasr-nano-int8",
             "qwen3-asr-0.6b-int8",
+            "qwen3-asr-1.7b-hf",
+            "qwen3-forced-aligner-0.6b-hf",
             "paraformer-zh-int8",
             "whisper-large-v3-turbo-int8",
         ):
@@ -1726,11 +1883,55 @@ def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path)
         qapp.processEvents()
 
         card = hub.main_panel.hf_result_card_for(repo_id)
-        assert card is not None
-        assert "Qwen3-ASR" in card.compat_badge.text()
+        torch_card = hub.main_panel.hf_result_card_for(torch_repo_id)
+        aligner_hf_card = hub.main_panel.hf_result_card_for(aligner_repo_id)
+        assert card is not None and torch_card is not None and aligner_hf_card is not None
+        assert "兼容 · Qwen3-ASR" in card.compat_badge.text()
+        assert "兼容 · Qwen3-ASR (PyTorch CUDA)" in torch_card.compat_badge.text()
+        assert "兼容 · Qwen3-ForcedAligner" in aligner_hf_card.compat_badge.text()
         assert hub.right_sidebar.hf_repo_title_label.text() == repo_id
         assert hub.right_sidebar.hf_file_list_widget.count() == 4
         assert hub.right_sidebar.hf_download_button.isEnabled() is True
+
+        # Inspect Qwen3-ASR-1.7B-hf and Qwen3-ForcedAligner-0.6B-hf in right sidebar
+        hub.main_panel.hf_repo_selected.emit(torch_repo_id)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            qapp.processEvents()
+            if (
+                hub.right_sidebar.hf_repo_title_label.text() == torch_repo_id
+                and hub.right_sidebar.hf_file_list_widget.count() == 3
+            ):
+                break
+            time.sleep(0.02)
+        qapp.processEvents()
+        assert "兼容 · Qwen3-ASR (PyTorch CUDA)" in hub.right_sidebar.hf_engine_label.text()
+
+        hub.main_panel.hf_repo_selected.emit(aligner_repo_id)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            qapp.processEvents()
+            if (
+                hub.right_sidebar.hf_repo_title_label.text() == aligner_repo_id
+                and hub.right_sidebar.hf_file_list_widget.count() == 3
+            ):
+                break
+            time.sleep(0.02)
+        qapp.processEvents()
+        assert "兼容 · Qwen3-ForcedAligner" in hub.right_sidebar.hf_engine_label.text()
+
+        # Re-select sherpa-onnx repo_id before downloading it in step 3
+        hub.main_panel.hf_repo_selected.emit(repo_id)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            qapp.processEvents()
+            if (
+                hub.right_sidebar.hf_repo_title_label.text() == repo_id
+                and hub.right_sidebar.hf_file_list_widget.count() == 4
+            ):
+                break
+            time.sleep(0.02)
+        qapp.processEvents()
 
         # Accessibility & >=32x32 hit-target audit across HF Search view & File Tree Inspector
         for pane in (hub.left_sidebar, hub.main_panel, hub.right_sidebar):

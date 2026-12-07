@@ -828,7 +828,14 @@ class SubtitleStudioModule(QObject):
             self._right_sidebar.update_asr_state(state_obj)
 
     def _on_error_occurred(self, message: str) -> None:
-        needs_hub = "模型与组件" in message or "mpv" in message.lower() or "ffmpeg" in message.lower()
+        lower_msg = message.lower()
+        needs_hub = (
+            "模型与组件" in message
+            or "mpv" in lower_msg
+            or "ffmpeg" in lower_msg
+            or "asr-torch-cuda" in lower_msg
+            or "asr-env-" in lower_msg
+        )
         self._player_panel.set_notice(message, show_model_hub_button=needs_hub)
 
     def _on_start_current_transcription(self) -> None:

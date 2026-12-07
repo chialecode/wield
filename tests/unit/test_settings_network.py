@@ -199,18 +199,19 @@ def test_pure_python_network_proxy_validation_and_dynamic_asr_options(tmp_path: 
     assert resolve_connectivity_probe_url("") == "https://huggingface.co"
     assert resolve_connectivity_probe_url("http://127.0.0.1:8080/") == "http://127.0.0.1:8080"
 
-    # Dynamic ASR options list all curated selectable models + custom HF entries
-    from wield.tools.settings_center import parse_asr_engine
-
+    # Dynamic ASR options list all 8 selectable curated models (including Qwen3-ASR-1.7B, excluding companion aligner)
     curated_asr_ids = [spec.asset_id for spec in MANAGED_ASSETS if spec.kind == AssetKind.ASR_MODEL]
     assert len(curated_asr_ids) == 9
-    selectable_curated_ids = [
-        spec.asset_id
-        for spec in MANAGED_ASSETS
-        if spec.kind == AssetKind.ASR_MODEL and parse_asr_engine(spec.engine) is not None
-    ]
+    assert "qwen3-asr-1.7b-hf" in curated_asr_ids
+    assert "qwen3-forced-aligner-0.6b-hf" in curated_asr_ids
     base_options = list_asr_model_options(WieldConfig())
-    assert [opt.model_id for opt in base_options] == selectable_curated_ids
+    base_ids = [opt.model_id for opt in base_options]
+    assert len(base_options) == 8
+    assert "qwen3-asr-1.7b-hf" in base_ids
+    assert "qwen3-forced-aligner-0.6b-hf" not in base_ids
+    qwen3_17b_opt = next(opt for opt in base_options if opt.model_id == "qwen3-asr-1.7b-hf")
+    assert qwen3_17b_opt.engine == "qwen3_asr_torch"
+    assert qwen3_17b_opt.label == "Qwen3-ASR-1.7B (PyTorch CUDA 旗舰)"
 
     custom_entry = CustomAsrModelEntry(
         asset_id="hf-rumble-2-flash",
@@ -220,17 +221,40 @@ def test_pure_python_network_proxy_validation_and_dynamic_asr_options(tmp_path: 
         license_spdx="Apache-2.0",
         size_bytes=658_221_754,
     )
-    cfg_with_custom = WieldConfig(custom_asr_models=[custom_entry])
+    custom_torch_entry = CustomAsrModelEntry(
+        asset_id="hf-qwen--qwen3-asr-0.6b-hf",
+        display_name="Qwen3-ASR-0.6B-hf",
+        hf_repo_id="Qwen/Qwen3-ASR-0.6B-hf",
+        engine="qwen3_asr_torch",
+        license_spdx="Apache-2.0",
+        size_bytes=1_576_363_223,
+    )
+    custom_aligner_entry = CustomAsrModelEntry(
+        asset_id="hf-qwen--custom-aligner-hf",
+        display_name="Custom Aligner HF",
+        hf_repo_id="Qwen/Custom-ForcedAligner-hf",
+        engine="qwen3_forced_aligner",
+        license_spdx="Apache-2.0",
+        size_bytes=1_847_225_867,
+    )
+    cfg_with_custom = WieldConfig(custom_asr_models=[custom_entry, custom_torch_entry, custom_aligner_entry])
     all_options = list_asr_model_options(cfg_with_custom)
-    assert len(all_options) == len(selectable_curated_ids) + 1
-    assert all_options[-1].model_id == "hf-rumble-2-flash"
-    assert all_options[-1].engine == "qwen3_asr"
+    assert len(all_options) == len(base_options) + 2
+    assert "hf-qwen--custom-aligner-hf" not in [opt.model_id for opt in all_options]
+    assert all_options[-2].model_id == "hf-rumble-2-flash"
+    assert all_options[-2].engine == "qwen3_asr"
+    assert all_options[-2].is_custom is True
+    assert all_options[-1].model_id == "hf-qwen--qwen3-asr-0.6b-hf"
+    assert all_options[-1].engine == "qwen3_asr_torch"
     assert all_options[-1].is_custom is True
 
     assert resolve_engine_for_model_id("firered-asr2-ctc-int8") == "firered_asr2_ctc"
+    assert resolve_engine_for_model_id("qwen3-asr-1.7b-hf") == "qwen3_asr_torch"
+    assert resolve_engine_for_model_id("qwen3-forced-aligner-0.6b-hf") is None
     assert resolve_engine_for_model_id("hf-rumble-2-flash", custom_models=[custom_entry]) == "qwen3_asr"
     assert engine_matches_model_id("qwen3_asr", "hf-rumble-2-flash", custom_models=[custom_entry]) is True
     assert default_model_id_for_engine("firered_asr2_ctc") == "firered-asr2-ctc-int8"
+    assert default_model_id_for_engine("qwen3_asr_torch") == "qwen3-asr-1.7b-hf"
 
     # Atomic config persistence for network & custom ASR model (preserves comments, rejects creds)
     paths = _make_paths(tmp_path)
@@ -246,6 +270,7 @@ def test_pure_python_network_proxy_validation_and_dynamic_asr_options(tmp_path: 
         network_proxy_url="socks5://127.0.0.1:1080",
         network_no_proxy=".corp.local, 10.0.0.0/8",
         asr_model_id="hf-rumble-2-flash",
+        asr_use_forced_aligner=False,
     )
     assert saved.network == NetworkConfig(
         proxy_mode="custom",
@@ -254,8 +279,12 @@ def test_pure_python_network_proxy_validation_and_dynamic_asr_options(tmp_path: 
     )
     assert saved.asr.default_model_id == "hf-rumble-2-flash"
     assert saved.asr.default_engine == "qwen3_asr"
+    assert saved.asr.use_forced_aligner is False
     raw_toml = cfg_path.read_text(encoding="utf-8")
     assert "# keep my network note" in raw_toml
+
+    with pytest.raises(ValueError, match="配套对齐模型"):
+        apply_settings_update(mgr, asr_model_id="qwen3-forced-aligner-0.6b-hf")
 
     with pytest.raises(ValueError, match="账号密码"):
         apply_settings_update(mgr, network_proxy_mode="custom", network_proxy_url=cred_url)
@@ -548,7 +577,7 @@ def _gui_case_dynamic_asr_selector_curated_and_custom_hf_models(tmp_path: Path) 
     settings.select_category("asr")
     qapp.processEvents()
 
-    # 1. All 7 curated SOTA ASR models appear in selector
+    # 1. All 8 selectable curated SOTA ASR models appear (including Qwen3-ASR-1.7B, excluding companion aligner)
     expected_curated_ids = [
         "sensevoice-small-int8",
         "firered-asr2-ctc-int8",
@@ -557,13 +586,45 @@ def _gui_case_dynamic_asr_selector_curated_and_custom_hf_models(tmp_path: Path) 
         "qwen3-asr-0.6b-int8",
         "paraformer-zh-int8",
         "whisper-large-v3-turbo-int8",
+        "qwen3-asr-1.7b-hf",
     ]
     assert [opt.model_id for opt in settings.panel.asr_model_options()] == expected_curated_ids
-    assert settings.panel.asr_engine_combo.count() == 7
+    assert settings.panel.asr_engine_combo.count() == 8
+    assert settings.panel.select_asr_model("qwen3-forced-aligner-0.6b-hf") is False
 
     # Backward-compatible engine lookup via findData still resolves cleanly
     assert settings.panel.asr_engine_combo.findData("paraformer") >= 0
     assert settings.panel.asr_engine_combo.findData("whisper") >= 0
+    assert settings.panel.asr_engine_combo.findData("qwen3_asr_torch") >= 0
+
+    # 1b. Qwen3-ASR-1.7B + ForcedAligner checkbox save, revert ("撤销未保存更改"), and reload_config sync!
+    assert settings.panel.asr_forced_aligner_checkbox.isChecked() is True
+    assert settings.panel.asr_forced_aligner_checkbox.text() == "启用 Qwen3-ForcedAligner 字级精准对齐"
+    assert settings.panel.select_asr_model("qwen3-asr-1.7b-hf") is True
+    qapp.processEvents()
+    assert settings.panel.asr_engine_combo.currentText() == "Qwen3-ASR-1.7B (PyTorch CUDA 旗舰)"
+    assert "qwen3_asr_torch" in settings.panel.asr_selected_meta_label.text()
+    settings.panel.asr_forced_aligner_checkbox.setChecked(False)
+    assert settings.panel.save_settings() is True
+
+    saved_qwen = load_config(cfg_path)
+    assert saved_qwen.asr.default_model_id == "qwen3-asr-1.7b-hf"
+    assert saved_qwen.asr.default_engine == "qwen3_asr_torch"
+    assert saved_qwen.asr.use_forced_aligner is False
+
+    # Unsaved checkbox toggle reverts cleanly via "撤销未保存更改"
+    settings.panel.asr_forced_aligner_checkbox.setChecked(True)
+    assert settings.panel.asr_forced_aligner_checkbox.isChecked() is True
+    settings.panel.reset_button.click()
+    qapp.processEvents()
+    assert settings.panel.asr_forced_aligner_checkbox.isChecked() is False
+
+    # External reload_config syncs use_forced_aligner cleanly
+    reloaded_true = saved_qwen.model_copy(deep=True)
+    reloaded_true.asr.use_forced_aligner = True
+    settings.reload_config(reloaded_true)
+    qapp.processEvents()
+    assert settings.panel.asr_forced_aligner_checkbox.isChecked() is True
 
     # 2. Selecting FireRedASR2-CTC syncs both default_model_id and default_engine
     assert settings.panel.select_asr_model("firered-asr2-ctc-int8") is True
@@ -592,14 +653,22 @@ def _gui_case_dynamic_asr_selector_curated_and_custom_hf_models(tmp_path: Path) 
         license_spdx="Apache-2.0",
         size_bytes=175_813_027,
     )
+    custom_qwen3_torch = CustomAsrModelEntry(
+        asset_id="hf-qwen--qwen3-asr-0.6b-hf",
+        display_name="Qwen3-ASR-0.6B-hf",
+        hf_repo_id="Qwen/Qwen3-ASR-0.6B-hf",
+        engine="qwen3_asr_torch",
+        license_spdx="Apache-2.0",
+        size_bytes=1_576_363_223,
+    )
     mgr = ConfigManager(cfg_path)
     updated_with_hf = mgr.update(
-        lambda c: setattr(c, "custom_asr_models", [custom_qwen, custom_transducer]) or c,
+        lambda c: setattr(c, "custom_asr_models", [custom_qwen, custom_transducer, custom_qwen3_torch]) or c,
     )
     settings.reload_config(updated_with_hf)
     qapp.processEvents()
 
-    assert settings.panel.asr_engine_combo.count() == 9
+    assert settings.panel.asr_engine_combo.count() == 11
     assert settings.panel.select_asr_model("hf-rumble-2-flash") is True
     qapp.processEvents()
     assert "自定义 HF" in settings.panel.asr_selected_meta_label.text()

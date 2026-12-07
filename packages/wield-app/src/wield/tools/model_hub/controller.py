@@ -96,7 +96,11 @@ HF_SEARCH_PRESETS: tuple[tuple[str, str], ...] = (
     ("Fun-ASR-Nano", "sherpa-onnx funasr-nano"),
     ("SenseVoice", "sherpa-onnx sense-voice"),
     ("Whisper", "sherpa-onnx whisper"),
+    ("Qwen3-ASR-1.7B HF", "Qwen/Qwen3-ASR"),
 )
+
+COMPANION_ALIGNER_ENGINE = "qwen3_forced_aligner"
+COMPANION_ALIGNER_HINT_ZH = "配套对齐模型 · 自动协同 Qwen3-ASR-1.7B"
 
 PRIVACY_LOCK_BANNER_TEXT = "纯离线隐私锁已开启：已阻断所有外部模型与工具下载，仅可使用本地已安装资产或手动指定路径"
 HF_PRIVACY_LOCK_NOTICE = (
@@ -115,6 +119,7 @@ _ASR_ENGINE_MAP: dict[str, AsrEngineName] = {
     "firered_asr2_aed": "firered_asr2_aed",
     "funasr_nano": "funasr_nano",
     "qwen3_asr": "qwen3_asr",
+    "qwen3_asr_torch": "qwen3_asr_torch",
     "whisper": "whisper",
     "transducer": "transducer",
     "cohere_transcribe": "cohere_transcribe",
@@ -125,15 +130,24 @@ _ENGINE_DISPLAY_NAMES: dict[str, str] = {
     "mpv": "mpv",
     "silero-vad": "Silero VAD",
     "sherpa-onnx": "sherpa-onnx",
+    "torch-cuda": "PyTorch CUDA",
     "sensevoice": "SenseVoice",
     "paraformer": "Paraformer",
     "firered_asr2_ctc": "FireRedASR2-CTC",
     "firered_asr2_aed": "FireRedASR2-AED",
     "funasr_nano": "Fun-ASR-Nano",
     "qwen3_asr": "Qwen3-ASR",
+    "qwen3_asr_torch": "Qwen3-ASR (PyTorch CUDA)",
+    "qwen3_forced_aligner": "Qwen3-ForcedAligner",
     "whisper": "Whisper",
     "transducer": "Transducer (Zipformer)",
     "cohere_transcribe": "Cohere Transcribe",
+}
+
+_CURATED_DISPLAY_TITLE_ZH: dict[str, str] = {
+    "qwen3-asr-1.7b-hf": "Qwen3-ASR-1.7B · PyTorch CUDA 旗舰",
+    "qwen3-forced-aligner-0.6b-hf": "Qwen3-ForcedAligner-0.6B · 可选精准字对齐",
+    "asr-env-torch-cuda": "隔离 ASR PyTorch CUDA 环境 · envs/asr-torch-cuda",
 }
 
 _CURATED_CAPABILITY_ZH: dict[str, str] = {
@@ -145,9 +159,17 @@ _CURATED_CAPABILITY_ZH: dict[str, str] = {
     "firered-asr2-aed-int8": "FireRedASR2 完整 Encoder-Decoder 旗舰精度版，面向高难普通话与专业长语料。",
     "funasr-nano-int8": "LLM-ASR 架构（含 Qwen3-0.6B 分词）· 强于远场噪声、方言口语与自然 ITN。",
     "qwen3-asr-0.6b-int8": "通义 Qwen3-ASR 0.6B INT8 · 高速语流、粤语及多语种中英混说表现优异。",
+    "qwen3-asr-1.7b-hf": "2026 PyTorch CUDA 旗舰 · 需安装隔离 CUDA 环境 · BF16 约 4.5–5.0 GB 显存",
+    "qwen3-forced-aligner-0.6b-hf": (
+        "配套对齐模型 · 自动协同 Qwen3-ASR-1.7B 提供字/词级毫秒精准时间戳（BF16 约 2.0–2.3 GB 显存）"
+    ),
     "paraformer-zh-int8": "经典轻量普通话非自回归模型 · 体积小巧、长时广播录播稳健低延迟。",
     "whisper-large-v3-turbo-int8": "MIT 多语种 ONNX 方案 · 仅拉取 3 个 INT8 运行时文件，零 av / faster-whisper。",
     "asr-env-cpu": "独立 uv Python 3.12 隔离运行环境（sherpa-onnx 2.0.3 + numpy，零主进程 CUDA 冲突）。",
+    "asr-env-torch-cuda": (
+        "独立 uv Python 3.12 PyTorch CUDA 隔离运行环境（torch + transformers>=5.13.0 + "
+        "accelerate + safetensors + CPU sherpa-onnx VAD；零 qwen-asr / GPL）。"
+    ),
 }
 
 _STATUS_LABELS_ZH: dict[AssetInstallStatus, str] = {
@@ -216,6 +238,16 @@ def format_count(count: int) -> str:
     return f"{val / 1_000_000.0:.2f}M"
 
 
+def is_companion_aligner_engine(raw_engine: str) -> bool:
+    """Return True iff `raw_engine` is an optional companion aligner (not a standalone ASR model)."""
+    return raw_engine.strip().lower() == COMPANION_ALIGNER_ENGINE
+
+
+def asset_display_title(spec: ManagedAssetSpec) -> str:
+    """Return localized Model Hub card/inspector title for `spec`."""
+    return _CURATED_DISPLAY_TITLE_ZH.get(spec.asset_id, spec.display_name)
+
+
 def engine_display_name(raw_engine: str) -> str:
     """Return a clean human-readable display name for any engine identifier."""
     cleaned = raw_engine.strip()
@@ -231,6 +263,8 @@ def asset_capability_zh(spec: ManagedAssetSpec, *, is_custom_hf: bool = False) -
         return curated
     if is_custom_hf and spec.hf_repo_id:
         eng = engine_display_name(spec.engine)
+        if spec.engine.strip().lower() == "qwen3_asr_torch":
+            return f"用户从 Hugging Face 安装的 {eng} 离线语音模型（{spec.hf_repo_id} · 需安装隔离 CUDA 环境）。"
         return f"用户从 Hugging Face 安装的 {eng} 离线语音模型（{spec.hf_repo_id}）。"
     return spec.description
 
@@ -345,6 +379,7 @@ class AssetItemState:
     is_queued: bool
     is_blocked_by_privacy_lock: bool
     is_custom_hf: bool = False
+    is_companion_aligner: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -776,7 +811,12 @@ class ModelHubController:
         is_deletable = (not is_readonly and not is_active and managed_exists) or (
             is_custom_hf and not is_readonly and not is_active
         )
-        is_default_asr = spec.kind == AssetKind.ASR_MODEL and self._config.asr.default_model_id.strip() == spec.asset_id
+        is_companion_aligner = is_companion_aligner_engine(spec.engine)
+        is_default_asr = (
+            spec.kind == AssetKind.ASR_MODEL
+            and not is_companion_aligner
+            and self._config.asr.default_model_id.strip() == spec.asset_id
+        )
 
         return AssetItemState(
             spec=spec,
@@ -794,6 +834,7 @@ class ModelHubController:
             is_queued=spec.asset_id in self._queued_ids,
             is_blocked_by_privacy_lock=self._is_url_blocked_locked(effective_url),
             is_custom_hf=is_custom_hf,
+            is_companion_aligner=is_companion_aligner,
         )
 
     def refresh_all(self, *, verify_integrity: bool = False) -> dict[str, AssetItemState]:
@@ -2189,6 +2230,11 @@ class ModelHubController:
             spec = self._specs_by_id[asset_id]
             if spec.kind != AssetKind.ASR_MODEL:
                 raise ValueError(f"Asset {asset_id!r} is not an ASR model (kind={spec.kind.value})")
+            if is_companion_aligner_engine(spec.engine):
+                raise ValueError(
+                    f"「{asset_display_title(spec)}」是可选配套对齐模型（{spec.engine}），"
+                    "不能设为默认主 ASR 模型；请选用 Qwen3-ASR-1.7B 等独立识别模型。"
+                )
             engine_name = _to_asr_engine_name(spec.engine)
 
             def _apply(cfg: WieldConfig) -> WieldConfig:
@@ -2414,6 +2460,8 @@ __all__ = [
     "AssetCategory",
     "AssetItemState",
     "CATEGORY_ENTRIES",
+    "COMPANION_ALIGNER_ENGINE",
+    "COMPANION_ALIGNER_HINT_ZH",
     "ESSENTIAL_SUBTITLE_BUNDLE_IDS",
     "HF_PRIVACY_LOCK_NOTICE",
     "HF_SEARCH_PRESETS",
@@ -2425,11 +2473,13 @@ __all__ = [
     "PRIVACY_LOCK_BANNER_TEXT",
     "StatusTone",
     "asset_capability_zh",
+    "asset_display_title",
     "custom_hf_asset_id",
     "engine_display_name",
     "format_bytes",
     "format_count",
     "format_speed",
+    "is_companion_aligner_engine",
     "license_pill_text",
     "status_label_zh",
     "status_pill_text",
