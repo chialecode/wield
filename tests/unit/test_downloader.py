@@ -13,16 +13,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 from pathlib import Path
+import queue
 import socket
 import subprocess
 import threading
+import time
+from types import SimpleNamespace
 import urllib.request
 
 import httpx
+import psutil
 import pytest
 
 from wield.core.config import CustomAsrModelEntry, NetworkConfig
 from wield.core.paths import WieldPaths, resolve_paths
+from wield.media import downloader as downloader_mod
 from wield.media.asset_catalog import (
     ASSET_INSTALL_RECIPES,
     AssetFileEntry,
@@ -39,6 +44,7 @@ from wield.media.downloader import (
     OfflineGuardedTransport,
     OfflinePrivacyBlockedError,
     UnsafeArchiveError,
+    parse_uv_progress_line,
 )
 from wield.media.network import (
     build_subprocess_proxy_env,
@@ -982,3 +988,247 @@ def test_component_env_failed_install_cleans_up_venv_retry_clears_and_cancel_ter
     assert spawned_procs[0].terminated is True
     assert not target_path.exists()
     assert dl.inspect_asset("asr-env-torch-cuda").status == AssetInstallStatus.NOT_INSTALLED
+
+
+def test_parse_uv_progress_line_all_stages_and_io_write_bytes_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert parse_uv_progress_line("DEBUG Solving with installed Python version: 3.12.11") == (
+        "resolving",
+        "正在解析依赖包...",
+    )
+    assert parse_uv_progress_line("Using Python 3.12.11 environment at: envs/asr-torch-cuda") == (
+        "resolving",
+        "正在解析依赖包...",
+    )
+    assert parse_uv_progress_line("Resolved 42 packages in 1.15s") == (
+        "resolved",
+        "已解析 42 个依赖包，正在准备下载...",
+    )
+    assert parse_uv_progress_line("\x1b[32mResolved 1 package in 12ms\x1b[0m") == (
+        "resolved",
+        "已解析 1 个依赖包，正在准备下载...",
+    )
+    assert parse_uv_progress_line("DEBUG Identified uncached distribution: torch==2.15.0+cu132") == (
+        "downloading",
+        "正在下载 torch==2.15.0+cu132...",
+    )
+    assert parse_uv_progress_line("DEBUG Identified uncached distribution: transformers 5.13.0") == (
+        "downloading",
+        "正在下载 transformers==5.13.0...",
+    )
+    assert parse_uv_progress_line("Prepared 42 packages in 48.20s") == (
+        "installing",
+        "已下载准备 42 个包，正在写入隔离环境...",
+    )
+    assert parse_uv_progress_line("Installed 42 packages in 2.30s") == (
+        "installed",
+        "已完成 42 个依赖包安装",
+    )
+    assert parse_uv_progress_line("") is None
+    assert parse_uv_progress_line("   ") is None
+    assert parse_uv_progress_line("DEBUG Checking cache freshness") is None
+
+    # `_read_process_io_write_bytes` returns 0 safely for non-positive PIDs or missing/erroring processes.
+    assert downloader_mod._read_process_io_write_bytes(0) == 0
+    assert downloader_mod._read_process_io_write_bytes(-1) == 0
+
+    class _FakeProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def io_counters(self) -> object:
+            return SimpleNamespace(write_bytes=987_654_321)
+
+    monkeypatch.setattr(psutil, "Process", _FakeProc)
+    assert downloader_mod._read_process_io_write_bytes(1234) == 987_654_321
+
+    def _raise_no_such_proc(_pid: int) -> object:
+        raise psutil.NoSuchProcess(1234)
+
+    monkeypatch.setattr(psutil, "Process", _raise_no_such_proc)
+    assert downloader_mod._read_process_io_write_bytes(1234) == 0
+
+
+def test_component_env_streams_live_uv_progress_bytes_speed_and_prefers_torch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _make_paths(tmp_path)
+    dl = AssetDownloader(paths, privacy_lock=False)
+    torch_spec = dl.get_spec("asr-env-torch-cuda")
+
+    seen_pip_cmds: list[list[str]] = []
+    progress_events: list[AssetDownloadProgress] = []
+    stage_seen: dict[str, threading.Event] = {
+        "resolving": threading.Event(),
+        "downloading_torch": threading.Event(),
+        "installing": threading.Event(),
+        "installed": threading.Event(),
+    }
+
+    def _on_progress(ev: AssetDownloadProgress) -> None:
+        progress_events.append(ev)
+        if "正在解析依赖包" in ev.message:
+            stage_seen["resolving"].set()
+        if "正在下载 torch==2.15.0+cu132..." in ev.message:
+            stage_seen["downloading_torch"].set()
+        if "已下载准备 6 个包，正在写入隔离环境..." in ev.message:
+            stage_seen["installing"].set()
+        if "已完成 6 个依赖包安装" in ev.message:
+            stage_seen["installed"].set()
+
+    def _fake_uv_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        if cmd[1] == "venv":
+            env_dir = Path(cmd[-1])
+            py_path = AssetDownloader._venv_python_in_dir(env_dir)
+            py_path.parent.mkdir(parents=True, exist_ok=True)
+            py_path.write_bytes(b"fake-python")
+            (env_dir / "pyvenv.cfg").write_text("home = fake\n", encoding="utf-8", newline="\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    class _QueueStream:
+        def __init__(self, chunks: queue.Queue[bytes]) -> None:
+            self._chunks = chunks
+
+        def read1(self, _size: int = 4096) -> bytes:
+            return self._chunks.get()
+
+        def read(self, _size: int = 4096) -> bytes:
+            return self._chunks.get()
+
+        def close(self) -> None:
+            pass
+
+    current_io_write = [0]
+
+    def _fake_io_write(pid: int) -> int:
+        assert pid == 424242
+        return current_io_write[0]
+
+    class _StreamingUvPopen:
+        def __init__(self, cmd: list[str], **kwargs: object) -> None:
+            del kwargs
+            seen_pip_cmds.append(list(cmd))
+            self.args = list(cmd)
+            self.pid = 424242
+            self.returncode: int | None = None
+            self._step = 0
+            self._stderr_queue: queue.Queue[bytes] = queue.Queue()
+            self.stdout = io.BytesIO(b"")
+            self.stderr = _QueueStream(self._stderr_queue)
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            step = self._step
+            self._step += 1
+            if step == 0:
+                self._stderr_queue.put(
+                    b"Using Python 3.12.11 environment at: envs/asr-torch-cuda\n"
+                    b"DEBUG Solving with installed Python version: 3.12.11\n"
+                )
+                assert stage_seen["resolving"].wait(timeout=2.0)
+                # Even non-zero metadata IO during resolving must keep downloaded_bytes == 0.
+                current_io_write[0] = 4 * 1024 * 1024
+                raise subprocess.TimeoutExpired(self.args, 0.35)
+            if step == 1:
+                # Log torch BEFORE a small package to verify heavy torch stays featured!
+                self._stderr_queue.put(
+                    b"Resolved 6 packages in 0.80s\n"
+                    b"DEBUG Identified uncached distribution: numpy==2.2.0\n"
+                    b"DEBUG Identified uncached distribution: torch==2.15.0+cu132\n"
+                    b"DEBUG Identified uncached distribution: filelock==3.16.1\n"
+                )
+                assert stage_seen["downloading_torch"].wait(timeout=2.0)
+                time.sleep(0.06)
+                current_io_write[0] = 128 * 1024 * 1024
+                raise subprocess.TimeoutExpired(self.args, 0.35)
+            if step == 2:
+                time.sleep(0.06)
+                current_io_write[0] = 320 * 1024 * 1024
+                raise subprocess.TimeoutExpired(self.args, 0.35)
+            if step == 3:
+                self._stderr_queue.put(b"Prepared 6 packages in 12.00s\n")
+                assert stage_seen["installing"].wait(timeout=2.0)
+                current_io_write[0] = 350 * 1024 * 1024
+                raise subprocess.TimeoutExpired(self.args, 0.35)
+            self._stderr_queue.put(b"Installed 6 packages in 1.10s\n")
+            self._stderr_queue.put(b"")
+            assert stage_seen["installed"].wait(timeout=2.0)
+            self.returncode = 0
+            return 0
+
+        def terminate(self) -> None:
+            self.returncode = -15
+            self._stderr_queue.put(b"")
+
+        def kill(self) -> None:
+            self.returncode = -9
+            self._stderr_queue.put(b"")
+
+    monkeypatch.setattr(subprocess, "run", _fake_uv_run)
+    monkeypatch.setattr(subprocess, "Popen", _StreamingUvPopen)
+    monkeypatch.setattr(downloader_mod, "_read_process_io_write_bytes", _fake_io_write)
+
+    res = dl.download_asset("asr-env-torch-cuda", uv_executable="uv", progress_callback=_on_progress)
+    assert res.status == AssetInstallStatus.INSTALLED
+    assert res.downloaded_bytes == torch_spec.size_bytes
+    assert len(seen_pip_cmds) == 1
+    pip_cmd = seen_pip_cmds[0]
+    assert pip_cmd[:6] == ["uv", "pip", "install", "--color", "never", "-v"]
+    assert "--torch-backend" in pip_cmd
+    assert "--default-index" not in pip_cmd
+    assert "--extra-index-url" not in pip_cmd
+
+    # 1. Resolving events strictly keep downloaded_bytes == 0 with elapsed readout.
+    resolving_events = [ev for ev in progress_events if "正在解析依赖包（已用" in ev.message]
+    assert resolving_events
+    assert all(ev.downloaded_bytes == 0 for ev in resolving_events)
+
+    # 2. Active downloading polls emit deterministic clamped bytes, positive speed, and keep `torch==...` visible!
+    dl_byte_events = [
+        ev
+        for ev in progress_events
+        if ev.status == AssetInstallStatus.DOWNLOADING
+        and ev.downloaded_bytes > 0
+        and "正在下载 torch==2.15.0+cu132..." in ev.message
+    ]
+    assert len(dl_byte_events) >= 2
+    assert any(ev.downloaded_bytes == 128 * 1024 * 1024 for ev in dl_byte_events)
+    assert any(ev.downloaded_bytes == 320 * 1024 * 1024 for ev in dl_byte_events)
+    assert all(ev.total_bytes == torch_spec.size_bytes for ev in dl_byte_events)
+    assert all(ev.speed_bps >= 0.0 for ev in dl_byte_events)
+    assert any(ev.speed_bps > 0.0 for ev in dl_byte_events)
+    assert not any("filelock==3.16.1" in ev.message for ev in dl_byte_events)
+
+    # 3. Installing phase (`Prepared`) clamps to at least 94% floor while staying strictly below total_bytes.
+    installing_events = [
+        ev
+        for ev in progress_events
+        if ev.status == AssetInstallStatus.DOWNLOADING and "已下载准备 6 个包，正在写入隔离环境..." in ev.message
+    ]
+    assert installing_events
+    expected_floor = int(torch_spec.size_bytes * 0.94)
+    assert any(expected_floor <= ev.downloaded_bytes < torch_spec.size_bytes for ev in installing_events)
+
+    # 4. `asr-env-cpu` also passes `--color never -v` alongside `--index-url`.
+    cpu_cmds: list[list[str]] = []
+
+    def _fake_cpu_popen(cmd: list[str], **kwargs: object) -> _FakeSubprocessPopen:
+        del kwargs
+        cpu_cmds.append(list(cmd))
+        return _FakeSubprocessPopen(
+            cmd,
+            returncode=0,
+            stderr=b"Resolved 2 packages in 0.2s\nDEBUG Identified uncached distribution: sherpa-onnx==2.0.3\n",
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_cpu_popen)
+    cpu_events: list[AssetDownloadProgress] = []
+    cpu_res = dl.download_asset("asr-env-cpu", uv_executable="uv", progress_callback=cpu_events.append)
+    assert cpu_res.status == AssetInstallStatus.INSTALLED
+    assert cpu_cmds and cpu_cmds[0][:6] == ["uv", "pip", "install", "--color", "never", "-v"]
+    assert "--index-url" in cpu_cmds[0]
+    assert any("正在下载 sherpa-onnx==2.0.3..." in ev.message for ev in cpu_events)

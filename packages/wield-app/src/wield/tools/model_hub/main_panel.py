@@ -607,6 +607,8 @@ class AssetCardWidget(QFrame):
 
         self._progress_readout = QLabel(self._progress_box)
         self._progress_readout.setObjectName("ModelHubProgressReadout")
+        self._progress_readout.setWordWrap(True)
+        self._progress_readout.setMinimumWidth(0)
         prog_layout.addWidget(self._progress_readout)
 
         self._progress_box.setVisible(False)
@@ -852,9 +854,29 @@ class AssetCardWidget(QFrame):
                 self._progress_readout.setText(f"正在校验 SHA-256 · {format_bytes(downloaded)}")
             elif state.is_active_download:
                 self._progress_bar.setProperty("tone", "accent")
-                if spec.kind == AssetKind.COMPONENT_ENV and downloaded <= 0 and prog.message.strip():
-                    self._progress_bar.setRange(0, 0)
-                    self._progress_readout.setText(prog.message.strip())
+                stage_msg = prog.message.strip()
+                if spec.kind == AssetKind.COMPONENT_ENV:
+                    if downloaded > 0 and total > 0:
+                        self._progress_bar.setRange(0, 1000)
+                        ratio = min(1.0, max(0.0, downloaded / float(total)))
+                        self._progress_bar.setValue(int(round(ratio * 1000)))
+                        pct = int(round(ratio * 100))
+                        readout = (
+                            f"{format_bytes(downloaded)} / {format_bytes(total)} ({pct}%) · "
+                            f"{format_speed(prog.speed_bps)}"
+                        )
+                        if stage_msg:
+                            readout = f"{readout} · {stage_msg}"
+                        self._progress_readout.setText(readout)
+                    elif downloaded > 0:
+                        self._progress_bar.setRange(0, 0)
+                        readout = f"{format_bytes(downloaded)} · {format_speed(prog.speed_bps)}"
+                        if stage_msg:
+                            readout = f"{readout} · {stage_msg}"
+                        self._progress_readout.setText(readout)
+                    else:
+                        self._progress_bar.setRange(0, 0)
+                        self._progress_readout.setText(stage_msg or "正在准备隔离环境...")
                 elif total > 0:
                     self._progress_bar.setRange(0, 1000)
                     ratio = min(1.0, max(0.0, downloaded / float(total)))
@@ -1025,6 +1047,8 @@ class HfSearchResultCard(QFrame):
 
         self._progress_readout = QLabel(self._progress_box)
         self._progress_readout.setObjectName("ModelHubProgressReadout")
+        self._progress_readout.setWordWrap(True)
+        self._progress_readout.setMinimumWidth(0)
         prog_layout.addWidget(self._progress_readout)
 
         self._progress_box.setVisible(False)

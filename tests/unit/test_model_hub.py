@@ -2078,6 +2078,154 @@ def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path)
         win.deleteLater()
 
 
+def _gui_case_component_env_live_progress_bar_and_readout(tmp_path: Path) -> None:
+    from wield.tools.model_hub.controller import AssetItemState
+    from wield.tools.model_hub.main_panel import AssetCardWidget
+
+    qapp = _create_offscreen_qapp()
+    paths = _make_paths(tmp_path)
+    specs_by_id = {spec.asset_id: spec for spec in MANAGED_ASSETS}
+    torch_spec = specs_by_id["asr-env-torch-cuda"]
+    cpu_spec = specs_by_id["asr-env-cpu"]
+
+    def _make_state(
+        spec: ManagedAssetSpec,
+        progress: AssetDownloadProgress,
+        *,
+        is_active: bool = True,
+    ) -> AssetItemState:
+        return AssetItemState(
+            spec=spec,
+            progress=progress,
+            effective_url=spec.official_url,
+            custom_url="",
+            local_path=str(paths.envs / spec.relative_target.split("/", 1)[-1]),
+            has_partial=False,
+            partial_bytes=0,
+            is_readonly=False,
+            is_manual_override=False,
+            is_deletable=False,
+            is_default_asr=False,
+            is_active_download=is_active,
+            is_queued=False,
+            is_blocked_by_privacy_lock=False,
+        )
+
+    # 1. `asr-env-torch-cuda`: resolving phase -> indeterminate bar (max == 0) + elapsed stage text.
+    resolving_state = _make_state(
+        torch_spec,
+        AssetDownloadProgress(
+            asset_id=torch_spec.asset_id,
+            status=AssetInstallStatus.DOWNLOADING,
+            downloaded_bytes=0,
+            total_bytes=torch_spec.size_bytes,
+            speed_bps=0.0,
+            message="正在解析依赖包（已用 3s）...",
+        ),
+    )
+    card = AssetCardWidget(resolving_state)
+    card.show()
+    qapp.processEvents()
+
+    assert card.progress_bar.minimum() == 0
+    assert card.progress_bar.maximum() == 0
+    assert card.progress_readout.text() == "正在解析依赖包（已用 3s）..."
+
+    # 2. Active wheel download phase -> deterministic bar (0..1000, value > 0) + MB / GB (%) + MB/s + package stage!
+    dl_bytes = int(128.4 * 1024 * 1024)
+    dl_speed = 3.4 * 1024 * 1024
+    downloading_state = _make_state(
+        torch_spec,
+        AssetDownloadProgress(
+            asset_id=torch_spec.asset_id,
+            status=AssetInstallStatus.DOWNLOADING,
+            downloaded_bytes=dl_bytes,
+            total_bytes=torch_spec.size_bytes,
+            speed_bps=dl_speed,
+            message="正在下载 torch==2.15.0+cu132...（已用 40s）",
+        ),
+    )
+    card.update_state(downloading_state)
+    qapp.processEvents()
+
+    assert card.progress_bar.minimum() == 0
+    assert card.progress_bar.maximum() == 1000
+    assert card.progress_bar.value() > 0
+    readout = card.progress_readout.text()
+    assert format_bytes(dl_bytes) in readout
+    assert format_bytes(torch_spec.size_bytes) in readout
+    assert "(6%)" in readout
+    assert "3.4 MB/s" in readout
+    assert "正在下载 torch==2.15.0+cu132...（已用 40s）" in readout
+
+    # 3. Installing (`Prepared`) phase -> deterministic >= 94% bar + installing stage message.
+    install_bytes = int(torch_spec.size_bytes * 0.94)
+    installing_state = _make_state(
+        torch_spec,
+        AssetDownloadProgress(
+            asset_id=torch_spec.asset_id,
+            status=AssetInstallStatus.DOWNLOADING,
+            downloaded_bytes=install_bytes,
+            total_bytes=torch_spec.size_bytes,
+            speed_bps=12.0 * 1024 * 1024,
+            message="已下载准备 38 个包，正在写入隔离环境...（已用 120s）",
+        ),
+    )
+    card.update_state(installing_state)
+    qapp.processEvents()
+
+    assert card.progress_bar.maximum() == 1000
+    assert card.progress_bar.value() == 940
+    install_readout = card.progress_readout.text()
+    assert "(94%)" in install_readout
+    assert "12.0 MB/s" in install_readout
+    assert "已下载准备 38 个包，正在写入隔离环境..." in install_readout
+
+    # 4. `asr-env-cpu` also transitions cleanly from indeterminate resolving to deterministic downloading!
+    cpu_card = AssetCardWidget(
+        _make_state(
+            cpu_spec,
+            AssetDownloadProgress(
+                asset_id=cpu_spec.asset_id,
+                status=AssetInstallStatus.DOWNLOADING,
+                downloaded_bytes=0,
+                total_bytes=cpu_spec.size_bytes,
+                speed_bps=0.0,
+                message="正在解析依赖包（已用 1s）...",
+            ),
+        )
+    )
+    cpu_card.show()
+    qapp.processEvents()
+    assert cpu_card.progress_bar.maximum() == 0
+
+    cpu_card.update_state(
+        _make_state(
+            cpu_spec,
+            AssetDownloadProgress(
+                asset_id=cpu_spec.asset_id,
+                status=AssetInstallStatus.DOWNLOADING,
+                downloaded_bytes=42 * 1024 * 1024,
+                total_bytes=cpu_spec.size_bytes,
+                speed_bps=5.2 * 1024 * 1024,
+                message="正在下载 sherpa-onnx==2.0.3...（已用 8s）",
+            ),
+        )
+    )
+    qapp.processEvents()
+    assert cpu_card.progress_bar.maximum() == 1000
+    assert cpu_card.progress_bar.value() > 0
+    cpu_readout = cpu_card.progress_readout.text()
+    assert "42.0 MB" in cpu_readout
+    assert "5.2 MB/s" in cpu_readout
+    assert "正在下载 sherpa-onnx==2.0.3...（已用 8s）" in cpu_readout
+
+    card.close()
+    card.deleteLater()
+    cpu_card.close()
+    cpu_card.deleteLater()
+
+
 @pytest.mark.gui
 def test_model_hub_ui_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: Path) -> None:
     _exec_gui_case_in_subprocess("_gui_case_cards_categories_accessibility_and_privacy_lock_banner", tmp_path)
@@ -2094,6 +2242,11 @@ def test_model_hub_ui_loopback_download_default_asr_manual_path_custom_url_and_r
 @pytest.mark.gui
 def test_model_hub_ui_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path) -> None:
     _exec_gui_case_in_subprocess("_gui_case_hf_search_tree_inspector_download_and_privacy_lock", tmp_path)
+
+
+@pytest.mark.gui
+def test_model_hub_ui_component_env_live_progress_bar_and_readout(tmp_path: Path) -> None:
+    _exec_gui_case_in_subprocess("_gui_case_component_env_live_progress_bar_and_readout", tmp_path)
 
 
 @pytest.mark.gui

@@ -18,6 +18,7 @@ Enforces:
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Callable, Collection, Mapping, Sequence
 import contextlib
 from datetime import UTC, datetime
@@ -40,6 +41,7 @@ import uuid
 import zipfile
 
 import httpx
+import psutil
 
 from wield.core.config import NetworkConfig
 from wield.core.paths import WieldPaths, atomic_write_text
@@ -77,11 +79,31 @@ ASSET_MARKER_FILENAME = ".wield-asset.json"
 DEFAULT_CHUNK_SIZE = 65_536
 HASH_CHUNK_SIZE = 262_144
 _MAX_SUBPROCESS_OUTPUT_BYTES = 64 * 1024
+_MAX_SUBPROCESS_LINE_BYTES = 16 * 1024
 _SUBPROCESS_CANCEL_POLL_SEC = 0.25
+_SUBPROCESS_PROGRESS_POLL_SEC = 0.35
+_UV_PROGRESS_EMIT_INTERVAL_SEC = 0.4
+_UV_POLL_EMIT_MIN_INTERVAL_SEC = 0.32
+_UV_SPEED_WINDOW_SEC = 2.0
 USER_AGENT = "wield-asset-downloader/1"
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(?:(?P<start>\d+)-(?P<end>\d+)|\*)/(?P<total>\d+|\*)$", re.IGNORECASE)
 _PEP508_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _NORMALIZE_PKG_RE = re.compile(r"[-_.]+")
+_UV_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_UV_RESOLVING_RE = re.compile(r"(?:^|\s)(?:DEBUG\s+Solving\s+with\b|Using\s+Python\b)")
+_UV_RESOLVED_RE = re.compile(r"(?:^|\s)Resolved\s+(\d+)\s+packages?\s+in\b")
+_UV_UNCACHED_RE = re.compile(
+    r"(?:^|\s)(?:DEBUG\s+)?Identified\s+uncached\s+distribution:\s*([^\s,;()]+)(?:\s+([0-9][^\s,;()]*))?"
+)
+_UV_PREPARED_RE = re.compile(r"(?:^|\s)Prepared\s+(\d+)\s+packages?\s+in\b")
+_UV_INSTALLED_RE = re.compile(r"(?:^|\s)Installed\s+(\d+)\s+packages?\s+in\b")
+_UV_STAGE_ORDER: Mapping[str, int] = {
+    "resolving": 1,
+    "resolved": 2,
+    "downloading": 3,
+    "installing": 4,
+    "installed": 5,
+}
 
 
 class AssetDownloadCancelledError(AssetDownloadError):
@@ -140,13 +162,80 @@ def _terminate_subprocess(proc: subprocess.Popen[bytes]) -> None:
         proc.wait(timeout=5.0)
 
 
+def parse_uv_progress_line(line: str) -> tuple[str, str] | None:
+    """Parse one `--color never -v` stdout/stderr line from `uv pip install` into `(stage, status_zh)`."""
+    cleaned = _UV_ANSI_RE.sub("", line).strip()
+    if not cleaned:
+        return None
+
+    match = _UV_INSTALLED_RE.search(cleaned)
+    if match is not None:
+        return ("installed", f"已完成 {int(match.group(1))} 个依赖包安装")
+
+    match = _UV_PREPARED_RE.search(cleaned)
+    if match is not None:
+        return ("installing", f"已下载准备 {int(match.group(1))} 个包，正在写入隔离环境...")
+
+    match = _UV_UNCACHED_RE.search(cleaned)
+    if match is not None:
+        pkg_head = match.group(1).strip()
+        pkg_ver = (match.group(2) or "").strip()
+        pkg_label = f"{pkg_head}=={pkg_ver}" if pkg_ver and "==" not in pkg_head else pkg_head
+        return ("downloading", f"正在下载 {pkg_label}...")
+
+    match = _UV_RESOLVED_RE.search(cleaned)
+    if match is not None:
+        return ("resolved", f"已解析 {int(match.group(1))} 个依赖包，正在准备下载...")
+
+    if _UV_RESOLVING_RE.search(cleaned) is not None:
+        return ("resolving", "正在解析依赖包...")
+
+    return None
+
+
+def _uv_package_display_priority(stage_message: str) -> int:
+    """Rank uncached package names so heavy downloads (especially `torch`) stay visible."""
+    prefix = "正在下载 "
+    token = stage_message[len(prefix) :] if stage_message.startswith(prefix) else stage_message
+    token = token.rstrip(".").strip()
+    base = _normalize_pkg_name(token)
+    if base == "torch" or re.match(r"^torch-\d", base):
+        return 3
+    if base.startswith(("nvidia-", "triton", "torch")) or base in {
+        "sherpa-onnx",
+        "onnxruntime",
+        "onnxruntime-gpu",
+        "transformers",
+    }:
+        return 2
+    return 1
+
+
+def _read_process_io_write_bytes(pid: int) -> int:
+    """Return cumulative disk write bytes for `pid` via `psutil`, or `0` on unsupported platforms."""
+    if pid <= 0:
+        return 0
+    try:
+        proc = psutil.Process(pid)
+        io_counters_fn = getattr(proc, "io_counters", None)
+        if not callable(io_counters_fn):
+            return 0
+        counters = io_counters_fn()
+        write_bytes = getattr(counters, "write_bytes", 0)
+        return max(0, int(write_bytes))
+    except (psutil.Error, AttributeError, OSError, TypeError, ValueError):
+        return 0
+
+
 def _run_cancellable_subprocess(
     cmd: list[str],
     *,
     env: Mapping[str, str],
     cancel_event: threading.Event | None,
+    on_output_line: Callable[[str], None] | None = None,
+    on_poll: Callable[[subprocess.Popen[bytes], float], None] | None = None,
 ) -> tuple[int, str, str, bool]:
-    """Run a subprocess via `Popen` with 64 KiB bounded stdout/stderr readers and 0.25s cancel polling.
+    """Run a subprocess via `Popen` with 64 KiB bounded stdout/stderr readers, live line streaming, and polling.
 
     Returns `(returncode, stdout_text, stderr_text, was_cancelled)`.
     """
@@ -164,14 +253,40 @@ def _run_cancellable_subprocess(
     reader_threads: list[threading.Thread] = []
 
     def _drain(stream: IO[bytes], target_buf: bytearray) -> None:
+        pending = bytearray()
+        read_chunk = getattr(stream, "read1", None)
+        if not callable(read_chunk):
+            read_chunk = stream.read
         try:
             while True:
-                chunk = stream.read(4096)
+                chunk = read_chunk(4096)
                 if not chunk:
                     break
-                _append_bounded_bytes(target_buf, chunk)
+                if not isinstance(chunk, (bytes, bytearray)):
+                    continue
+                raw_bytes = bytes(chunk)
+                _append_bounded_bytes(target_buf, raw_bytes)
+                if on_output_line is not None:
+                    normalized = raw_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+                    pending.extend(normalized)
+                    if b"\n" in pending:
+                        parts = bytes(pending).split(b"\n")
+                        pending[:] = parts[-1][-_MAX_SUBPROCESS_LINE_BYTES:]
+                        for raw_line in parts[:-1]:
+                            if not raw_line:
+                                continue
+                            text = raw_line.decode("utf-8", errors="replace").strip()
+                            if text:
+                                on_output_line(text)
+                    elif len(pending) > _MAX_SUBPROCESS_LINE_BYTES:
+                        del pending[:-_MAX_SUBPROCESS_LINE_BYTES]
         except OSError:
             pass
+        finally:
+            if on_output_line is not None and pending:
+                text = pending.decode("utf-8", errors="replace").strip()
+                if text:
+                    on_output_line(text)
 
     for label, stream, buf in (("stdout", proc.stdout, stdout_buf), ("stderr", proc.stderr, stderr_buf)):
         if stream is not None:
@@ -184,6 +299,8 @@ def _run_cancellable_subprocess(
             thread.start()
             reader_threads.append(thread)
 
+    started_at = time.monotonic()
+    wait_timeout = _SUBPROCESS_PROGRESS_POLL_SEC if on_poll is not None else _SUBPROCESS_CANCEL_POLL_SEC
     cancelled = False
     returncode = -1
     try:
@@ -192,9 +309,14 @@ def _run_cancellable_subprocess(
                 cancelled = True
                 break
             try:
-                returncode = proc.wait(timeout=_SUBPROCESS_CANCEL_POLL_SEC)
+                returncode = proc.wait(timeout=wait_timeout)
                 break
             except subprocess.TimeoutExpired:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                if on_poll is not None:
+                    on_poll(proc, max(0.0, time.monotonic() - started_at))
                 continue
         if cancelled:
             _terminate_subprocess(proc)
@@ -1541,6 +1663,9 @@ class AssetDownloader:
                     uv_exe,
                     "pip",
                     "install",
+                    "--color",
+                    "never",
+                    "-v",
                     "--python",
                     str(venv_python),
                     "--torch-backend",
@@ -1558,6 +1683,9 @@ class AssetDownloader:
                     uv_exe,
                     "pip",
                     "install",
+                    "--color",
+                    "never",
+                    "-v",
                     "--python",
                     str(venv_python),
                     "--index-url",
@@ -1568,21 +1696,190 @@ class AssetDownloader:
                     f"正在安装隔离环境依赖包 ({spec.asset_id})... / Installing packages for {spec.asset_id}..."
                 )
 
+            effective_total = max(0, int(spec.size_bytes))
             self._emit_progress(
                 progress_callback,
                 AssetDownloadProgress(
                     asset_id=spec.asset_id,
                     status=AssetInstallStatus.DOWNLOADING,
-                    total_bytes=spec.size_bytes,
+                    total_bytes=effective_total,
                     message=install_message,
                 ),
             )
+
+            install_started_ts = time.monotonic()
+            state_lock = threading.Lock()
+            stage = "resolving"
+            stage_message = "正在解析依赖包..."
+            featured_pkg_priority = 0
+            high_water_bytes = 0
+            last_emitted_bytes = 0
+            last_emitted_stage = ""
+            last_emit_ts = 0.0
+            transfer_started_ts: float | None = None
+            io_samples: deque[tuple[float, int]] = deque()
+            last_speed_bps = 0.0
+
+            def _build_live_message(cur_stage: str, cur_stage_msg: str, elapsed_sec: float) -> str:
+                elapsed_int = max(0, int(elapsed_sec))
+                if cur_stage == "resolving":
+                    return f"正在解析依赖包（已用 {elapsed_int}s）..."
+                return f"{cur_stage_msg}（已用 {elapsed_int}s）"
+
+            def _compute_clamped_bytes(cur_stage: str, io_bytes: int, prev_high: int) -> int:
+                if cur_stage == "resolving":
+                    return 0
+                if effective_total > 0:
+                    upper = max(1, effective_total - 1)
+                    if cur_stage == "installing":
+                        floor_bytes = int(effective_total * 0.94)
+                        return min(max(io_bytes, prev_high, floor_bytes), upper)
+                    if cur_stage == "installed":
+                        floor_bytes = int(effective_total * 0.98)
+                        return min(max(io_bytes, prev_high, floor_bytes), upper)
+                    if io_bytes > 0:
+                        return min(max(io_bytes, prev_high), upper)
+                    return prev_high
+                return max(io_bytes, prev_high)
+
+            def _update_speed_locked(now: float, io_bytes: int, cur_stage: str) -> float:
+                nonlocal last_speed_bps
+                if cur_stage in ("resolving", "installed"):
+                    last_speed_bps = 0.0
+                    return 0.0
+                if io_bytes > 0 or io_samples:
+                    io_samples.append((now, io_bytes))
+                    while len(io_samples) > 2 and (now - io_samples[1][0]) >= _UV_SPEED_WINDOW_SEC:
+                        io_samples.popleft()
+                    if len(io_samples) >= 2:
+                        oldest_ts, oldest_bytes = io_samples[0]
+                        dt = now - oldest_ts
+                        delta = max(0, io_bytes - oldest_bytes)
+                        if dt > 1e-6:
+                            last_speed_bps = delta / dt
+                    elif io_bytes > 0:
+                        base_ts = transfer_started_ts if transfer_started_ts is not None else install_started_ts
+                        dt = now - base_ts
+                        last_speed_bps = (io_bytes / dt) if dt >= 0.05 else 0.0
+                return last_speed_bps
+
+            def _on_uv_output_line(line: str) -> None:
+                nonlocal stage, stage_message, featured_pkg_priority, high_water_bytes
+                nonlocal last_emitted_bytes, last_emitted_stage, last_emit_ts, transfer_started_ts
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                parsed = parse_uv_progress_line(line)
+                if parsed is None:
+                    return
+                new_stage, new_msg = parsed
+                now = time.monotonic()
+                elapsed_sec = max(0.0, now - install_started_ts)
+                snapshot: AssetDownloadProgress | None = None
+
+                with state_lock:
+                    cur_order = _UV_STAGE_ORDER.get(stage, 0)
+                    new_order = _UV_STAGE_ORDER.get(new_stage, 0)
+                    if new_order < cur_order:
+                        return
+
+                    stage_changed = new_stage != stage
+                    priority_upgraded = False
+                    msg_changed = False
+
+                    if new_stage == "downloading":
+                        pkg_prio = _uv_package_display_priority(new_msg)
+                        if stage_changed:
+                            stage = new_stage
+                            stage_message = new_msg
+                            featured_pkg_priority = pkg_prio
+                            msg_changed = True
+                        elif pkg_prio > featured_pkg_priority:
+                            stage_message = new_msg
+                            featured_pkg_priority = pkg_prio
+                            priority_upgraded = True
+                            msg_changed = True
+                        elif pkg_prio == featured_pkg_priority and new_msg != stage_message:
+                            stage_message = new_msg
+                            msg_changed = True
+                    else:
+                        if stage_changed:
+                            stage = new_stage
+                        if new_msg != stage_message:
+                            stage_message = new_msg
+                            msg_changed = True
+
+                    if stage != "resolving" and transfer_started_ts is None:
+                        transfer_started_ts = now
+
+                    clamped = _compute_clamped_bytes(stage, high_water_bytes, high_water_bytes)
+                    high_water_bytes = max(high_water_bytes, clamped)
+
+                    should_emit = (
+                        stage != last_emitted_stage
+                        or priority_upgraded
+                        or (msg_changed and (now - last_emit_ts) >= _UV_PROGRESS_EMIT_INTERVAL_SEC)
+                    )
+                    if should_emit:
+                        last_emit_ts = now
+                        last_emitted_stage = stage
+                        last_emitted_bytes = clamped
+                        snapshot = AssetDownloadProgress(
+                            asset_id=spec.asset_id,
+                            status=AssetInstallStatus.DOWNLOADING,
+                            downloaded_bytes=clamped,
+                            total_bytes=effective_total,
+                            speed_bps=0.0 if stage in ("resolving", "installed") else last_speed_bps,
+                            message=_build_live_message(stage, stage_message, elapsed_sec),
+                        )
+
+                if snapshot is not None:
+                    self._emit_progress(progress_callback, snapshot)
+
+            def _on_uv_poll(proc: subprocess.Popen[bytes], elapsed_sec: float) -> None:
+                nonlocal high_water_bytes, last_emitted_bytes, last_emitted_stage, last_emit_ts, transfer_started_ts
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                raw_pid = getattr(proc, "pid", 0)
+                pid = raw_pid if isinstance(raw_pid, int) and raw_pid > 0 else 0
+                io_bytes = _read_process_io_write_bytes(pid)
+                now = time.monotonic()
+                snapshot: AssetDownloadProgress | None = None
+
+                with state_lock:
+                    cur_stage = stage
+                    cur_msg = stage_message
+                    if cur_stage != "resolving" and transfer_started_ts is None:
+                        transfer_started_ts = now
+                    clamped = _compute_clamped_bytes(cur_stage, io_bytes, high_water_bytes)
+                    high_water_bytes = max(high_water_bytes, clamped)
+                    speed = _update_speed_locked(now, io_bytes, cur_stage)
+
+                    bytes_changed = clamped != last_emitted_bytes
+                    stage_changed = cur_stage != last_emitted_stage
+                    interval_elapsed = (now - last_emit_ts) >= _UV_POLL_EMIT_MIN_INTERVAL_SEC
+                    if bytes_changed or stage_changed or interval_elapsed:
+                        last_emit_ts = now
+                        last_emitted_stage = cur_stage
+                        last_emitted_bytes = clamped
+                        snapshot = AssetDownloadProgress(
+                            asset_id=spec.asset_id,
+                            status=AssetInstallStatus.DOWNLOADING,
+                            downloaded_bytes=clamped,
+                            total_bytes=effective_total,
+                            speed_bps=speed,
+                            message=_build_live_message(cur_stage, cur_msg, elapsed_sec),
+                        )
+
+                if snapshot is not None:
+                    self._emit_progress(progress_callback, snapshot)
 
             try:
                 install_rc, install_stdout, install_stderr, was_cancelled = _run_cancellable_subprocess(
                     install_cmd,
                     env=sub_env,
                     cancel_event=cancel_event,
+                    on_output_line=_on_uv_output_line,
+                    on_poll=_on_uv_poll,
                 )
             except OSError as exc:
                 self._cleanup_incomplete_component_env(target_path)
@@ -2005,6 +2302,7 @@ __all__ = [
     "extract_tar_safe",
     "extract_zip_safe",
     "is_loopback_host",
+    "parse_uv_progress_line",
     "validate_7z_listing",
     "validate_archive_member_path",
 ]
