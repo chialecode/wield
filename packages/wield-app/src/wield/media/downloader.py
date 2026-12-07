@@ -34,6 +34,7 @@ import sys
 import tarfile
 import threading
 import time
+from typing import IO
 from urllib.parse import urlsplit
 import uuid
 import zipfile
@@ -75,6 +76,8 @@ ProgressCallback = Callable[[AssetDownloadProgress], None]
 ASSET_MARKER_FILENAME = ".wield-asset.json"
 DEFAULT_CHUNK_SIZE = 65_536
 HASH_CHUNK_SIZE = 262_144
+_MAX_SUBPROCESS_OUTPUT_BYTES = 64 * 1024
+_SUBPROCESS_CANCEL_POLL_SEC = 0.25
 USER_AGENT = "wield-asset-downloader/1"
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(?:(?P<start>\d+)-(?P<end>\d+)|\*)/(?P<total>\d+|\*)$", re.IGNORECASE)
 _PEP508_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
@@ -101,6 +104,115 @@ def _subprocess_creationflags() -> int:
     if sys.platform == "win32":
         return subprocess.CREATE_NO_WINDOW
     return 0
+
+
+def _is_pytorch_wheel_host(url: str) -> bool:
+    """Return True when `url` targets a PyTorch wheel host (e.g. `download.pytorch.org`)."""
+    host = (urlsplit(url.strip()).hostname or "").lower().rstrip(".")
+    return host == "download.pytorch.org" or host.endswith(".pytorch.org")
+
+
+def _append_bounded_bytes(buf: bytearray, data: bytes, limit: int = _MAX_SUBPROCESS_OUTPUT_BYTES) -> None:
+    if not data:
+        return
+    if len(data) >= limit:
+        buf[:] = data[-limit:]
+        return
+    buf.extend(data)
+    overflow = len(buf) - limit
+    if overflow > 0:
+        del buf[:overflow]
+
+
+def _terminate_subprocess(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    with contextlib.suppress(OSError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=5.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=5.0)
+
+
+def _run_cancellable_subprocess(
+    cmd: list[str],
+    *,
+    env: Mapping[str, str],
+    cancel_event: threading.Event | None,
+) -> tuple[int, str, str, bool]:
+    """Run a subprocess via `Popen` with 64 KiB bounded stdout/stderr readers and 0.25s cancel polling.
+
+    Returns `(returncode, stdout_text, stderr_text, was_cancelled)`.
+    """
+    proc = subprocess.Popen(
+        cmd,
+        env=dict(env),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
+        creationflags=_subprocess_creationflags(),
+    )
+
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    reader_threads: list[threading.Thread] = []
+
+    def _drain(stream: IO[bytes], target_buf: bytearray) -> None:
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                _append_bounded_bytes(target_buf, chunk)
+        except OSError:
+            pass
+
+    for label, stream, buf in (("stdout", proc.stdout, stdout_buf), ("stderr", proc.stderr, stderr_buf)):
+        if stream is not None:
+            thread = threading.Thread(
+                target=_drain,
+                args=(stream, buf),
+                name=f"wield-uv-{label}",
+                daemon=True,
+            )
+            thread.start()
+            reader_threads.append(thread)
+
+    cancelled = False
+    returncode = -1
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            try:
+                returncode = proc.wait(timeout=_SUBPROCESS_CANCEL_POLL_SEC)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if cancelled:
+            _terminate_subprocess(proc)
+            polled = proc.poll()
+            returncode = polled if polled is not None else -1
+    finally:
+        if proc.poll() is None:
+            _terminate_subprocess(proc)
+        for thread in reader_threads:
+            thread.join(timeout=2.0)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+
+    stdout_text = stdout_buf.decode("utf-8", errors="replace")
+    stderr_text = stderr_buf.decode("utf-8", errors="replace")
+    return returncode, stdout_text, stderr_text, cancelled
 
 
 def _normalize_pkg_name(spec: str) -> str:
@@ -1258,6 +1370,18 @@ class AssetDownloader:
         finally:
             part_path.unlink(missing_ok=True)
 
+    def _cleanup_incomplete_component_env(self, target_path: Path) -> None:
+        """Safely remove an incomplete managed component env directory after failure or cancellation."""
+        if not target_path.exists():
+            return
+        if self.is_readonly_path(target_path):
+            return
+        resolved = target_path.resolve()
+        if not any(resolved != root and resolved.is_relative_to(root) for root in self._managed_roots()):
+            return
+        if target_path.is_dir() and not target_path.is_symlink():
+            shutil.rmtree(target_path, ignore_errors=True)
+
     def _install_component_env(
         self,
         spec: ManagedAssetSpec,
@@ -1272,8 +1396,12 @@ class AssetDownloader:
     ) -> AssetDownloadProgress:
         index_url = self.resolve_url_for(spec, url_override=url_override)
         torch_backend = recipe.torch_backend.strip()
+        normalized_index = index_url.strip().rstrip("/")
+        normalized_official = spec.official_url.strip().rstrip("/")
         has_custom_index = bool(
-            (url_override and url_override.strip()) or self._custom_download_urls.get(spec.asset_id)
+            normalized_index != normalized_official
+            and normalized_index.lower() != "https://pypi.org/simple"
+            and not _is_pytorch_wheel_host(index_url)
         )
         urls_to_check = [index_url]
         if torch_backend:
@@ -1345,7 +1473,7 @@ class AssetDownloader:
             )
             sub_env = build_subprocess_proxy_env(os.environ, net_cfg, privacy_lock=False)
 
-        venv_cmd = [uv_exe, "venv", "--python", "3.12"]
+        venv_cmd = [uv_exe, "venv", "--clear", "--python", "3.12"]
         if privacy_lock:
             venv_cmd.append("--no-python-downloads")
         venv_cmd.append(str(target_path))
@@ -1362,18 +1490,53 @@ class AssetDownloader:
             check=False,
         )
         if venv_res.returncode != 0:
+            self._cleanup_incomplete_component_env(target_path)
             detail = venv_res.stderr.strip() or venv_res.stdout.strip() or f"exit code {venv_res.returncode}"
-            raise AssetDownloadError(f"uv venv failed for {spec.asset_id!r}: {detail}")
+            msg = f"uv venv failed for {spec.asset_id!r}: {detail}"
+            self._emit_progress(
+                progress_callback,
+                AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.ERROR,
+                    total_bytes=spec.size_bytes,
+                    message=msg,
+                ),
+            )
+            raise AssetDownloadError(msg)
 
         venv_python = self._venv_python_in_dir(target_path)
         if not venv_python.is_file():
-            raise AssetDownloadError(f"Isolated env created without python executable: {venv_python}")
+            self._cleanup_incomplete_component_env(target_path)
+            msg = f"Isolated env created without python executable: {venv_python}"
+            self._emit_progress(
+                progress_callback,
+                AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.ERROR,
+                    total_bytes=spec.size_bytes,
+                    message=msg,
+                ),
+            )
+            raise AssetDownloadError(msg)
+
+        if cancel_event is not None and cancel_event.is_set():
+            self._cleanup_incomplete_component_env(target_path)
+            self._emit_progress(
+                progress_callback,
+                AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.CANCELLED,
+                    message="Component env installation cancelled",
+                ),
+            )
+            raise AssetDownloadCancelledError(f"Installation cancelled for {spec.asset_id!r}")
 
         if recipe.env_packages:
             if torch_backend:
                 # CRITICAL: Use `uv --torch-backend` rather than `--extra-index-url` because
                 # `uv` gives `--extra-index-url` higher priority than `--index-url` and silently
-                # installs CPU-only PyTorch wheels from PyPI.
+                # installs CPU-only PyTorch wheels from PyPI. Never pass `--default-index` for
+                # official PyPI or PyTorch wheel hosts so non-torch packages resolve from PyPI.
                 install_cmd = [
                     uv_exe,
                     "pip",
@@ -1386,6 +1549,10 @@ class AssetDownloader:
                 if has_custom_index:
                     install_cmd.extend(["--default-index", index_url])
                 install_cmd.extend(recipe.env_packages)
+                install_message = (
+                    "正在安装 PyTorch CUDA 依赖包（首次约 2 GB）... / "
+                    "Installing PyTorch CUDA packages (~2 GB on first run)..."
+                )
             else:
                 install_cmd = [
                     uv_exe,
@@ -1397,22 +1564,66 @@ class AssetDownloader:
                     index_url,
                     *recipe.env_packages,
                 ]
-            install_res = subprocess.run(
-                install_cmd,
-                env=sub_env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                stdin=subprocess.DEVNULL,
-                creationflags=_subprocess_creationflags(),
-                check=False,
-            )
-            if install_res.returncode != 0:
-                detail = (
-                    install_res.stderr.strip() or install_res.stdout.strip() or f"exit code {install_res.returncode}"
+                install_message = (
+                    f"正在安装隔离环境依赖包 ({spec.asset_id})... / Installing packages for {spec.asset_id}..."
                 )
-                raise AssetDownloadError(f"uv pip install failed for {spec.asset_id!r}: {detail}")
+
+            self._emit_progress(
+                progress_callback,
+                AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.DOWNLOADING,
+                    total_bytes=spec.size_bytes,
+                    message=install_message,
+                ),
+            )
+
+            try:
+                install_rc, install_stdout, install_stderr, was_cancelled = _run_cancellable_subprocess(
+                    install_cmd,
+                    env=sub_env,
+                    cancel_event=cancel_event,
+                )
+            except OSError as exc:
+                self._cleanup_incomplete_component_env(target_path)
+                msg = f"uv pip install failed to start for {spec.asset_id!r}: {exc}"
+                self._emit_progress(
+                    progress_callback,
+                    AssetDownloadProgress(
+                        asset_id=spec.asset_id,
+                        status=AssetInstallStatus.ERROR,
+                        total_bytes=spec.size_bytes,
+                        message=msg,
+                    ),
+                )
+                raise AssetDownloadError(msg) from exc
+
+            if was_cancelled:
+                self._cleanup_incomplete_component_env(target_path)
+                self._emit_progress(
+                    progress_callback,
+                    AssetDownloadProgress(
+                        asset_id=spec.asset_id,
+                        status=AssetInstallStatus.CANCELLED,
+                        message="Component env installation cancelled",
+                    ),
+                )
+                raise AssetDownloadCancelledError(f"Installation cancelled for {spec.asset_id!r}")
+
+            if install_rc != 0:
+                self._cleanup_incomplete_component_env(target_path)
+                detail = install_stderr.strip() or install_stdout.strip() or f"exit code {install_rc}"
+                msg = f"uv pip install failed for {spec.asset_id!r}: {detail}"
+                self._emit_progress(
+                    progress_callback,
+                    AssetDownloadProgress(
+                        asset_id=spec.asset_id,
+                        status=AssetInstallStatus.ERROR,
+                        total_bytes=spec.size_bytes,
+                        message=msg,
+                    ),
+                )
+                raise AssetDownloadError(msg)
 
         _write_asset_marker(
             target_path,
@@ -1603,6 +1814,16 @@ class AssetDownloader:
                     asset_id=spec.asset_id,
                     status=AssetInstallStatus.CORRUPTED,
                     message="Component environment is missing pyvenv.cfg or python executable",
+                    local_path=str(target_path),
+                )
+            has_completion_marker = (target_path / ASSET_MARKER_FILENAME).is_file() or (
+                target_path / ".wield-env-ready.json"
+            ).is_file()
+            if not has_completion_marker:
+                return AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.CORRUPTED,
+                    message="Component environment install did not finish (missing completion marker)",
                     local_path=str(target_path),
                 )
 

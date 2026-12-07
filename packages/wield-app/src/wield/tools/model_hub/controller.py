@@ -1846,9 +1846,12 @@ class ModelHubController:
                     chunk_size=self._chunk_size,
                 )
             else:
+                effective_url_override: str | None = (
+                    url if url.strip().rstrip("/") != spec.official_url.strip().rstrip("/") else None
+                )
                 final_progress = downloader.download_asset(
                     spec,
-                    url_override=url,
+                    url_override=effective_url_override,
                     expected_sha256=expected_sha256,
                     allow_unverified=allow_unverified,
                     progress_callback=_on_progress,

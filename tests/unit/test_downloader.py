@@ -10,6 +10,7 @@ from collections.abc import Iterator
 import contextlib
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 from pathlib import Path
 import socket
@@ -679,7 +680,31 @@ def test_proxy_validation_redaction_bypass_detection_and_subprocess_env(
             (env_dir / "pyvenv.cfg").write_text("home = fake\n", encoding="utf-8", newline="\n")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
+    class _FakeUvPopen:
+        def __init__(self, cmd: list[str], **kwargs: object) -> None:
+            del cmd
+            raw_env = kwargs.get("env")
+            assert isinstance(raw_env, dict)
+            seen_envs.append(dict(raw_env))
+            self.returncode: int | None = 0
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 0
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.returncode = -9
+
     monkeypatch.setattr(subprocess, "run", _fake_uv)
+    monkeypatch.setattr(subprocess, "Popen", _FakeUvPopen)
     paths = _make_paths(tmp_path)
     dl = AssetDownloader(
         paths,
@@ -693,6 +718,53 @@ def test_proxy_validation_redaction_bypass_detection_and_subprocess_env(
     assert "127.0.0.1" in seen_envs[1]["NO_PROXY"]
 
 
+class _FakeSubprocessPopen:
+    """Deterministic `subprocess.Popen` fake supporting sync, error, bounded stderr, and cancel waits."""
+
+    def __init__(
+        self,
+        cmd: list[str],
+        *,
+        returncode: int = 0,
+        stdout: bytes = b"",
+        stderr: bytes = b"",
+        block_until: threading.Event | None = None,
+    ) -> None:
+        self.args = list(cmd)
+        self._final_rc = returncode
+        self._block_until = block_until
+        self.terminated = False
+        self.killed = False
+        self.returncode: int | None = None if block_until is not None else returncode
+        self.stdout = io.BytesIO(stdout)
+        self.stderr = io.BytesIO(stderr)
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self._block_until is not None and self.returncode is None:
+            if not self._block_until.wait(timeout=timeout):
+                raise subprocess.TimeoutExpired(self.args, timeout or 0.0)
+            if self.returncode is None:
+                self.returncode = self._final_rc
+        if self.returncode is None:
+            self.returncode = self._final_rc
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self.returncode = -15
+        if self._block_until is not None:
+            self._block_until.set()
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+        if self._block_until is not None:
+            self._block_until.set()
+
+
 def test_component_env_torch_cuda_uses_torch_backend_never_extra_index_and_blocks_banned_pkgs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -700,7 +772,7 @@ def test_component_env_torch_cuda_uses_torch_backend_never_extra_index_and_block
     seen_cmds: list[list[str]] = []
     seen_envs: list[dict[str, str]] = []
 
-    def _fake_uv(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+    def _fake_uv_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         seen_cmds.append(list(cmd))
         raw_env = kwargs.get("env")
         assert isinstance(raw_env, dict)
@@ -713,7 +785,15 @@ def test_component_env_torch_cuda_uses_torch_backend_never_extra_index_and_block
             (env_dir / "pyvenv.cfg").write_text("home = fake\n", encoding="utf-8", newline="\n")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", _fake_uv)
+    def _fake_uv_popen(cmd: list[str], **kwargs: object) -> _FakeSubprocessPopen:
+        seen_cmds.append(list(cmd))
+        raw_env = kwargs.get("env")
+        assert isinstance(raw_env, dict)
+        seen_envs.append(dict(raw_env))
+        return _FakeSubprocessPopen(cmd, returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_uv_run)
+    monkeypatch.setattr(subprocess, "Popen", _fake_uv_popen)
     paths = _make_paths(tmp_path)
     dl = AssetDownloader(
         paths,
@@ -733,20 +813,58 @@ def test_component_env_torch_cuda_uses_torch_backend_never_extra_index_and_block
         )
     assert seen_cmds == []
 
-    # 2. Normal install emits `--torch-backend auto`, NEVER `--extra-index-url` or `--index-url` for PyTorch!
-    res = dl.download_asset("asr-env-torch-cuda", uv_executable="uv")
+    # 2. Normal install emits `uv venv --clear` + `--torch-backend auto`, NEVER `--default-index`/`--extra-index-url`!
+    progress_events: list[AssetDownloadProgress] = []
+    res = dl.download_asset("asr-env-torch-cuda", uv_executable="uv", progress_callback=progress_events.append)
     assert res.status == AssetInstallStatus.INSTALLED
     assert len(seen_cmds) == 2
+    venv_cmd = seen_cmds[0]
     pip_cmd = seen_cmds[1]
+    assert venv_cmd[:4] == ["uv", "venv", "--clear", "--python"]
     assert pip_cmd[:3] == ["uv", "pip", "install"]
     assert "--torch-backend" in pip_cmd
     assert pip_cmd[pip_cmd.index("--torch-backend") + 1] == "auto"
+    assert "--default-index" not in pip_cmd
     assert "--extra-index-url" not in pip_cmd
     assert "--index-url" not in pip_cmd
     assert "torch>=2.6" in pip_cmd
     assert "transformers>=5.13.0" in pip_cmd
     assert seen_envs[1]["HTTPS_PROXY"] == "socks5h://127.0.0.1:1080"
     assert "127.0.0.1" in seen_envs[1]["NO_PROXY"]
+    assert any("Installing PyTorch CUDA packages (~2 GB on first run)..." in ev.message for ev in progress_events)
+
+    # 2b. Echoing `https://pypi.org/simple` or `https://download.pytorch.org/whl` MUST NEVER inject `--default-index`!
+    for ignored_override in (
+        "https://pypi.org/simple",
+        "https://pypi.org/simple/",
+        "https://download.pytorch.org/whl",
+        "https://download.pytorch.org/whl/cu128",
+    ):
+        seen_cmds.clear()
+        res_ignored = dl.download_asset(
+            "asr-env-torch-cuda",
+            url_override=ignored_override,
+            uv_executable="uv",
+        )
+        assert res_ignored.status == AssetInstallStatus.INSTALLED
+        pip_cmd = seen_cmds[1]
+        assert "--torch-backend" in pip_cmd
+        assert "--default-index" not in pip_cmd
+        assert "--extra-index-url" not in pip_cmd
+
+    # 2c. A genuine custom PyPI mirror URL (distinct from official PyPI & PyTorch hosts) DOES pass `--default-index`.
+    seen_cmds.clear()
+    mirror_url = "https://mirror.example.test/simple"
+    res_mirror = dl.download_asset(
+        "asr-env-torch-cuda",
+        url_override=mirror_url,
+        uv_executable="uv",
+    )
+    assert res_mirror.status == AssetInstallStatus.INSTALLED
+    mirror_pip_cmd = seen_cmds[1]
+    assert "--torch-backend" in mirror_pip_cmd
+    assert mirror_pip_cmd[mirror_pip_cmd.index("--default-index") + 1] == mirror_url
+    assert "--extra-index-url" not in mirror_pip_cmd
 
     # 3. Every Red Line #2 banned package caught by the probe is hard-blocked before spawning `uv`.
     seen_cmds.clear()
@@ -757,7 +875,7 @@ def test_component_env_torch_cuda_uses_torch_backend_never_extra_index_and_block
             kind=AssetKind.COMPONENT_ENV,
             display_name="Bad Env",
             engine="torch-cuda",
-            official_url="https://download.pytorch.org/whl",
+            official_url="https://pypi.org/simple",
             relative_target=f"envs/{bad_id}",
         )
         bad_recipe = AssetInstallRecipe(
@@ -771,3 +889,96 @@ def test_component_env_torch_cuda_uses_torch_backend_never_extra_index_and_block
         with pytest.raises(AssetDownloadError, match="forbidden package"):
             dl.download_asset(bad_spec, uv_executable="uv")
     assert seen_cmds == []
+
+
+def test_component_env_failed_install_cleans_up_venv_retry_clears_and_cancel_terminates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _make_paths(tmp_path)
+    dl = AssetDownloader(paths, privacy_lock=False)
+    target_path = dl.target_path_for("asr-env-torch-cuda")
+
+    venv_cmds: list[list[str]] = []
+    pip_attempt = 0
+
+    def _fake_uv_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        venv_cmds.append(list(cmd))
+        assert cmd[:3] == ["uv", "venv", "--clear"]
+        env_dir = Path(cmd[-1])
+        py_path = AssetDownloader._venv_python_in_dir(env_dir)
+        py_path.parent.mkdir(parents=True, exist_ok=True)
+        py_path.write_bytes(b"fake-python")
+        (env_dir / "pyvenv.cfg").write_text("home = fake\n", encoding="utf-8", newline="\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    # 1. Attempt 1: `uv pip install` fails with >64 KiB stderr -> bounded capture, incomplete venv deleted!
+    noisy_tail = b"TAIL-MARKER: transformers resolution failed\n"
+    oversized_stderr = (b"X" * (96 * 1024)) + noisy_tail
+
+    def _fake_uv_popen_fail_then_succeed(cmd: list[str], **kwargs: object) -> _FakeSubprocessPopen:
+        nonlocal pip_attempt
+        del kwargs
+        pip_attempt += 1
+        if pip_attempt == 1:
+            return _FakeSubprocessPopen(cmd, returncode=1, stderr=oversized_stderr)
+        return _FakeSubprocessPopen(cmd, returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_uv_run)
+    monkeypatch.setattr(subprocess, "Popen", _fake_uv_popen_fail_then_succeed)
+
+    with pytest.raises(AssetDownloadError, match="TAIL-MARKER") as exc_info:
+        dl.download_asset("asr-env-torch-cuda", uv_executable="uv")
+    # Bounded 64 KiB cap ensures massive uv logs never explode memory or error strings.
+    assert len(str(exc_info.value)) < (65 * 1024)
+    assert not target_path.exists()
+    assert dl.inspect_asset("asr-env-torch-cuda").status == AssetInstallStatus.NOT_INSTALLED
+
+    # 2. Attempt 2: Retry passes `--clear` to `uv venv` and succeeds cleanly!
+    res_retry = dl.download_asset("asr-env-torch-cuda", uv_executable="uv")
+    assert res_retry.status == AssetInstallStatus.INSTALLED
+    assert len(venv_cmds) == 2
+    assert "--clear" in venv_cmds[1]
+    assert dl.inspect_asset("asr-env-torch-cuda").status == AssetInstallStatus.INSTALLED
+
+    # 3. Pre-existing zombie venv missing completion marker (e.g. from older build) reports CORRUPTED, not INSTALLED!
+    (target_path / ASSET_MARKER_FILENAME).unlink()
+    assert dl.inspect_asset("asr-env-torch-cuda").status == AssetInstallStatus.CORRUPTED
+    res_repaired = dl.download_asset("asr-env-torch-cuda", uv_executable="uv")
+    assert res_repaired.status == AssetInstallStatus.INSTALLED
+    assert dl.inspect_asset("asr-env-torch-cuda").status == AssetInstallStatus.INSTALLED
+
+    # 4. Mid-install cancellation terminates `uv pip install` subprocess and cleans up incomplete venv!
+    dl.delete_asset("asr-env-torch-cuda")
+    block_gate = threading.Event()
+    started_gate = threading.Event()
+    spawned_procs: list[_FakeSubprocessPopen] = []
+
+    def _fake_blocking_popen(cmd: list[str], **kwargs: object) -> _FakeSubprocessPopen:
+        del kwargs
+        proc = _FakeSubprocessPopen(cmd, returncode=0, block_until=block_gate)
+        spawned_procs.append(proc)
+        started_gate.set()
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_blocking_popen)
+    cancel_ev = threading.Event()
+
+    def _trigger_cancel() -> None:
+        if started_gate.wait(timeout=3.0):
+            cancel_ev.set()
+
+    canceller = threading.Thread(target=_trigger_cancel, daemon=True)
+    canceller.start()
+    try:
+        with pytest.raises(AssetDownloadCancelledError):
+            dl.download_asset("asr-env-torch-cuda", cancel_event=cancel_ev, uv_executable="uv")
+    finally:
+        block_gate.set()
+        canceller.join(timeout=2.0)
+
+    assert len(spawned_procs) == 1
+    assert spawned_procs[0].terminated is True
+    assert not target_path.exists()
+    assert dl.inspect_asset("asr-env-torch-cuda").status == AssetInstallStatus.NOT_INSTALLED

@@ -30,7 +30,12 @@ import pytest
 from wield.core.config import ConfigManager, CustomAsrModelEntry, WieldConfig, config_path_for, load_config
 from wield.core.paths import WieldPaths, resolve_paths
 from wield.media.asset_catalog import MANAGED_ASSETS, sanitize_hf_repo_slug
-from wield.media.downloader import OfflinePrivacyBlockedError, ReadOnlyAssetError
+from wield.media.downloader import (
+    AssetDownloader,
+    AssetDownloadError,
+    OfflinePrivacyBlockedError,
+    ReadOnlyAssetError,
+)
 from wield.media.hf_hub import HuggingFaceHubClient
 from wield.platform import NullWindowChromeBackend
 from wield.sdk.events import (
@@ -1214,6 +1219,101 @@ def test_controller_hf_search_inspect_download_cancel_and_privacy_lock(tmp_path:
         assert controller.start_hf_inspect(asr_repo, force_refresh=True) is False
         assert controller.start_hf_repo_download(asr_repo) is False
         assert len(srv.requests) == reqs_before_lock  # strictly 0 outbound requests!
+
+
+def test_controller_torch_cuda_env_download_no_pytorch_default_index_retry_cleanup_and_custom_mirror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _make_paths(tmp_path)
+    cfg_mgr = ConfigManager(config_path_for(paths))
+    controller = ModelHubController(
+        paths=paths,
+        config_manager=cfg_mgr,
+        uv_executable="uv",
+    )
+
+    venv_cmds: list[list[str]] = []
+    pip_cmds: list[list[str]] = []
+    fail_first_pip = True
+
+    def _fake_uv_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        venv_cmds.append(list(cmd))
+        env_dir = Path(cmd[-1])
+        py_path = AssetDownloader._venv_python_in_dir(env_dir)
+        py_path.parent.mkdir(parents=True, exist_ok=True)
+        py_path.write_bytes(b"fake-python")
+        (env_dir / "pyvenv.cfg").write_text("home = fake\n", encoding="utf-8", newline="\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    class _FakeUvPopen:
+        def __init__(self, cmd: list[str], **kwargs: object) -> None:
+            nonlocal fail_first_pip
+            del kwargs
+            pip_cmds.append(list(cmd))
+            if fail_first_pip:
+                fail_first_pip = False
+                self.returncode: int | None = 1
+                self.stderr = io.BytesIO(b"transient network failure\n")
+            else:
+                self.returncode = 0
+                self.stderr = io.BytesIO(b"")
+            self.stdout = io.BytesIO(b"")
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            assert self.returncode is not None
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    monkeypatch.setattr(subprocess, "run", _fake_uv_run)
+    monkeypatch.setattr(subprocess, "Popen", _FakeUvPopen)
+
+    target_dir = controller.downloader.target_path_for("asr-env-torch-cuda")
+
+    # 1. Attempt 1 via REAL `ModelHubController.download_asset_sync`: fails -> incomplete venv is cleaned up!
+    with pytest.raises(AssetDownloadError, match="transient network failure"):
+        controller.download_asset_sync("asr-env-torch-cuda")
+
+    assert not target_dir.exists()
+    assert controller.downloader.inspect_asset("asr-env-torch-cuda").status == AssetInstallStatus.NOT_INSTALLED
+    assert "--clear" in venv_cmds[0]
+    first_pip_cmd = pip_cmds[0]
+    assert first_pip_cmd[:3] == ["uv", "pip", "install"]
+    assert "--torch-backend" in first_pip_cmd
+    assert first_pip_cmd[first_pip_cmd.index("--torch-backend") + 1] == "auto"
+    assert "--default-index" not in first_pip_cmd
+    assert "--extra-index-url" not in first_pip_cmd
+    assert all("download.pytorch.org" not in arg for arg in first_pip_cmd)
+
+    # 2. Attempt 2 retry via controller succeeds cleanly with `--clear` and zero `--default-index`!
+    res = controller.download_asset_sync("asr-env-torch-cuda")
+    assert res.status == AssetInstallStatus.INSTALLED
+    assert controller.get_state("asr-env-torch-cuda").progress.status == AssetInstallStatus.INSTALLED
+    assert "--clear" in venv_cmds[1]
+    second_pip_cmd = pip_cmds[1]
+    assert "--torch-backend" in second_pip_cmd
+    assert "--default-index" not in second_pip_cmd
+    assert "--extra-index-url" not in second_pip_cmd
+
+    # 3. Real custom PyPI mirror override still passes `--default-index <mirror>` alongside `--torch-backend auto`.
+    mirror_url = "https://mirror.example.test/simple"
+    controller.set_custom_download_url("asr-env-torch-cuda", mirror_url)
+    res_mirror = controller.download_asset_sync("asr-env-torch-cuda")
+    assert res_mirror.status == AssetInstallStatus.INSTALLED
+    third_pip_cmd = pip_cmds[2]
+    assert "--torch-backend" in third_pip_cmd
+    assert third_pip_cmd[third_pip_cmd.index("--default-index") + 1] == mirror_url
+    assert "--extra-index-url" not in third_pip_cmd
 
 
 # =============================================================================

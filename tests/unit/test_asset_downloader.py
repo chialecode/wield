@@ -291,6 +291,8 @@ def test_curated_asset_catalog_uses_official_sources_checksums_and_clean_env() -
             pkg_name = pkg.split("==")[0].split(">=")[0].strip().lower()
             assert pkg_name not in FORBIDDEN_COMPONENT_PACKAGES
 
+    torch_env_spec = get_asset_spec("asr-env-torch-cuda")
+    assert torch_env_spec.official_url == "https://pypi.org/simple"
     torch_env_recipe = ASSET_INSTALL_RECIPES["asr-env-torch-cuda"]
     assert torch_env_recipe.torch_backend == "auto"
     assert "torch>=2.6" in torch_env_recipe.env_packages
@@ -735,7 +737,30 @@ def test_dynamic_privacy_lock_toggle_and_component_env_offline_isolation(
             (env_dir / "pyvenv.cfg").write_text("home = fake\n", encoding="utf-8", newline="\n")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
+    class _FakeUvPopen:
+        def __init__(self, cmd: list[str], **kwargs: object) -> None:
+            raw_env = kwargs.get("env")
+            assert isinstance(raw_env, dict)
+            seen_calls.append((list(cmd), dict(raw_env)))
+            self.returncode: int | None = 0
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 0
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.returncode = -9
+
     monkeypatch.setattr(subprocess, "run", _fake_uv_run)
+    monkeypatch.setattr(subprocess, "Popen", _FakeUvPopen)
     offline_dl = AssetDownloader(paths, privacy_lock=True)
     res = offline_dl.download_asset(
         "asr-env-cpu",
@@ -746,6 +771,7 @@ def test_dynamic_privacy_lock_toggle_and_component_env_offline_isolation(
     assert len(seen_calls) == 2
     venv_cmd, venv_env = seen_calls[0]
     pip_cmd, pip_env = seen_calls[1]
+    assert "--clear" in venv_cmd
     assert "--no-python-downloads" in venv_cmd
     assert "--index-url" in pip_cmd and "http://127.0.0.1:9999/simple" in pip_cmd
     for env_map in (venv_env, pip_env):

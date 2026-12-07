@@ -852,7 +852,10 @@ class AssetCardWidget(QFrame):
                 self._progress_readout.setText(f"正在校验 SHA-256 · {format_bytes(downloaded)}")
             elif state.is_active_download:
                 self._progress_bar.setProperty("tone", "accent")
-                if total > 0:
+                if spec.kind == AssetKind.COMPONENT_ENV and downloaded <= 0 and prog.message.strip():
+                    self._progress_bar.setRange(0, 0)
+                    self._progress_readout.setText(prog.message.strip())
+                elif total > 0:
                     self._progress_bar.setRange(0, 1000)
                     ratio = min(1.0, max(0.0, downloaded / float(total)))
                     self._progress_bar.setValue(int(round(ratio * 1000)))
