@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import time
+from urllib.parse import urlparse
 import uuid
 
 from wield.gateway.config import OfflinePrivacyBlockedError
@@ -172,6 +173,19 @@ def validate_env_packages(
     return tuple(validated)
 
 
+def _is_pytorch_wheel_index(url: str) -> bool:
+    """Return True when `url` targets a PyTorch wheel host (e.g. `download.pytorch.org`)."""
+    raw = url.strip()
+    if not raw:
+        return False
+    parsed = urlparse(raw)
+    if not parsed.scheme and not parsed.netloc:
+        parsed = urlparse(f"https://{raw}")
+    host = (parsed.hostname or "").lower().rstrip(".")
+    labels = host.split(".")
+    return len(labels) >= 2 and labels[-2:] == ["pytorch", "org"]
+
+
 def build_install_command(
     uv_executable: str | Path,
     python_exe: str | Path,
@@ -190,7 +204,7 @@ def build_install_command(
     if torch_backend:
         cmd.extend(["--torch-backend", torch_backend])
     elif extra_index_url:
-        if "download.pytorch.org" in extra_index_url.lower():
+        if _is_pytorch_wheel_index(extra_index_url):
             raise ValueError(
                 "Never use --extra-index-url for PyTorch wheels in uv; set ComponentEnvSpec.torch_backend instead."
             )

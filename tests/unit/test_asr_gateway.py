@@ -430,13 +430,27 @@ def test_env_manager_asr_torch_cuda_spec_torch_backend_and_banned_packages(tmp_p
     assert "--extra-index-url" not in cmd
 
     # Passing a PyTorch URL as `--extra-index-url` on a non-torch_backend spec is also hard-rejected!
-    with pytest.raises(ValueError, match="torch_backend"):
-        build_install_command(
-            "uv",
-            tmp_path / "python",
-            BUILTIN_COMPONENT_ENVS["asr-cpu"],
-            extra_index_url="https://download.pytorch.org/whl/cu128",
-        )
+    for pytorch_url in (
+        "https://download.pytorch.org/whl/cu128",
+        "https://DOWNLOAD.PYTORCH.ORG./whl/cu128",
+        "download.pytorch.org/whl/cu128",
+    ):
+        with pytest.raises(ValueError, match="torch_backend"):
+            build_install_command(
+                "uv",
+                tmp_path / "python",
+                BUILTIN_COMPONENT_ENVS["asr-cpu"],
+                extra_index_url=pytorch_url,
+            )
+
+    # Non-PyTorch hosts remain allowed even when query/path contains substring `download.pytorch.org`.
+    custom_index_cmd = build_install_command(
+        "uv",
+        tmp_path / "python",
+        BUILTIN_COMPONENT_ENVS["asr-cpu"],
+        extra_index_url="https://packages.example.org/simple/?mirror=download.pytorch.org",
+    )
+    assert "--extra-index-url" in custom_index_cmd
 
     # ComponentEnvManager.ensure_env("asr-torch-cuda") invokes uv with `--torch-backend auto`.
     invoked: list[list[str]] = []
