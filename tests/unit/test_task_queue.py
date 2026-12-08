@@ -475,6 +475,7 @@ def _gui_case_task_queue_overwrite_guard_cache_dialog_and_compact_sidebar(tmp_pa
     from PySide6.QtCore import QCoreApplication, QItemSelectionModel
     from PySide6.QtWidgets import QApplication
 
+    from wield.core.glossary_store import GlossaryStore
     from wield.platform import NullWindowChromeBackend
     from wield.tools.settings_center.panel import SettingsCenterPanel
     from wield.tools.subtitle_studio.module import BatchOverwriteChoice, SubtitleStudioModule
@@ -488,7 +489,9 @@ def _gui_case_task_queue_overwrite_guard_cache_dialog_and_compact_sidebar(tmp_pa
 
     paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
-    store = MediaStore(paths.workspace / "workspace.db")
+    db_path = paths.workspace / "workspace.db"
+    store = MediaStore(db_path)
+    glossary_store = GlossaryStore(db_path)
     root = tmp_path / "streams"
     root.mkdir()
     vid_done = root / "already_done.mp4"
@@ -529,6 +532,7 @@ def _gui_case_task_queue_overwrite_guard_cache_dialog_and_compact_sidebar(tmp_pa
     dock = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
     studio = SubtitleStudioModule(
         media_store=store,
+        glossary_store=glossary_store,
         theme=theme,
         paths=paths,
         player=MockMediaPlayerBackend(),
@@ -683,10 +687,16 @@ def _gui_case_task_queue_overwrite_guard_cache_dialog_and_compact_sidebar(tmp_pa
     assert dock.status_bar.active_job_count == 7
     assert "等待队列 6" in dock.status_bar.jobs_button.toolTip()
 
-    # (f) SubtitleCacheManagerDialog lists missing-source video and purges it cleanly; deleting open media clears UI
+    # (f) SubtitleCacheManagerDialog lists missing-source video and purges it cleanly;
+    # deleting open media clears UI AND refreshes glossary hotword indicator!
+    gset = glossary_store.create_glossary("声优测试词表")
+    glossary_store.add_entry(gset.glossary_id, source_term="羊宮妃那", target_term="羊宫妃那")
+    glossary_store.bind_glossary(scope_kind="media", scope_key=k_gone, glossary_id=gset.glossary_id)
+    studio.refresh_glossaries()
     studio.open_media(k_gone, autoplay=False)
     QCoreApplication.processEvents()
     assert studio.right_sidebar.subtitle_model.rowCount() == 1
+    assert studio.bottom_bar.hotwords_button.property("active") is True
     dlg = studio.open_cache_manager()
     try:
         assert "workspace.db" in dlg.db_path_label.text()
@@ -697,6 +707,7 @@ def _gui_case_task_queue_overwrite_guard_cache_dialog_and_compact_sidebar(tmp_pa
         assert dlg.entry_list.count() == 0
         assert store.get_media_file(k_gone) is None
         assert studio.right_sidebar.subtitle_model.rowCount() == 0
+        assert studio.bottom_bar.hotwords_button.property("active") is False
     finally:
         dlg.close()
         dlg.deleteLater()
@@ -722,6 +733,7 @@ def _gui_case_task_queue_overwrite_guard_cache_dialog_and_compact_sidebar(tmp_pa
     studio.close()
     dock.force_close()
     dock.deleteLater()
+    glossary_store.close()
     store.close()
 
 

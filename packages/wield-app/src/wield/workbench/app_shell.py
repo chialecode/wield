@@ -1,4 +1,4 @@
-"""Full MVP-1 desktop composition root (`WieldDesktopShell`) wiring all 4 modules and L1 Gateway.
+"""Full MVP-1 desktop composition root (`WieldDesktopShell`) wiring all 5 modules and L1 Gateway.
 
 Composes:
 - `WieldTheme` (System / Light / Dark hot-switching from `config.toml`)
@@ -6,6 +6,7 @@ Composes:
 - `SubtitleStudioModule` (default active module on top Activity Rail)
 - `GlossaryHubModule` (independent `dock_only` Bangumi proper-noun & glossary hub on top Activity Rail)
 - `ModelHubModule` (managed official-source downloader on top Activity Rail)
+- `TaskQueueModule` (unified background ASR & download queue on bottom Activity Rail)
 - `SettingsCenterModule` (appearance, paths/sources/ASR, About & Licenses on bottom Activity Rail)
 - `GatewayCoordinator` (non-blocking detached L1 Gateway bootstrap + SSE event fan-out)
 
@@ -117,7 +118,7 @@ def compute_effective_paths(base_paths: WieldPaths, config: WieldConfig) -> Wiel
 
 
 class WieldDesktopShell(QObject):
-    """Composition root assembling `MainDockWindow`, 3 MVP-1 modules, storage, and detached L1 Gateway."""
+    """Composition root assembling `MainDockWindow`, 5 MVP-1 modules, storage, and detached L1 Gateway."""
 
     gateway_connected = Signal(object)  # GatewayDiscovery
     gateway_boot_failed = Signal(str)
@@ -186,7 +187,7 @@ class WieldDesktopShell(QObject):
         # Single-owner unified `后台: N` badge (prevents gateway SSE from clobbering queued + download totals).
         self._main_dock.status_bar.set_jobs_badge_managed(True)
 
-        # Instantiate all 4 MVP-1 modules (zero cross-tool imports).
+        # Instantiate all 5 MVP-1 modules (zero cross-tool imports).
         self._subtitle_studio = SubtitleStudioModule(
             media_store=self._media_store,
             glossary_store=self._glossary_store,

@@ -1032,12 +1032,64 @@ def report_startup_error(
         show_dialog(title, message)
     elif not is_quiet_test_mode():
         try:
-            from PySide6.QtWidgets import QMessageBox
+            from PySide6.QtWidgets import QApplication, QMessageBox
 
-            QMessageBox.critical(None, title, message)
+            if QApplication.instance() is not None:
+                QMessageBox.critical(None, title, message)
         except Exception:
             _logger.exception("Failed to display startup error dialog")
     return title, message
+
+
+class _ShellPresentationGuard:
+    """Re-entrancy and shutdown state machine guarding lazy `WieldDesktopShell` presentation."""
+
+    def __init__(self) -> None:
+        self.quitting: bool = False
+        self.error_dialog_open: bool = False
+
+    def mark_quitting(self) -> bool:
+        """Transition into quitting state; returns `True` only on the first call."""
+        if self.quitting:
+            return False
+        self.quitting = True
+        return True
+
+    def present_safely(
+        self,
+        *,
+        ensure_and_present: Callable[[], None],
+        record_window_closed: Callable[[], None],
+        on_error: Callable[[BaseException], object],
+    ) -> bool:
+        """Run `ensure_and_present` once while guarding against re-entry and shutdown races."""
+        if self.quitting or self.error_dialog_open:
+            return False
+        try:
+            ensure_and_present()
+            return True
+        except Exception as exc:
+            record_window_closed()
+            self.error_dialog_open = True
+            try:
+                on_error(exc)
+            finally:
+                self.error_dialog_open = False
+            return False
+
+    def event_loop_decision(
+        self,
+        *,
+        background: bool,
+        presented: bool,
+        has_tray: bool,
+    ) -> tuple[bool, int]:
+        """Return `(should_run_event_loop, exit_code_if_not_running)` after initial launch."""
+        if self.quitting:
+            return False, EXIT_OK
+        if not background and not presented and not has_tray:
+            return False, EXIT_ERROR
+        return True, EXIT_OK
 
 
 def run_gui_app(
@@ -1071,186 +1123,175 @@ def run_gui_app(
     launcher_pid = os.getppid()
     exec_path = str(effective_launcher) if effective_launcher is not None else sys.executable
 
-    set_process_aumid(channel_aumid(paths.channel))
-    paths.ensure_dirs()
-    configure_app_logging(paths.logs)
-
-    configure_qt_application_attributes()
-    from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
-
-    app = QApplication.instance()
-    if not isinstance(app, QApplication):
-        app = QApplication([channel_display_name(paths.channel)])
-    app.setApplicationName(channel_display_name(paths.channel))
-    app.setApplicationVersion(effective_version)
-    app.setQuitOnLastWindowClosed(False)
-
-    icon = _build_channel_qicon(paths.channel, launcher_exe=effective_launcher)
-    app.setWindowIcon(icon)
-
-    quitting = False
-    error_dialog_open = False
+    guard = _ShellPresentationGuard()
+    state_written = False
     shell_holder: dict[str, Any] = {}
     tray_holder: dict[str, Any] = {}
     server_holder: dict[str, ControlPipeServer] = {}
 
-    def _record_window_open(is_open: bool) -> None:
-        try:
-            write_runtime_window_state(
-                paths,
-                pid=pid,
-                launcher_pid=launcher_pid,
-                window_open=is_open,
+    try:
+        set_process_aumid(channel_aumid(paths.channel))
+        paths.ensure_dirs()
+        configure_app_logging(paths.logs)
+
+        configure_qt_application_attributes()
+        from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+
+        app = QApplication.instance()
+        if not isinstance(app, QApplication):
+            app = QApplication([channel_display_name(paths.channel)])
+        app.setApplicationName(channel_display_name(paths.channel))
+        app.setApplicationVersion(effective_version)
+        app.setQuitOnLastWindowClosed(False)
+
+        icon = _build_channel_qicon(paths.channel, launcher_exe=effective_launcher)
+        app.setWindowIcon(icon)
+
+        def _record_window_open(is_open: bool) -> None:
+            try:
+                write_runtime_window_state(
+                    paths,
+                    pid=pid,
+                    launcher_pid=launcher_pid,
+                    window_open=is_open,
+                )
+            except OSError:
+                pass
+
+        def _ensure_shell() -> Any:
+            existing = shell_holder.get("shell")
+            if existing is not None:
+                return existing
+            from wield.workbench.app_shell import WieldDesktopShell
+
+            shell = WieldDesktopShell(
+                paths=paths,
+                version=effective_version,
+                launcher_exe=effective_launcher,
+                icon=icon,
+                hide_on_close=True,
+                on_window_state_change=_record_window_open,
+                auto_start_gateway=True,
             )
-        except OSError:
-            pass
+            shell_holder["shell"] = shell
+            return shell
 
-    def _ensure_shell() -> Any:
-        existing = shell_holder.get("shell")
-        if existing is not None:
-            return existing
-        from wield.workbench.app_shell import WieldDesktopShell
-
-        shell = WieldDesktopShell(
-            paths=paths,
-            version=effective_version,
-            launcher_exe=effective_launcher,
-            icon=icon,
-            hide_on_close=True,
-            on_window_state_change=_record_window_open,
-            auto_start_gateway=True,
-        )
-        shell_holder["shell"] = shell
-        return shell
-
-    def _present_window() -> bool:
-        nonlocal error_dialog_open
-        try:
+        def _ensure_and_present() -> None:
             shell = _ensure_shell()
             shell.present()
-            return True
-        except Exception as exc:
-            _record_window_open(False)
-            if error_dialog_open:
-                _logger.error(
-                    "Repeated failure while initializing WieldDesktopShell (channel=%s)",
-                    paths.channel,
-                    exc_info=(type(exc), exc, exc.__traceback__),
-                )
-                return False
-            error_dialog_open = True
-            try:
-                report_startup_error(
+
+        def _present_window() -> bool:
+            return guard.present_safely(
+                ensure_and_present=_ensure_and_present,
+                record_window_closed=lambda: _record_window_open(False),
+                on_error=lambda exc: report_startup_error(
                     exc,
                     paths=paths,
                     display_name=channel_display_name(paths.channel),
-                )
-            finally:
-                error_dialog_open = False
-            return False
-
-    def _graceful_quit(*, for_update: bool = False) -> None:
-        nonlocal quitting
-        if quitting:
-            return
-        quitting = True
-        tray_obj = tray_holder.get("tray")
-        if tray_obj is not None:
-            tray_obj.hide()
-        shell_obj = shell_holder.get("shell")
-        if shell_obj is not None:
-            shell_obj.close_all(
-                shutdown_gateway=for_update,
-                shutdown_owned_gateway=not for_update,
+                ),
             )
-        elif for_update:
-            from wield.core.gateway_boot import GatewayCoordinator
 
-            try:
-                GatewayCoordinator(paths, launcher_exe=effective_launcher).shutdown_discovered(timeout_s=3.0)
-            except Exception:
-                pass
-        srv_obj = server_holder.get("server")
-        if srv_obj is not None:
-            srv_obj.stop()
-        clear_runtime_state_on_exit(paths, pid=pid, launcher_pid=launcher_pid)
-        app.quit()
+        def _graceful_quit(*, for_update: bool = False) -> None:
+            if not guard.mark_quitting():
+                return
+            tray_obj = tray_holder.get("tray")
+            if tray_obj is not None:
+                tray_obj.hide()
+            shell_obj = shell_holder.get("shell")
+            if shell_obj is not None:
+                shell_obj.close_all(
+                    shutdown_gateway=for_update,
+                    shutdown_owned_gateway=not for_update,
+                )
+            elif for_update:
+                from wield.core.gateway_boot import GatewayCoordinator
 
-    def _on_activate(show_window: bool) -> None:
-        if show_window:
-            _present_window()
+                try:
+                    GatewayCoordinator(paths, launcher_exe=effective_launcher).shutdown_discovered(timeout_s=3.0)
+                except Exception:
+                    pass
+            srv_obj = server_holder.get("server")
+            if srv_obj is not None:
+                srv_obj.stop()
+            if state_written:
+                clear_runtime_state_on_exit(paths, pid=pid, launcher_pid=launcher_pid)
+            app.quit()
 
-    def _combined_is_busy() -> tuple[bool, str]:
-        if is_busy_fn is not None:
-            busy, reason = is_busy_fn()
-            if busy:
-                return True, reason
-        shell_obj = shell_holder.get("shell")
-        if shell_obj is not None:
-            return shell_obj.is_busy()
-        return False, ""
-
-    def _is_window_open() -> bool:
-        shell_obj = shell_holder.get("shell")
-        return bool(shell_obj is not None and shell_obj.is_window_open())
-
-    server = ControlPipeServer(
-        effective_pipe,
-        channel=paths.channel,
-        version=effective_version,
-        callbacks=ControlServerCallbacks(
-            on_activate=_on_activate,
-            on_quit_for_update=lambda: _graceful_quit(for_update=True),
-            is_busy=_combined_is_busy,
-            is_window_open=_is_window_open,
-        ),
-    )
-    server_holder["server"] = server
-    server.start()
-
-    if QSystemTrayIcon.isSystemTrayAvailable():
-        display_name = channel_display_name(paths.channel)
-        tray = QSystemTrayIcon(icon, app)
-        tray.setToolTip(f"{display_name} {effective_version}")
-        menu = QMenu()
-        open_action = menu.addAction(f"打开 {display_name}")
-        open_action.triggered.connect(_present_window)
-        menu.addSeparator()
-        quit_action = menu.addAction(f"退出 {display_name}")
-        quit_action.triggered.connect(lambda: _graceful_quit(for_update=False))
-        tray.setContextMenu(menu)
-
-        def _on_tray_activated(reason: QSystemTrayIcon.ActivationReason) -> None:
-            if reason in (
-                QSystemTrayIcon.ActivationReason.Trigger,
-                QSystemTrayIcon.ActivationReason.DoubleClick,
-            ):
+        def _on_activate(show_window: bool) -> None:
+            if show_window:
                 _present_window()
 
-        tray.activated.connect(_on_tray_activated)
-        tray.show()
-        tray_holder["tray"] = tray
-        tray_holder["menu"] = menu
+        def _combined_is_busy() -> tuple[bool, str]:
+            if is_busy_fn is not None:
+                busy, reason = is_busy_fn()
+                if busy:
+                    return True, reason
+            shell_obj = shell_holder.get("shell")
+            if shell_obj is not None:
+                return shell_obj.is_busy()
+            return False, ""
 
-    write_running_instance_state(
-        paths,
-        pid=pid,
-        launcher_pid=launcher_pid,
-        version=effective_version,
-        exec_path=exec_path,
-    )
-    _record_window_open(False)
+        def _is_window_open() -> bool:
+            shell_obj = shell_holder.get("shell")
+            return bool(shell_obj is not None and shell_obj.is_window_open())
 
-    try:
+        server = ControlPipeServer(
+            effective_pipe,
+            channel=paths.channel,
+            version=effective_version,
+            callbacks=ControlServerCallbacks(
+                on_activate=_on_activate,
+                on_quit_for_update=lambda: _graceful_quit(for_update=True),
+                is_busy=_combined_is_busy,
+                is_window_open=_is_window_open,
+            ),
+        )
+        server_holder["server"] = server
+        server.start()
+
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            display_name = channel_display_name(paths.channel)
+            tray = QSystemTrayIcon(icon, app)
+            tray.setToolTip(f"{display_name} {effective_version}")
+            menu = QMenu()
+            open_action = menu.addAction(f"打开 {display_name}")
+            open_action.triggered.connect(_present_window)
+            menu.addSeparator()
+            quit_action = menu.addAction(f"退出 {display_name}")
+            quit_action.triggered.connect(lambda: _graceful_quit(for_update=False))
+            tray.setContextMenu(menu)
+
+            def _on_tray_activated(reason: QSystemTrayIcon.ActivationReason) -> None:
+                if reason in (
+                    QSystemTrayIcon.ActivationReason.Trigger,
+                    QSystemTrayIcon.ActivationReason.DoubleClick,
+                ):
+                    _present_window()
+
+            tray.activated.connect(_on_tray_activated)
+            tray.show()
+            tray_holder["tray"] = tray
+            tray_holder["menu"] = menu
+
+        write_running_instance_state(
+            paths,
+            pid=pid,
+            launcher_pid=launcher_pid,
+            version=effective_version,
+            exec_path=exec_path,
+        )
+        state_written = True
+        _record_window_open(False)
+
+        presented = False
         if not background:
-            if not _present_window() and "tray" not in tray_holder:
-                return EXIT_ERROR
+            presented = _present_window()
         else:
             # Gently pre-import `app_shell` after tray icon appears so first tray click pops open fast.
             from PySide6.QtCore import QTimer
 
             def _prewarm_shell_imports() -> None:
-                if quitting or "shell" in shell_holder:
+                if guard.quitting or "shell" in shell_holder:
                     return
                 try:
                     import wield.workbench.app_shell  # noqa: F401
@@ -1259,13 +1300,27 @@ def run_gui_app(
 
             QTimer.singleShot(600, _prewarm_shell_imports)
 
+        should_run, exit_code = guard.event_loop_decision(
+            background=background,
+            presented=presented,
+            has_tray="tray" in tray_holder,
+        )
+        if not should_run:
+            return exit_code
+
         return int(app.exec())
     finally:
-        if not quitting:
+        if not guard.quitting:
+            tray_obj = tray_holder.get("tray")
+            if tray_obj is not None:
+                tray_obj.hide()
             shell_obj = shell_holder.get("shell")
             if shell_obj is not None:
                 shell_obj.close_all(shutdown_gateway=False)
-            server.stop()
-            clear_runtime_state_on_exit(paths, pid=pid, launcher_pid=launcher_pid)
+            srv_obj = server_holder.get("server")
+            if srv_obj is not None:
+                srv_obj.stop()
+            if state_written:
+                clear_runtime_state_on_exit(paths, pid=pid, launcher_pid=launcher_pid)
         close_app_logging()
         mutex.release()

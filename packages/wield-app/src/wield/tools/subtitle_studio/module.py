@@ -920,6 +920,7 @@ class SubtitleStudioModule(QObject):
             self._left_sidebar.set_active_media_key(None)
             self._right_sidebar.set_segments([])
             self._player_panel.set_active_caption(None)
+            self.refresh_glossaries()
 
     def _on_media_loaded(self, entry_obj: object, _path_obj: object, segments_obj: object) -> None:
         if not isinstance(entry_obj, MediaFileEntry):
