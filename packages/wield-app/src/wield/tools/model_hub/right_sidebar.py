@@ -1,9 +1,9 @@
 """Right sidebar Inspector, Hugging Face File Tree Viewer & Storage Root panel for `model_hub`.
 
 Clean flat layout separated by gentle whitespace & typography rather than nested bordered boxes:
-- Mode 0 (`asset`): Selected managed/custom asset inspector with Hugging Face repo slug, Official URL,
-  Active Resolved URL (reflecting `HF_ENDPOINT` / override), per-file or single SHA-256 summary,
-  Local Path, and editable custom download URL override (DEC-019)
+- Mode 0 (`asset`): Selected managed/custom asset inspector with applicable apps (`适用应用`),
+  Hugging Face repo slug, Official URL, Active Resolved URL (reflecting `HF_ENDPOINT` / override),
+  per-file or single SHA-256 summary, Local Path, and editable custom download URL override (DEC-019)
 - Mode 1 (`hf_search`): Selected Hugging Face search result inspector with author/license, detected
   `sherpa-onnx` engine compatibility, scrollable runtime file tree list (filename + size + LFS
   SHA-256 badge), total download size, live progress bar + cancel, and primary CTA `下载到模型目录`
@@ -44,7 +44,9 @@ from wield.tools.model_hub.controller import (
     engine_display_name,
     format_bytes,
     format_count,
+    format_scene_tags_zh,
     format_speed,
+    format_used_by_apps_zh,
     is_companion_aligner_engine,
     license_pill_text,
     status_pill_text,
@@ -573,6 +575,11 @@ class ModelHubRightSidebar(QWidget):
 
         insp_section.addSpacing(2)
 
+        self._used_by_apps_label = self._field_label("适用应用", page)
+        self._used_by_apps_field = _make_readonly_field("适用应用模块", page)
+        insp_section.addWidget(self._used_by_apps_label)
+        insp_section.addWidget(self._used_by_apps_field)
+
         self._hf_repo_label = self._field_label("Hugging Face 仓库", page)
         self._hf_repo_field = _make_readonly_field("Hugging Face 仓库标识", page)
         self._hf_repo_label.setVisible(False)
@@ -774,6 +781,10 @@ class ModelHubRightSidebar(QWidget):
         return self._inspector_mode
 
     @property
+    def used_by_apps_field(self) -> QLineEdit:
+        return self._used_by_apps_field
+
+    @property
     def hf_repo_field(self) -> QLineEdit:
         return self._hf_repo_field
 
@@ -865,6 +876,8 @@ class ModelHubRightSidebar(QWidget):
             self._asset_title_label.setText("未选择资产")
             self._asset_id_label.setText("")
             self._asset_desc_label.setText("请选择左侧或列表中的资产以查看详情。")
+            self._used_by_apps_field.setText("")
+            self._used_by_apps_field.setToolTip("")
             self._hf_repo_label.setVisible(False)
             self._hf_repo_field.setVisible(False)
             self._hf_repo_field.setText("")
@@ -887,6 +900,14 @@ class ModelHubRightSidebar(QWidget):
             f"{spec.asset_id} · {status_pill_text(state.progress.status)} · {license_pill_text(spec)}"
         )
         self._asset_desc_label.setText(asset_capability_zh(spec, is_custom_hf=state.is_custom_hf))
+
+        apps_text = format_used_by_apps_zh(spec.used_by_apps) or "通用资产"
+        self._used_by_apps_field.setText(apps_text)
+        self._used_by_apps_field.setCursorPosition(0)
+        tags_text = format_scene_tags_zh(spec.scene_tags)
+        self._used_by_apps_field.setToolTip(
+            f"适用应用：{apps_text}" + (f"\n场景标签：{tags_text}" if tags_text else "")
+        )
 
         hf_repo = spec.hf_repo_id.strip()
         self._hf_repo_label.setVisible(bool(hf_repo))

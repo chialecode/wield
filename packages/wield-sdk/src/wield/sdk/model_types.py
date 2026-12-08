@@ -58,6 +58,17 @@ def _coerce_bool(value: object, default: bool = False) -> bool:
     return bool(value)
 
 
+def _coerce_str_tuple(value: object) -> tuple[str, ...]:
+    if isinstance(value, Sequence) and not isinstance(value, str | bytes):
+        parsed: list[str] = []
+        for item in value:
+            cleaned = str(item).strip()
+            if cleaned:
+                parsed.append(cleaned)
+        return tuple(parsed)
+    return ()
+
+
 def _coerce_asset_kind(value: object, default: AssetKind = AssetKind.ASR_MODEL) -> AssetKind:
     if value is None:
         return default
@@ -94,6 +105,8 @@ class ManagedAssetSpec:
     description: str = ""
     default_recommended: bool = False
     hf_repo_id: str = ""
+    used_by_apps: tuple[str, ...] = ()
+    scene_tags: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -110,6 +123,8 @@ class ManagedAssetSpec:
             "description": self.description,
             "default_recommended": self.default_recommended,
             "hf_repo_id": self.hf_repo_id,
+            "used_by_apps": list(self.used_by_apps),
+            "scene_tags": list(self.scene_tags),
         }
 
     @classmethod
@@ -128,6 +143,41 @@ class ManagedAssetSpec:
             description=str(payload.get("description", "")),
             default_recommended=_coerce_bool(payload.get("default_recommended"), False),
             hf_repo_id=str(payload.get("hf_repo_id", "")),
+            used_by_apps=_coerce_str_tuple(payload.get("used_by_apps", ())),
+            scene_tags=_coerce_str_tuple(payload.get("scene_tags", ())),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class AppBundleSpec:
+    """Declarative recommended asset bundle preset registered for a Wield application/module."""
+
+    bundle_id: str
+    app_id: str
+    display_name: str
+    description: str = ""
+    asset_ids: tuple[str, ...] = ()
+    default_preset: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "bundle_id": self.bundle_id,
+            "app_id": self.app_id,
+            "display_name": self.display_name,
+            "description": self.description,
+            "asset_ids": list(self.asset_ids),
+            "default_preset": self.default_preset,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> AppBundleSpec:
+        return cls(
+            bundle_id=str(payload.get("bundle_id", "")),
+            app_id=str(payload.get("app_id", "")),
+            display_name=str(payload.get("display_name", "")),
+            description=str(payload.get("description", "")),
+            asset_ids=_coerce_str_tuple(payload.get("asset_ids", ())),
+            default_preset=_coerce_bool(payload.get("default_preset"), False),
         )
 
 

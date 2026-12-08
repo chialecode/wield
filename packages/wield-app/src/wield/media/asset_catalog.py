@@ -17,8 +17,9 @@ from urllib.parse import quote, urlsplit
 
 from wield.core.config import CustomAsrModelEntry
 from wield.core.paths import WieldPaths
+from wield.sdk.manifest import TOOL_MANIFESTS
 from wield.sdk.media_types import AsrEngineKind
-from wield.sdk.model_types import AssetKind, HfRepoFileEntry, ManagedAssetSpec
+from wield.sdk.model_types import AppBundleSpec, AssetKind, HfRepoFileEntry, ManagedAssetSpec
 
 AssetArchiveFormat = Literal["file", "zip", "tar.bz2", "tar.gz", "tar", "7z", "hf_repo", "component_env"]
 
@@ -189,6 +190,8 @@ MANAGED_ASSETS: tuple[ManagedAssetSpec, ...] = (
             "ffprobe.exe invoked strictly as arm's-length child processes."
         ),
         default_recommended=True,
+        used_by_apps=("subtitle_studio", "media_forge"),
+        scene_tags=("media", "transcode"),
     ),
     ManagedAssetSpec(
         asset_id="mpv-win64",
@@ -209,6 +212,8 @@ MANAGED_ASSETS: tuple[ManagedAssetSpec, ...] = (
             "--wid playback with D3D11VA decoding and exact .mp4/.ts/.flv seeking."
         ),
         default_recommended=True,
+        used_by_apps=("subtitle_studio",),
+        scene_tags=("playback",),
     ),
     ManagedAssetSpec(
         asset_id="silero-vad-v5",
@@ -227,6 +232,8 @@ MANAGED_ASSETS: tuple[ManagedAssetSpec, ...] = (
         ),
         default_recommended=True,
         hf_repo_id="csukuangfj/vad",
+        used_by_apps=("subtitle_studio",),
+        scene_tags=("cpu", "vad"),
     ),
     ManagedAssetSpec(
         asset_id="sensevoice-small-int8",
@@ -245,6 +252,8 @@ MANAGED_ASSETS: tuple[ManagedAssetSpec, ...] = (
         ),
         default_recommended=True,
         hf_repo_id="csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09",
+        used_by_apps=("subtitle_studio",),
+        scene_tags=("zh", "multilingual", "cpu", "fast"),
     ),
     ManagedAssetSpec(
         asset_id="firered-asr2-ctc-int8",
@@ -263,6 +272,8 @@ MANAGED_ASSETS: tuple[ManagedAssetSpec, ...] = (
         ),
         default_recommended=True,
         hf_repo_id="csukuangfj2/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25",
+        used_by_apps=("subtitle_studio",),
+        scene_tags=("zh", "en", "cpu"),
     ),
     ManagedAssetSpec(
         asset_id="qwen3-asr-1.7b-hf",
@@ -281,6 +292,8 @@ MANAGED_ASSETS: tuple[ManagedAssetSpec, ...] = (
         ),
         default_recommended=True,
         hf_repo_id="Qwen/Qwen3-ASR-1.7B-hf",
+        used_by_apps=("subtitle_studio",),
+        scene_tags=("zh", "ja", "multilingual", "gpu"),
     ),
     ManagedAssetSpec(
         asset_id="qwen3-forced-aligner-0.6b-hf",
@@ -299,6 +312,8 @@ MANAGED_ASSETS: tuple[ManagedAssetSpec, ...] = (
         ),
         default_recommended=False,
         hf_repo_id="Qwen/Qwen3-ForcedAligner-0.6B-hf",
+        used_by_apps=("subtitle_studio",),
+        scene_tags=("aligner", "gpu"),
     ),
     ManagedAssetSpec(
         asset_id="asr-env-cpu",
@@ -316,6 +331,8 @@ MANAGED_ASSETS: tuple[ManagedAssetSpec, ...] = (
             "(zero av, zero faster-whisper, zero CUDA conflicts)."
         ),
         default_recommended=True,
+        used_by_apps=("subtitle_studio",),
+        scene_tags=("cpu", "runtime"),
     ),
     ManagedAssetSpec(
         asset_id="asr-env-torch-cuda",
@@ -333,8 +350,59 @@ MANAGED_ASSETS: tuple[ManagedAssetSpec, ...] = (
             "accelerate + safetensors + CPU sherpa-onnx VAD; zero qwen-asr, zero av, zero GPL/LGPL)."
         ),
         default_recommended=False,
+        used_by_apps=("subtitle_studio",),
+        scene_tags=("gpu", "cuda", "runtime"),
     ),
 )
+
+APP_BUNDLES: tuple[AppBundleSpec, ...] = (
+    AppBundleSpec(
+        bundle_id="subtitle-studio-cpu",
+        app_id="subtitle_studio",
+        display_name="轻量 CPU 套件",
+        description=(
+            "按序安装 FFmpeg、mpv、Silero VAD、SenseVoiceSmall INT8 与 CPU 隔离 ASR 环境，零独显即可开箱转写。"
+        ),
+        asset_ids=(
+            "ffmpeg-essentials",
+            "mpv-win64",
+            "silero-vad-v5",
+            "sensevoice-small-int8",
+            "asr-env-cpu",
+        ),
+        default_preset=True,
+    ),
+    AppBundleSpec(
+        bundle_id="subtitle-studio-gpu",
+        app_id="subtitle_studio",
+        display_name="GPU 高精度套件（Qwen3-ASR）",
+        description=(
+            "按序安装 FFmpeg、mpv、Silero VAD、Qwen3-ASR-1.7B HF 与隔离 PyTorch CUDA 环境，"
+            "适合高准确率中文/日文/多语转写。"
+        ),
+        asset_ids=(
+            "ffmpeg-essentials",
+            "mpv-win64",
+            "silero-vad-v5",
+            "qwen3-asr-1.7b-hf",
+            "asr-env-torch-cuda",
+        ),
+        default_preset=False,
+    ),
+)
+
+_APP_DISPLAY_NAMES_ZH: Mapping[str, str] = {
+    "subtitle_studio": "字幕工坊",
+    "media_forge": "媒体工坊",
+    "lingua_ocr": "划词与截图 OCR",
+    "batch_ocr": "批量离线 OCR",
+    "voice_dictation": "实时语音听写",
+    "ai_workbench": "大模型工作台",
+    "quick_chat": "快捷浮窗",
+    "snap_pin": "截图与贴图",
+    "ai_gateway": "AI 模型网关",
+    "glossary_hub": "术语库",
+}
 
 _ASSETS_BY_ID: Mapping[str, ManagedAssetSpec] = {spec.asset_id: spec for spec in MANAGED_ASSETS}
 
@@ -521,6 +589,33 @@ def list_assets(kind: AssetKind | None = None) -> tuple[ManagedAssetSpec, ...]:
     if kind is None:
         return MANAGED_ASSETS
     return tuple(spec for spec in MANAGED_ASSETS if spec.kind == kind)
+
+
+def get_app_bundles(
+    app_id: str,
+    *,
+    bundles: Sequence[AppBundleSpec] = APP_BUNDLES,
+) -> tuple[AppBundleSpec, ...]:
+    """Return declarative `AppBundleSpec` presets registered for `app_id`, default preset first."""
+    cleaned = app_id.strip()
+    if not cleaned:
+        return ()
+    matched = [bundle for bundle in bundles if bundle.app_id == cleaned]
+    matched.sort(key=lambda bundle: (not bundle.default_preset,))
+    return tuple(matched)
+
+
+def app_display_name_zh(app_id: str) -> str:
+    """Return a concise localized Chinese display name for a Wield application/module `tool_id`."""
+    cleaned = app_id.strip()
+    if not cleaned:
+        return ""
+    if cleaned in _APP_DISPLAY_NAMES_ZH:
+        return _APP_DISPLAY_NAMES_ZH[cleaned]
+    manifest = TOOL_MANIFESTS.get(cleaned)
+    if manifest is not None:
+        return manifest.display_name
+    return cleaned
 
 
 def infer_archive_format_from_url(url: str) -> AssetArchiveFormat | None:
@@ -825,6 +920,8 @@ def make_custom_hf_asset_spec(entry: CustomAsrModelEntry) -> ManagedAssetSpec:
     """Convert a persisted `CustomAsrModelEntry` into a `ManagedAssetSpec` for Model Hub & Settings."""
     validated_repo = validate_hf_repo_id(entry.hf_repo_id)
     relative_target = entry.relative_target.strip() or f"models/asr/hf/{sanitize_hf_repo_slug(validated_repo)}"
+    eng_lower = entry.engine.strip().lower()
+    scene_tags = ("hf", "gpu") if eng_lower in {"qwen3_asr_torch", "qwen3_forced_aligner"} else ("hf",)
     return ManagedAssetSpec(
         asset_id=entry.asset_id,
         kind=AssetKind.ASR_MODEL,
@@ -839,6 +936,8 @@ def make_custom_hf_asset_spec(entry: CustomAsrModelEntry) -> ManagedAssetSpec:
         description=f"User-installed Hugging Face ASR model ({validated_repo}).",
         default_recommended=False,
         hf_repo_id=validated_repo,
+        used_by_apps=("subtitle_studio",),
+        scene_tags=scene_tags,
     )
 
 
@@ -1021,6 +1120,7 @@ def validate_asr_model_dir(model_dir: Path, engine: AsrEngineKind | str) -> bool
 
 
 __all__ = [
+    "APP_BUNDLES",
     "ASSET_INSTALL_RECIPES",
     "AssetArchiveFormat",
     "AssetFileEntry",
@@ -1028,8 +1128,10 @@ __all__ = [
     "FORBIDDEN_COMPONENT_PACKAGES",
     "MANAGED_ASSETS",
     "OFFICIAL_HUGGINGFACE_BASE",
+    "app_display_name_zh",
     "build_hf_file_url",
     "detect_sherpa_engine_from_files",
+    "get_app_bundles",
     "get_asset_spec",
     "get_install_recipe",
     "infer_archive_format",

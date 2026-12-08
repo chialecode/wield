@@ -22,7 +22,7 @@ from wield.media.downloader import AssetDownloadError, ReadOnlyAssetError
 from wield.sdk.events import GatewayEvent
 from wield.sdk.model_types import AssetDownloadProgress
 from wield.tools.model_hub.controller import (
-    AssetCategory,
+    AssetKindFilter,
     HfRepoInspectState,
     HfSearchState,
     ModelHubController,
@@ -148,7 +148,9 @@ class ModelHubModule(QObject):
         self._file_picker = file_picker
         self._dir_picker = dir_picker
         self._delete_confirmer = delete_confirmer
-        self._active_category: AssetCategory = "all"
+        self._active_nav: str = "all"
+        self._active_kind_filter: AssetKindFilter = "all"
+        self._selected_bundle_by_app: dict[str, str] = {}
         self._selected_asset_id: str | None = self._controller.catalog[0].asset_id if self._controller.catalog else None
         self._selected_hf_repo_id: str | None = None
 
@@ -188,6 +190,14 @@ class ModelHubModule(QObject):
     def selected_hf_repo_id(self) -> str | None:
         return self._selected_hf_repo_id
 
+    @property
+    def active_app_id(self) -> str:
+        return self._active_nav if self._active_nav != "hf_search" else "all"
+
+    @property
+    def active_kind_filter(self) -> AssetKindFilter:
+        return self._active_kind_filter
+
     def register_on(self, main_dock: MainDockWindow) -> ModuleRegistration:
         """Register `model_hub` (`dock_only`) onto `MainDockWindow` and bind Privacy Lock."""
         reg = main_dock.register_module(
@@ -226,12 +236,14 @@ class ModelHubModule(QObject):
 
     def _wire_signals(self) -> None:
         # Left sidebar
-        self._left_sidebar.category_changed.connect(self._on_category_changed)
-        self._left_sidebar.install_essential_bundle_requested.connect(self._on_install_bundle)
-        self._left_sidebar.cancel_bundle_requested.connect(self._controller.cancel_bundle)
+        self._left_sidebar.nav_changed.connect(self._on_nav_changed)
         self._left_sidebar.refresh_requested.connect(self._on_refresh_requested)
 
-        # Main panel (catalog)
+        # Main panel (catalog, kind filter pills & dynamic app bundle strip)
+        self._main_panel.kind_filter_changed.connect(self._on_kind_filter_changed)
+        self._main_panel.bundle_preset_changed.connect(self._on_bundle_preset_changed)
+        self._main_panel.bundle_install_requested.connect(self._on_bundle_install_requested)
+        self._main_panel.bundle_cancel_requested.connect(self._controller.cancel_bundle)
         self._main_panel.asset_selected.connect(self._on_asset_selected)
         self._main_panel.download_requested.connect(self._on_download_requested)
         self._main_panel.cancel_requested.connect(self._on_cancel_requested)
@@ -269,25 +281,58 @@ class ModelHubModule(QObject):
         self._bridge.hf_download_progress_updated.connect(self._on_bridge_hf_download_progress)
 
     def _sync_all_views(self) -> None:
+        summary = self._controller.summary()
         self._main_panel.set_privacy_lock_banner(self._controller.privacy_lock)
-        self._left_sidebar.update_summary(self._controller.summary())
+        self._left_sidebar.update_summary(summary)
         self._right_sidebar.set_models_dir(
             self._controller.effective_paths.models,
             has_custom_override=bool(self._controller.config.models_dir.strip()),
         )
 
-        if self._active_category == "hf_search":
+        if self._active_nav == "hf_search":
             self._main_panel.set_view_mode("hf_search")
             self._right_sidebar.set_inspector_mode("hf_search")
             self._sync_hf_views()
             return
 
-        self._main_panel.set_view_mode("catalog")
+        app_id = self._active_nav
+        if app_id != "all" and app_id not in summary.discovered_apps:
+            app_id = "all"
+            self._active_nav = "all"
+            self._left_sidebar.set_active_nav("all", emit_signal=False)
+
+        self._main_panel.set_view_mode("catalog", app_id=app_id)
         self._right_sidebar.set_inspector_mode("asset")
 
-        states = self._controller.list_states(self._active_category)
-        if self._selected_asset_id is None and states:
-            self._selected_asset_id = states[0].spec.asset_id
+        self._main_panel.update_kind_counts(self._controller.kind_counts_for_app(app_id))
+        self._main_panel.set_kind_filter(self._active_kind_filter, emit_signal=False)
+
+        if app_id == "all":
+            self._main_panel.set_app_bundle_context(
+                "all",
+                (),
+                selected_bundle_id=None,
+                any_bundle_running=summary.bundle_running,
+            )
+        else:
+            app_bundles = self._controller.get_bundle_readiness_for_app(app_id, summary=summary)
+            valid_ids = {entry.bundle.bundle_id for entry in app_bundles}
+            chosen_bundle_id = self._selected_bundle_by_app.get(app_id)
+            if chosen_bundle_id not in valid_ids:
+                chosen_bundle_id = app_bundles[0].bundle.bundle_id if app_bundles else None
+                if chosen_bundle_id is not None:
+                    self._selected_bundle_by_app[app_id] = chosen_bundle_id
+            self._main_panel.set_app_bundle_context(
+                app_id,
+                app_bundles,
+                selected_bundle_id=chosen_bundle_id,
+                any_bundle_running=summary.bundle_running,
+            )
+
+        states = self._controller.list_states(app_id=app_id, kind_filter=self._active_kind_filter)
+        visible_ids = {st.spec.asset_id for st in states}
+        if self._selected_asset_id not in visible_ids:
+            self._selected_asset_id = states[0].spec.asset_id if states else None
 
         self._main_panel.set_assets(states, selected_asset_id=self._selected_asset_id)
 
@@ -337,7 +382,7 @@ class ModelHubModule(QObject):
         except KeyError:
             return
         self._main_panel.update_single_asset(state)
-        if self._selected_asset_id == progress.asset_id and self._active_category != "hf_search":
+        if self._selected_asset_id == progress.asset_id and self._active_nav != "hf_search":
             self._right_sidebar.set_asset(state)
 
     def _on_bridge_privacy_changed(self, enabled: bool) -> None:
@@ -410,12 +455,26 @@ class ModelHubModule(QObject):
                 has_files=has_files,
             )
 
-    def _on_category_changed(self, category: str) -> None:
-        if category in ("all", "asr_model", "vad_model", "binary_tool", "component_env", "hf_search"):
-            self._active_category = category
-        else:
-            self._active_category = "all"
+    def _on_nav_changed(self, nav_key: str) -> None:
+        cleaned = nav_key.strip() or "all"
+        self._active_nav = cleaned
         self._sync_all_views()
+
+    def _on_kind_filter_changed(self, kind: str) -> None:
+        if kind in ("all", "asr_model", "vad_model", "binary_tool", "component_env"):
+            self._active_kind_filter = kind
+        else:
+            self._active_kind_filter = "all"
+        self._sync_all_views()
+
+    def _on_bundle_preset_changed(self, bundle_id: str) -> None:
+        if self._active_nav not in ("all", "hf_search") and bundle_id.strip():
+            self._selected_bundle_by_app[self._active_nav] = bundle_id.strip()
+
+    def _on_bundle_install_requested(self, bundle_id: str) -> None:
+        if not bundle_id.strip():
+            return
+        self._controller.install_bundle(bundle_id)
 
     def _on_asset_selected(self, asset_id: str) -> None:
         self._selected_asset_id = asset_id
@@ -447,9 +506,6 @@ class ModelHubModule(QObject):
 
     def _on_refresh_requested(self) -> None:
         self._controller.refresh_all()
-
-    def _on_install_bundle(self) -> None:
-        self._controller.start_essential_bundle()
 
     def _on_download_requested(self, asset_id: str) -> None:
         self._controller.start_download(asset_id)
