@@ -17,7 +17,7 @@ Enforces all architectural boundaries:
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import contextlib
 from dataclasses import replace
 import logging
@@ -56,16 +56,27 @@ from wield.sdk.gateway_types import (
     GATEWAY_VRAM_STATUS_PATH,
     GatewayDiscovery,
 )
+from wield.tools.model_hub.controller import (
+    ModelHubListener,
+    asset_display_title,
+    format_bytes,
+    format_speed,
+)
 from wield.tools.model_hub.module import ModelHubModule
 from wield.tools.settings_center import load_legal_documents, parse_settings_category
 from wield.tools.settings_center.module import SettingsCenterModule
 from wield.tools.subtitle_studio.controller import (
     DependencyReadiness,
     HttpAsrGatewayClient,
+    asr_engine_display_name,
+    format_duration_compact,
+    format_time_hms,
     inspect_studio_dependencies,
     parse_sse_lines,
 )
 from wield.tools.subtitle_studio.module import SubtitleStudioModule
+from wield.tools.task_queue.controller import TaskQueueActions, TaskQueueItem
+from wield.tools.task_queue.module import TaskQueueModule
 from wield.ui_kit.theme import WieldTheme
 from wield.workbench.main_dock import MainDockWindow
 
@@ -109,6 +120,7 @@ class WieldDesktopShell(QObject):
     gateway_boot_failed = Signal(str)
     gateway_event_received = Signal(object)  # GatewayEvent
     vram_status_received = Signal(object)  # dict[str, object]
+    task_queue_dirty = Signal(object)
 
     def __init__(
         self,
@@ -195,8 +207,15 @@ class WieldDesktopShell(QObject):
             parent=self,
         )
 
+        self._task_queue = TaskQueueModule(
+            theme=self._theme,
+            actions=self._build_task_queue_actions(),
+            parent=self,
+        )
+
         # Register modules into MainDockWindow: Subtitle Studio first (default active).
         self._subtitle_studio.register_on(self._main_dock, position="top")
+        self._task_queue.register_on(self._main_dock, position="bottom")
         self._model_hub.register_on(self._main_dock)
         self._settings_center.register_on(self._main_dock)
         self._main_dock.activate_module("subtitle_studio")
@@ -238,9 +257,18 @@ class WieldDesktopShell(QObject):
         self._telemetry_timer.setInterval(2500)
         self._telemetry_timer.timeout.connect(self._on_telemetry_tick)
 
+        self._task_queue_refresh_timer = QTimer(self)
+        self._task_queue_refresh_timer.setSingleShot(True)
+        self._task_queue_refresh_timer.setInterval(80)
+        self._task_queue_refresh_timer.timeout.connect(self._refresh_task_queue_and_badge)
+
+        self._unsub_studio_asr_queue: Callable[[], None] | None = None
+        self._unsub_hub_queue: Callable[[], None] | None = None
+
         self._wire_host_signals()
         self._sync_subtitle_player_paths()
         self._prime_system_metrics()
+        self._refresh_task_queue_and_badge()
 
         if auto_start_gateway:
             self.start_gateway_bootstrap()
@@ -280,6 +308,10 @@ class WieldDesktopShell(QObject):
     @property
     def subtitle_studio(self) -> SubtitleStudioModule:
         return self._subtitle_studio
+
+    @property
+    def task_queue(self) -> TaskQueueModule:
+        return self._task_queue
 
     @property
     def model_hub(self) -> ModelHubModule:
@@ -355,11 +387,24 @@ class WieldDesktopShell(QObject):
         self._main_dock.window_visibility_changed.connect(self._on_window_visibility_changed)
         self._main_dock.window_minimized_changed.connect(self._on_window_minimized_changed)
         self._main_dock.active_module_changed.connect(self._on_active_module_changed)
+        self._main_dock.status_bar.jobs_clicked.connect(lambda: self._on_open_module_requested("task_queue"))
 
         self.gateway_connected.connect(self._on_gateway_connected)
         self.gateway_boot_failed.connect(self._on_gateway_boot_failed)
         self.gateway_event_received.connect(self.apply_gateway_event)
         self.vram_status_received.connect(self._apply_vram_status_snapshot)
+        self.task_queue_dirty.connect(lambda _payload=None: self._schedule_task_queue_refresh())
+
+        self._unsub_studio_asr_queue = self._subtitle_studio.controller.add_asr_state_listener(
+            lambda _state: self._emit_if_alive(self.task_queue_dirty, None)
+        )
+        self._unsub_hub_queue = self._model_hub.controller.add_listener(
+            ModelHubListener(
+                on_state_changed=lambda: self._emit_if_alive(self.task_queue_dirty, None),
+                on_progress=lambda _prog: self._emit_if_alive(self.task_queue_dirty, None),
+                on_hf_download_progress=lambda _repo, _prog: self._emit_if_alive(self.task_queue_dirty, None),
+            )
+        )
 
     def _check_studio_readiness(self) -> DependencyReadiness:
         return inspect_studio_dependencies(self._effective_paths, self._config)
@@ -397,6 +442,181 @@ class WieldDesktopShell(QObject):
         if module_id == "settings_center" and sep and sub_target:
             with contextlib.suppress(KeyError):
                 self._settings_center.select_category(parse_settings_category(sub_target))
+        elif module_id == "subtitle_studio" and sep and sub_target.lower() == "cache":
+            self._subtitle_studio.open_cache_manager()
+        elif module_id == "task_queue":
+            self._refresh_task_queue_and_badge()
+
+    # ------------------------------------------------------------------
+    # Unified Background Task Queue Aggregation (Zero Cross-Tool Imports)
+    # ------------------------------------------------------------------
+
+    def _build_task_queue_actions(self) -> TaskQueueActions:
+        return TaskQueueActions(
+            snapshot_provider=self._collect_task_queue_items,
+            cancel_task=self._cancel_task_queue_item,
+            remove_queued_tasks=self._remove_task_queue_items,
+            move_queued_task=self._move_task_queue_item,
+            clear_queued_tasks=self._clear_task_queue_pending,
+            cancel_all_tasks=self._cancel_all_background_tasks,
+            retry_task=self._retry_task_queue_item,
+            open_task_target=self._open_task_queue_target,
+            clear_history=self._subtitle_studio.controller.clear_asr_history,
+        )
+
+    def _collect_task_queue_items(self) -> list[TaskQueueItem]:
+        items: list[TaskQueueItem] = []
+
+        # 1. Active Subtitle Studio ASR job
+        studio_ctrl = self._subtitle_studio.controller
+        asr_state, active_entry, engine, model_id = studio_ctrl.active_asr_context()
+        if asr_state.active:
+            title = active_entry.display_name if active_entry is not None else (asr_state.media_key or "当前录播")
+            model_short = model_id or asr_engine_display_name(engine)
+            time_note = ""
+            if asr_state.total_ms > 0:
+                time_note = f"{format_time_hms(asr_state.processed_ms)} / {format_time_hms(asr_state.total_ms)}"
+            detail = " · ".join(p for p in (asr_state.status_text, time_note) if p)
+            items.append(
+                TaskQueueItem(
+                    task_id=f"asr:active:{asr_state.job_id or asr_state.media_key}",
+                    category="asr",
+                    state="running",
+                    title=title,
+                    subtitle=f"{asr_engine_display_name(engine)} · {model_short}",
+                    detail=detail,
+                    progress_ratio=asr_state.progress_ratio,
+                    media_key=asr_state.media_key or None,
+                    can_cancel=True,
+                    can_open=bool(asr_state.media_key),
+                )
+            )
+
+        # 2. Active Model Hub asset / HF downloads
+        hub_ctrl = self._model_hub.controller
+        for st in hub_ctrl.list_states():
+            if not st.is_active_download:
+                continue
+            prog = st.progress
+            ratio = (prog.downloaded_bytes / prog.total_bytes) if prog.total_bytes > 0 else 0.0
+            size_part = (
+                f"{format_bytes(prog.downloaded_bytes)} / {format_bytes(prog.total_bytes)}"
+                if prog.total_bytes > 0
+                else format_bytes(prog.downloaded_bytes)
+            )
+            speed_part = format_speed(prog.speed_bps) if prog.speed_bps > 0 else ""
+            detail = " · ".join(p for p in (prog.message, size_part, speed_part) if p)
+            items.append(
+                TaskQueueItem(
+                    task_id=f"download:{st.spec.asset_id}",
+                    category="download",
+                    state="running",
+                    title=asset_display_title(st.spec),
+                    subtitle=st.spec.asset_id,
+                    detail=detail,
+                    progress_ratio=max(0.0, min(1.0, ratio)),
+                    asset_id=st.spec.asset_id,
+                    can_cancel=True,
+                    can_open=True,
+                )
+            )
+
+        # 3. Queued Subtitle Studio ASR items (ordered)
+        for q_entry in studio_ctrl.list_asr_queue_entries():
+            dur_note = format_duration_compact(q_entry.duration_ms)
+            sub_parts = [p for p in (q_entry.rel_path, f"时长 {dur_note}" if dur_note != "--:--" else "") if p]
+            items.append(
+                TaskQueueItem(
+                    task_id=f"asr:queue:{q_entry.media_key}",
+                    category="asr",
+                    state="queued",
+                    title=q_entry.display_name,
+                    subtitle=" · ".join(sub_parts),
+                    detail="等待串行识别",
+                    media_key=q_entry.media_key,
+                    queue_index=q_entry.queue_index,
+                    can_remove=True,
+                    can_reorder=True,
+                    can_open=True,
+                )
+            )
+
+        # 4. In-session completed / failed / cancelled ASR history
+        for hist in studio_ctrl.list_asr_history():
+            items.append(
+                TaskQueueItem(
+                    task_id=f"asr:history:{hist.job_id}:{hist.finished_at}",
+                    category="asr",
+                    state=hist.status,
+                    title=hist.display_name,
+                    subtitle=f"{asr_engine_display_name(hist.engine)} · {hist.model_id or 'default'}",
+                    detail=hist.detail,
+                    progress_ratio=1.0 if hist.status == "completed" else 0.0,
+                    media_key=hist.media_key or None,
+                    can_retry=hist.status in {"failed", "cancelled"} and bool(hist.media_key),
+                    can_open=bool(hist.media_key),
+                    updated_at=hist.finished_at,
+                )
+            )
+
+        return items
+
+    def _cancel_task_queue_item(self, item: TaskQueueItem) -> bool:
+        if item.category == "asr":
+            return self._subtitle_studio.controller.cancel_active_transcription(clear_queue=False)
+        if item.category == "download" and item.asset_id:
+            self._model_hub.controller.cancel_download(item.asset_id)
+            return True
+        return False
+
+    def _remove_task_queue_items(self, items: Sequence[TaskQueueItem]) -> int:
+        keys = [it.media_key for it in items if it.category == "asr" and it.media_key]
+        return self._subtitle_studio.controller.remove_from_asr_queue(keys)
+
+    def _move_task_queue_item(self, item: TaskQueueItem, target_index: int | None, delta: int) -> bool:
+        if item.category != "asr" or not item.media_key:
+            return False
+        return self._subtitle_studio.controller.move_asr_queue_item(
+            item.media_key,
+            target_index=target_index,
+            delta=delta,
+        )
+
+    def _clear_task_queue_pending(self) -> int:
+        return self._subtitle_studio.controller.clear_asr_queue()
+
+    def _cancel_all_background_tasks(self) -> None:
+        self._subtitle_studio.controller.cancel_active_transcription(clear_queue=True)
+        self._subtitle_studio.controller.clear_asr_queue()
+        self._model_hub.controller.cancel_all()
+
+    def _retry_task_queue_item(self, item: TaskQueueItem) -> bool:
+        if item.category == "asr" and item.media_key:
+            return self._subtitle_studio.controller.retry_asr_media(item.media_key)
+        return False
+
+    def _open_task_queue_target(self, item: TaskQueueItem) -> None:
+        if item.category == "asr" and item.media_key:
+            self._main_dock.activate_module("subtitle_studio")
+            self._subtitle_studio.open_media(item.media_key, autoplay=False)
+        elif item.category == "download":
+            self._main_dock.activate_module("model_hub")
+
+    def _schedule_task_queue_refresh(self) -> None:
+        if self._closed or not shiboken6.isValid(self._task_queue_refresh_timer):
+            return
+        if not self._task_queue_refresh_timer.isActive():
+            self._task_queue_refresh_timer.start()
+
+    def _refresh_task_queue_and_badge(self) -> None:
+        if self._closed or not shiboken6.isValid(self._main_dock):
+            return
+        snap = self._task_queue.refresh()
+        tooltip = (
+            f"运行中 {snap.running_count} · 等待队列 {snap.queued_count} · 模型下载 {snap.download_active_count}"
+            "（点击打开任务队列管理页）"
+        )
+        self._main_dock.status_bar.set_active_jobs(snap.total_active_badge_count, tooltip=tooltip)
 
     def _on_model_hub_asset_changed(self, _asset_id: str) -> None:
         if self._closed:
@@ -466,6 +686,8 @@ class WieldDesktopShell(QObject):
             return
         if module_id == "model_hub":
             self._model_hub.controller.schedule_disk_usage_refresh()
+        elif module_id == "task_queue":
+            self._refresh_task_queue_and_badge()
 
     def _prime_system_metrics(self) -> None:
         """Prime psutil CPU delta baseline and populate initial RAM reading in <1 ms."""
@@ -941,6 +1163,18 @@ class WieldDesktopShell(QObject):
         self._closed = True
         self._stop_event.set()
         self._stop_resource_telemetry()
+        if shiboken6.isValid(self._task_queue_refresh_timer):
+            self._task_queue_refresh_timer.stop()
+        if self._unsub_studio_asr_queue is not None:
+            with contextlib.suppress(Exception):
+                self._unsub_studio_asr_queue()
+            self._unsub_studio_asr_queue = None
+        if self._unsub_hub_queue is not None:
+            with contextlib.suppress(Exception):
+                self._unsub_hub_queue()
+            self._unsub_hub_queue = None
+        with contextlib.suppress(Exception):
+            self._task_queue.close()
 
         self._persist_pane_visibility()
 

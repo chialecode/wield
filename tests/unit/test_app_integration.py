@@ -482,7 +482,7 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
     gw_pid: int | None = None
     try:
         dock = shell.main_dock
-        assert dock.registered_module_ids() == ("subtitle_studio", "model_hub", "settings_center")
+        assert dock.registered_module_ids() == ("subtitle_studio", "task_queue", "model_hub", "settings_center")
         assert dock.active_module_id == "subtitle_studio"
         assert dock.windowTitle().startswith("WIELD Dev Test")
 
@@ -538,6 +538,13 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
         shell.settings_center.open_module_requested.emit("model_hub")
         QCoreApplication.processEvents()
         assert dock.active_module_id == "model_hub"
+
+        # Clicking status bar `后台: N` opens the unified `task_queue` management page.
+        dock.status_bar.jobs_button.click()
+        QCoreApplication.processEvents()
+        assert dock.active_module_id == "task_queue"
+        dock.activate_module("model_hub")
+        QCoreApplication.processEvents()
 
         # Asset download readiness sync: placing mpv.exe & emitting asset_changed updates SubtitleStudio player path,
         # and placing an ASR model & emitting asset_changed refreshes Settings Center's installed-only ASR dropdown!

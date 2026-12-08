@@ -10,7 +10,7 @@ Architecture baseline (7 product standalone capabilities / 8 static standalone t
 6. `batch_ocr`       -> capability `batch_ocr`            (L2 `detached_and_direct`, V1)
 7. `quick_chat`      -> capability `quick_chat`           (L2 `detached_and_direct`, V1)
 
-Management modules (`ai_workbench`, `model_hub`, `settings_center`) are permanently
+Management modules (`ai_workbench`, `task_queue`, `model_hub`, `settings_center`) are permanently
 locked to `dock_only`. No runtime mutation or user-customizable standalone API exists.
 """
 
@@ -218,6 +218,21 @@ _RAW_MANIFESTS: tuple[ToolManifest, ...] = (
         uri_host=None,
         aumid_suffix="App.MainDock",
         requires_gateway="required",
+        stage="MVP-1",
+    ),
+    ToolManifest(
+        tool_id="task_queue",
+        display_name="后台任务队列",
+        category="dock_management",
+        capability_group=None,
+        standalone_mode="dock_only",
+        process_layer="L0",
+        supports_detached_window=False,
+        supports_direct_launch=False,
+        supports_cli=False,
+        uri_host=None,
+        aumid_suffix="App.MainDock",
+        requires_gateway="none",
         stage="MVP-1",
     ),
     ToolManifest(

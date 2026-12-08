@@ -47,6 +47,7 @@ EXPECTED_STANDALONE_IDS = frozenset(
 EXPECTED_DOCK_ONLY_IDS = frozenset(
     {
         "ai_workbench",
+        "task_queue",
         "model_hub",
         "settings_center",
     }

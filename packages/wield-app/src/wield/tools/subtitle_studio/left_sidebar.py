@@ -7,14 +7,12 @@ from pathlib import Path
 import threading
 
 from PySide6.QtCore import QItemSelectionModel, QModelIndex, QObject, QPoint, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QActionGroup
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QButtonGroup,
     QComboBox,
     QFileDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -106,6 +104,9 @@ class SubtitleLeftSidebar(QWidget):
     transcribe_single_requested = Signal(str)
     batch_transcribe_requested = Signal(list)
     enqueue_selected_requested = Signal(list)
+    clear_transcript_requested = Signal(str)
+    remove_media_entry_requested = Signal(str)
+    manage_cache_requested = Signal()
     scan_started = Signal(str)
     scan_finished = Signal(object)
     scan_failed = Signal(str)
@@ -127,7 +128,7 @@ class SubtitleLeftSidebar(QWidget):
         self._scan_thread: QThread | None = None
         self._scan_worker: _DirectoryScanWorker | None = None
         self._scan_cancel = threading.Event()
-        self._status_buttons: dict[TranscriptStatus | None, QPushButton] = {}
+        self._current_status_filter: TranscriptStatus | None = None
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -156,16 +157,24 @@ class SubtitleLeftSidebar(QWidget):
         return self._root_combo
 
     @property
-    def add_root_button(self) -> QPushButton:
+    def add_root_button(self) -> WieldIconButton:
         return self._add_root_btn
+
+    @property
+    def filter_button(self) -> WieldIconButton:
+        return self._filter_btn
 
     @property
     def rescan_button(self) -> WieldIconButton:
         return self._rescan_btn
 
     @property
-    def remove_root_button(self) -> WieldIconButton:
-        return self._remove_root_btn
+    def active_filter_pill(self) -> QPushButton:
+        return self._active_filter_pill
+
+    @property
+    def current_status_filter(self) -> TranscriptStatus | None:
+        return self._current_status_filter
 
     @property
     def batch_transcribe_button(self) -> QPushButton:
@@ -184,95 +193,82 @@ class SubtitleLeftSidebar(QWidget):
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
 
-        # Header
+        # Compact header toolbar: title + [Add Folder] [Filter & Manage Menu] [Rescan]
         self._header = WieldPaneHeader("录播目录", parent=self)
+        self._add_root_btn = WieldIconButton(
+            "folder_plus",
+            theme=self._theme,
+            accessible_name="添加录播目录",
+            tooltip="添加本地录播文件夹并后台扫描索引",
+            icon_size=15,
+            min_hit_size=28,
+            parent=self._header,
+        )
+        self._filter_btn = WieldIconButton(
+            "sliders",
+            theme=self._theme,
+            accessible_name="状态筛选与缓存管理",
+            tooltip="按转写状态筛选，或打开字幕缓存管理 / 移除当前录播目录",
+            checkable=True,
+            icon_size=15,
+            min_hit_size=28,
+            parent=self._header,
+        )
         self._rescan_btn = WieldIconButton(
             "refresh",
             theme=self._theme,
             accessible_name="重新扫描当前录播目录",
             tooltip="重新扫描当前录播目录",
             icon_size=15,
-            min_hit_size=32,
+            min_hit_size=28,
             parent=self._header,
         )
-        self._remove_root_btn = WieldIconButton(
-            "trash",
-            theme=self._theme,
-            accessible_name="移除当前录播目录",
-            tooltip="移除当前选中的录播目录",
-            icon_size=15,
-            min_hit_size=32,
-            object_name="WieldDangerIconButton",
-            active_attr="status_err",
-            parent=self._header,
-        )
+        self._header.add_action_widget(self._add_root_btn)
+        self._header.add_action_widget(self._filter_btn)
         self._header.add_action_widget(self._rescan_btn)
-        self._header.add_action_widget(self._remove_root_btn)
         root_layout.addWidget(self._header)
 
-        # Controls container
+        # Compact controls container (saves >50% vertical space over stacked button + chip rows)
         controls = QWidget(self)
         ctrl_layout = QVBoxLayout(controls)
-        ctrl_layout.setContentsMargins(10, 10, 10, 8)
-        ctrl_layout.setSpacing(8)
+        ctrl_layout.setContentsMargins(10, 6, 10, 6)
+        ctrl_layout.setSpacing(6)
 
-        # Root folder selector + Add folder button
+        # Compact root folder selector
         self._root_combo = QComboBox(controls)
         self._root_combo.setObjectName("SubtitleComboBox")
-        self._root_combo.setMinimumHeight(32)
+        self._root_combo.setMinimumHeight(28)
         self._root_combo.setAccessibleName("选择录播根目录")
         self._root_combo.setToolTip("切换已保存的本地录播根目录")
         ctrl_layout.addWidget(self._root_combo)
-
-        self._add_root_btn = QPushButton("+ 添加录播目录", controls)
-        self._add_root_btn.setObjectName("WieldSubtleButton")
-        self._add_root_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._add_root_btn.setMinimumSize(32, 32)
-        self._add_root_btn.setAccessibleName("添加录播目录")
-        self._add_root_btn.setToolTip("选择一个本地录播文件夹并后台扫描索引")
-        ctrl_layout.addWidget(self._add_root_btn)
 
         # Instant filename search box (150ms debounce)
         self._search_input = QLineEdit(controls)
         self._search_input.setObjectName("SubtitleSearchInput")
         self._search_input.setPlaceholderText("搜索文件名...")
         self._search_input.setClearButtonEnabled(True)
-        self._search_input.setMinimumHeight(32)
+        self._search_input.setMinimumHeight(30)
         self._search_input.setAccessibleName("搜索录播文件名")
         self._search_input.setToolTip("按文件名或相对路径实时过滤录播列表")
         ctrl_layout.addWidget(self._search_input)
 
-        # Status filter bar (2 compact rows so labels never clip even at narrow sidebar widths)
-        filter_grid = QGridLayout()
-        filter_grid.setContentsMargins(0, 0, 0, 0)
-        filter_grid.setHorizontalSpacing(4)
-        filter_grid.setVerticalSpacing(4)
-        self._status_group = QButtonGroup(self)
-        self._status_group.setExclusive(True)
-
-        for idx, (label, status_val, tip) in enumerate(STATUS_FILTER_OPTIONS):
-            chip = QPushButton(label, controls)
-            chip.setObjectName("SubtitleFilterChip")
-            chip.setCheckable(True)
-            chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            chip.setMinimumHeight(26)
-            chip.setAccessibleName(f"状态筛选：{label}")
-            chip.setToolTip(tip)
-            if status_val is None:
-                chip.setChecked(True)
-            self._status_group.addButton(chip)
-            self._status_buttons[status_val] = chip
-            chip.clicked.connect(lambda _checked=False, st=status_val: self.set_status_filter(st))
-            row = 0 if idx < 3 else 1
-            col = idx if idx < 3 else (idx - 3)
-            filter_grid.addWidget(chip, row, col)
-        ctrl_layout.addLayout(filter_grid)
-
-        # Scan / count summary line
+        # Compact single-line count + active filter pill (only shown when non-default filter active)
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(2, 0, 2, 0)
+        meta_row.setSpacing(6)
         self._status_label = QLabel("共 0 个录播", controls)
         self._status_label.setObjectName("WieldMutedText")
         self._status_label.setAccessibleName("录播数量与扫描状态")
-        ctrl_layout.addWidget(self._status_label)
+        meta_row.addWidget(self._status_label, 1)
+
+        self._active_filter_pill = QPushButton("", controls)
+        self._active_filter_pill.setObjectName("SubtitleActiveFilterPill")
+        self._active_filter_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._active_filter_pill.setVisible(False)
+        self._active_filter_pill.setAccessibleName("清除当前状态筛选")
+        self._active_filter_pill.setToolTip("点击清除状态筛选并显示全部录播")
+        meta_row.addWidget(self._active_filter_pill, 0)
+        ctrl_layout.addLayout(meta_row)
 
         root_layout.addWidget(controls)
 
@@ -317,8 +313,9 @@ class SubtitleLeftSidebar(QWidget):
 
     def _wire_signals(self) -> None:
         self._add_root_btn.clicked.connect(self._on_add_root_clicked)
+        self._filter_btn.clicked.connect(self._on_filter_button_clicked)
         self._rescan_btn.clicked.connect(self.rescan_selected_root)
-        self._remove_root_btn.clicked.connect(self._on_remove_root_clicked)
+        self._active_filter_pill.clicked.connect(lambda _checked=False: self.set_status_filter(None))
         self._root_combo.currentIndexChanged.connect(self._on_root_combo_changed)
         self._search_input.textChanged.connect(self._on_search_text_changed)
         self._list_view.clicked.connect(self._on_item_activated)
@@ -354,9 +351,41 @@ class SubtitleLeftSidebar(QWidget):
 
     def _update_root_action_buttons(self) -> None:
         has_roots = self._root_combo.count() > 1
-        selected_root_id = self._root_combo.currentData()
         self._rescan_btn.setEnabled(has_roots and not self.is_scanning)
-        self._remove_root_btn.setEnabled(selected_root_id is not None and not self.is_scanning)
+
+    def build_filter_menu(self) -> QMenu:
+        """Build the compact status-filter + library/cache management popup menu."""
+        menu = QMenu(self)
+        status_group = QActionGroup(menu)
+        status_group.setExclusive(True)
+        for label, status_val, tip in STATUS_FILTER_OPTIONS:
+            act = QAction(label, menu)
+            act.setCheckable(True)
+            act.setChecked(self._current_status_filter == status_val)
+            act.setToolTip(tip)
+            act.triggered.connect(lambda _checked=False, st=status_val: self.set_status_filter(st))
+            status_group.addAction(act)
+            menu.addAction(act)
+
+        menu.addSeparator()
+        act_cache = QAction("字幕缓存与失效记录管理...", menu)
+        act_cache.triggered.connect(lambda _checked=False: self.manage_cache_requested.emit())
+        menu.addAction(act_cache)
+
+        selected_root_id = self._root_combo.currentData()
+        act_remove_root = QAction("移除当前录播目录", menu)
+        act_remove_root.setEnabled(isinstance(selected_root_id, str) and not self.is_scanning)
+        act_remove_root.triggered.connect(lambda _checked=False: self._on_remove_root_clicked())
+        menu.addAction(act_remove_root)
+        return menu
+
+    def _on_filter_button_clicked(self) -> None:
+        # Keep button checked state anchored strictly to whether a non-default filter is active.
+        self._filter_btn.setChecked(self._current_status_filter is not None)
+        menu = self.build_filter_menu()
+        anchor = self._filter_btn.mapToGlobal(QPoint(0, self._filter_btn.height() + 2))
+        self._exec_context_menu(menu, anchor)
+        self._filter_btn.setChecked(self._current_status_filter is not None)
 
     def _on_add_root_clicked(self) -> None:
         start_dir = self._controller.config.subtitle_studio.last_opened_root or ""
@@ -488,9 +517,15 @@ class SubtitleLeftSidebar(QWidget):
         return count
 
     def set_status_filter(self, status: TranscriptStatus | None) -> int:
-        btn = self._status_buttons.get(status)
-        if btn is not None and not btn.isChecked():
-            btn.setChecked(True)
+        self._current_status_filter = status
+        self._filter_btn.setChecked(status is not None)
+        if status is None:
+            self._active_filter_pill.setVisible(False)
+            self._active_filter_pill.setText("")
+        else:
+            label = next((lbl for lbl, st, _tip in STATUS_FILTER_OPTIONS if st == status), status.value)
+            self._active_filter_pill.setText(f"{label} ×")
+            self._active_filter_pill.setVisible(True)
         count = self._model.set_filters(status=status, update_status=True)
         self._update_count_label()
         return count
@@ -561,6 +596,15 @@ class SubtitleLeftSidebar(QWidget):
         )
         act_queue = QAction("加入转写队列", menu)
         act_queue.triggered.connect(lambda _checked=False, k=entry.media_key: self.enqueue_selected_requested.emit([k]))
+        act_clear_cache = QAction("清除此录播字幕缓存", menu)
+        act_clear_cache.setEnabled(entry.segment_count > 0 or entry.transcript_status != TranscriptStatus.UNTRANSCRIBED)
+        act_clear_cache.triggered.connect(
+            lambda _checked=False, k=entry.media_key: self.clear_transcript_requested.emit(k)
+        )
+        act_remove_entry = QAction("从字幕库中移除此记录", menu)
+        act_remove_entry.triggered.connect(
+            lambda _checked=False, k=entry.media_key: self.remove_media_entry_requested.emit(k)
+        )
 
         menu.addAction(act_reveal)
         menu.addAction(act_open_dir)
@@ -568,6 +612,9 @@ class SubtitleLeftSidebar(QWidget):
         menu.addSeparator()
         menu.addAction(act_transcribe)
         menu.addAction(act_queue)
+        menu.addSeparator()
+        menu.addAction(act_clear_cache)
+        menu.addAction(act_remove_entry)
         return menu
 
     def _exec_context_menu(self, menu: QMenu, global_pos: QPoint) -> None:

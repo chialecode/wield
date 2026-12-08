@@ -9,13 +9,16 @@ readiness checks, and SRT/TXT export logic run and test cleanly on headless Linu
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 import contextlib
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 import json
 import logging
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -28,11 +31,13 @@ import httpx
 from wield.core.config import ConfigManager, WieldConfig
 from wield.core.media_store import (
     DEFAULT_MEDIA_EXTENSIONS,
+    CachedTranscriptEntry,
     LibraryRoot,
     MediaSortField,
     MediaStore,
     ScannedMediaRecord,
     ScanResult,
+    SubtitleCacheSummary,
     export_srt,
     export_txt,
     find_segment_in_list,
@@ -873,6 +878,34 @@ class AsrStateSnapshot:
     status_text: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class AsrQueueEntry:
+    """Point-in-time snapshot of one pending recording inside the serial ASR queue."""
+
+    queue_index: int
+    media_key: str
+    display_name: str
+    rel_path: str
+    duration_ms: int | None
+    transcript_status: TranscriptStatus
+    segment_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class AsrTaskHistoryEntry:
+    """In-session completion/failure/cancellation record for the Task Queue view."""
+
+    job_id: str
+    media_key: str
+    display_name: str
+    engine: AsrEngineKind
+    model_id: str
+    status: Literal["completed", "failed", "cancelled"]
+    segment_count: int = 0
+    detail: str = ""
+    finished_at: str = ""
+
+
 class SubtitleStudioController:
     """Framework-agnostic orchestrator for Subtitle Studio library, playback, ASR, search, and export."""
 
@@ -931,6 +964,7 @@ class SubtitleStudioController:
         self._asr_language_override: str | None = None
         self._asr_prompt: str = ""
         self._asr_queue: list[str] = []
+        self._asr_history: deque[AsrTaskHistoryEntry] = deque(maxlen=200)
         self._job_media_keys: dict[str, str] = {}
         self._asr_state = AsrStateSnapshot()
         self._last_event_sequence: int = 0
@@ -1769,9 +1803,290 @@ class SubtitleStudioController:
         atomic_write_text(target, content)
         return target
 
+    def export_media_subtitles(
+        self,
+        media_key: str,
+        output_path: Path | None = None,
+        *,
+        fmt: ExportFormat = "srt",
+        include_timestamps: bool = False,
+    ) -> Path:
+        """Export any indexed recording's cached subtitles (works even if its source video was deleted)."""
+        with self._borrow_media_store() as store:
+            entry = store.get_media_file(media_key)
+            segments = store.get_segments(media_key)
+        if fmt == "srt":
+            content = export_srt(segments)
+            suffix = ".srt"
+        elif fmt == "txt":
+            content = export_txt(segments, include_timestamps=include_timestamps)
+            suffix = ".txt"
+        else:
+            raise ValueError(f"Unsupported subtitle export format: {fmt!r}")
+        if output_path is None:
+            out_dir = default_export_dir(self._paths)
+            stem = Path(entry.display_name).stem if entry is not None else "subtitles"
+            target = out_dir / f"{stem}{suffix}"
+        else:
+            target = Path(output_path)
+        atomic_write_text(target, content)
+        return target
+
+    # ------------------------------------------------------------------
+    # Subtitle Cache Inspection, Orphan Cleanup & Database Compaction
+    # ------------------------------------------------------------------
+
+    def summarize_subtitle_cache(self) -> SubtitleCacheSummary:
+        cache_dir = self._paths.cache if self._paths is not None else None
+        with self._borrow_media_store() as store:
+            return store.summarize_subtitle_cache(cache_dir=cache_dir)
+
+    def list_cached_transcripts(
+        self,
+        *,
+        only_missing_source: bool = False,
+        include_empty_missing: bool = False,
+    ) -> list[CachedTranscriptEntry]:
+        with self._borrow_media_store() as store:
+            return store.list_cached_transcripts(
+                only_missing_source=only_missing_source,
+                include_empty_missing=include_empty_missing,
+            )
+
+    def clear_media_transcript(self, media_key: str) -> int:
+        """Delete cached subtitles for `media_key` while keeping its `media_files` row."""
+        with self._borrow_media_store() as store:
+            deleted = store.clear_transcript(media_key)
+            refreshed = store.get_media_file(media_key)
+        reloaded: tuple[MediaFileEntry, Path | None] | None = None
+        with self._lock:
+            if media_key == self._current_media_key:
+                self._current_segments = []
+                self._active_segment_index = -1
+                if refreshed is not None:
+                    self._current_media = refreshed
+                    reloaded = (refreshed, self._current_media_path)
+        if reloaded is not None:
+            for cb in list(self._media_loaded_listeners):
+                cb(reloaded[0], reloaded[1], [])
+        self._emit_library_changed()
+        return deleted
+
+    def delete_media_entries(self, media_keys: Sequence[str]) -> int:
+        """Delete indexed media rows and cascaded subtitle caches, pruning them from pending ASR queue."""
+        target_set = {k for k in media_keys if k}
+        if not target_set:
+            return 0
+        queue_changed = False
+        with self._lock:
+            before_q = len(self._asr_queue)
+            self._asr_queue = [k for k in self._asr_queue if k not in target_set]
+            queue_changed = len(self._asr_queue) != before_q
+            if queue_changed:
+                self._asr_state = replace(self._asr_state, queue_length=len(self._asr_queue))
+        with self._borrow_media_store() as store:
+            deleted = store.delete_media_entries(list(target_set))
+        with self._lock:
+            if self._current_media_key in target_set:
+                self._current_media_key = None
+                self._current_media = None
+                self._current_media_path = None
+                self._current_segments = []
+                self._active_segment_index = -1
+        self._emit_library_changed()
+        if queue_changed:
+            self._emit_asr_state()
+        return deleted
+
+    def purge_missing_source_media(
+        self,
+        *,
+        media_keys: Sequence[str] | None = None,
+        vacuum: bool = False,
+    ) -> int:
+        """Remove missing-source entries (and their orphaned subtitle caches) with optional `VACUUM`."""
+        with self._borrow_media_store() as store:
+            missing = store.list_cached_transcripts(only_missing_source=True, include_empty_missing=True)
+        missing_keys = {item.media_key for item in missing}
+        targets = [k for k in media_keys if k in missing_keys] if media_keys is not None else list(missing_keys)
+        if not targets:
+            return 0
+        deleted = self.delete_media_entries(targets)
+        if vacuum and deleted > 0:
+            self.compact_subtitle_database()
+        return deleted
+
+    def compact_subtitle_database(self) -> tuple[int, int]:
+        """Checkpoint WAL and run `VACUUM` on `workspace.db` to reclaim freed disk space."""
+        with self._borrow_media_store() as store:
+            return store.compact_database()
+
+    def clear_temp_cache_dir(self) -> int:
+        """Remove temporary files inside `paths.cache` without touching models, envs, or `workspace.db`."""
+        if self._paths is None:
+            return 0
+        cache_dir = self._paths.cache.resolve()
+        if not cache_dir.is_dir():
+            return 0
+        reclaimed = 0
+        try:
+            entries = list(cache_dir.iterdir())
+        except OSError:
+            return 0
+        for child in entries:
+            try:
+                resolved = child.resolve()
+                if not resolved.is_relative_to(cache_dir):
+                    continue
+                if child.is_symlink() or child.is_file():
+                    reclaimed += max(0, int(child.stat().st_size)) if child.is_file() else 0
+                    child.unlink(missing_ok=True)
+                elif child.is_dir():
+                    for sub in child.rglob("*"):
+                        if sub.is_file() and not sub.is_symlink():
+                            with contextlib.suppress(OSError):
+                                reclaimed += max(0, int(sub.stat().st_size))
+                    shutil.rmtree(child, ignore_errors=True)
+            except OSError:
+                continue
+        return reclaimed
+
     # ------------------------------------------------------------------
     # Serial Offline ASR Queue & Live SSE Streaming Ingestion
     # ------------------------------------------------------------------
+
+    def _record_asr_history(
+        self,
+        *,
+        job_id: str,
+        media_key: str,
+        status: Literal["completed", "failed", "cancelled"],
+        segment_count: int = 0,
+        detail: str = "",
+        display_name: str = "",
+    ) -> None:
+        resolved_name = display_name
+        if not resolved_name and media_key:
+            with contextlib.suppress(Exception), self._borrow_media_store() as store:
+                entry = store.get_media_file(media_key)
+                if entry is not None:
+                    resolved_name = entry.display_name
+        finished_utc = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        with self._lock:
+            self._asr_history.appendleft(
+                AsrTaskHistoryEntry(
+                    job_id=job_id or f"asr-{uuid.uuid4().hex[:8]}",
+                    media_key=media_key,
+                    display_name=resolved_name or media_key or "未命名录播",
+                    engine=self._active_asr_engine,
+                    model_id=self._active_asr_model_id,
+                    status=status,
+                    segment_count=max(0, int(segment_count)),
+                    detail=detail,
+                    finished_at=finished_utc,
+                )
+            )
+
+    def active_asr_context(self) -> tuple[AsrStateSnapshot, MediaFileEntry | None, AsrEngineKind, str]:
+        """Return `(asr_state, active_media_entry, active_engine, active_model_id)` for task queue UI."""
+        with self._lock:
+            snap = self._asr_state
+            active_key = self._active_asr_media_key or snap.media_key
+            engine = self._active_asr_engine
+            model_id = self._active_asr_model_id
+        entry: MediaFileEntry | None = None
+        if snap.active and active_key:
+            with contextlib.suppress(Exception), self._borrow_media_store() as store:
+                entry = store.get_media_file(active_key)
+        return snap, entry, engine, model_id
+
+    def list_asr_queue_entries(self) -> list[AsrQueueEntry]:
+        """Return ordered metadata for every pending recording in the serial ASR queue."""
+        with self._lock:
+            queued_keys = list(self._asr_queue)
+        if not queued_keys:
+            return []
+        with self._borrow_media_store() as store:
+            entries_map = store.get_media_files_by_keys(queued_keys)
+        out: list[AsrQueueEntry] = []
+        for idx, key in enumerate(queued_keys):
+            entry = entries_map.get(key)
+            out.append(
+                AsrQueueEntry(
+                    queue_index=idx,
+                    media_key=key,
+                    display_name=entry.display_name if entry is not None else key,
+                    rel_path=entry.rel_path if entry is not None else "",
+                    duration_ms=entry.duration_ms if entry is not None else None,
+                    transcript_status=entry.transcript_status if entry is not None else TranscriptStatus.UNTRANSCRIBED,
+                    segment_count=entry.segment_count if entry is not None else 0,
+                )
+            )
+        return out
+
+    def list_asr_history(self) -> list[AsrTaskHistoryEntry]:
+        with self._lock:
+            return list(self._asr_history)
+
+    def clear_asr_history(self) -> None:
+        with self._lock:
+            self._asr_history.clear()
+        self._emit_asr_state()
+
+    def remove_from_asr_queue(self, media_keys: Sequence[str]) -> int:
+        """Remove specified pending `media_keys` from the serial ASR queue without interrupting active job."""
+        target_set = {k for k in media_keys if k}
+        if not target_set:
+            return 0
+        with self._lock:
+            before = len(self._asr_queue)
+            self._asr_queue = [k for k in self._asr_queue if k not in target_set]
+            removed = before - len(self._asr_queue)
+            if removed > 0:
+                self._asr_state = replace(self._asr_state, queue_length=len(self._asr_queue))
+        if removed > 0:
+            self._emit_asr_state()
+        return removed
+
+    def move_asr_queue_item(
+        self,
+        media_key: str,
+        *,
+        target_index: int | None = None,
+        delta: int = 0,
+    ) -> bool:
+        """Reorder a pending ASR item by absolute `target_index` (e.g. `0` for top) or relative `delta`."""
+        with self._lock:
+            if media_key not in self._asr_queue:
+                return False
+            cur_idx = self._asr_queue.index(media_key)
+            if target_index is not None:
+                dst = max(0, min(len(self._asr_queue) - 1, int(target_index)))
+            else:
+                dst = max(0, min(len(self._asr_queue) - 1, cur_idx + int(delta)))
+            if dst == cur_idx:
+                return False
+            self._asr_queue.pop(cur_idx)
+            self._asr_queue.insert(dst, media_key)
+        self._emit_asr_state()
+        return True
+
+    def clear_asr_queue(self) -> int:
+        """Remove all pending items from the serial ASR queue while letting any active job finish."""
+        with self._lock:
+            cleared = len(self._asr_queue)
+            if cleared == 0:
+                return 0
+            self._asr_queue.clear()
+            self._asr_state = replace(self._asr_state, queue_length=0)
+        self._emit_asr_state()
+        return cleared
+
+    def retry_asr_media(self, media_key: str, *, start_sse: bool = True) -> bool:
+        """Re-enqueue (or immediately start if idle) a failed/cancelled recording."""
+        if not media_key:
+            return False
+        return self.enqueue_batch_transcription([media_key], start_sse=start_sse) > 0
 
     def start_transcription(
         self,
@@ -1786,8 +2101,17 @@ class SubtitleStudioController:
         """Submit an offline ASR job to the L1 gateway for `media_key` (or active media)."""
         with self._lock:
             target_key = media_key if media_key is not None else self._current_media_key
+            active_job = self._active_asr_job_id
+            active_key = self._active_asr_media_key
         if not target_key:
             self._emit_error("请先从左侧录播目录选择一个音视频文件")
+            return None
+
+        # Never clobber an already running ASR job: deduplicate same file or safely enqueue another file.
+        if active_job is not None:
+            if target_key == active_key:
+                return active_job
+            self.enqueue_batch_transcription([target_key], engine=engine, start_sse=start_sse)
             return None
 
         if not self._injected_gateway:
@@ -1901,15 +2225,27 @@ class SubtitleStudioController:
         media_keys: Sequence[str],
         *,
         engine: AsrEngineKind | None = None,
+        skip_completed: bool = False,
         start_sse: bool = True,
     ) -> int:
         """Append media keys to the serial offline ASR queue and start if idle."""
+        candidates = list(media_keys)
+        if skip_completed and candidates:
+            with self._borrow_media_store() as store:
+                existing_map = store.get_media_files_by_keys(candidates)
+            candidates = [
+                k
+                for k in candidates
+                if (entry := existing_map.get(k)) is None
+                or (entry.transcript_status != TranscriptStatus.COMPLETED and entry.segment_count <= 0)
+            ]
+
         added = 0
         with self._lock:
             existing = set(self._asr_queue)
             if self._active_asr_media_key:
                 existing.add(self._active_asr_media_key)
-            for key in media_keys:
+            for key in candidates:
                 if key and key not in existing:
                     self._asr_queue.append(key)
                     existing.add(key)
@@ -1974,6 +2310,13 @@ class SubtitleStudioController:
                 total_ms=0,
                 queue_length=len(self._asr_queue),
                 status_text="已取消字幕识别",
+            )
+        if media_key is not None:
+            self._record_asr_history(
+                job_id=job_id,
+                media_key=media_key,
+                status="cancelled",
+                detail="用户手动取消",
             )
         self._emit_library_changed()
         self._emit_asr_state()
@@ -2114,6 +2457,14 @@ class SubtitleStudioController:
                     queue_length=len(self._asr_queue),
                     status_text=f"字幕识别完成（{payload.segment_count} 条）",
                 )
+            self._record_asr_history(
+                job_id=payload.job_id,
+                media_key=media_key,
+                status="completed",
+                segment_count=payload.segment_count,
+                detail=f"识别完成（{payload.segment_count} 条字幕）",
+                display_name=refreshed_completed.display_name if refreshed_completed is not None else "",
+            )
             self._emit_library_changed()
             self._emit_asr_state()
             self._advance_asr_queue(start_sse=False)
@@ -2144,6 +2495,13 @@ class SubtitleStudioController:
                     queue_length=len(self._asr_queue),
                     status_text="已取消字幕识别" if payload.cancelled else f"识别失败：{payload.error_message}",
                 )
+            self._record_asr_history(
+                job_id=payload.job_id,
+                media_key=media_key,
+                status="cancelled" if payload.cancelled else "failed",
+                detail="已取消" if payload.cancelled else (payload.error_message or "离线字幕识别失败"),
+                display_name=refreshed_failed.display_name if refreshed_failed is not None else "",
+            )
             self._emit_library_changed()
             self._emit_asr_state()
             if not payload.cancelled:
@@ -2182,7 +2540,9 @@ class SubtitleStudioController:
 __all__ = [
     "ASR_ENGINE_DISPLAY_NAMES",
     "AsrGatewayClient",
+    "AsrQueueEntry",
     "AsrStateSnapshot",
+    "AsrTaskHistoryEntry",
     "DEFAULT_MODEL_ID_BY_ENGINE",
     "DEFAULT_STEP_MS",
     "DependencyReadiness",

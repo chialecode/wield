@@ -453,13 +453,16 @@ class GlobalStatusBar(QFrame):
         if active_slots:
             self.set_active_model(", ".join(active_slots))
 
-    def set_active_jobs(self, count: int) -> None:
-        """Update active background job queue counter."""
+    def set_active_jobs(self, count: int, *, tooltip: str | None = None) -> None:
+        """Update active background job queue counter and optional breakdown tooltip."""
         clamped = max(0, int(count))
         self._active_job_count = clamped
         self._jobs_button.setText(f"后台: {clamped}")
         self._jobs_button.setProperty("hasActiveJobs", clamped > 0)
-        self._jobs_button.setAccessibleName(f"后台活跃任务：{clamped}")
+        self._jobs_button.setAccessibleName(f"后台活跃与排队任务：{clamped}（点击打开任务队列）")
+        self._jobs_button.setToolTip(
+            tooltip if tooltip else f"当前后台活跃与排队任务：{clamped}（点击打开任务队列管理页）"
+        )
         repolish_widget(self._jobs_button)
 
     def apply_gateway_event(self, event: GatewayEvent) -> None:
