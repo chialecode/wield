@@ -12,13 +12,15 @@ from wield.core.db import (
     LATEST_SCHEMA_VERSION,
     SCHEMA_V1_STATEMENTS,
     SchemaMigration,
+    SchemaMigrationError,
     close_workspace_connection,
     get_schema_version,
     migrate_workspace_db,
     open_workspace_connection,
+    write_transaction,
 )
 from wield.core.glossary_store import GlossaryStore
-from wield.core.media_store import MediaStore
+from wield.core.media_store import MediaStore, compute_media_key
 from wield.sdk.glossary_types import GlossaryCategory, GlossaryEntry
 from wield.sdk.media_types import AsrEngineKind, TranscriptSegment, TranscriptStatus
 
@@ -222,3 +224,43 @@ def test_glossary_store_crud_smart_dedup_merge_and_cascade_bindings(tmp_path: Pa
                 VALUES ('ent:orphan', 'glos:missing', 'custom', 'x', '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z')
                 """
             )
+
+
+def test_media_and_root_delete_triggers_clean_orphan_bindings_and_reject_future_schema(tmp_path: Path) -> None:
+    """Deleting media_files/library_roots cascades bindings via triggers; future user_version is rejected."""
+    db_path = tmp_path / "triggers.db"
+    lib_dir = tmp_path / "anime"
+    lib_dir.mkdir()
+    ep = lib_dir / "ep01.mp4"
+    ep.write_bytes(b"mp4")
+
+    with MediaStore(db_path) as mstore, GlossaryStore(db_path) as gstore:
+        scan = mstore.scan_directory(lib_dir, label="Anime")
+        media_key = compute_media_key(ep.resolve())
+        assert mstore.get_media_file(media_key) is not None
+
+        gset = gstore.create_glossary("触发器清理测试")
+        gstore.bind_glossary("media", media_key, gset.glossary_id)
+        gstore.bind_glossary("root", scan.root_id, gset.glossary_id)
+        assert len(gstore.list_bindings(scope_kind="media", scope_key=media_key)) == 1
+        assert len(gstore.list_bindings(scope_kind="root", scope_key=scan.root_id)) == 1
+
+        # Deleting the media file removes its media-scoped binding automatically.
+        assert mstore.delete_media_file(media_key) is True
+        assert gstore.list_bindings(scope_kind="media", scope_key=media_key) == []
+        # Root binding remains intact until the root is removed.
+        assert len(gstore.list_bindings(scope_kind="root", scope_key=scan.root_id)) == 1
+
+        # Removing the library root removes its root-scoped binding automatically.
+        assert mstore.remove_library_root(scan.root_id) is True
+        assert gstore.list_bindings(scope_kind="root", scope_key=scan.root_id) == []
+
+    # Passing an existing connection with user_version > LATEST_SCHEMA_VERSION must raise SchemaMigrationError.
+    future_conn = open_workspace_connection(":memory:")
+    try:
+        with write_transaction(future_conn) as cur:
+            cur.execute(f"PRAGMA user_version = {LATEST_SCHEMA_VERSION + 5};")
+        with pytest.raises(SchemaMigrationError, match="refusing to downgrade"):
+            GlossaryStore(future_conn, owns_connection=False)
+    finally:
+        future_conn.close()

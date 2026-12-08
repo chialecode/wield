@@ -221,7 +221,7 @@ class GlossaryStore:
         if isinstance(db_path_or_conn, sqlite3.Connection):
             self._conn = db_path_or_conn
             self._owns_connection = False if owns_connection is None else owns_connection
-            if get_schema_version(self._conn) < LATEST_SCHEMA_VERSION:
+            if get_schema_version(self._conn) != LATEST_SCHEMA_VERSION:
                 migrate_workspace_db(self._conn)
         else:
             self._conn = open_workspace_connection(

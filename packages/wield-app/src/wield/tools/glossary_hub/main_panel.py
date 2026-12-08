@@ -418,6 +418,7 @@ class GlossaryHubMainPanel(QWidget):
         self._has_active_glossary = False
         self._repopulating = False
         self._row_entry_ids: list[str] = []
+        self._row_source_terms: list[str] = []
         self._search_results: list[BangumiSubjectSummary] = []
 
         self.setObjectName("GlossaryHubMainPanel")
@@ -911,6 +912,7 @@ class GlossaryHubMainPanel(QWidget):
         self._repopulating = True
         try:
             self._row_entry_ids = [entry.entry_id for entry in entries]
+            self._row_source_terms = [entry.source_term for entry in entries]
             self._table.setRowCount(len(entries))
             for row_idx, entry in enumerate(entries):
                 # Col 0: Enabled checkbox item
@@ -1001,7 +1003,15 @@ class GlossaryHubMainPanel(QWidget):
         elif col == COL_SOURCE:
             text = item.text().strip()
             if text:
+                if row < len(self._row_source_terms):
+                    self._row_source_terms[row] = text
                 self.entry_edited.emit(entry_id, {"source_term": text})
+            elif row < len(self._row_source_terms):
+                self._repopulating = True
+                try:
+                    item.setText(self._row_source_terms[row])
+                finally:
+                    self._repopulating = False
         elif col == COL_READING_ALIASES:
             reading, aliases = parse_reading_aliases_cell(item.text())
             self.entry_edited.emit(entry_id, {"reading": reading, "aliases": aliases})

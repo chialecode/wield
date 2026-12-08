@@ -2045,7 +2045,8 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         module.controller._config.asr.default_model_id = "qwen3-asr-1.7b-hf"
         module.refresh_readiness()
         qapp.processEvents()
-        # Issue #54: AsrHotwordsDialog glossary binding selector & "管理术语库..." button
+        # Issue #54: AsrHotwordsDialog multi-scope binding preservation, live summary, standalone file
+        # isolation (root_id=None must NOT inherit roots[0]), and "管理术语库..." routing!
         from wield.core.glossary_store import GlossaryStore
         from wield.sdk.glossary_types import GlossaryCategory
 
@@ -2057,15 +2058,60 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
             aliases=("ともりん",),
             category=GlossaryCategory.CHARACTER,
         )
+        g_root_only = gstore_gui.create_glossary("目录术语集")
+        gstore_gui.add_entry(
+            g_root_only.glossary_id,
+            source_term="迷子集会",
+            category=GlossaryCategory.CUSTOM,
+        )
         module.controller._glossary_store = gstore_gui
-        module.refresh_glossaries()
+        module.open_media(radio_key, autoplay=False)
         qapp.processEvents()
 
+        # Verify standalone file (root_id=None) does NOT inherit RootA's bound glossary in UI or ASR!
+        standalone_clip = tmp_path / "standalone_outside_roots.mp4"
+        standalone_clip.write_bytes(b"mp4")
+        standalone_entry = store.register_media_file(standalone_clip)
+        root_dir_a = tmp_path / "bound_root_a"
+        root_dir_a.mkdir()
+        (root_dir_a / "root_ep.mp4").write_bytes(b"mp4")
+        scan_a = store.scan_directory(root_dir_a, label="RootA")
+        module._on_roots_changed(store.list_library_roots())
+        module.controller.set_single_bound_glossary("root", scan_a.root_id, g_root_only.glossary_id)
+        module.controller.set_asr_prompt("")
+        assert module.open_media(standalone_entry.media_key, autoplay=False) is not None
+        qapp.processEvents()
+        # standalone_entry has root_id=None, so RootA binding MUST NOT leak into UI or ASR!
+        assert module.controller.media_root_id_for(standalone_entry.media_key) is None
+        assert module.controller.bound_glossary_prompt == ""
+        assert module.bottom_bar.hotwords_button.text() == "热词"
+
+        # Now open media inside RootA so both media & root scopes are active in AsrHotwordsDialog!
+        root_ep_key = compute_media_key((root_dir_a / "root_ep.mp4").resolve())
+        assert module.open_media(root_ep_key, autoplay=False) is not None
+        qapp.processEvents()
+        assert module.bottom_bar.hotwords_button.text() == "热词•"
+
         bind_dlg = module.bottom_bar.build_hotwords_dialog()
-        assert bind_dlg.glossary_combo.count() == 2  # "不绑定术语集" + g_gui
+        assert bind_dlg.scope_combo.count() == 2  # media + root
+        assert bind_dlg.glossary_combo.count() == 3  # none + g_gui + g_root_only
         assert "SubtitleHotwordsCombo:focus" in bind_dlg.styleSheet()
-        bind_dlg.glossary_combo.setCurrentIndex(1)
-        assert bind_dlg.binding_modified is True
+        # Select g_gui on "media" scope -> live summary updates immediately!
+        media_g_idx = bind_dlg.glossary_combo.findData(g_gui.glossary_id)
+        assert media_g_idx >= 1
+        bind_dlg.glossary_combo.setCurrentIndex(media_g_idx)
+        assert "电台绑定测试集" in bind_dlg.bound_summary_label.text()
+        assert bind_dlg.modified_bindings() == {"media": g_gui.glossary_id}
+        # Switch to "root" scope without changing it -> "media" modification must NOT be dropped and
+        # unchanged "root" must NOT appear in modified_bindings()!
+        root_scope_idx = bind_dlg.scope_combo.findData("root")
+        assert root_scope_idx >= 0
+        bind_dlg.scope_combo.setCurrentIndex(root_scope_idx)
+        assert bind_dlg.selected_glossary_id() == g_root_only.glossary_id
+        assert bind_dlg.modified_bindings() == {"media": g_gui.glossary_id}
+        # Switch back to "media" -> pending selection is still preserved!
+        media_scope_idx = bind_dlg.scope_combo.findData("media")
+        bind_dlg.scope_combo.setCurrentIndex(media_scope_idx)
         assert bind_dlg.selected_glossary_id() == g_gui.glossary_id
         # Clicking "管理术语库..." sets open_glossary_hub_requested
         bind_dlg.open_glossary_hub_button.click()
@@ -2081,6 +2127,7 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         assert module.bottom_bar.hotwords_button.text() == "热词•"
         assert "电台绑定测试集" in module.bottom_bar.hotwords_button.toolTip()
         module.controller.set_single_bound_glossary("media", radio_key, None)
+        module.controller.set_single_bound_glossary("root", scan_a.root_id, None)
         module.controller._glossary_store = None
         module.refresh_glossaries()
         qapp.processEvents()

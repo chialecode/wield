@@ -72,6 +72,18 @@ def test_extract_infobox_fields_parses_cn_kana_romaji_and_split_nicknames() -> N
     assert fields.reading == "ようみや ひな"
     assert fields.aliases == ("Youmiya Hina", "羊ちゃん", "ひなちゃん", "小羊")
 
+    # Top-level mixed-case "Romaji" and list-valued cn/kana/romaji fallback
+    list_infobox = [
+        {"key": "简体中文名", "value": [{"v": "高松灯"}]},
+        {"key": "纯假名", "value": [{"v": "たかまつ ともり"}]},
+        {"key": "Romaji", "value": [{"v": "Takamatsu Tomori"}]},
+    ]
+    fields2 = extract_infobox_fields(list_infobox, primary_name="高松燈")
+    assert fields2.cn_name == "高松灯"
+    assert fields2.reading == "たかまつ ともり"
+    romaji_only = extract_infobox_fields([{"key": "Romaji", "value": "Takamatsu Tomori"}], primary_name="高松燈")
+    assert romaji_only.reading == "Takamatsu Tomori"
+
 
 def test_bangumi_client_privacy_lock_blocks_non_loopback_with_zero_bytes() -> None:
     transport_calls: list[str] = []

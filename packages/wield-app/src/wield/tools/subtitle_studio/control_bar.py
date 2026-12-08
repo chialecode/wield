@@ -221,9 +221,14 @@ class AsrHotwordsDialog(QDialog):
         self._available_glossaries = list(available_glossaries)
         self._media_bound_ids = list(media_bound_glossary_ids)
         self._root_bound_ids = list(root_bound_glossary_ids)
+        self._initial_by_scope: dict[GlossaryScopeKind, str | None] = {
+            "media": self._media_bound_ids[0] if self._media_bound_ids else None,
+            "root": self._root_bound_ids[0] if self._root_bound_ids else None,
+        }
+        self._pending_by_scope: dict[GlossaryScopeKind, str | None] = dict(self._initial_by_scope)
+        self._dirty_scopes: set[GlossaryScopeKind] = set()
         self._has_current_media = bool(has_current_media)
         self._has_current_root = bool(has_current_root)
-        self._binding_modified = False
         self._open_glossary_hub_requested = False
         self._syncing_glossary_ui = False
 
@@ -456,7 +461,15 @@ class AsrHotwordsDialog(QDialog):
 
     @property
     def binding_modified(self) -> bool:
-        return self._binding_modified
+        return bool(self._dirty_scopes)
+
+    def modified_bindings(self) -> dict[GlossaryScopeKind, str | None]:
+        """Return `{scope_kind: glossary_id | None}` for every scope whose binding was changed."""
+        result: dict[GlossaryScopeKind, str | None] = {}
+        for scope in ("media", "root"):
+            if scope in self._dirty_scopes:
+                result[scope] = self._pending_by_scope[scope]
+        return result
 
     @property
     def open_glossary_hub_requested(self) -> bool:
@@ -485,15 +498,20 @@ class AsrHotwordsDialog(QDialog):
     def _on_glossary_combo_changed(self, _index: int) -> None:
         if self._syncing_glossary_ui:
             return
-        self._binding_modified = True
+        scope = self.selected_binding_scope()
+        chosen = self.selected_glossary_id()
+        self._pending_by_scope[scope] = chosen
+        if chosen != self._initial_by_scope[scope]:
+            self._dirty_scopes.add(scope)
+        else:
+            self._dirty_scopes.discard(scope)
         self._refresh_bound_summary()
 
     def _sync_glossary_selection_for_scope(self) -> None:
         self._syncing_glossary_ui = True
         try:
             scope = self.selected_binding_scope()
-            bound_ids = self._root_bound_ids if scope == "root" else self._media_bound_ids
-            target_id = bound_ids[0] if bound_ids else ""
+            target_id = self._pending_by_scope.get(scope) or ""
             idx = self._glossary_combo.findData(target_id)
             self._glossary_combo.setCurrentIndex(idx if idx >= 0 else 0)
         finally:
@@ -506,12 +524,12 @@ class AsrHotwordsDialog(QDialog):
             return
         name_map = {g.glossary_id: g.name for g in self._available_glossaries}
         parts: list[str] = []
-        if self._media_bound_ids:
-            names = "、".join(name_map.get(gid, gid) for gid in self._media_bound_ids)
-            parts.append(f"单文件已绑定：{names}")
-        if self._root_bound_ids:
-            names = "、".join(name_map.get(gid, gid) for gid in self._root_bound_ids)
-            parts.append(f"目录已绑定：{names}")
+        media_gid = self._pending_by_scope.get("media")
+        if media_gid:
+            parts.append(f"单文件已绑定：{name_map.get(media_gid, media_gid)}")
+        root_gid = self._pending_by_scope.get("root")
+        if root_gid:
+            parts.append(f"目录已绑定：{name_map.get(root_gid, root_gid)}")
         if parts:
             self._bound_summary_label.setText(" · ".join(parts))
         else:
@@ -1106,8 +1124,9 @@ class SubtitleControlBar(QFrame):
             return False
         if code != int(QDialog.DialogCode.Accepted):
             return False
-        if dlg.binding_modified and dlg.scope_combo.isEnabled():
-            self.glossary_binding_changed.emit(dlg.selected_binding_scope(), dlg.selected_glossary_id())
+        if dlg.scope_combo.isEnabled():
+            for scope_kind, glossary_id in dlg.modified_bindings().items():
+                self.glossary_binding_changed.emit(scope_kind, glossary_id)
         updated = dlg.prompt_text()
         self.set_asr_prompt(updated)
         self.asr_prompt_changed.emit(updated)

@@ -708,23 +708,29 @@ class SubtitleStudioModule(QObject):
         available = self._controller.list_available_glossaries()
         media_key = self._controller.current_media_key
         media_entry = self._controller.current_media
-        root_id = self._controller.media_root_id_for(media_key) if media_key else None
-        if root_id is None:
-            roots = self._controller.list_library_roots()
-            if roots:
-                root_id = roots[0].root_id
+        media_root_id = self._controller.media_root_id_for(media_key) if media_key else None
+
+        # Only fall back to roots[0] as a dialog scope when NO media file is loaded;
+        # standalone files (media_key present, media_root_id is None) must never inherit roots[0]!
+        roots = self._controller.list_library_roots()
+        dialog_root_id = media_root_id if media_key else (roots[0].root_id if roots else None)
 
         root_label = ""
-        if root_id is not None:
-            for rt in self._controller.list_library_roots():
-                if rt.root_id == root_id:
+        if dialog_root_id is not None:
+            for rt in roots:
+                if rt.root_id == dialog_root_id:
                     root_label = rt.label
                     break
 
         media_bound = self._controller.list_bound_glossary_ids("media", media_key) if media_key else []
-        root_bound = self._controller.list_bound_glossary_ids("root", root_id) if root_id else []
-        effective = self._controller.list_effective_glossaries(media_key, root_id=root_id)
-        bound_prompt = self._controller.bound_glossary_prompt_for(media_key, root_id=root_id)
+        root_bound = self._controller.list_bound_glossary_ids("root", dialog_root_id) if dialog_root_id else []
+
+        if media_key:
+            effective = self._controller.list_effective_glossaries(media_key, root_id=media_root_id)
+            bound_prompt = self._controller.bound_glossary_prompt_for(media_key, root_id=media_root_id)
+        else:
+            effective = []
+            bound_prompt = ""
 
         self._control_bar.set_glossary_context(
             available_glossaries=available,
@@ -733,7 +739,7 @@ class SubtitleStudioModule(QObject):
             effective_glossary_names=[g.name for g in effective],
             bound_prompt=bound_prompt,
             has_current_media=media_key is not None,
-            has_current_root=root_id is not None,
+            has_current_root=dialog_root_id is not None,
             current_media_label=media_entry.display_name if media_entry is not None else "",
             current_root_label=root_label,
         )
@@ -741,8 +747,10 @@ class SubtitleStudioModule(QObject):
     def _on_glossary_binding_changed(self, scope_kind: str, glossary_id_obj: object) -> None:
         glossary_id = glossary_id_obj if isinstance(glossary_id_obj, str) and glossary_id_obj.strip() else None
         if scope_kind == "root":
-            root_id = self._controller.media_root_id_for(self._controller.current_media_key)
-            if root_id is None:
+            cur_key = self._controller.current_media_key
+            if cur_key:
+                root_id = self._controller.media_root_id_for(cur_key)
+            else:
                 roots = self._controller.list_library_roots()
                 root_id = roots[0].root_id if roots else None
             if root_id:
@@ -857,6 +865,7 @@ class SubtitleStudioModule(QObject):
         if isinstance(roots_obj, list):
             typed = [r for r in roots_obj if isinstance(r, LibraryRoot)]
             self._left_sidebar.reload_roots(typed)
+            self.refresh_glossaries()
 
     def _on_library_changed(self) -> None:
         self._left_sidebar.refresh_list()

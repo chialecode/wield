@@ -186,6 +186,22 @@ def parse_bangumi_subject_input(raw: str) -> tuple[int | None, str]:
     return None, cleaned
 
 
+def _extract_first_infobox_str(val: object) -> str:
+    if isinstance(val, str):
+        return _clean_space(val)
+    if isinstance(val, Sequence) and not isinstance(val, bytes):
+        for sub in val:
+            if isinstance(sub, Mapping):
+                sv = _clean_space(str(sub.get("v") or ""))
+                if sv:
+                    return sv
+            elif isinstance(sub, str):
+                sv = _clean_space(sub)
+                if sv:
+                    return sv
+    return ""
+
+
 def extract_infobox_fields(
     infobox: object,
     *,
@@ -204,34 +220,27 @@ def extract_infobox_fields(
             if not isinstance(item, Mapping):
                 continue
             key = _clean_space(str(item.get("key") or ""))
+            key_lower = key.lower()
             val = item.get("value")
             if not key or val is None:
                 continue
 
             if key in _CN_NAME_KEYS:
-                if isinstance(val, str):
-                    cleaned_cn = _clean_space(val)
-                    if cleaned_cn and not cn_name:
-                        cn_name = cleaned_cn
-                elif isinstance(val, Sequence) and not isinstance(val, bytes):
-                    for sub in val:
-                        if isinstance(sub, Mapping):
-                            sv = _clean_space(str(sub.get("v") or ""))
-                            if sv and not cn_name:
-                                cn_name = sv
-                                break
+                extracted_cn = _extract_first_infobox_str(val)
+                if extracted_cn and not cn_name:
+                    cn_name = extracted_cn
                 continue
 
-            if key in _KANA_KEYS and isinstance(val, str):
-                cleaned_kana = _clean_space(val)
-                if cleaned_kana and not kana_reading:
-                    kana_reading = cleaned_kana
+            if key in _KANA_KEYS or key_lower in _KANA_KEYS:
+                extracted_kana = _extract_first_infobox_str(val)
+                if extracted_kana and not kana_reading:
+                    kana_reading = extracted_kana
                 continue
 
-            if key in _ROMAJI_KEYS and isinstance(val, str):
-                cleaned_romaji = _clean_space(val)
-                if cleaned_romaji and not romaji_reading:
-                    romaji_reading = cleaned_romaji
+            if key in _ROMAJI_KEYS or key_lower in _ROMAJI_KEYS:
+                extracted_romaji = _extract_first_infobox_str(val)
+                if extracted_romaji and not romaji_reading:
+                    romaji_reading = extracted_romaji
                 continue
 
             if key in _NICKNAME_KEYS:

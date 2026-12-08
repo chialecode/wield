@@ -52,6 +52,16 @@ PRIVACY_LOCK_BLOCKED_ERROR = "纯离线隐私锁已开启，已阻断 Bangumi �
 
 _FILENAME_UNSAFE_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _ALIAS_SPLIT_RE = re.compile(r"[、，,;；]+")
+_WINDOWS_RESERVED_FILENAMES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,9 +152,14 @@ def parse_reading_aliases_cell(raw_text: str) -> tuple[str, tuple[str, ...]]:
 def sanitize_export_filename(name: str, fallback: str = "glossary") -> str:
     """Convert a glossary display name into a safe cross-platform filename stem."""
     cleaned = _FILENAME_UNSAFE_RE.sub("_", name.strip()).strip(". _")
+    cleaned = cleaned[:80].strip(". _")
     if not cleaned:
         return fallback
-    return cleaned[:80]
+    head = cleaned.split(".", 1)[0].strip().upper()
+    if head in _WINDOWS_RESERVED_FILENAMES:
+        prefix = "glossary_"
+        cleaned = f"{prefix}{cleaned}"[:80].strip(". _")
+    return cleaned or fallback
 
 
 class GlossaryHubController:
@@ -195,6 +210,7 @@ class GlossaryHubController:
         self._import_cancel: threading.Event | None = None
         self._search_thread: threading.Thread | None = None
         self._import_thread: threading.Thread | None = None
+        self._worker_threads: list[threading.Thread] = []
         self._listeners: list[GlossaryHubListener] = []
 
     # ------------------------------------------------------------------
@@ -244,7 +260,13 @@ class GlossaryHubController:
 
     @contextlib.contextmanager
     def _borrow_store(self):
-        """Yield a thread-safe `GlossaryStore` handle for the calling thread."""
+        """Yield a thread-safe `GlossaryStore` handle for the calling thread.
+
+        For on-disk SQLite WAL databases, background worker threads open a short-lived
+        connection closed without checkpointing. For `:memory:` databases, reuses
+        `self._store` directly (callers using `:memory:` with background Bangumi workers
+        must construct the store with `check_same_thread=False`).
+        """
         if threading.get_ident() == self._store_owner_thread_id or self._store_db_path is None:
             yield self._store
             return
@@ -557,6 +579,52 @@ class GlossaryHubController:
         self.start_bangumi_search(keyword)
         return "search"
 
+    def _commit_search_state(
+        self,
+        cancel_ev: threading.Event,
+        state: GlossarySearchState,
+        *,
+        error_message: str | None = None,
+    ) -> bool:
+        """Atomically update search state and notify listeners iff `cancel_ev` is still active."""
+        with self._lock:
+            if self._search_cancel is not cancel_ev:
+                return False
+            self._search_state = state
+        self._emit_search_updated(state)
+        if error_message:
+            self._emit_error(error_message)
+        return True
+
+    def _commit_import_state(
+        self,
+        cancel_ev: threading.Event,
+        state: GlossaryImportState,
+        *,
+        selected_glossary_id: str | None = None,
+        emit_glossaries: bool = False,
+        emit_entries_gid: str | None = None,
+        notice_message: str | None = None,
+        error_message: str | None = None,
+    ) -> bool:
+        """Atomically update import state and notify listeners iff `cancel_ev` is still active."""
+        with self._lock:
+            if self._import_cancel is not cancel_ev:
+                return False
+            if selected_glossary_id is not None:
+                self._selected_glossary_id = selected_glossary_id
+            self._import_state = state
+        if emit_glossaries:
+            self._emit_glossaries_changed()
+        if emit_entries_gid is not None:
+            self._emit_entries_changed(emit_entries_gid)
+        self._emit_import_updated(state)
+        if notice_message:
+            self._emit_notice(notice_message)
+        if error_message:
+            self._emit_error(error_message)
+        return True
+
     def start_bangumi_search(
         self,
         keyword: str,
@@ -594,49 +662,62 @@ class GlossaryHubController:
                     cancel_event=cancel_ev,
                 )
             except BangumiCancelledError:
-                cancelled_state = GlossarySearchState(query=cleaned, loading=False, results=(), error="")
-                with self._lock:
-                    if self._search_cancel is cancel_ev:
-                        self._search_state = cancelled_state
-                self._emit_search_updated(cancelled_state)
+                self._commit_search_state(
+                    cancel_ev,
+                    GlossarySearchState(query=cleaned, loading=False, results=(), error=""),
+                )
                 return
             except OfflinePrivacyBlockedError:
-                err_state = GlossarySearchState(
-                    query=cleaned,
-                    loading=False,
-                    results=(),
-                    error=PRIVACY_LOCK_BLOCKED_ERROR,
+                self._commit_search_state(
+                    cancel_ev,
+                    GlossarySearchState(
+                        query=cleaned,
+                        loading=False,
+                        results=(),
+                        error=PRIVACY_LOCK_BLOCKED_ERROR,
+                    ),
+                    error_message=PRIVACY_LOCK_BLOCKED_ERROR,
                 )
-                with self._lock:
-                    if self._search_cancel is cancel_ev:
-                        self._search_state = err_state
-                self._emit_search_updated(err_state)
-                self._emit_error(PRIVACY_LOCK_BLOCKED_ERROR)
                 return
             except (BangumiClientError, ValueError) as exc:
-                err_state = GlossarySearchState(query=cleaned, loading=False, results=(), error=str(exc))
-                with self._lock:
-                    if self._search_cancel is cancel_ev:
-                        self._search_state = err_state
-                self._emit_search_updated(err_state)
-                self._emit_error(f"Bangumi 搜索失败：{exc}")
+                self._commit_search_state(
+                    cancel_ev,
+                    GlossarySearchState(query=cleaned, loading=False, results=(), error=str(exc)),
+                    error_message=f"Bangumi 搜索失败：{exc}",
+                )
+                return
+            except Exception as exc:
+                self._commit_search_state(
+                    cancel_ev,
+                    GlossarySearchState(query=cleaned, loading=False, results=(), error=str(exc)),
+                    error_message=f"Bangumi 搜索异常：{exc}",
+                )
                 return
 
-            done_state = GlossarySearchState(query=cleaned, loading=False, results=tuple(results), error="")
-            with self._lock:
-                if self._search_cancel is cancel_ev:
-                    self._search_state = done_state
-            self._emit_search_updated(done_state)
+            if cancel_ev.is_set():
+                self._commit_search_state(
+                    cancel_ev,
+                    GlossarySearchState(query=cleaned, loading=False, results=(), error=""),
+                )
+                return
+
+            self._commit_search_state(
+                cancel_ev,
+                GlossarySearchState(query=cleaned, loading=False, results=tuple(results), error=""),
+            )
 
         thread = threading.Thread(target=_worker, name="wield-bangumi-search", daemon=True)
         with self._lock:
             self._search_thread = thread
+            self._worker_threads = [t for t in self._worker_threads if t.is_alive()]
+            self._worker_threads.append(thread)
         thread.start()
 
     def clear_search_results(self) -> None:
         with self._lock:
             if self._search_cancel is not None:
                 self._search_cancel.set()
+            self._search_cancel = None
             cleared = GlossarySearchState()
             self._search_state = cleared
         self._emit_search_updated(cleared)
@@ -687,21 +768,27 @@ class GlossaryHubController:
         def _on_progress(prog: BangumiExtractProgress) -> None:
             if cancel_ev.is_set():
                 return
-            snap = GlossaryImportState(
-                running=True,
-                subject_id=sid,
-                target_glossary_id=target_glossary_id,
-                stage=prog.stage,
-                completed=prog.completed,
-                total=prog.total,
-                message=prog.message,
+            self._commit_import_state(
+                cancel_ev,
+                GlossaryImportState(
+                    running=True,
+                    subject_id=sid,
+                    target_glossary_id=target_glossary_id,
+                    stage=prog.stage,
+                    completed=prog.completed,
+                    total=prog.total,
+                    message=prog.message,
+                ),
             )
-            with self._lock:
-                if self._import_cancel is cancel_ev:
-                    self._import_state = snap
-            self._emit_import_updated(snap)
 
         def _worker() -> None:
+            cancelled_state = GlossaryImportState(
+                running=False,
+                subject_id=sid,
+                target_glossary_id=target_glossary_id,
+                stage="cancelled",
+                message="已取消 Bangumi 专有名词提取",
+            )
             try:
                 extracted = self._bangumi_client.extract_subject_glossary(
                     sid,
@@ -710,74 +797,91 @@ class GlossaryHubController:
                     cancel_event=cancel_ev,
                 )
             except BangumiCancelledError:
-                cancelled = GlossaryImportState(
-                    running=False,
-                    subject_id=sid,
-                    target_glossary_id=target_glossary_id,
-                    stage="cancelled",
-                    message="已取消 Bangumi 专有名词提取",
-                )
-                with self._lock:
-                    if self._import_cancel is cancel_ev:
-                        self._import_state = cancelled
-                self._emit_import_updated(cancelled)
+                self._commit_import_state(cancel_ev, cancelled_state)
                 return
             except OfflinePrivacyBlockedError:
-                err_snap = GlossaryImportState(
-                    running=False,
-                    subject_id=sid,
-                    target_glossary_id=target_glossary_id,
-                    stage="blocked",
-                    error=PRIVACY_LOCK_BLOCKED_ERROR,
+                self._commit_import_state(
+                    cancel_ev,
+                    GlossaryImportState(
+                        running=False,
+                        subject_id=sid,
+                        target_glossary_id=target_glossary_id,
+                        stage="blocked",
+                        error=PRIVACY_LOCK_BLOCKED_ERROR,
+                    ),
+                    error_message=PRIVACY_LOCK_BLOCKED_ERROR,
                 )
-                with self._lock:
-                    if self._import_cancel is cancel_ev:
-                        self._import_state = err_snap
-                self._emit_import_updated(err_snap)
-                self._emit_error(PRIVACY_LOCK_BLOCKED_ERROR)
                 return
             except (BangumiClientError, ValueError) as exc:
-                err_snap = GlossaryImportState(
-                    running=False,
-                    subject_id=sid,
-                    target_glossary_id=target_glossary_id,
-                    stage="error",
-                    error=str(exc),
+                self._commit_import_state(
+                    cancel_ev,
+                    GlossaryImportState(
+                        running=False,
+                        subject_id=sid,
+                        target_glossary_id=target_glossary_id,
+                        stage="error",
+                        error=str(exc),
+                    ),
+                    error_message=f"Bangumi 提取失败：{exc}",
                 )
-                with self._lock:
-                    if self._import_cancel is cancel_ev:
-                        self._import_state = err_snap
-                self._emit_import_updated(err_snap)
-                self._emit_error(f"Bangumi 提取失败：{exc}")
+                return
+            except Exception as exc:
+                self._commit_import_state(
+                    cancel_ev,
+                    GlossaryImportState(
+                        running=False,
+                        subject_id=sid,
+                        target_glossary_id=target_glossary_id,
+                        stage="error",
+                        error=str(exc),
+                    ),
+                    error_message=f"Bangumi 提取异常：{exc}",
+                )
                 return
 
             if cancel_ev.is_set():
+                self._commit_import_state(cancel_ev, cancelled_state)
                 return
 
-            with self._borrow_store() as store:
-                eff_gid = target_glossary_id
-                if eff_gid and store.get_glossary(eff_gid) is None:
-                    eff_gid = None
-                if not eff_gid:
-                    title = extracted.subject.name_cn or extracted.subject.name or f"Bangumi #{sid}"
-                    created = store.create_glossary(
-                        title,
-                        description=f"Bangumi 条目 #{sid} 自动提取术语集",
-                        source_language="ja",
-                        target_language="zh-CN",
-                        source_provider="bangumi",
+            try:
+                with self._borrow_store() as store:
+                    eff_gid = target_glossary_id
+                    if eff_gid and store.get_glossary(eff_gid) is None:
+                        eff_gid = None
+                    if not eff_gid:
+                        title = extracted.subject.name_cn or extracted.subject.name or f"Bangumi #{sid}"
+                        created = store.create_glossary(
+                            title,
+                            description=f"Bangumi 条目 #{sid} 自动提取术语集",
+                            source_language="ja",
+                            target_language="zh-CN",
+                            source_provider="bangumi",
+                            source_refs=(f"bgm:subject:{sid}",),
+                        )
+                        eff_gid = created.glossary_id
+                    merge_res = store.bulk_merge_entries(
+                        eff_gid,
+                        extracted.entries,
                         source_refs=(f"bgm:subject:{sid}",),
+                        source_provider="bangumi",
                     )
-                    eff_gid = created.glossary_id
-                merge_res = store.bulk_merge_entries(
-                    eff_gid,
-                    extracted.entries,
-                    source_refs=(f"bgm:subject:{sid}",),
-                    source_provider="bangumi",
+            except Exception as exc:
+                self._commit_import_state(
+                    cancel_ev,
+                    GlossaryImportState(
+                        running=False,
+                        subject_id=sid,
+                        target_glossary_id=target_glossary_id,
+                        stage="error",
+                        error=f"写入术语库失败：{exc}",
+                    ),
+                    error_message=f"写入术语库失败：{exc}",
                 )
+                return
 
-            with self._lock:
-                self._selected_glossary_id = eff_gid
+            if cancel_ev.is_set():
+                self._commit_import_state(cancel_ev, cancelled_state)
+                return
 
             msg = (
                 f"已提取「{extracted.subject.display_title}」："
@@ -794,17 +898,20 @@ class GlossaryHubController:
                 warnings=extracted.warnings,
                 last_merge=merge_res,
             )
-            with self._lock:
-                if self._import_cancel is cancel_ev:
-                    self._import_state = done
-            self._emit_glossaries_changed()
-            self._emit_entries_changed(eff_gid)
-            self._emit_import_updated(done)
-            self._emit_notice(msg)
+            self._commit_import_state(
+                cancel_ev,
+                done,
+                selected_glossary_id=eff_gid,
+                emit_glossaries=True,
+                emit_entries_gid=eff_gid,
+                notice_message=msg,
+            )
 
         thread = threading.Thread(target=_worker, name=f"wield-bangumi-extract-{sid}", daemon=True)
         with self._lock:
             self._import_thread = thread
+            self._worker_threads = [t for t in self._worker_threads if t.is_alive()]
+            self._worker_threads.append(thread)
         thread.start()
 
     def cancel_bangumi_tasks(self) -> None:
@@ -816,12 +923,18 @@ class GlossaryHubController:
                 self._import_cancel.set()
 
     def wait_for_idle(self, timeout: float = 5.0) -> bool:
-        """Wait until background Bangumi search and extraction threads finish."""
+        """Wait until all spawned background Bangumi search and extraction threads finish."""
         with self._lock:
-            threads = [t for t in (self._search_thread, self._import_thread) if t is not None and t.is_alive()]
+            candidates = list(self._worker_threads)
+            for extra in (self._search_thread, self._import_thread):
+                if extra is not None and extra not in candidates:
+                    candidates.append(extra)
+            threads = [t for t in candidates if t.is_alive()]
         for thread in threads:
             if thread is not threading.current_thread():
                 thread.join(timeout=timeout)
+        with self._lock:
+            self._worker_threads = [t for t in self._worker_threads if t.is_alive()]
         return all(not t.is_alive() for t in threads)
 
     # ------------------------------------------------------------------

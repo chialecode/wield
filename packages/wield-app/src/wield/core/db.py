@@ -185,6 +185,22 @@ SCHEMA_V2_STATEMENTS: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_media_glossary_bindings_glossary
         ON media_glossary_bindings (glossary_id)
     """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_media_files_after_delete_glossary_bindings
+    AFTER DELETE ON media_files
+    BEGIN
+        DELETE FROM media_glossary_bindings
+        WHERE scope_kind = 'media' AND scope_key = old.media_key;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_library_roots_after_delete_glossary_bindings
+    AFTER DELETE ON library_roots
+    BEGIN
+        DELETE FROM media_glossary_bindings
+        WHERE scope_kind = 'root' AND scope_key = old.root_id;
+    END
+    """,
 )
 
 WORKSPACE_MIGRATIONS: tuple[SchemaMigration, ...] = (

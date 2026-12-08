@@ -36,6 +36,7 @@ from wield.tools.glossary_hub.controller import (
     GlossarySearchState,
     format_reading_aliases_cell,
     parse_reading_aliases_cell,
+    sanitize_export_filename,
 )
 
 _SKIP_NO_EGL_EXIT_CODE = 77
@@ -253,6 +254,122 @@ def test_glossary_hub_controller_is_pure_python_and_supports_full_workflow(tmp_p
     assert "PySide6" not in sys.modules
 
 
+def test_sanitize_export_filename_truncation_and_windows_reserved_names() -> None:
+    # Truncation at 80 chars must not leave trailing space/dot.
+    trimmed = sanitize_export_filename("a" * 79 + " .x")
+    assert trimmed == "a" * 79
+    assert not trimmed.endswith((" ", ".", "_"))
+    assert sanitize_export_filename("   ...___   ") == "glossary"
+
+    # Windows reserved device names (case-insensitive, with or without dot suffix) must be guarded.
+    for reserved in ("CON", "con", "nul", "PRN", "AUX", "COM1", "com9", "LPT1", "lpt9", "con.txt"):
+        safe = sanitize_export_filename(reserved)
+        assert safe.split(".", 1)[0].upper() not in {
+            "CON",
+            "PRN",
+            "AUX",
+            "NUL",
+            *(f"COM{i}" for i in range(1, 10)),
+            *(f"LPT{i}" for i in range(1, 10)),
+        }
+        assert len(safe) <= 80
+
+
+def test_glossary_hub_controller_race_late_cancel_and_db_error_recovery(tmp_path: Path) -> None:
+    """Regression tests for verifier-13 P1 findings: fast re-search race, late cancel, and DB write error."""
+    import threading
+    from unittest.mock import patch
+
+    from wield.media.bangumi_client import BangumiExtractResult
+    from wield.sdk.glossary_types import BangumiSubjectSummary, GlossaryEntry
+
+    paths = _make_paths(tmp_path)
+    store = GlossaryStore(paths.workspace / "workspace.db")
+    try:
+        # 1. Fast re-search race: stale "slow" thread must never overwrite or emit after "fast" completes.
+        slow_entered = threading.Event()
+        release_slow = threading.Event()
+
+        class _RacyClient(BangumiApiClient):
+            def search_subjects(self, keyword: str, *, subject_types=(2, 3, 4), limit=10, offset=0, cancel_event=None):
+                del subject_types, limit, offset, cancel_event
+                if keyword == "slow":
+                    slow_entered.set()
+                    release_slow.wait(timeout=3.0)
+                    return []
+                return [BangumiSubjectSummary(subject_id=100, name="FastHit", name_cn="快速命中")]
+
+            def extract_subject_glossary(self, subject_id: int, *, options=None, on_progress=None, cancel_event=None):
+                del options, on_progress
+                if subject_id == 777 and cancel_event is not None:
+                    # Simulate late cancel arriving right as extract_subject_glossary returns!
+                    cancel_event.set()
+                return BangumiExtractResult(
+                    subject=BangumiSubjectSummary(subject_id=subject_id, name="TestWork", name_cn="测试作品"),
+                    entries=(
+                        GlossaryEntry(
+                            category=GlossaryCategory.WORK,
+                            source_term="TestWork",
+                            target_term="测试作品",
+                        ),
+                    ),
+                )
+
+        search_trace: list[tuple[str, bool, int]] = []
+        import_trace: list[tuple[bool, str, str]] = []
+        error_trace: list[str] = []
+
+        ctrl = GlossaryHubController(
+            glossary_store=store,
+            paths=paths,
+            config=WieldConfig(privacy_lock=False),
+            bangumi_client=_RacyClient(),
+        )
+        ctrl.add_listener(
+            GlossaryHubListener(
+                on_search_updated=lambda s: search_trace.append((s.query, s.loading, len(s.results))),
+                on_import_updated=lambda s: import_trace.append((s.running, s.stage, s.error)),
+                on_error=error_trace.append,
+            )
+        )
+
+        ctrl.start_bangumi_search("slow")
+        assert slow_entered.wait(timeout=2.0)
+        ctrl.start_bangumi_search("fast")
+        # Wait for "fast" to complete before releasing "slow"
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and (ctrl.search_state.loading or len(ctrl.search_state.results) != 1):
+            time.sleep(0.01)
+        assert ctrl.search_state.query == "fast"
+        assert len(ctrl.search_state.results) == 1
+
+        release_slow.set()
+        assert ctrl.wait_for_idle(timeout=3.0) is True
+        assert ctrl.search_state.query == "fast"
+        assert len(ctrl.search_state.results) == 1
+        assert search_trace[-1] == ("fast", False, 1)
+
+        # 2. Late cancel after extract_subject_glossary() returns must clear running/is_busy cleanly!
+        ctrl.start_bangumi_extract(777)
+        assert ctrl.wait_for_idle(timeout=3.0) is True
+        assert ctrl.is_busy is False
+        assert ctrl.import_state.running is False
+        assert ctrl.import_state.stage == "cancelled"
+        assert import_trace[-1] == (False, "cancelled", "")
+
+        # 3. DB persistence exception must clear running/is_busy cleanly and report error instead of hanging!
+        with patch.object(GlossaryStore, "bulk_merge_entries", side_effect=RuntimeError("disk full simulated")):
+            ctrl.start_bangumi_extract(888)
+            assert ctrl.wait_for_idle(timeout=3.0) is True
+        assert ctrl.is_busy is False
+        assert ctrl.import_state.running is False
+        assert ctrl.import_state.stage == "error"
+        assert "disk full simulated" in ctrl.import_state.error
+        assert any("disk full simulated" in msg for msg in error_trace)
+    finally:
+        store.close(checkpoint=True)
+
+
 # =============================================================================
 # Isolated Offscreen Qt GUI Verification (Responsive Layout, Focus Rings & E2E)
 # =============================================================================
@@ -306,7 +423,7 @@ def _gui_case_glossary_hub_offscreen_e2e(tmp_path: Path) -> None:
     from PySide6.QtWidgets import QApplication
 
     from wield.platform import NullWindowChromeBackend
-    from wield.tools.glossary_hub.main_panel import COL_ENABLED, COL_TARGET
+    from wield.tools.glossary_hub.main_panel import COL_ENABLED, COL_SOURCE, COL_TARGET
     from wield.tools.glossary_hub.module import GlossaryHubModule
     from wield.ui_kit.theme import WieldTheme
     from wield.workbench.main_dock import MainDockWindow
@@ -380,7 +497,14 @@ def _gui_case_glossary_hub_offscreen_e2e(tmp_path: Path) -> None:
         assert module.left_sidebar.list_widget.count() == 1
         assert len(changed_ticks) >= 1
 
-        # 3. Inline edit target_term & toggle enabled checkbox
+        # 3. Inline edit target_term, empty source_term restore guard, & toggle enabled checkbox
+        src_item = module.main_panel.entries_table.item(1, COL_SOURCE)
+        assert src_item is not None
+        orig_src = src_item.text()
+        src_item.setText("   ")
+        QCoreApplication.processEvents()
+        assert src_item.text() == orig_src
+
         tgt_item = module.main_panel.entries_table.item(1, COL_TARGET)
         assert tgt_item is not None
         tgt_item.setText("高松灯（精校）")
