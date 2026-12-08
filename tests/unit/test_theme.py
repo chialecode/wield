@@ -507,6 +507,15 @@ def test_apply_to_application_skips_redundant_set_style_and_qss_reapply(qapp, mo
     # Switching to a backend requesting a genuinely different available style still applies it cleanly.
     available = {k.lower() for k in QStyleFactory.keys()}
     if "windows11" in available and "fusion" in available:
+        # Even if external code calls app.setStyle("Fusion") while QSS is non-empty,
+        # apply_to_application() unwraps QStyleSheetStyle and detects the real underlying style.
+        orig_set_style("Fusion")
+        set_style_calls.clear()
+        theme.apply_to_application(qapp)
+        assert len(set_style_calls) == 1
+        assert str(set_style_calls[0]).lower() == "windows11"
+
+        set_style_calls.clear()
         win10_theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=_StubChromeBackend(win11=False))
         win10_theme.apply_to_application(qapp)
         assert len(set_style_calls) == 1

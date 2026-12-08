@@ -1003,6 +1003,12 @@ def test_win11_predicted_backdrop_avoids_show_event_theme_rebuild_and_falls_back
     assert theme_changes == [], "Win11 showEvent must not trigger full theme/style rebuild when backdrop matches"
     assert win_ok.chrome_result.backdrop_applied == "mica_alt"
     assert win_ok.property("backdropActive") is True
+    # Live Light <-> Dark hot switch under inherit_app_stylesheet=True refreshes app QSS cleanly without duplicating it.
+    theme_ok.set_mode("light", app=qapp)
+    assert "#1A1A1A" in qapp.styleSheet()
+    assert win_ok.styleSheet() == ""
+    theme_ok.set_mode("dark", app=qapp)
+    assert "#F3F3F3" in qapp.styleSheet()
     win_ok.close()
     win_ok.deleteLater()
 
@@ -1028,7 +1034,10 @@ def test_win11_predicted_backdrop_avoids_show_event_theme_rebuild_and_falls_back
     qapp.processEvents()
     assert win_fail.property("backdropActive") is False
     assert win_fail.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is False
+    assert win_fail.testAttribute(Qt.WidgetAttribute.WA_NoSystemBackground) is False
     assert theme_fail.backdrop_enabled is False
     assert len(fail_changes) == 1
+    grabbed = win_fail.grab().toImage()
+    assert grabbed.pixelColor(grabbed.width() // 2, grabbed.height() // 2).alpha() == 255
     win_fail.close()
     win_fail.deleteLater()

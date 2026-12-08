@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QWidget
 from wield.platform import (
     HTCLIENT,
     HTMAXBUTTON,
+    WIN11_BACKDROP_MIN_BUILD,
     WM_NCCALCSIZE,
     WM_NCHITTEST,
     WM_NCLBUTTONDOWN,
@@ -33,7 +34,6 @@ from wield.platform import (
 from wield.ui_kit.theme import WieldTheme
 
 DEFAULT_RESIZE_BORDER_LOGICAL = 8
-_WIN11_BACKDROP_MIN_BUILD = 22621
 
 
 def predict_system_backdrop(chrome_backend: WindowChromeBackend, backdrop: BackdropKind) -> bool:
@@ -43,7 +43,7 @@ def predict_system_backdrop(chrome_backend: WindowChromeBackend, backdrop: Backd
     if chrome_backend.is_high_contrast():
         return False
     build = getattr(chrome_backend, "windows_build", None)
-    if isinstance(build, int) and build < _WIN11_BACKDROP_MIN_BUILD:
+    if isinstance(build, int) and build < WIN11_BACKDROP_MIN_BUILD:
         return False
     return True
 
@@ -238,12 +238,16 @@ class WieldFramelessChrome(QWidget):
     def _update_backdrop_surface(self, active: bool) -> None:
         already_aligned = (
             self.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) == active
+            and self.testAttribute(Qt.WidgetAttribute.WA_NoSystemBackground) == active
             and bool(self.property("backdropActive")) == active
             and self._theme.backdrop_enabled == active
         )
         if already_aligned:
             return
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, active)
+        # Qt 6 implicitly sets WA_NoSystemBackground=True when WA_TranslucentBackground is enabled,
+        # but clearing WA_TranslucentBackground does NOT clear it; sync explicitly to avoid transparent fallback.
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, active)
         self.setProperty("backdropActive", active)
         self._theme.set_backdrop_enabled(active)
         _repolish_widget(self)

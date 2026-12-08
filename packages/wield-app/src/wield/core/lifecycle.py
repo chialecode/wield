@@ -22,6 +22,7 @@ from datetime import UTC, datetime
 import getpass
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import sys
@@ -1064,6 +1065,8 @@ def run_gui_app(
         return shell
 
     def _present_window() -> None:
+        if quitting:
+            return
         shell = _ensure_shell(auto_start_gateway=False)
         shell.present()
         shell.start_gateway_bootstrap()
@@ -1173,7 +1176,10 @@ def run_gui_app(
             try:
                 _ensure_shell(auto_start_gateway=False)
             except Exception:
-                pass
+                logging.getLogger("wield.core.lifecycle").warning(
+                    "Background hidden shell prewarm failed; will retry on user open",
+                    exc_info=True,
+                )
 
         def _prewarm_shell_imports() -> None:
             if quitting or "shell" in shell_holder:
@@ -1181,6 +1187,10 @@ def run_gui_app(
             try:
                 import wield.workbench.app_shell  # noqa: F401
             except Exception:
+                logging.getLogger("wield.core.lifecycle").warning(
+                    "Background app_shell import prewarm failed",
+                    exc_info=True,
+                )
                 return
             if not quitting and "shell" not in shell_holder:
                 QTimer.singleShot(600, _prewarm_shell_hidden)
