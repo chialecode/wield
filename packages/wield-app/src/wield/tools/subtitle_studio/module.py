@@ -12,6 +12,7 @@ from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import QFileDialog, QMessageBox, QWidget
 
 from wield.core.config import ConfigManager, WieldConfig
+from wield.core.glossary_store import GlossaryStore
 from wield.core.media_store import LibraryRoot, MediaStore
 from wield.core.paths import WieldPaths
 from wield.media.player_protocol import MediaPlayerBackend
@@ -524,6 +525,7 @@ class _ControllerSignalBridge(QObject):
     segment_appended = Signal(str, object, float, int, int)
     asr_state_changed = Signal(object)  # AsrStateSnapshot
     asr_options_changed = Signal(str, str)  # (effective_language, prompt)
+    glossary_bindings_changed = Signal()
     error_occurred = Signal(str)
 
 
@@ -538,6 +540,7 @@ class SubtitleStudioModule(QObject):
         self,
         *,
         media_store: MediaStore,
+        glossary_store: GlossaryStore | None = None,
         theme: WieldTheme,
         config: WieldConfig | None = None,
         config_manager: ConfigManager | None = None,
@@ -567,6 +570,7 @@ class SubtitleStudioModule(QObject):
             if controller is not None
             else SubtitleStudioController(
                 media_store=media_store,
+                glossary_store=glossary_store,
                 config=config,
                 config_manager=config_manager,
                 paths=paths,
@@ -639,6 +643,7 @@ class SubtitleStudioModule(QObject):
         self._controller.add_segment_appended_listener(self._bridge.segment_appended.emit)
         self._controller.add_asr_state_listener(self._bridge.asr_state_changed.emit)
         self._controller.add_asr_options_listener(self._bridge.asr_options_changed.emit)
+        self._controller.add_glossary_bindings_listener(self._bridge.glossary_bindings_changed.emit)
         self._controller.add_error_listener(self._bridge.error_occurred.emit)
 
         self._bridge.roots_changed.connect(self._on_roots_changed)
@@ -648,6 +653,7 @@ class SubtitleStudioModule(QObject):
         self._bridge.segment_appended.connect(self._on_segment_appended)
         self._bridge.asr_state_changed.connect(self._on_asr_state_changed)
         self._bridge.asr_options_changed.connect(self._on_asr_options_changed)
+        self._bridge.glossary_bindings_changed.connect(self.refresh_glossaries)
         self._bridge.error_occurred.connect(self._on_error_occurred)
 
     def _wire_ui_actions(self) -> None:
@@ -683,6 +689,7 @@ class SubtitleStudioModule(QObject):
         self._control_bar.cancel_transcribe_clicked.connect(self._controller.cancel_active_transcription)
         self._control_bar.asr_language_changed.connect(self._controller.set_asr_language)
         self._control_bar.asr_prompt_changed.connect(self._controller.set_asr_prompt)
+        self._control_bar.glossary_binding_changed.connect(self._on_glossary_binding_changed)
         self._control_bar.export_srt_requested.connect(lambda: self._handle_export_action("srt", False))
         self._control_bar.export_txt_requested.connect(lambda ts: self._handle_export_action("txt", ts))
         self._control_bar.open_module_requested.connect(self.open_module_requested.emit)
@@ -737,7 +744,66 @@ class SubtitleStudioModule(QObject):
         )
         self._control_bar.set_asr_language(self._controller.effective_asr_language)
         self._control_bar.set_asr_prompt(self._controller.asr_prompt)
+        self.refresh_glossaries()
         return readiness
+
+    def refresh_glossaries(self) -> None:
+        """Synchronize available & bound glossaries from shared `GlossaryStore` onto the control bar."""
+        available = self._controller.list_available_glossaries()
+        media_key = self._controller.current_media_key
+        media_entry = self._controller.current_media
+        media_root_id = self._controller.media_root_id_for(media_key) if media_key else None
+
+        # Only fall back to roots[0] as a dialog scope when NO media file is loaded;
+        # standalone files (media_key present, media_root_id is None) must never inherit roots[0]!
+        roots = self._controller.list_library_roots()
+        dialog_root_id = media_root_id if media_key else (roots[0].root_id if roots else None)
+
+        root_label = ""
+        if dialog_root_id is not None:
+            for rt in roots:
+                if rt.root_id == dialog_root_id:
+                    root_label = rt.label
+                    break
+
+        media_bound = self._controller.list_bound_glossary_ids("media", media_key) if media_key else []
+        root_bound = self._controller.list_bound_glossary_ids("root", dialog_root_id) if dialog_root_id else []
+
+        if media_key:
+            effective = self._controller.list_effective_glossaries(media_key, root_id=media_root_id)
+            bound_prompt = self._controller.bound_glossary_prompt_for(media_key, root_id=media_root_id)
+        else:
+            effective = []
+            bound_prompt = ""
+
+        self._control_bar.set_glossary_context(
+            available_glossaries=available,
+            media_bound_ids=media_bound,
+            root_bound_ids=root_bound,
+            effective_glossary_names=[g.name for g in effective],
+            bound_prompt=bound_prompt,
+            has_current_media=media_key is not None,
+            has_current_root=dialog_root_id is not None,
+            current_media_label=media_entry.display_name if media_entry is not None else "",
+            current_root_label=root_label,
+        )
+
+    def _on_glossary_binding_changed(self, scope_kind: str, glossary_id_obj: object) -> None:
+        glossary_id = glossary_id_obj if isinstance(glossary_id_obj, str) and glossary_id_obj.strip() else None
+        if scope_kind == "root":
+            cur_key = self._controller.current_media_key
+            if cur_key:
+                root_id = self._controller.media_root_id_for(cur_key)
+            else:
+                roots = self._controller.list_library_roots()
+                root_id = roots[0].root_id if roots else None
+            if root_id:
+                self._controller.set_single_bound_glossary("root", root_id, glossary_id)
+        elif scope_kind == "media":
+            media_key = self._controller.current_media_key
+            if media_key:
+                self._controller.set_single_bound_glossary("media", media_key, glossary_id)
+        self.refresh_glossaries()
 
     def open_media(
         self, media_key: str, *, autoplay: bool = False, seek_ms: int | None = None
@@ -843,6 +909,7 @@ class SubtitleStudioModule(QObject):
         if isinstance(roots_obj, list):
             typed = [r for r in roots_obj if isinstance(r, LibraryRoot)]
             self._left_sidebar.reload_roots(typed)
+            self.refresh_glossaries()
 
     def _on_library_changed(self) -> None:
         self._left_sidebar.refresh_list()
@@ -872,6 +939,7 @@ class SubtitleStudioModule(QObject):
                 self._player_panel.set_active_caption(segments[active_idx])
         else:
             self._player_panel.set_active_caption(None)
+        self.refresh_glossaries()
 
     def _on_playback_updated(self, snap_obj: object, active_idx: int, seg_obj: object) -> None:
         if not isinstance(snap_obj, PlaybackSnapshot):

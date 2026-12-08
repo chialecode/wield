@@ -30,6 +30,12 @@ _RAW_ICON_PATHS: dict[str, str] = {
         '<line x1="14" y1="12.5" x2="17.5" y2="12.5" />'
         '<line x1="6.5" y1="16" x2="14.5" y2="16" />'
     ),
+    "glossary_hub": (
+        '<path d="M4.5 4.5h11.5a2 2 0 0 1 2 2v13a1.5 1.5 0 0 0-1.5-1.5H4.5Z" />'
+        '<path d="M4.5 4.5v15a2 2 0 0 0 2 2h12.5" />'
+        '<line x1="8" y1="8.5" x2="14.5" y2="8.5" />'
+        '<line x1="8" y1="12" x2="13" y2="12" />'
+    ),
     "model_hub": (
         '<path d="M12 2.8 4.2 7.2v9.6L12 21.2l7.8-4.4V7.2Z" />'
         '<polyline points="4.4 7.4 12 11.8 19.6 7.4" />'
@@ -152,6 +158,7 @@ BUILTIN_ICON_PATHS: Mapping[str, str] = MappingProxyType(_RAW_ICON_PATHS)
 
 REQUIRED_ICON_NAMES: tuple[str, ...] = (
     "subtitle_studio",
+    "glossary_hub",
     "model_hub",
     "settings_center",
     "sidebar_left",
