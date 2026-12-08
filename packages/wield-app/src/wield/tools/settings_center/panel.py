@@ -6,8 +6,9 @@ Displays a single active category page inside a `QStackedWidget` paired with
 2. `storage` — 存储与路径（运行通道、目录模式、应用数据/导出/模型目录、浏览与快捷打开）
 3. `network` — 网络与代理（纯离线隐私锁与回环直连声明、代理模式、系统代理探测、手动代理校验、NO_PROXY 与连通性测试）
 4. `sources` — 下载源与工具（DEC-019 官方源说明、自定义 `HF_ENDPOINT`、手动 `ffmpeg`/`mpv` 路径）
-5. `asr` — 语音识别（ASR）（动态精选与自定义 HF 模型联动 `default_model_id` / `default_engine`、语言、VAD、线程数）
-6. `about` — 关于与许可（版本与通道摘要、MIT 声明、`LICENSE` 与 `THIRD-PARTY-NOTICES.txt` 只读阅读器）
+5. `asr` — 语音识别（ASR）（仅列出本地已下载的精选与自定义 HF 模型、语言、VAD、字级对齐与线程数）
+6. `logs` — 运行日志（查看并筛选 `gateway.log` 与 `app.log`，支持自动刷新、复制与打开日志目录）
+7. `about` — 关于与许可（版本与通道摘要、MIT 声明、`LICENSE` 与 `THIRD-PARTY-NOTICES.txt` 只读阅读器）
 """
 
 from __future__ import annotations
@@ -22,8 +23,19 @@ import time
 from typing import Any
 
 import httpx
-from PySide6.QtCore import QPointF, QRectF, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPainterPath, QPaintEvent, QPen
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QDesktopServices,
+    QGuiApplication,
+    QHideEvent,
+    QPainter,
+    QPainterPath,
+    QPaintEvent,
+    QPen,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -72,15 +84,18 @@ from wield.tools.settings_center import (
     THEME_MODE_OPTIONS,
     AsrModelOption,
     LegalDocuments,
+    LogLevelFilter,
+    LogSource,
     SettingsCategoryId,
     apply_settings_update,
     config_supports_follow_system_accent,
     get_follow_system_accent,
-    list_asr_model_options,
+    list_installed_asr_model_options,
     load_legal_documents,
     parse_asr_engine,
     parse_proxy_mode,
     parse_settings_category,
+    read_recent_logs,
     resolve_connectivity_probe_url,
     resolve_documents_dir,
     resolve_effective_models_dir,
@@ -95,6 +110,7 @@ ThemeSwitchCallback = Callable[[ThemeMode], None]
 FilePicker = Callable[[str, str], str]
 DirPicker = Callable[[str, str], str]
 DirectoryOpener = Callable[[Path], None]
+ClipboardWriter = Callable[[str], None]
 SystemProxyDetector = Callable[[], SystemProxyInfo]
 ConnectivityTester = Callable[[str, NetworkConfig, bool], tuple[bool, int, str]]
 
@@ -103,9 +119,24 @@ ASR_ENGINE_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 
 _ELAPSED_MS_RE = re.compile(r"\((\d+)\s*ms\)\s*$")
 _PRIVACY_BLOCKED_MSG_ZH = "纯离线隐私锁已阻断外网请求"
+_EMPTY_ASR_PLACEHOLDER_ZH = "暂未下载任何 ASR 模型（请先在模型中心下载）"
+_UNINSTALLED_ASR_WARNING_ZH = "当前配置模型尚未下载，下拉列表仅显示本地已下载模型"
+
+_LOG_SOURCE_OPTIONS: tuple[tuple[LogSource, str, str], ...] = (
+    ("all", "全部日志", "按时间戳合并显示网关与主程序的最新运行日志"),
+    ("gateway", "网关与 ASR", "仅显示 L1 本地网关与离线 ASR Worker 日志（gateway.log）"),
+    ("app", "主程序", "仅显示 L0 桌面主程序与界面模块日志（app.log）"),
+)
+
+_LOG_LEVEL_OPTIONS: tuple[tuple[LogLevelFilter, str, str], ...] = (
+    ("all", "全部级别", "显示 INFO、WARNING、ERROR 等全部级别日志"),
+    ("warn_error", "仅警告与错误", "仅保留 WARNING 与 ERROR 级别异常日志"),
+)
 
 
 def _default_open_directory(directory: Path) -> None:
+    if os.environ.get("WIELD_QUIET", "").strip() == "1":
+        return
     target = directory.expanduser().resolve()
     target.mkdir(parents=True, exist_ok=True)
     QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
@@ -197,6 +228,12 @@ QLabel#SettingsInlineError {{
     font-size: 12px;
     font-weight: 500;
     color: {err_color};
+    background: transparent;
+}}
+QLabel#SettingsMutedWarn {{
+    font-size: 12px;
+    font-weight: 500;
+    color: {t.status_warn};
     background: transparent;
 }}
 QFrame#SettingsDivider {{
@@ -466,7 +503,8 @@ QTabWidget#SettingsLegalTabs::pane {{
     border: none;
     background: transparent;
 }}
-QPlainTextEdit#SettingsLegalViewer {{
+QPlainTextEdit#SettingsLegalViewer,
+QPlainTextEdit#SettingsLogViewer {{
     font-family: {MONO_FONT_FAMILY};
     font-size: 12px;
     color: {t.text_primary};
@@ -612,6 +650,7 @@ class SettingsCenterPanel(QWidget):
     theme_mode_changed = Signal(str)
     config_changed = Signal(object)
     category_changed = Signal(str)
+    open_module_requested = Signal(str)
     _connectivity_probe_finished = Signal(int, bool, int, str, bool)
 
     def __init__(
@@ -626,6 +665,7 @@ class SettingsCenterPanel(QWidget):
         file_picker: FilePicker | None = None,
         dir_picker: DirPicker | None = None,
         directory_opener: DirectoryOpener | None = None,
+        clipboard_writer: ClipboardWriter | None = None,
         system_proxy_detector: SystemProxyDetector | None = None,
         connectivity_tester: ConnectivityTester | None = None,
         connectivity_transport: httpx.BaseTransport | None = None,
@@ -653,6 +693,7 @@ class SettingsCenterPanel(QWidget):
         self._file_picker = file_picker
         self._dir_picker = dir_picker
         self._directory_opener = directory_opener if directory_opener is not None else _default_open_directory
+        self._clipboard_writer = clipboard_writer
         self._system_proxy_detector = (
             system_proxy_detector if system_proxy_detector is not None else detect_system_proxy
         )
@@ -664,6 +705,13 @@ class SettingsCenterPanel(QWidget):
         self._selected_proxy_mode: ProxyMode = self._config.network.proxy_mode
         self._proxy_mode_buttons: dict[ProxyMode, QPushButton] = {}
         self._asr_options: tuple[AsrModelOption, ...] = ()
+        self._log_source: LogSource = "all"
+        self._log_level: LogLevelFilter = "all"
+        self._log_source_buttons: dict[LogSource, QPushButton] = {}
+        self._log_level_buttons: dict[LogLevelFilter, QPushButton] = {}
+        self._logs_refresh_timer = QTimer(self)
+        self._logs_refresh_timer.setInterval(2000)
+        self._logs_refresh_timer.timeout.connect(self.refresh_logs)
         self._connectivity_req_id: int = 0
         self._connectivity_busy: bool = False
         self._current_category: SettingsCategoryId = "appearance"
@@ -695,6 +743,7 @@ class SettingsCenterPanel(QWidget):
             "network": self._build_network_page,
             "sources": self._build_sources_page,
             "asr": self._build_asr_page,
+            "logs": self._build_logs_page,
             "about": self._build_about_page,
         }
         for cat_id, _title, _subtitle in SETTINGS_CATEGORIES:
@@ -1330,25 +1379,48 @@ class SettingsCenterPanel(QWidget):
     def _build_asr_page(self) -> QWidget:
         scroll, body, layout = self._create_category_page("asr")
 
-        # Default ASR model / engine (dynamically populated from curated catalog + custom HF models)
+        # Default ASR model / engine (strictly populated from locally installed & valid ASR models)
         engine_col = QVBoxLayout()
         engine_col.setContentsMargins(0, 2, 0, 2)
         engine_col.setSpacing(6)
         engine_col.addWidget(self._field_label("默认识别模型与引擎", body))
         engine_col.addWidget(
             self._field_hint(
-                "动态列出全部精选普通话 / 多语种 INT8 模型及从模型中心下载的自定义 Hugging Face 模型，"
+                "仅列出本地已下载并通过权重校验的精选与自定义 Hugging Face 模型；"
                 "保存时同步更新 default_model_id 与 default_engine。",
                 body,
             )
         )
+        asr_picker_row = QHBoxLayout()
+        asr_picker_row.setContentsMargins(0, 0, 0, 0)
+        asr_picker_row.setSpacing(8)
+
         self._asr_engine_combo = _AsrModelComboBox(theme=self._theme, parent=body)
         self._asr_engine_combo.setObjectName("SettingsCombo")
         self._asr_engine_combo.setMinimumHeight(36)
         self._asr_engine_combo.setAccessibleName("默认 ASR 模型与引擎")
-        self._asr_engine_combo.setToolTip("选择字幕工坊离线转写默认使用的语音识别模型与引擎")
+        self._asr_engine_combo.setToolTip("选择字幕工坊离线转写默认使用的本地已安装语音识别模型与引擎")
         self._asr_engine_combo.currentIndexChanged.connect(self._on_asr_model_combo_changed)
-        engine_col.addWidget(self._asr_engine_combo)
+        asr_picker_row.addWidget(self._asr_engine_combo, 1)
+
+        self._asr_goto_hub_btn = _make_btn(
+            "前往模型中心下载",
+            object_name="SettingsGhostBtn",
+            accessible_name="前往模型中心下载 ASR 模型",
+            tooltip="切换到模型与组件中心下载离线语音识别模型",
+            parent=body,
+        )
+        self._asr_goto_hub_btn.clicked.connect(lambda _checked=False: self.open_module_requested.emit("model_hub"))
+        self._asr_goto_hub_btn.setVisible(False)
+        asr_picker_row.addWidget(self._asr_goto_hub_btn, 0)
+        engine_col.addLayout(asr_picker_row)
+
+        self._asr_uninstalled_notice_label = QLabel("", body)
+        self._asr_uninstalled_notice_label.setObjectName("SettingsMutedWarn")
+        self._asr_uninstalled_notice_label.setWordWrap(True)
+        self._asr_uninstalled_notice_label.setAccessibleName("ASR 模型未安装提示")
+        self._asr_uninstalled_notice_label.setVisible(False)
+        engine_col.addWidget(self._asr_uninstalled_notice_label)
 
         self._asr_selected_meta_label = QLabel("", body)
         self._asr_selected_meta_label.setObjectName("SettingsAsrMeta")
@@ -1398,6 +1470,32 @@ class SettingsCenterPanel(QWidget):
         vad_col.addWidget(self._field_hint("在转写前过滤静音段与空白杂音，显著降低长录播字幕幻觉与漂移。", body))
         layout.addLayout(vad_col)
 
+        # Optional Qwen3-ForcedAligner word/character-level alignment toggle
+        aligner_col = QVBoxLayout()
+        aligner_col.setContentsMargins(0, 4, 0, 4)
+        aligner_col.setSpacing(4)
+        self._asr_forced_aligner_check = _CalmCheckBox(
+            "启用 Qwen3-ForcedAligner 字级精准对齐",
+            theme=self._theme,
+            parent=body,
+        )
+        self._asr_forced_aligner_check.setObjectName("SettingsCheck")
+        self._asr_forced_aligner_check.setMinimumHeight(34)
+        self._asr_forced_aligner_check.setAccessibleName("启用 Qwen3-ForcedAligner 字级精准对齐")
+        self._asr_forced_aligner_check.setToolTip(
+            "使用 Qwen3-ASR-1.7B 且模型中心已安装 Qwen3-ForcedAligner-0.6B 时自动启用字/词级精准对齐；"
+            "可用显存低于 7.2 GB 时自动平滑回退至 VAD 分段时间戳"
+        )
+        aligner_col.addWidget(self._asr_forced_aligner_check)
+        aligner_col.addWidget(
+            self._field_hint(
+                "当使用 Qwen3-ASR-1.7B 且已安装 Qwen3-ForcedAligner-0.6B 时自动启用字级精准时间戳；"
+                "若空闲显存 < 7.2 GB，将自动平滑回退至 VAD 分段时间戳以保障稳定运行。",
+                body,
+            )
+        )
+        layout.addLayout(aligner_col)
+
         # CPU inference thread count
         threads_row = QHBoxLayout()
         threads_row.setContentsMargins(0, 4, 0, 4)
@@ -1423,7 +1521,159 @@ class SettingsCenterPanel(QWidget):
         return scroll
 
     # ------------------------------------------------------------------
-    # Category 6: 关于与许可
+    # Category 6: 运行日志
+    # ------------------------------------------------------------------
+
+    def _build_logs_page(self) -> QWidget:
+        scroll, body, layout = self._create_category_page("logs")
+        layout.setSpacing(10)
+
+        # Top controls row 1: source filter + level filter
+        filters_row = QHBoxLayout()
+        filters_row.setContentsMargins(0, 0, 0, 0)
+        filters_row.setSpacing(10)
+
+        source_track = QFrame(body)
+        source_track.setObjectName("SettingsSegmentTrack")
+        source_track.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        source_layout = QHBoxLayout(source_track)
+        source_layout.setContentsMargins(3, 3, 3, 3)
+        source_layout.setSpacing(4)
+
+        self._log_source_group = QButtonGroup(self)
+        self._log_source_group.setExclusive(True)
+        for src_key, src_label, src_tip in _LOG_SOURCE_OPTIONS:
+            btn = _make_btn(
+                src_label,
+                object_name="SettingsProxyModeBtn",
+                accessible_name=f"日志来源：{src_label}",
+                tooltip=src_tip,
+                parent=source_track,
+                checkable=True,
+            )
+            btn.setMinimumHeight(34)
+            btn.clicked.connect(self._make_log_source_handler(src_key))
+            self._log_source_group.addButton(btn)
+            self._log_source_buttons[src_key] = btn
+            source_layout.addWidget(btn)
+        self._log_source_buttons["all"].setChecked(True)
+        filters_row.addWidget(source_track, 0)
+
+        level_track = QFrame(body)
+        level_track.setObjectName("SettingsSegmentTrack")
+        level_track.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        level_layout = QHBoxLayout(level_track)
+        level_layout.setContentsMargins(3, 3, 3, 3)
+        level_layout.setSpacing(4)
+
+        self._log_level_group = QButtonGroup(self)
+        self._log_level_group.setExclusive(True)
+        for lvl_key, lvl_label, lvl_tip in _LOG_LEVEL_OPTIONS:
+            btn = _make_btn(
+                lvl_label,
+                object_name="SettingsProxyModeBtn",
+                accessible_name=f"日志级别：{lvl_label}",
+                tooltip=lvl_tip,
+                parent=level_track,
+                checkable=True,
+            )
+            btn.setMinimumHeight(34)
+            btn.clicked.connect(self._make_log_level_handler(lvl_key))
+            self._log_level_group.addButton(btn)
+            self._log_level_buttons[lvl_key] = btn
+            level_layout.addWidget(btn)
+        self._log_level_buttons["all"].setChecked(True)
+        filters_row.addWidget(level_track, 0)
+        filters_row.addStretch(1)
+        layout.addLayout(filters_row)
+
+        # Borderless search input
+        self._logs_search_input = QLineEdit(body)
+        self._logs_search_input.setObjectName("SettingsInput")
+        self._logs_search_input.setMinimumHeight(36)
+        self._logs_search_input.setPlaceholderText("筛选日志关键词...")
+        self._logs_search_input.setAccessibleName("筛选日志关键词")
+        self._logs_search_input.setToolTip("按关键词不区分大小写实时筛选当前日志条目")
+        self._logs_search_input.textChanged.connect(self._on_logs_query_changed)
+        layout.addWidget(self._logs_search_input)
+
+        # Read-only monospace log viewer
+        self._logs_viewer = QPlainTextEdit(body)
+        self._logs_viewer.setObjectName("SettingsLogViewer")
+        self._logs_viewer.setReadOnly(True)
+        self._logs_viewer.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self._logs_viewer.setMinimumHeight(340)
+        self._logs_viewer.setPlaceholderText("暂无匹配的运行日志（尚未生成日志文件或已被当前筛选条件过滤）")
+        self._logs_viewer.setAccessibleName("运行日志只读视图")
+        layout.addWidget(self._logs_viewer, 1)
+
+        # Quiet action bar
+        action_row = QHBoxLayout()
+        action_row.setContentsMargins(0, 2, 0, 0)
+        action_row.setSpacing(8)
+
+        self._logs_refresh_btn = _make_btn(
+            "刷新",
+            object_name="SettingsTonalBtn",
+            accessible_name="刷新运行日志",
+            tooltip="立即重新读取最新的 gateway.log 与 app.log 内容",
+            parent=body,
+        )
+        self._logs_refresh_btn.clicked.connect(self.refresh_logs)
+        action_row.addWidget(self._logs_refresh_btn)
+
+        self._logs_auto_refresh_check = _CalmCheckBox("自动刷新", theme=self._theme, parent=body)
+        self._logs_auto_refresh_check.setObjectName("SettingsCheck")
+        self._logs_auto_refresh_check.setMinimumSize(96, 34)
+        self._logs_auto_refresh_check.setChecked(True)
+        self._logs_auto_refresh_check.setAccessibleName("自动刷新运行日志")
+        self._logs_auto_refresh_check.setToolTip("仅在停留在运行日志页面时每 2 秒自动读取最新日志")
+        self._logs_auto_refresh_check.toggled.connect(self._on_logs_auto_refresh_toggled)
+        action_row.addWidget(self._logs_auto_refresh_check)
+
+        action_row.addStretch(1)
+
+        self._logs_copy_btn = _make_btn(
+            "复制日志",
+            object_name="SettingsGhostBtn",
+            accessible_name="复制当前显示的运行日志",
+            tooltip="将当前筛选后的日志内容复制到系统剪贴板",
+            parent=body,
+        )
+        self._logs_copy_btn.clicked.connect(self.copy_logs)
+        action_row.addWidget(self._logs_copy_btn)
+
+        self._logs_open_dir_btn = _make_btn(
+            "打开日志目录",
+            object_name="SettingsGhostBtn",
+            accessible_name="打开运行日志目录",
+            tooltip="在系统文件管理器中打开当前通道的 logs 目录",
+            parent=body,
+        )
+        self._logs_open_dir_btn.clicked.connect(lambda _checked=False: self._open_directory(self._paths.logs))
+        action_row.addWidget(self._logs_open_dir_btn)
+
+        self._logs_clear_btn = _make_btn(
+            "清空日志视图",
+            object_name="SettingsGhostBtn",
+            accessible_name="清空当前日志显示视图",
+            tooltip="仅清空当前界面显示内容，不删除磁盘日志文件；点击「刷新」可重新载入",
+            parent=body,
+        )
+        self._logs_clear_btn.clicked.connect(self.clear_log_view)
+        action_row.addWidget(self._logs_clear_btn)
+        layout.addLayout(action_row)
+
+        self._logs_status_label = QLabel("", body)
+        self._logs_status_label.setObjectName("SettingsFieldHint")
+        self._logs_status_label.setWordWrap(True)
+        self._logs_status_label.setAccessibleName("运行日志状态摘要")
+        layout.addWidget(self._logs_status_label)
+
+        return scroll
+
+    # ------------------------------------------------------------------
+    # Category 7: 关于与许可
     # ------------------------------------------------------------------
 
     def _build_about_page(self) -> QWidget:
@@ -1681,6 +1931,64 @@ class SettingsCenterPanel(QWidget):
     def asr_selected_meta_label(self) -> QLabel:
         return self._asr_selected_meta_label
 
+    @property
+    def asr_uninstalled_notice_label(self) -> QLabel:
+        return self._asr_uninstalled_notice_label
+
+    @property
+    def asr_goto_hub_button(self) -> QPushButton:
+        return self._asr_goto_hub_btn
+
+    @property
+    def logs_viewer(self) -> QPlainTextEdit:
+        return self._logs_viewer
+
+    @property
+    def logs_search_input(self) -> QLineEdit:
+        return self._logs_search_input
+
+    @property
+    def logs_refresh_button(self) -> QPushButton:
+        return self._logs_refresh_btn
+
+    @property
+    def logs_auto_refresh_checkbox(self) -> QCheckBox:
+        return self._logs_auto_refresh_check
+
+    @property
+    def logs_copy_button(self) -> QPushButton:
+        return self._logs_copy_btn
+
+    @property
+    def logs_open_dir_button(self) -> QPushButton:
+        return self._logs_open_dir_btn
+
+    @property
+    def logs_clear_button(self) -> QPushButton:
+        return self._logs_clear_btn
+
+    @property
+    def logs_status_label(self) -> QLabel:
+        return self._logs_status_label
+
+    @property
+    def logs_refresh_timer(self) -> QTimer:
+        return self._logs_refresh_timer
+
+    @property
+    def log_source(self) -> LogSource:
+        return self._log_source
+
+    @property
+    def log_level(self) -> LogLevelFilter:
+        return self._log_level
+
+    def log_source_button(self, source: LogSource) -> QPushButton:
+        return self._log_source_buttons[source]
+
+    def log_level_button(self, level: LogLevelFilter) -> QPushButton:
+        return self._log_level_buttons[level]
+
     def asr_model_options(self) -> tuple[AsrModelOption, ...]:
         return self._asr_options
 
@@ -1710,6 +2018,10 @@ class SettingsCenterPanel(QWidget):
     @property
     def asr_vad_checkbox(self) -> QCheckBox:
         return self._asr_vad_check
+
+    @property
+    def asr_forced_aligner_checkbox(self) -> QCheckBox:
+        return self._asr_forced_aligner_check
 
     @property
     def asr_threads_spinbox(self) -> QSpinBox:
@@ -1770,11 +2082,114 @@ class SettingsCenterPanel(QWidget):
         changed = self._current_category != valid
         self._current_category = valid
         self._category_stack.setCurrentWidget(self._page_widgets[valid])
-        self._footer_bar.setVisible(valid != "about")
+        self._footer_bar.setVisible(valid not in {"logs", "about"})
         if valid == "network":
             self._refresh_connectivity_target_hint()
+        elif valid == "logs":
+            self.refresh_logs()
+        self._sync_logs_timer()
         if changed:
             self.category_changed.emit(valid)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self._sync_logs_timer()
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        if self._logs_refresh_timer.isActive():
+            self._logs_refresh_timer.stop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._logs_refresh_timer.isActive():
+            self._logs_refresh_timer.stop()
+        super().closeEvent(event)
+
+    # ------------------------------------------------------------------
+    # In-App Log Viewer Helpers (`设置 → 运行日志`)
+    # ------------------------------------------------------------------
+
+    def _sync_logs_timer(self) -> None:
+        should_run = self.isVisible() and self._current_category == "logs" and self._logs_auto_refresh_check.isChecked()
+        if should_run:
+            if not self._logs_refresh_timer.isActive():
+                self._logs_refresh_timer.start()
+        elif self._logs_refresh_timer.isActive():
+            self._logs_refresh_timer.stop()
+
+    def _make_log_source_handler(self, source: LogSource) -> Callable[[bool], None]:
+        def _handle(_checked: bool = False) -> None:
+            self.set_log_source(source)
+
+        return _handle
+
+    def _make_log_level_handler(self, level: LogLevelFilter) -> Callable[[bool], None]:
+        def _handle(_checked: bool = False) -> None:
+            self.set_log_level(level)
+
+        return _handle
+
+    def set_log_source(self, source: LogSource) -> None:
+        self._log_source = source
+        for key, btn in self._log_source_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(key == source)
+            btn.blockSignals(False)
+            btn.update()
+        self.refresh_logs()
+
+    def set_log_level(self, level: LogLevelFilter) -> None:
+        self._log_level = level
+        for key, btn in self._log_level_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(key == level)
+            btn.blockSignals(False)
+            btn.update()
+        self.refresh_logs()
+
+    def _on_logs_query_changed(self, _text: str) -> None:
+        self.refresh_logs()
+
+    def _on_logs_auto_refresh_toggled(self, _checked: bool) -> None:
+        self._sync_logs_timer()
+
+    def refresh_logs(self) -> list[str]:
+        """Reload recent lines from `gateway.log` and/or `app.log` and auto-scroll to latest."""
+        lines = read_recent_logs(
+            self._paths.logs,
+            source=self._log_source,
+            level=self._log_level,
+            query=self._logs_search_input.text(),
+            max_lines=500,
+        )
+        new_text = "\n".join(lines)
+        if self._logs_viewer.toPlainText() != new_text:
+            self._logs_viewer.setPlainText(new_text)
+        scrollbar = self._logs_viewer.verticalScrollBar()
+        if scrollbar is not None:
+            scrollbar.setValue(scrollbar.maximum())
+        self._logs_status_label.setText(f"共显示 {len(lines)} 行 · 日志目录：{self._paths.logs}")
+        return lines
+
+    def copy_logs(self) -> str:
+        """Copy currently displayed log lines to clipboard (guarded cleanly in quiet test mode)."""
+        text = self._logs_viewer.toPlainText()
+        if self._clipboard_writer is not None:
+            self._clipboard_writer(text)
+        elif os.environ.get("WIELD_QUIET", "").strip() != "1":
+            clipboard = QGuiApplication.clipboard()
+            if clipboard is not None:
+                clipboard.setText(text)
+        line_count = len(text.splitlines()) if text else 0
+        self._logs_status_label.setText(f"已复制 {line_count} 行日志到剪贴板 · 日志目录：{self._paths.logs}")
+        return text
+
+    def clear_log_view(self) -> None:
+        """Clear the in-app log display without removing on-disk log files."""
+        self._logs_viewer.clear()
+        self._logs_status_label.setText(
+            f"已清空日志视图（磁盘日志文件未删除，点击「刷新」可重新载入） · {self._paths.logs}"
+        )
 
     # ------------------------------------------------------------------
     # Network & Privacy Lock Helpers
@@ -1974,15 +2389,30 @@ class SettingsCenterPanel(QWidget):
             self._set_connectivity_result(f"连接失败：{detail}", tone="err")
 
     # ------------------------------------------------------------------
-    # Dynamic ASR Model Selector Helpers
+    # Dynamic ASR Model Selector Helpers (Installed Models Only)
     # ------------------------------------------------------------------
 
     def _rebuild_asr_model_combo(self, config: WieldConfig) -> None:
-        options = list_asr_model_options(config)
+        options = list_installed_asr_model_options(self._paths, config)
         self._asr_options = options
 
         self._asr_engine_combo.blockSignals(True)
         self._asr_engine_combo.clear()
+
+        if not options:
+            self._asr_engine_combo.addItem(_EMPTY_ASR_PLACEHOLDER_ZH, "")
+            self._asr_engine_combo.setItemData(0, "", ASR_ENGINE_ROLE)
+            self._asr_engine_combo.setCurrentIndex(0)
+            self._asr_engine_combo.setEnabled(False)
+            self._asr_engine_combo.blockSignals(False)
+            self._asr_goto_hub_btn.setVisible(True)
+            self._asr_uninstalled_notice_label.setText("")
+            self._asr_uninstalled_notice_label.setVisible(False)
+            self._refresh_asr_selected_meta()
+            return
+
+        self._asr_engine_combo.setEnabled(True)
+        self._asr_goto_hub_btn.setVisible(False)
         for opt in options:
             idx = self._asr_engine_combo.count()
             self._asr_engine_combo.addItem(opt.label, opt.model_id)
@@ -1992,12 +2422,17 @@ class SettingsCenterPanel(QWidget):
                 tip = f"{tip} · HF：{opt.hf_repo_id}"
             self._asr_engine_combo.setItemData(idx, tip, Qt.ItemDataRole.ToolTipRole)
 
-        target_idx = -1
-        if config.asr.default_model_id.strip():
-            target_idx = self._asr_engine_combo.findData(config.asr.default_model_id.strip(), ASR_MODEL_ID_ROLE)
-        if target_idx < 0:
-            target_idx = self._asr_engine_combo.findData(config.asr.default_engine, ASR_ENGINE_ROLE)
-        self._asr_engine_combo.setCurrentIndex(target_idx if target_idx >= 0 else 0)
+        saved_model_id = config.asr.default_model_id.strip()
+        target_idx = self._asr_engine_combo.findData(saved_model_id, ASR_MODEL_ID_ROLE) if saved_model_id else -1
+        if target_idx >= 0:
+            self._asr_engine_combo.setCurrentIndex(target_idx)
+            self._asr_uninstalled_notice_label.setText("")
+            self._asr_uninstalled_notice_label.setVisible(False)
+        else:
+            self._asr_engine_combo.setCurrentIndex(0)
+            self._asr_uninstalled_notice_label.setText(_UNINSTALLED_ASR_WARNING_ZH)
+            self._asr_uninstalled_notice_label.setVisible(True)
+
         self._asr_engine_combo.blockSignals(False)
         self._refresh_asr_selected_meta()
 
@@ -2005,12 +2440,16 @@ class SettingsCenterPanel(QWidget):
         self._refresh_asr_selected_meta()
 
     def _refresh_asr_selected_meta(self) -> None:
+        if not self._asr_options:
+            self._asr_selected_meta_label.setText("未检测到本地已下载的 ASR 模型权重，请先前往「模型与组件中心」下载。")
+            return
         idx = self._asr_engine_combo.currentIndex()
         if 0 <= idx < len(self._asr_options):
             opt = self._asr_options[idx]
             origin = "自定义 HF" if opt.is_custom else "官方精选"
+            env_hint = "  ·  隔离 PyTorch CUDA 环境" if opt.engine == "qwen3_asr_torch" else ""
             self._asr_selected_meta_label.setText(
-                f"当前选定：引擎 {opt.engine}  ·  模型 ID {opt.model_id}  ·  {origin}"
+                f"当前选定：引擎 {opt.engine}  ·  模型 ID {opt.model_id}  ·  {origin}{env_hint}"
             )
         else:
             self._asr_selected_meta_label.setText("")
@@ -2061,6 +2500,7 @@ class SettingsCenterPanel(QWidget):
         self._rebuild_asr_model_combo(config)
         self._asr_language_combo.setCurrentText(config.asr.language)
         self._asr_vad_check.setChecked(bool(config.asr.vad_enabled))
+        self._asr_forced_aligner_check.setChecked(bool(config.asr.use_forced_aligner))
         self._asr_threads_spin.setValue(int(config.asr.num_threads))
 
     def reload_from_disk(self) -> None:
@@ -2152,6 +2592,7 @@ class SettingsCenterPanel(QWidget):
 
         selected_model_id = self.selected_asr_model_id()
         selected_engine = self.selected_asr_engine()
+        has_installed_asr = bool(self._asr_options) and bool(selected_model_id)
         follow_accent = (
             self._follow_accent_check.isChecked() if config_supports_follow_system_accent(self._config) else None
         )
@@ -2167,10 +2608,11 @@ class SettingsCenterPanel(QWidget):
                 network_proxy_mode=proxy_mode,
                 network_proxy_url=self._proxy_url_input.text(),
                 network_no_proxy=self._no_proxy_input.text(),
-                asr_engine=selected_engine,
-                asr_model_id=selected_model_id or None,
+                asr_engine=selected_engine if has_installed_asr else None,
+                asr_model_id=selected_model_id if has_installed_asr else None,
                 asr_language=self._asr_language_combo.currentText(),
                 asr_vad_enabled=self._asr_vad_check.isChecked(),
+                asr_use_forced_aligner=self._asr_forced_aligner_check.isChecked(),
                 asr_num_threads=self._asr_threads_spin.value(),
             )
         except ValueError as exc:
@@ -2198,6 +2640,7 @@ class SettingsCenterPanel(QWidget):
 __all__ = [
     "ASR_ENGINE_ROLE",
     "ASR_MODEL_ID_ROLE",
+    "ClipboardWriter",
     "ConnectivityTester",
     "DirPicker",
     "DirectoryOpener",

@@ -30,7 +30,12 @@ import pytest
 from wield.core.config import ConfigManager, CustomAsrModelEntry, WieldConfig, config_path_for, load_config
 from wield.core.paths import WieldPaths, resolve_paths
 from wield.media.asset_catalog import MANAGED_ASSETS, sanitize_hf_repo_slug
-from wield.media.downloader import OfflinePrivacyBlockedError, ReadOnlyAssetError
+from wield.media.downloader import (
+    AssetDownloader,
+    AssetDownloadError,
+    OfflinePrivacyBlockedError,
+    ReadOnlyAssetError,
+)
 from wield.media.hf_hub import HuggingFaceHubClient
 from wield.platform import NullWindowChromeBackend
 from wield.sdk.events import (
@@ -50,6 +55,7 @@ from wield.sdk.model_types import (
 )
 from wield.tools.model_hub.controller import (
     CATEGORY_ENTRIES,
+    COMPANION_ALIGNER_HINT_ZH,
     ESSENTIAL_SUBTITLE_BUNDLE_IDS,
     HF_PRIVACY_LOCK_NOTICE,
     PRIVACY_LOCK_BANNER_TEXT,
@@ -57,6 +63,7 @@ from wield.tools.model_hub.controller import (
     HfSearchState,
     ModelHubController,
     ModelHubListener,
+    asset_display_title,
     custom_hf_asset_id,
     format_bytes,
     format_speed,
@@ -712,13 +719,13 @@ def test_controller_privacy_lock_blocks_external_downloads_and_ingests_sse_event
             sequence=4,
             payload=AssetDownloadFailedEvent(
                 timestamp_utc="2026-12-06T12:00:03Z",
-                asset_id="paraformer-zh-int8",
+                asset_id="firered-asr2-ctc-int8",
                 error_message="network timeout",
                 cancelled=False,
             ),
         )
     )
-    assert controller.get_state("paraformer-zh-int8").progress.status == AssetInstallStatus.ERROR
+    assert controller.get_state("firered-asr2-ctc-int8").progress.status == AssetInstallStatus.ERROR
 
 
 def test_controller_config_persistence_manual_tool_custom_url_models_dir_and_readonly(tmp_path: Path) -> None:
@@ -730,10 +737,10 @@ def test_controller_config_persistence_manual_tool_custom_url_models_dir_and_rea
     controller = ModelHubController(paths)
 
     # 1. Set default ASR model -> updates both default_model_id & default_engine, preserves TOML comment!
-    updated = controller.set_default_asr_model("paraformer-zh-int8")
-    assert updated.asr.default_model_id == "paraformer-zh-int8"
-    assert updated.asr.default_engine == "paraformer"
-    assert controller.get_state("paraformer-zh-int8").is_default_asr is True
+    updated = controller.set_default_asr_model("firered-asr2-ctc-int8")
+    assert updated.asr.default_model_id == "firered-asr2-ctc-int8"
+    assert updated.asr.default_engine == "firered_asr2_ctc"
+    assert controller.get_state("firered-asr2-ctc-int8").is_default_asr is True
     assert controller.get_state("sensevoice-small-int8").is_default_asr is False
     assert "# user custom comment" in cfg_path.read_text(encoding="utf-8")
 
@@ -826,7 +833,7 @@ def test_settings_pure_python_legal_documents_and_config_update(tmp_path: Path) 
         custom_hf_endpoint="https://hf.example.test/",
         ffmpeg_path="/usr/local/bin/ffmpeg",
         mpv_path="/usr/local/bin/mpv",
-        asr_engine="paraformer",
+        asr_engine="firered_asr2_ctc",
         asr_language="zh",
         asr_vad_enabled=False,
         asr_num_threads=8,
@@ -836,21 +843,22 @@ def test_settings_pure_python_legal_documents_and_config_update(tmp_path: Path) 
     assert updated.custom_hf_endpoint == "https://hf.example.test"
     assert updated.tool_paths["ffmpeg"] == "/usr/local/bin/ffmpeg"
     assert updated.tool_paths["mpv"] == "/usr/local/bin/mpv"
-    assert updated.asr.default_engine == "paraformer"
-    assert updated.asr.default_model_id == "paraformer-zh-int8"
+    assert updated.asr.default_engine == "firered_asr2_ctc"
+    assert updated.asr.default_model_id == "firered-asr2-ctc-int8"
     assert updated.asr.language == "zh"
     assert updated.asr.vad_enabled is False
     assert updated.asr.num_threads == 8
     assert default_model_id_for_engine("sensevoice") == "sensevoice-small-int8"
-    assert default_model_id_for_engine("paraformer") == "paraformer-zh-int8"
-    assert default_model_id_for_engine("whisper") == "whisper-large-v3-turbo-int8"
-    assert engine_matches_model_id("paraformer", "paraformer-zh-int8") is True
-    assert engine_matches_model_id("paraformer", "sensevoice-small-int8") is False
+    assert default_model_id_for_engine("firered_asr2_ctc") == "firered-asr2-ctc-int8"
+    assert default_model_id_for_engine("qwen3_asr_torch") == "qwen3-asr-1.7b-hf"
+    assert default_model_id_for_engine("paraformer") == ""
+    assert engine_matches_model_id("firered_asr2_ctc", "firered-asr2-ctc-int8") is True
+    assert engine_matches_model_id("firered_asr2_ctc", "sensevoice-small-int8") is False
 
-    # Switching to whisper selects the curated whisper model; switching back to sensevoice restores default.
-    whisper_cfg = apply_settings_update(mgr, asr_engine="whisper")
-    assert whisper_cfg.asr.default_engine == "whisper"
-    assert whisper_cfg.asr.default_model_id == "whisper-large-v3-turbo-int8"
+    # Switching to qwen3_asr_torch selects the curated Qwen3-ASR-1.7B model; switching back restores sensevoice.
+    qwen_cfg = apply_settings_update(mgr, asr_engine="qwen3_asr_torch")
+    assert qwen_cfg.asr.default_engine == "qwen3_asr_torch"
+    assert qwen_cfg.asr.default_model_id == "qwen3-asr-1.7b-hf"
     sv_cfg = apply_settings_update(mgr, asr_engine="sensevoice")
     assert sv_cfg.asr.default_engine == "sensevoice"
     assert sv_cfg.asr.default_model_id == "sensevoice-small-int8"
@@ -866,28 +874,43 @@ def test_controller_all_9_asr_engines_and_custom_hf_models_lifecycle(tmp_path: P
 
     transducer_repo = "csukuangfj2/sherpa-onnx-zipformer-zh-int8"
     cohere_repo = "csukuangfj2/sherpa-onnx-cohere-transcribe-int8"
+    paraformer_repo = "csukuangfj/sherpa-onnx-paraformer-zh-2025-10-07"
+    aed_repo = "csukuangfj/sherpa-onnx-fire-red-asr2-aed-int8"
+    funasr_repo = "csukuangfj/sherpa-onnx-funasr-nano-int8"
+    qwen3_onnx_repo = "csukuangfj/sherpa-onnx-qwen3-asr-0.6B-int8"
+    whisper_repo = "csukuangfj/sherpa-onnx-whisper-turbo"
     transducer_id = custom_hf_asset_id(transducer_repo)
     cohere_id = custom_hf_asset_id(cohere_repo)
+    paraformer_id = custom_hf_asset_id(paraformer_repo)
+    aed_id = custom_hf_asset_id(aed_repo)
+    funasr_id = custom_hf_asset_id(funasr_repo)
+    qwen3_onnx_id = custom_hf_asset_id(qwen3_onnx_repo)
+    whisper_id = custom_hf_asset_id(whisper_repo)
 
-    transducer_entry = CustomAsrModelEntry(
-        asset_id=transducer_id,
-        display_name="Zipformer Transducer INT8",
-        hf_repo_id=transducer_repo,
-        engine="transducer",
-        license_spdx="Apache-2.0",
-        relative_target=f"models/asr/hf/{sanitize_hf_repo_slug(transducer_repo)}",
-        size_bytes=4096,
+    def _custom_entry(aid: str, name: str, repo: str, engine: str, size: int = 2048) -> CustomAsrModelEntry:
+        return CustomAsrModelEntry(
+            asset_id=aid,
+            display_name=name,
+            hf_repo_id=repo,
+            engine=engine,
+            license_spdx="Apache-2.0",
+            relative_target=f"models/asr/hf/{sanitize_hf_repo_slug(repo)}",
+            size_bytes=size,
+        )
+
+    mgr.save(
+        WieldConfig(
+            custom_asr_models=[
+                _custom_entry(transducer_id, "Zipformer Transducer INT8", transducer_repo, "transducer", 4096),
+                _custom_entry(cohere_id, "Cohere Transcribe INT8", cohere_repo, "cohere_transcribe"),
+                _custom_entry(paraformer_id, "Paraformer-zh INT8", paraformer_repo, "paraformer"),
+                _custom_entry(aed_id, "FireRedASR2-AED INT8", aed_repo, "firered_asr2_aed"),
+                _custom_entry(funasr_id, "Fun-ASR-Nano INT8", funasr_repo, "funasr_nano"),
+                _custom_entry(qwen3_onnx_id, "Qwen3-ASR-0.6B INT8", qwen3_onnx_repo, "qwen3_asr"),
+                _custom_entry(whisper_id, "Whisper Turbo INT8", whisper_repo, "whisper"),
+            ]
+        )
     )
-    cohere_entry = CustomAsrModelEntry(
-        asset_id=cohere_id,
-        display_name="Cohere Transcribe INT8",
-        hf_repo_id=cohere_repo,
-        engine="cohere_transcribe",
-        license_spdx="Apache-2.0",
-        relative_target=f"models/asr/hf/{sanitize_hf_repo_slug(cohere_repo)}",
-        size_bytes=2048,
-    )
-    mgr.save(WieldConfig(custom_asr_models=[transducer_entry, cohere_entry]))
 
     # Populate synthetic files on disk for custom transducer model.
     trans_dir = paths.models / "asr" / "hf" / sanitize_hf_repo_slug(transducer_repo)
@@ -914,15 +937,16 @@ def test_controller_all_9_asr_engines_and_custom_hf_models_lifecycle(tmp_path: P
     assert trans_state.progress.status == AssetInstallStatus.INSTALLED
     assert controller.resolved_open_directory(transducer_id) == trans_dir.resolve()
 
-    # set_default_asr_model works atomically across ALL 9 AsrEngineKind engines!
+    # set_default_asr_model works atomically across ALL 10 AsrEngineKind engines!
     engine_asset_pairs: list[tuple[str, str]] = [
         ("sensevoice-small-int8", AsrEngineKind.SENSEVOICE.value),
-        ("paraformer-zh-int8", AsrEngineKind.PARAFORMER.value),
+        (paraformer_id, AsrEngineKind.PARAFORMER.value),
         ("firered-asr2-ctc-int8", AsrEngineKind.FIRERED_ASR2_CTC.value),
-        ("firered-asr2-aed-int8", AsrEngineKind.FIRERED_ASR2_AED.value),
-        ("funasr-nano-int8", AsrEngineKind.FUNASR_NANO.value),
-        ("qwen3-asr-0.6b-int8", AsrEngineKind.QWEN3_ASR.value),
-        ("whisper-large-v3-turbo-int8", AsrEngineKind.WHISPER.value),
+        (aed_id, AsrEngineKind.FIRERED_ASR2_AED.value),
+        (funasr_id, AsrEngineKind.FUNASR_NANO.value),
+        (qwen3_onnx_id, AsrEngineKind.QWEN3_ASR.value),
+        ("qwen3-asr-1.7b-hf", AsrEngineKind.QWEN3_ASR_TORCH.value),
+        (whisper_id, AsrEngineKind.WHISPER.value),
         (transducer_id, AsrEngineKind.TRANSDUCER.value),
         (cohere_id, AsrEngineKind.COHERE_TRANSCRIBE.value),
     ]
@@ -934,6 +958,25 @@ def test_controller_all_9_asr_engines_and_custom_hf_models_lifecycle(tmp_path: P
         assert controller.get_state(asset_id).is_default_asr is True
 
     assert len(config_events) == len(engine_asset_pairs)
+
+    # Companion aligner (qwen3-forced-aligner-0.6b-hf) MUST NOT be set as default standalone ASR model!
+    aligner_state = controller.get_state("qwen3-forced-aligner-0.6b-hf")
+    assert aligner_state.is_companion_aligner is True
+    assert aligner_state.is_default_asr is False
+    with pytest.raises(ValueError, match="配套对齐模型"):
+        controller.set_default_asr_model("qwen3-forced-aligner-0.6b-hf")
+
+    # Curated Qwen3 PyTorch CUDA flagship, companion aligner, and isolated CUDA env titles
+    assert asset_display_title(controller.get_state("qwen3-asr-1.7b-hf").spec) == "Qwen3-ASR-1.7B · PyTorch CUDA 旗舰"
+    assert (
+        asset_display_title(controller.get_state("qwen3-forced-aligner-0.6b-hf").spec)
+        == "Qwen3-ForcedAligner-0.6B · 可选精准字对齐"
+    )
+    assert (
+        asset_display_title(controller.get_state("asr-env-torch-cuda").spec)
+        == "隔离 ASR PyTorch CUDA 环境 · envs/asr-torch-cuda"
+    )
+    assert "asr-env-torch-cuda" in [st.spec.asset_id for st in controller.list_states("component_env")]
 
     # Deleting active default custom HF model removes disk dir, removes config entry, and resets default!
     controller.set_default_asr_model(transducer_id)
@@ -949,12 +992,16 @@ def test_controller_all_9_asr_engines_and_custom_hf_models_lifecycle(tmp_path: P
 def test_controller_hf_search_inspect_download_cancel_and_privacy_lock(tmp_path: Path) -> None:
     paths = _make_paths(tmp_path)
     asr_repo = "csukuangfj/sherpa-onnx-demo-qwen3-int8"
+    qwen3_torch_repo = "Qwen/Qwen3-ASR-0.6B-hf"
     generic_repo = "demo-org/custom-weights-pack"
 
     cf_bytes = b"CONV-FRONTEND-" * 512
     enc_bytes = b"QWEN3-ENCODER-" * 1024
     dec_bytes = b"QWEN3-DECODER-" * 1024
     vocab_bytes = b'{"a": 1}\n'
+    torch_cfg_bytes = b'{"model_type": "qwen3_asr"}\n'
+    torch_weight_bytes = b"SAFETENSORS-QWEN3-0.6B-" * 256
+    torch_tok_bytes = b'{"version": "1.0"}\n'
     generic_bytes = b"GENERIC-WEIGHTS-" * 256
 
     asr_tree = [
@@ -994,6 +1041,30 @@ def test_controller_hf_search_inspect_download_cancel_and_privacy_lock(tmp_path:
             "lfs": {"oid": _sha256(generic_bytes), "size": len(generic_bytes)},
         },
     ]
+    qwen3_torch_tree = [
+        {"type": "file", "path": "config.json", "size": len(torch_cfg_bytes)},
+        {
+            "type": "file",
+            "path": "model.safetensors",
+            "size": len(torch_weight_bytes),
+            "lfs": {"oid": _sha256(torch_weight_bytes), "size": len(torch_weight_bytes)},
+        },
+        {"type": "file", "path": "tokenizer.json", "size": len(torch_tok_bytes)},
+    ]
+    qwen3_torch_item = {
+        "id": qwen3_torch_repo,
+        "author": "Qwen",
+        "downloads": 42000,
+        "likes": 190,
+        "lastModified": "2026-07-22T09:00:00Z",
+        "tags": ["transformers", "license:apache-2.0"],
+        "cardData": {"license": "apache-2.0"},
+        "siblings": [
+            {"rfilename": "config.json"},
+            {"rfilename": "model.safetensors"},
+            {"rfilename": "tokenizer.json"},
+        ],
+    }
     search_items = [
         {
             "id": asr_repo,
@@ -1026,11 +1097,16 @@ def test_controller_hf_search_inspect_download_cancel_and_privacy_lock(tmp_path:
         f"/api/models/{asr_repo}/tree/main": json.dumps(asr_tree).encode("utf-8"),
         f"/api/models/{generic_repo}": json.dumps(search_items[1]).encode("utf-8"),
         f"/api/models/{generic_repo}/tree/main": json.dumps(generic_tree).encode("utf-8"),
+        f"/api/models/{qwen3_torch_repo}": json.dumps(qwen3_torch_item).encode("utf-8"),
+        f"/api/models/{qwen3_torch_repo}/tree/main": json.dumps(qwen3_torch_tree).encode("utf-8"),
         f"/{asr_repo}/resolve/main/conv_frontend.onnx": cf_bytes,
         f"/{asr_repo}/resolve/main/encoder.int8.onnx": enc_bytes,
         f"/{asr_repo}/resolve/main/decoder.int8.onnx": dec_bytes,
         f"/{asr_repo}/resolve/main/tokenizer/vocab.json": vocab_bytes,
         f"/{generic_repo}/resolve/main/weights.onnx": generic_bytes,
+        f"/{qwen3_torch_repo}/resolve/main/config.json": torch_cfg_bytes,
+        f"/{qwen3_torch_repo}/resolve/main/model.safetensors": torch_weight_bytes,
+        f"/{qwen3_torch_repo}/resolve/main/tokenizer.json": torch_tok_bytes,
     }
 
     with _serve_loopback(routes, chunk_step=2048) as srv:
@@ -1106,6 +1182,25 @@ def test_controller_hf_search_inspect_download_cancel_and_privacy_lock(tmp_path:
         assert (generic_dir / "weights.onnx").read_bytes() == generic_bytes
         assert all(entry.hf_repo_id != generic_repo for entry in load_config(config_path_for(paths)).custom_asr_models)
 
+        # 5b. Custom qwen3_asr_torch HF repo downloads, registers CustomAsrModelEntry, and sets default seamlessly!
+        torch_inspected = controller.inspect_hf_repo(qwen3_torch_repo)
+        assert torch_inspected.detected_engine == "qwen3_asr_torch"
+        assert controller.start_hf_repo_download(qwen3_torch_repo) is True
+        assert controller.wait_for_idle(timeout=5.0)
+        torch_custom_id = custom_hf_asset_id(qwen3_torch_repo)
+        torch_dir = paths.models / "asr" / "hf" / sanitize_hf_repo_slug(qwen3_torch_repo)
+        assert (torch_dir / "model.safetensors").read_bytes() == torch_weight_bytes
+        persisted_torch = load_config(config_path_for(paths))
+        assert any(
+            entry.asset_id == torch_custom_id
+            and entry.engine == "qwen3_asr_torch"
+            and entry.hf_repo_id == qwen3_torch_repo
+            for entry in persisted_torch.custom_asr_models
+        )
+        updated_torch_default = controller.set_default_asr_model(torch_custom_id)
+        assert updated_torch_default.asr.default_model_id == torch_custom_id
+        assert updated_torch_default.asr.default_engine == "qwen3_asr_torch"
+
         # 6. Cancel mid-flight HF download preserves staging partial cleanly
         srv.release_gate = threading.Event()
         dl_started = threading.Event()
@@ -1140,6 +1235,101 @@ def test_controller_hf_search_inspect_download_cancel_and_privacy_lock(tmp_path:
         assert controller.start_hf_inspect(asr_repo, force_refresh=True) is False
         assert controller.start_hf_repo_download(asr_repo) is False
         assert len(srv.requests) == reqs_before_lock  # strictly 0 outbound requests!
+
+
+def test_controller_torch_cuda_env_download_no_pytorch_default_index_retry_cleanup_and_custom_mirror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _make_paths(tmp_path)
+    cfg_mgr = ConfigManager(config_path_for(paths))
+    controller = ModelHubController(
+        paths=paths,
+        config_manager=cfg_mgr,
+        uv_executable="uv",
+    )
+
+    venv_cmds: list[list[str]] = []
+    pip_cmds: list[list[str]] = []
+    fail_first_pip = True
+
+    def _fake_uv_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        venv_cmds.append(list(cmd))
+        env_dir = Path(cmd[-1])
+        py_path = AssetDownloader._venv_python_in_dir(env_dir)
+        py_path.parent.mkdir(parents=True, exist_ok=True)
+        py_path.write_bytes(b"fake-python")
+        (env_dir / "pyvenv.cfg").write_text("home = fake\n", encoding="utf-8", newline="\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    class _FakeUvPopen:
+        def __init__(self, cmd: list[str], **kwargs: object) -> None:
+            nonlocal fail_first_pip
+            del kwargs
+            pip_cmds.append(list(cmd))
+            if fail_first_pip:
+                fail_first_pip = False
+                self.returncode: int | None = 1
+                self.stderr = io.BytesIO(b"transient network failure\n")
+            else:
+                self.returncode = 0
+                self.stderr = io.BytesIO(b"")
+            self.stdout = io.BytesIO(b"")
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            assert self.returncode is not None
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    monkeypatch.setattr(subprocess, "run", _fake_uv_run)
+    monkeypatch.setattr(subprocess, "Popen", _FakeUvPopen)
+
+    target_dir = controller.downloader.target_path_for("asr-env-torch-cuda")
+
+    # 1. Attempt 1 via REAL `ModelHubController.download_asset_sync`: fails -> incomplete venv is cleaned up!
+    with pytest.raises(AssetDownloadError, match="transient network failure"):
+        controller.download_asset_sync("asr-env-torch-cuda")
+
+    assert not target_dir.exists()
+    assert controller.downloader.inspect_asset("asr-env-torch-cuda").status == AssetInstallStatus.NOT_INSTALLED
+    assert "--clear" in venv_cmds[0]
+    first_pip_cmd = pip_cmds[0]
+    assert first_pip_cmd[:3] == ["uv", "pip", "install"]
+    assert "--torch-backend" in first_pip_cmd
+    assert first_pip_cmd[first_pip_cmd.index("--torch-backend") + 1] == "auto"
+    assert "--default-index" not in first_pip_cmd
+    assert "--extra-index-url" not in first_pip_cmd
+    assert all("download.pytorch.org" not in arg for arg in first_pip_cmd)
+
+    # 2. Attempt 2 retry via controller succeeds cleanly with `--clear` and zero `--default-index`!
+    res = controller.download_asset_sync("asr-env-torch-cuda")
+    assert res.status == AssetInstallStatus.INSTALLED
+    assert controller.get_state("asr-env-torch-cuda").progress.status == AssetInstallStatus.INSTALLED
+    assert "--clear" in venv_cmds[1]
+    second_pip_cmd = pip_cmds[1]
+    assert "--torch-backend" in second_pip_cmd
+    assert "--default-index" not in second_pip_cmd
+    assert "--extra-index-url" not in second_pip_cmd
+
+    # 3. Real custom PyPI mirror override still passes `--default-index <mirror>` alongside `--torch-backend auto`.
+    mirror_url = "https://mirror.example.test/simple"
+    controller.set_custom_download_url("asr-env-torch-cuda", mirror_url)
+    res_mirror = controller.download_asset_sync("asr-env-torch-cuda")
+    assert res_mirror.status == AssetInstallStatus.INSTALLED
+    third_pip_cmd = pip_cmds[2]
+    assert "--torch-backend" in third_pip_cmd
+    assert third_pip_cmd[third_pip_cmd.index("--default-index") + 1] == mirror_url
+    assert "--extra-index-url" not in third_pip_cmd
 
 
 # =============================================================================
@@ -1181,17 +1371,50 @@ def _gui_case_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: P
     assert win.is_right_sidebar_visible() is True
     assert win.is_bottom_bar_visible() is False
 
-    # All 6 managed assets rendered with clean single status label & inline metadata line
+    # All managed assets rendered with clean single status label & inline metadata line
     assert len(hub.main_panel.visible_asset_ids()) == len(MANAGED_ASSETS)
     sv_card = hub.main_panel.card_for("sensevoice-small-int8")
     vad_card = hub.main_panel.card_for("silero-vad-v5")
     ff_card = hub.main_panel.card_for("ffmpeg-essentials")
+    qwen3_card = hub.main_panel.card_for("qwen3-asr-1.7b-hf")
+    aligner_card = hub.main_panel.card_for("qwen3-forced-aligner-0.6b-hf")
+    cuda_env_card = hub.main_panel.card_for("asr-env-torch-cuda")
     assert sv_card is not None and vad_card is not None and ff_card is not None
+    assert qwen3_card is not None and aligner_card is not None and cuda_env_card is not None
     assert "推荐" in sv_card.meta_label.text()
     assert "推荐" in vad_card.meta_label.text()
     assert "未安装" in sv_card.status_pill.text()
     assert "独立进程隔离" in ff_card.meta_label.text()
     assert sv_card.progress_bar.maximumHeight() == 4
+
+    # Qwen3-ASR-1.7B, companion ForcedAligner-0.6B, and isolated PyTorch CUDA env cards
+    assert qwen3_card.title_label.text() == "Qwen3-ASR-1.7B · PyTorch CUDA 旗舰"
+    assert "2026 PyTorch CUDA 旗舰 · 需安装隔离 CUDA 环境 · BF16 约 4.5–5.0 GB 显存" in qwen3_card.desc_label.text()
+    assert aligner_card.title_label.text() == "Qwen3-ForcedAligner-0.6B · 可选精准字对齐"
+    assert aligner_card.companion_hint_label.isVisibleTo(aligner_card) is True
+    assert aligner_card.companion_hint_label.text() == COMPANION_ALIGNER_HINT_ZH
+    assert aligner_card.set_default_button.isVisibleTo(aligner_card) is False
+    assert cuda_env_card.title_label.text() == "隔离 ASR PyTorch CUDA 环境 · envs/asr-torch-cuda"
+
+    # Even when qwen3-forced-aligner-0.6b-hf is INSTALLED on disk, "设为默认" stays strictly hidden!
+    aligner_dir = paths.models / "asr" / "qwen3-forced-aligner-0.6b-hf"
+    aligner_dir.mkdir(parents=True, exist_ok=True)
+    for rel_name in (
+        "chat_template.jinja",
+        "config.json",
+        "model.safetensors",
+        "processor_config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+    ):
+        (aligner_dir / rel_name).write_bytes(b"synthetic-aligner")
+    hub.controller.refresh_all()
+    qapp.processEvents()
+    aligner_installed_card = hub.main_panel.card_for("qwen3-forced-aligner-0.6b-hf")
+    assert aligner_installed_card is not None
+    assert "已就绪" in aligner_installed_card.status_pill.text()
+    assert aligner_installed_card.set_default_button.isVisibleTo(aligner_installed_card) is False
+    assert aligner_installed_card.companion_hint_label.isVisibleTo(aligner_installed_card) is True
 
     # Category filter buttons filter cards cleanly
     hub.left_sidebar.category_button("asr_model").click()
@@ -1429,6 +1652,29 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
     qapp = _create_offscreen_qapp()
 
     paths = _make_paths(tmp_path)
+    custom_models = tmp_path / "settings_models"
+
+    # Populate valid installed ASR weights in both default & custom models_dir for the installed-only dropdown.
+    qwen3_files = {
+        "chat_template.jinja": b"{{ messages }}",
+        "config.json": b'{"model_type":"qwen3_asr"}',
+        "generation_config.json": b"{}",
+        "model.safetensors": b"qw",
+        "processor_config.json": b"{}",
+        "tokenizer.json": b"{}",
+        "tokenizer_config.json": b"{}",
+    }
+    for models_root in (paths.models, custom_models):
+        for rel, files in (
+            ("asr/sensevoice-small-int8", {"model.int8.onnx": b"sv", "tokens.txt": b"a 0\n"}),
+            ("asr/firered-asr2-ctc-int8", {"model.int8.onnx": b"fr", "tokens.txt": b"a 0\n"}),
+            ("asr/qwen3-asr-1.7b-hf", qwen3_files),
+        ):
+            target = models_root / rel
+            target.mkdir(parents=True, exist_ok=True)
+            for fname, payload in files.items():
+                (target / fname).write_bytes(payload)
+
     theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
     theme.apply_to_application(qapp)
 
@@ -1516,7 +1762,6 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
     qapp.processEvents()
     assert opened_dirs and opened_dirs[-1] == getattr(paths, "documents", paths.workspace)
 
-    custom_models = tmp_path / "settings_models"
     settings.panel.models_dir_input.setText(str(custom_models))
 
     settings.left_sidebar.category_button("sources").click()
@@ -1527,8 +1772,9 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
 
     settings.left_sidebar.category_button("asr").click()
     qapp.processEvents()
-    para_idx = settings.panel.asr_engine_combo.findData("paraformer")
-    settings.panel.asr_engine_combo.setCurrentIndex(para_idx)
+    firered_idx = settings.panel.asr_engine_combo.findData("firered_asr2_ctc")
+    assert firered_idx >= 0
+    settings.panel.asr_engine_combo.setCurrentIndex(firered_idx)
     settings.panel.asr_language_combo.setCurrentText("zh")
     settings.panel.asr_vad_checkbox.setChecked(True)
     settings.panel.asr_threads_spinbox.setValue(6)
@@ -1541,23 +1787,23 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
     assert saved.custom_hf_endpoint == "https://hf-custom.example.test"
     assert saved.tool_paths["ffmpeg"] == str(tmp_path / "bin_ffmpeg")
     assert saved.tool_paths["mpv"] == str(tmp_path / "bin_mpv")
-    assert saved.asr.default_engine == "paraformer"
-    assert saved.asr.default_model_id == "paraformer-zh-int8"
+    assert saved.asr.default_engine == "firered_asr2_ctc"
+    assert saved.asr.default_model_id == "firered-asr2-ctc-int8"
     assert saved.asr.language == "zh"
     assert saved.asr.vad_enabled is True
     assert saved.asr.num_threads == 6
     assert "已保存" in settings.panel.feedback_label.text()
     assert config_events
 
-    # Switching to whisper in UI selects the curated whisper model
-    whisper_idx = settings.panel.asr_engine_combo.findData("whisper")
-    assert whisper_idx >= 0
-    settings.panel.asr_engine_combo.setCurrentIndex(whisper_idx)
+    # Switching to qwen3_asr_torch in UI selects the installed Qwen3-ASR-1.7B model
+    qwen_idx = settings.panel.asr_engine_combo.findData("qwen3_asr_torch")
+    assert qwen_idx >= 0
+    settings.panel.asr_engine_combo.setCurrentIndex(qwen_idx)
     settings.panel.save_button.click()
     qapp.processEvents()
-    saved_whisper = load_config(config_path_for(paths))
-    assert saved_whisper.asr.default_engine == "whisper"
-    assert saved_whisper.asr.default_model_id == "whisper-large-v3-turbo-int8"
+    saved_qwen = load_config(config_path_for(paths))
+    assert saved_qwen.asr.default_engine == "qwen3_asr_torch"
+    assert saved_qwen.asr.default_model_id == "qwen3-asr-1.7b-hf"
 
     # 3. About & Open Source Licenses viewer (DEC-003)
     settings.left_sidebar.category_button("about").click()
@@ -1604,10 +1850,15 @@ def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path)
     qapp = _create_offscreen_qapp()
     paths = _make_paths(tmp_path)
     repo_id = "csukuangfj2/sherpa-onnx-gui-qwen3-int8"
+    torch_repo_id = "Qwen/Qwen3-ASR-1.7B-hf"
+    aligner_repo_id = "Qwen/Qwen3-ForcedAligner-0.6B-hf"
     cf_bytes = b"GUI-CF-" * 256
     enc_bytes = b"GUI-ENC-" * 512
     dec_bytes = b"GUI-DEC-" * 512
     vocab_bytes = b'{"zh": 1}\n'
+    torch_cfg = b'{"model_type": "qwen3_asr"}\n'
+    torch_weights = b"GUI-TORCH-" * 256
+    torch_tok = b'{"version": "1.0"}\n'
 
     search_payload = [
         {
@@ -1624,7 +1875,35 @@ def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path)
                 {"rfilename": "decoder.int8.onnx"},
                 {"rfilename": "tokenizer/vocab.json"},
             ],
-        }
+        },
+        {
+            "id": torch_repo_id,
+            "author": "Qwen",
+            "downloads": 89_500,
+            "likes": 410,
+            "lastModified": "2026-07-22T08:00:00Z",
+            "tags": ["transformers", "license:apache-2.0"],
+            "cardData": {"license": "apache-2.0"},
+            "siblings": [
+                {"rfilename": "config.json"},
+                {"rfilename": "model.safetensors"},
+                {"rfilename": "tokenizer.json"},
+            ],
+        },
+        {
+            "id": aligner_repo_id,
+            "author": "Qwen",
+            "downloads": 31_200,
+            "likes": 175,
+            "lastModified": "2026-06-26T08:00:00Z",
+            "tags": ["transformers", "license:apache-2.0"],
+            "cardData": {"license": "apache-2.0"},
+            "siblings": [
+                {"rfilename": "config.json"},
+                {"rfilename": "model.safetensors"},
+                {"rfilename": "tokenizer.json"},
+            ],
+        },
     ]
     tree_payload = [
         {"type": "file", "path": "test_wavs/0.wav", "size": 4096},
@@ -1648,15 +1927,32 @@ def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path)
         },
         {"type": "file", "path": "tokenizer/vocab.json", "size": len(vocab_bytes)},
     ]
+    torch_tree_payload = [
+        {"type": "file", "path": "config.json", "size": len(torch_cfg)},
+        {
+            "type": "file",
+            "path": "model.safetensors",
+            "size": len(torch_weights),
+            "lfs": {"oid": _sha256(torch_weights), "size": len(torch_weights)},
+        },
+        {"type": "file", "path": "tokenizer.json", "size": len(torch_tok)},
+    ]
 
     routes: dict[str, bytes] = {
         "/api/models": json.dumps(search_payload).encode("utf-8"),
         f"/api/models/{repo_id}": json.dumps(search_payload[0]).encode("utf-8"),
         f"/api/models/{repo_id}/tree/main": json.dumps(tree_payload).encode("utf-8"),
+        f"/api/models/{torch_repo_id}": json.dumps(search_payload[1]).encode("utf-8"),
+        f"/api/models/{torch_repo_id}/tree/main": json.dumps(torch_tree_payload).encode("utf-8"),
+        f"/api/models/{aligner_repo_id}": json.dumps(search_payload[2]).encode("utf-8"),
+        f"/api/models/{aligner_repo_id}/tree/main": json.dumps(torch_tree_payload).encode("utf-8"),
         f"/{repo_id}/resolve/main/conv_frontend.onnx": cf_bytes,
         f"/{repo_id}/resolve/main/encoder.int8.onnx": enc_bytes,
         f"/{repo_id}/resolve/main/decoder.int8.onnx": dec_bytes,
         f"/{repo_id}/resolve/main/tokenizer/vocab.json": vocab_bytes,
+        f"/{torch_repo_id}/resolve/main/config.json": torch_cfg,
+        f"/{torch_repo_id}/resolve/main/model.safetensors": torch_weights,
+        f"/{torch_repo_id}/resolve/main/tokenizer.json": torch_tok,
     }
 
     with _serve_loopback(routes, chunk_step=2048) as srv:
@@ -1683,24 +1979,20 @@ def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path)
         win.show()
         qapp.processEvents()
 
-        # 1. Curated SOTA Mandarin ASR lineup & managed right inspector (HF repo + active URL + multi-file SHA-256)
+        # 1. Curated 4-tier ASR lineup & managed right inspector (HF repo + active URL + multi-file SHA-256)
         hub.left_sidebar.category_button("asr_model").click()
         qapp.processEvents()
         asr_ids = hub.main_panel.visible_asset_ids()
-        for expected_id in (
+        assert asr_ids == [
             "sensevoice-small-int8",
             "firered-asr2-ctc-int8",
-            "firered-asr2-aed-int8",
-            "funasr-nano-int8",
-            "qwen3-asr-0.6b-int8",
-            "paraformer-zh-int8",
-            "whisper-large-v3-turbo-int8",
-        ):
-            assert expected_id in asr_ids
+            "qwen3-asr-1.7b-hf",
+            "qwen3-forced-aligner-0.6b-hf",
+        ]
 
-        hub.main_panel.asset_selected.emit("qwen3-asr-0.6b-int8")
+        hub.main_panel.asset_selected.emit("qwen3-asr-1.7b-hf")
         qapp.processEvents()
-        assert "sherpa-onnx-qwen3-asr" in hub.right_sidebar.hf_repo_field.text()
+        assert "Qwen/Qwen3-ASR-1.7B-hf" in hub.right_sidebar.hf_repo_field.text()
         assert srv.base_url in hub.right_sidebar.effective_url_field.text()
         assert "SHA-256" in hub.right_sidebar.sha256_field.text()
 
@@ -1724,11 +2016,55 @@ def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path)
         qapp.processEvents()
 
         card = hub.main_panel.hf_result_card_for(repo_id)
-        assert card is not None
-        assert "Qwen3-ASR" in card.compat_badge.text()
+        torch_card = hub.main_panel.hf_result_card_for(torch_repo_id)
+        aligner_hf_card = hub.main_panel.hf_result_card_for(aligner_repo_id)
+        assert card is not None and torch_card is not None and aligner_hf_card is not None
+        assert "兼容 · Qwen3-ASR" in card.compat_badge.text()
+        assert "兼容 · Qwen3-ASR (PyTorch CUDA)" in torch_card.compat_badge.text()
+        assert "兼容 · Qwen3-ForcedAligner" in aligner_hf_card.compat_badge.text()
         assert hub.right_sidebar.hf_repo_title_label.text() == repo_id
         assert hub.right_sidebar.hf_file_list_widget.count() == 4
         assert hub.right_sidebar.hf_download_button.isEnabled() is True
+
+        # Inspect Qwen3-ASR-1.7B-hf and Qwen3-ForcedAligner-0.6B-hf in right sidebar
+        hub.main_panel.hf_repo_selected.emit(torch_repo_id)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            qapp.processEvents()
+            if (
+                hub.right_sidebar.hf_repo_title_label.text() == torch_repo_id
+                and hub.right_sidebar.hf_file_list_widget.count() == 3
+            ):
+                break
+            time.sleep(0.02)
+        qapp.processEvents()
+        assert "兼容 · Qwen3-ASR (PyTorch CUDA)" in hub.right_sidebar.hf_engine_label.text()
+
+        hub.main_panel.hf_repo_selected.emit(aligner_repo_id)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            qapp.processEvents()
+            if (
+                hub.right_sidebar.hf_repo_title_label.text() == aligner_repo_id
+                and hub.right_sidebar.hf_file_list_widget.count() == 3
+            ):
+                break
+            time.sleep(0.02)
+        qapp.processEvents()
+        assert "兼容 · Qwen3-ForcedAligner" in hub.right_sidebar.hf_engine_label.text()
+
+        # Re-select sherpa-onnx repo_id before downloading it in step 3
+        hub.main_panel.hf_repo_selected.emit(repo_id)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            qapp.processEvents()
+            if (
+                hub.right_sidebar.hf_repo_title_label.text() == repo_id
+                and hub.right_sidebar.hf_file_list_widget.count() == 4
+            ):
+                break
+            time.sleep(0.02)
+        qapp.processEvents()
 
         # Accessibility & >=32x32 hit-target audit across HF Search view & File Tree Inspector
         for pane in (hub.left_sidebar, hub.main_panel, hub.right_sidebar):
@@ -1775,6 +2111,154 @@ def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path)
         win.deleteLater()
 
 
+def _gui_case_component_env_live_progress_bar_and_readout(tmp_path: Path) -> None:
+    from wield.tools.model_hub.controller import AssetItemState
+    from wield.tools.model_hub.main_panel import AssetCardWidget
+
+    qapp = _create_offscreen_qapp()
+    paths = _make_paths(tmp_path)
+    specs_by_id = {spec.asset_id: spec for spec in MANAGED_ASSETS}
+    torch_spec = specs_by_id["asr-env-torch-cuda"]
+    cpu_spec = specs_by_id["asr-env-cpu"]
+
+    def _make_state(
+        spec: ManagedAssetSpec,
+        progress: AssetDownloadProgress,
+        *,
+        is_active: bool = True,
+    ) -> AssetItemState:
+        return AssetItemState(
+            spec=spec,
+            progress=progress,
+            effective_url=spec.official_url,
+            custom_url="",
+            local_path=str(paths.envs / spec.relative_target.split("/", 1)[-1]),
+            has_partial=False,
+            partial_bytes=0,
+            is_readonly=False,
+            is_manual_override=False,
+            is_deletable=False,
+            is_default_asr=False,
+            is_active_download=is_active,
+            is_queued=False,
+            is_blocked_by_privacy_lock=False,
+        )
+
+    # 1. `asr-env-torch-cuda`: resolving phase -> indeterminate bar (max == 0) + elapsed stage text.
+    resolving_state = _make_state(
+        torch_spec,
+        AssetDownloadProgress(
+            asset_id=torch_spec.asset_id,
+            status=AssetInstallStatus.DOWNLOADING,
+            downloaded_bytes=0,
+            total_bytes=torch_spec.size_bytes,
+            speed_bps=0.0,
+            message="正在解析依赖包（已用 3s）...",
+        ),
+    )
+    card = AssetCardWidget(resolving_state)
+    card.show()
+    qapp.processEvents()
+
+    assert card.progress_bar.minimum() == 0
+    assert card.progress_bar.maximum() == 0
+    assert card.progress_readout.text() == "正在解析依赖包（已用 3s）..."
+
+    # 2. Active wheel download phase -> deterministic bar (0..1000, value > 0) + MB / GB (%) + MB/s + package stage!
+    dl_bytes = int(128.4 * 1024 * 1024)
+    dl_speed = 3.4 * 1024 * 1024
+    downloading_state = _make_state(
+        torch_spec,
+        AssetDownloadProgress(
+            asset_id=torch_spec.asset_id,
+            status=AssetInstallStatus.DOWNLOADING,
+            downloaded_bytes=dl_bytes,
+            total_bytes=torch_spec.size_bytes,
+            speed_bps=dl_speed,
+            message="正在下载 torch==2.15.0+cu132...（已用 40s）",
+        ),
+    )
+    card.update_state(downloading_state)
+    qapp.processEvents()
+
+    assert card.progress_bar.minimum() == 0
+    assert card.progress_bar.maximum() == 1000
+    assert card.progress_bar.value() > 0
+    readout = card.progress_readout.text()
+    assert format_bytes(dl_bytes) in readout
+    assert format_bytes(torch_spec.size_bytes) in readout
+    assert "(6%)" in readout
+    assert "3.4 MB/s" in readout
+    assert "正在下载 torch==2.15.0+cu132...（已用 40s）" in readout
+
+    # 3. Installing (`Prepared`) phase -> deterministic >= 94% bar + installing stage message.
+    install_bytes = int(torch_spec.size_bytes * 0.94)
+    installing_state = _make_state(
+        torch_spec,
+        AssetDownloadProgress(
+            asset_id=torch_spec.asset_id,
+            status=AssetInstallStatus.DOWNLOADING,
+            downloaded_bytes=install_bytes,
+            total_bytes=torch_spec.size_bytes,
+            speed_bps=12.0 * 1024 * 1024,
+            message="已下载准备 38 个包，正在写入隔离环境...（已用 120s）",
+        ),
+    )
+    card.update_state(installing_state)
+    qapp.processEvents()
+
+    assert card.progress_bar.maximum() == 1000
+    assert card.progress_bar.value() == 940
+    install_readout = card.progress_readout.text()
+    assert "(94%)" in install_readout
+    assert "12.0 MB/s" in install_readout
+    assert "已下载准备 38 个包，正在写入隔离环境..." in install_readout
+
+    # 4. `asr-env-cpu` also transitions cleanly from indeterminate resolving to deterministic downloading!
+    cpu_card = AssetCardWidget(
+        _make_state(
+            cpu_spec,
+            AssetDownloadProgress(
+                asset_id=cpu_spec.asset_id,
+                status=AssetInstallStatus.DOWNLOADING,
+                downloaded_bytes=0,
+                total_bytes=cpu_spec.size_bytes,
+                speed_bps=0.0,
+                message="正在解析依赖包（已用 1s）...",
+            ),
+        )
+    )
+    cpu_card.show()
+    qapp.processEvents()
+    assert cpu_card.progress_bar.maximum() == 0
+
+    cpu_card.update_state(
+        _make_state(
+            cpu_spec,
+            AssetDownloadProgress(
+                asset_id=cpu_spec.asset_id,
+                status=AssetInstallStatus.DOWNLOADING,
+                downloaded_bytes=42 * 1024 * 1024,
+                total_bytes=cpu_spec.size_bytes,
+                speed_bps=5.2 * 1024 * 1024,
+                message="正在下载 sherpa-onnx==2.0.3...（已用 8s）",
+            ),
+        )
+    )
+    qapp.processEvents()
+    assert cpu_card.progress_bar.maximum() == 1000
+    assert cpu_card.progress_bar.value() > 0
+    cpu_readout = cpu_card.progress_readout.text()
+    assert "42.0 MB" in cpu_readout
+    assert "5.2 MB/s" in cpu_readout
+    assert "正在下载 sherpa-onnx==2.0.3...（已用 8s）" in cpu_readout
+
+    card.close()
+    card.deleteLater()
+    cpu_card.close()
+    cpu_card.deleteLater()
+
+
 @pytest.mark.gui
 def test_model_hub_ui_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: Path) -> None:
     _exec_gui_case_in_subprocess("_gui_case_cards_categories_accessibility_and_privacy_lock_banner", tmp_path)
@@ -1791,6 +2275,11 @@ def test_model_hub_ui_loopback_download_default_asr_manual_path_custom_url_and_r
 @pytest.mark.gui
 def test_model_hub_ui_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path) -> None:
     _exec_gui_case_in_subprocess("_gui_case_hf_search_tree_inspector_download_and_privacy_lock", tmp_path)
+
+
+@pytest.mark.gui
+def test_model_hub_ui_component_env_live_progress_bar_and_readout(tmp_path: Path) -> None:
+    _exec_gui_case_in_subprocess("_gui_case_component_env_live_progress_bar_and_readout", tmp_path)
 
 
 @pytest.mark.gui

@@ -169,6 +169,34 @@ def test_detect_sherpa_engine_from_files_covers_all_9_engines_and_rejects_unsupp
             "cohere_transcribe",
         ),
         (
+            "Qwen/Qwen3-ASR-1.7B-hf",
+            [
+                "chat_template.jinja",
+                "config.json",
+                "generation_config.json",
+                "model.safetensors",
+                "processor_config.json",
+                "tokenizer.json",
+                "tokenizer_config.json",
+            ],
+            "qwen3_asr_torch",
+        ),
+        (
+            "Qwen/Qwen3-ASR-0.6B-hf",
+            ["config.json", "model.safetensors", "tokenizer.json"],
+            "qwen3_asr_torch",
+        ),
+        (
+            "Qwen/Qwen3-ForcedAligner-0.6B-hf",
+            ["config.json", "model.safetensors", "processor_config.json", "tokenizer.json"],
+            "qwen3_forced_aligner",
+        ),
+        (
+            "Qwen/Qwen3-ASR-1.7B",
+            ["config.json", "model-00001-of-00002.safetensors", "model.safetensors.index.json", "vocab.json"],
+            "",
+        ),
+        (
             "org/raw-pytorch-asr",
             ["model.safetensors", "config.json", "README.md"],
             "",
@@ -224,6 +252,42 @@ def test_select_runtime_hf_files_prunes_samples_docs_and_redundant_fp32_weights(
     )
     selected_trans = select_runtime_hf_files(transducer_entries, detected_engine="transducer")
     assert len(selected_trans) == 5
+
+    # Qwen3-ASR Transformers-native safetensors repos keep weights, index, configs, jinja, and tokenizer files
+    # while skipping README, dotfiles, images, and test_wavs.
+    qwen3_hf_entries = (
+        HfRepoFileEntry(".gitattributes", 1570),
+        HfRepoFileEntry("README.md", 16_538),
+        HfRepoFileEntry("images/arch.png", 42_000),
+        HfRepoFileEntry("test_wavs/sample.wav", 64_000),
+        HfRepoFileEntry("chat_template.jinja", 1434),
+        HfRepoFileEntry("chat_template.json", 1161),
+        HfRepoFileEntry("config.json", 2399),
+        HfRepoFileEntry("generation_config.json", 165),
+        HfRepoFileEntry("preprocessor_config.json", 330),
+        HfRepoFileEntry("processor_config.json", 487),
+        HfRepoFileEntry("model.safetensors", 4_076_193_080, "2" * 64, True),
+        HfRepoFileEntry("model.safetensors.index.json", 64_821),
+        HfRepoFileEntry("tokenizer.json", 11_429_653, "f" * 64, True),
+        HfRepoFileEntry("tokenizer_config.json", 998),
+        HfRepoFileEntry("vocab.json", 2_776_833),
+        HfRepoFileEntry("merges.txt", 1_671_853),
+    )
+    selected_qwen3 = select_runtime_hf_files(qwen3_hf_entries, detected_engine="qwen3_asr_torch")
+    assert [f.path for f in selected_qwen3] == [
+        "chat_template.jinja",
+        "chat_template.json",
+        "config.json",
+        "generation_config.json",
+        "merges.txt",
+        "model.safetensors",
+        "model.safetensors.index.json",
+        "preprocessor_config.json",
+        "processor_config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "vocab.json",
+    ]
 
 
 def test_hf_hub_client_search_tree_and_summary_over_loopback() -> None:

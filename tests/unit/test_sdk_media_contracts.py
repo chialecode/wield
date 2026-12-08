@@ -79,6 +79,7 @@ def test_enums_match_expected_wire_values() -> None:
         "firered_asr2_aed",
         "funasr_nano",
         "qwen3_asr",
+        "qwen3_asr_torch",
         "whisper",
         "transducer",
         "cohere_transcribe",
@@ -217,7 +218,29 @@ def test_asr_job_and_playback_dtos_json_roundtrip() -> None:
     assert default_req.engine is AsrEngineKind.SENSEVOICE
     assert default_req.model_id == ""
     assert default_req.vad_enabled is True
+    assert default_req.use_forced_aligner is True
+    assert default_req.aligner_model_id == ""
     assert AsrJobRequest.from_dict(_json_roundtrip(default_req.to_dict())) == default_req
+
+    torch_req = AsrJobRequest(
+        job_id="job-qwen3-torch",
+        media_path="media/demo-4k.ts",
+        language="zh",
+        engine=AsrEngineKind.QWEN3_ASR_TORCH,
+        model_id="qwen3-asr-1.7b-hf",
+        vad_enabled=True,
+        use_forced_aligner=False,
+        aligner_model_id="qwen3-forced-aligner-0.6b-hf",
+    )
+    assert AsrJobRequest.from_dict(_json_roundtrip(torch_req.to_dict())) == torch_req
+
+    # Backward-compatible deserialization of legacy payloads omitting aligner fields.
+    legacy_req_payload = _json_roundtrip(req.to_dict())
+    legacy_req_payload.pop("use_forced_aligner", None)
+    legacy_req_payload.pop("aligner_model_id", None)
+    restored_legacy = AsrJobRequest.from_dict(legacy_req_payload)
+    assert restored_legacy.use_forced_aligner is True
+    assert restored_legacy.aligner_model_id == ""
 
     latest = TranscriptSegment(index=3, start_ms=12_000, end_ms=15_400, text="测试片段")
     progress = AsrJobProgress(

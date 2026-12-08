@@ -20,6 +20,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import contextlib
 from dataclasses import replace
+import logging
 import os
 from pathlib import Path
 import sys
@@ -36,6 +37,7 @@ import shiboken6
 from wield.core.config import ConfigManager, ThemeMode, WieldConfig, config_path_for
 from wield.core.gateway_boot import GatewayCoordinator
 from wield.core.lifecycle import channel_display_name, resolve_launcher_exe, resolve_runtime_version
+from wield.core.logging_setup import configure_app_logging
 from wield.core.media_store import MediaStore
 from wield.core.paths import WieldPaths
 from wield.media.mpv_backend import MpvSubprocessPlayer
@@ -54,7 +56,7 @@ from wield.sdk.gateway_types import (
     GatewayDiscovery,
 )
 from wield.tools.model_hub.module import ModelHubModule
-from wield.tools.settings_center import load_legal_documents
+from wield.tools.settings_center import load_legal_documents, parse_settings_category
 from wield.tools.settings_center.module import SettingsCenterModule
 from wield.tools.subtitle_studio.controller import (
     DependencyReadiness,
@@ -74,6 +76,8 @@ _ASR_EVENT_KINDS: frozenset[GatewayEventKind] = frozenset(
         GatewayEventKind.ASR_JOB_FAILED,
     }
 )
+
+logger = logging.getLogger("wield.workbench.app_shell")
 
 
 def resolve_install_app_root(launcher_exe: Path | None = None) -> Path | None:
@@ -125,8 +129,10 @@ class WieldDesktopShell(QObject):
         QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings, True)
         self._base_paths = paths
         self._base_paths.ensure_dirs()
+        configure_app_logging(self._base_paths.logs)
         self._launcher_exe = launcher_exe if launcher_exe is not None else resolve_launcher_exe()
         self._version = version if version is not None else resolve_runtime_version(launcher_exe=self._launcher_exe)
+        logger.info("Starting WieldDesktopShell (channel=%s, version=%s)", self._base_paths.channel, self._version)
         self._on_window_state_change = on_window_state_change
 
         self._config_manager = ConfigManager(config_path_for(self._base_paths))
@@ -330,6 +336,8 @@ class WieldDesktopShell(QObject):
         self._model_hub.asset_changed.connect(self._on_model_hub_asset_changed)
         self._model_hub.config_changed.connect(self._on_model_hub_config_changed)
         self._settings_center.config_changed.connect(self._on_settings_config_changed)
+        self._settings_center.open_module_requested.connect(self._on_open_module_requested)
+        self._subtitle_studio.open_module_requested.connect(self._on_open_module_requested)
 
         self._main_dock.privacy_lock_toggled.connect(self._on_privacy_lock_toggled)
         self._main_dock.panic_free_vram_requested.connect(self._on_panic_free_vram_requested)
@@ -367,10 +375,25 @@ class WieldDesktopShell(QObject):
         ctrl._paths = self._effective_paths
         self._sync_subtitle_player_paths()
 
+    def _on_open_module_requested(self, target: str) -> None:
+        if self._closed:
+            return
+        cleaned = target.strip()
+        if not cleaned:
+            return
+        module_id, sep, sub_target = cleaned.partition(":")
+        if module_id in self._main_dock.registered_module_ids():
+            self._main_dock.activate_module(module_id)
+        if module_id == "settings_center" and sep and sub_target:
+            with contextlib.suppress(KeyError):
+                self._settings_center.select_category(parse_settings_category(sub_target))
+
     def _on_model_hub_asset_changed(self, _asset_id: str) -> None:
         if self._closed:
             return
-        self._apply_config_to_studio(self._config_manager.load())
+        loaded = self._config_manager.load()
+        self._apply_config_to_studio(loaded)
+        self._settings_center.reload_config(loaded)
 
     def _on_model_hub_config_changed(self, cfg_obj: object) -> None:
         if self._closed or self._syncing_config or not isinstance(cfg_obj, WieldConfig):
@@ -604,6 +627,7 @@ class WieldDesktopShell(QObject):
                 models_dir=models_dir,
             )
         except Exception as exc:
+            logger.error("L1 gateway bootstrap failed: %s", exc)
             self._emit_if_alive(self.gateway_boot_failed, str(exc))
             return
 
@@ -665,6 +689,7 @@ class WieldDesktopShell(QObject):
     def _on_gateway_connected(self, disc_obj: object) -> None:
         if self._closed or not isinstance(disc_obj, GatewayDiscovery):
             return
+        logger.info("Connected to L1 gateway at %s (pid=%d)", disc_obj.base_url, disc_obj.pid)
         self._main_dock.status_bar.set_gateway_status(
             True,
             host=disc_obj.host,
@@ -672,9 +697,10 @@ class WieldDesktopShell(QObject):
         )
         self._bind_studio_gateway_url(disc_obj.base_url)
 
-    def _on_gateway_boot_failed(self, _detail: str) -> None:
+    def _on_gateway_boot_failed(self, detail: str) -> None:
         if self._closed:
             return
+        logger.error("L1 gateway unavailable: %s", detail)
         self._main_dock.status_bar.set_gateway_status(
             False,
             port=self._gateway_coordinator.preferred_port,

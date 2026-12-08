@@ -529,7 +529,29 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
         QCoreApplication.processEvents()
         assert dock.active_module_id == "model_hub"
 
-        # Asset download readiness sync: placing mpv.exe & emitting asset_changed updates SubtitleStudio player path!
+        # Issue #52 routing: "settings_center:logs" activates Settings Center straight on the "logs" tab,
+        # and Settings Center "model_hub" CTA routes back to Model Hub (zero cross-tool imports).
+        shell.subtitle_studio.open_module_requested.emit("settings_center:logs")
+        QCoreApplication.processEvents()
+        assert dock.active_module_id == "settings_center"
+        assert shell.settings_center.panel.current_category == "logs"
+        shell.settings_center.open_module_requested.emit("model_hub")
+        QCoreApplication.processEvents()
+        assert dock.active_module_id == "model_hub"
+
+        # Asset download readiness sync: placing mpv.exe & emitting asset_changed updates SubtitleStudio player path,
+        # and placing an ASR model & emitting asset_changed refreshes Settings Center's installed-only ASR dropdown!
+        assert shell.settings_center.panel.asr_model_options() == ()
+        sv_dir = paths.models / "asr" / "sensevoice-small-int8"
+        sv_dir.mkdir(parents=True, exist_ok=True)
+        (sv_dir / "model.int8.onnx").write_bytes(b"sv")
+        (sv_dir / "tokens.txt").write_text("a 0\n", encoding="utf-8")
+        shell.model_hub.asset_changed.emit("sensevoice-small-int8")
+        QCoreApplication.processEvents()
+        assert [opt.model_id for opt in shell.settings_center.panel.asr_model_options()] == [
+            "sensevoice-small-int8",
+        ]
+
         mpv_bin = paths.bin / "mpv" / _exe_name("mpv")
         mpv_bin.parent.mkdir(parents=True, exist_ok=True)
         mpv_bin.write_bytes(b"MPV-BIN")

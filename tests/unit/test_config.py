@@ -57,13 +57,19 @@ def test_network_config_validation_and_embedded_credential_rejection() -> None:
         NetworkConfig(proxy_mode="auto")  # type: ignore[arg-type]
 
 
-def test_asr_config_accepts_all_9_engines() -> None:
+def test_asr_config_accepts_all_engines_and_forced_aligner_toggle() -> None:
+    assert len(AsrEngineKind) == 10
+    assert AsrConfig().use_forced_aligner is True
     for kind in AsrEngineKind:
-        cfg = AsrConfig(default_engine=kind.value)
+        cfg = AsrConfig(default_engine=kind.value, use_forced_aligner=False)
         assert cfg.default_engine == kind.value
+        assert cfg.use_forced_aligner is False
 
     with pytest.raises(ValidationError):
         AsrConfig(default_engine="unsupported_engine")  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError):
+        AsrConfig(use_forced_aligner="yes")  # type: ignore[arg-type]
 
 
 def test_network_and_custom_asr_models_comment_preserving_toml_roundtrip(tmp_path: Path) -> None:
@@ -82,6 +88,7 @@ def test_network_and_custom_asr_models_comment_preserving_toml_roundtrip(tmp_pat
         "[asr]\n"
         'default_engine = "sensevoice" # keep engine comment\n'
         'default_model_id = "sensevoice-small-int8"\n'
+        "use_forced_aligner = true # keep aligner comment\n"
     )
     atomic_write_text(cfg_path, initial_toml)
 
@@ -108,8 +115,9 @@ def test_network_and_custom_asr_models_comment_preserving_toml_roundtrip(tmp_pat
         cfg.network.proxy_mode = "custom"
         cfg.network.proxy_url = "socks5h://127.0.0.1:1080"
         cfg.network.no_proxy = "corp.internal,10.0.0.0/8"
-        cfg.asr.default_engine = "firered_asr2_ctc"
-        cfg.asr.default_model_id = "firered-asr2-ctc-int8"
+        cfg.asr.default_engine = "qwen3_asr_torch"
+        cfg.asr.default_model_id = "qwen3-asr-1.7b-hf"
+        cfg.asr.use_forced_aligner = False
         cfg.custom_asr_models = [entry_a, entry_b]
         return cfg
 
@@ -125,6 +133,7 @@ def test_network_and_custom_asr_models_comment_preserving_toml_roundtrip(tmp_pat
         "# keep proxy mode comment",
         "# keep proxy url comment",
         "# keep engine comment",
+        "# keep aligner comment",
     ):
         assert comment in raw_text
 
@@ -132,6 +141,8 @@ def test_network_and_custom_asr_models_comment_preserving_toml_roundtrip(tmp_pat
     parsed = tomllib.loads(raw_text)
     assert parsed["network"]["proxy_mode"] == "custom"
     assert parsed["network"]["proxy_url"] == "socks5h://127.0.0.1:1080"
+    assert parsed["asr"]["default_engine"] == "qwen3_asr_torch"
+    assert parsed["asr"]["use_forced_aligner"] is False
     assert len(parsed["custom_asr_models"]) == 2
 
     reloaded = load_config(cfg_path)

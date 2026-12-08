@@ -40,6 +40,7 @@ AsrEngineName = Literal[
     "firered_asr2_aed",
     "funasr_nano",
     "qwen3_asr",
+    "qwen3_asr_torch",
     "whisper",
     "transducer",
     "cohere_transcribe",
@@ -134,6 +135,7 @@ class AsrConfig(BaseModel):
     default_model_id: str = "sensevoice-small-int8"
     language: str = "zh"
     vad_enabled: StrictBool = True
+    use_forced_aligner: StrictBool = True
     num_threads: StrictInt = Field(default=4, ge=1, le=64)
 
 

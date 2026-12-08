@@ -21,6 +21,7 @@ from wield.media.asset_catalog import (
     resolve_download_url,
     sanitize_hf_repo_slug,
     select_runtime_hf_files,
+    validate_asr_model_dir,
     validate_hf_repo_id,
     validate_http_url,
 )
@@ -165,6 +166,7 @@ __all__ = [
     "test_endpoint_connectivity",
     "validate_7z_listing",
     "validate_archive_member_path",
+    "validate_asr_model_dir",
     "validate_hf_repo_id",
     "validate_http_url",
     "validate_proxy_url",

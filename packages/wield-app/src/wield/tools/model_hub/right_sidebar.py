@@ -39,10 +39,13 @@ from wield.sdk.model_types import AssetDownloadProgress, AssetInstallStatus, HfR
 from wield.tools.model_hub.controller import (
     AssetItemState,
     HfRepoInspectState,
+    asset_capability_zh,
+    asset_display_title,
     engine_display_name,
     format_bytes,
     format_count,
     format_speed,
+    is_companion_aligner_engine,
     license_pill_text,
     status_pill_text,
 )
@@ -879,11 +882,11 @@ class ModelHubRightSidebar(QWidget):
         switching_asset = self._current_asset_id != spec.asset_id
         self._current_asset_id = spec.asset_id
 
-        self._asset_title_label.setText(spec.display_name)
+        self._asset_title_label.setText(asset_display_title(spec))
         self._asset_id_label.setText(
             f"{spec.asset_id} · {status_pill_text(state.progress.status)} · {license_pill_text(spec)}"
         )
-        self._asset_desc_label.setText(spec.description)
+        self._asset_desc_label.setText(asset_capability_zh(spec, is_custom_hf=state.is_custom_hf))
 
         hf_repo = spec.hf_repo_id.strip()
         self._hf_repo_label.setVisible(bool(hf_repo))
@@ -914,6 +917,11 @@ class ModelHubRightSidebar(QWidget):
         elif hf_repo:
             self._sha256_field.setText("多文件 Hugging Face 仓库（下载时校验 LFS SHA-256）")
             self._sha256_field.setToolTip("下载阶段自动校验每个 LFS 文件的 64 位 SHA-256 摘要")
+        elif recipe.archive_format == "component_env" and recipe.torch_backend:
+            self._sha256_field.setText(f"（uv 隔离环境 · PyTorch CUDA 官方源 --torch-backend {recipe.torch_backend}）")
+            self._sha256_field.setToolTip(
+                "独立 Python 虚拟环境由 uv 从官方 PyTorch CUDA 与 PyPI 索引安装校验（零 qwen-asr / GPL）"
+            )
         else:
             self._sha256_field.setText("（uv 隔离环境由官方 PyPI 包索引校验）")
             self._sha256_field.setToolTip("独立 Python 虚拟环境由 uv 从官方 PyPI 安装校验")
@@ -975,10 +983,15 @@ class ModelHubRightSidebar(QWidget):
 
         if state.detected_engine:
             eng_name = engine_display_name(state.detected_engine)
-            self._hf_engine_label.setText(f"● 兼容引擎：{eng_name}（下载后自动加入 ASR 模型）")
+            if is_companion_aligner_engine(state.detected_engine):
+                self._hf_engine_label.setText(f"● 兼容 · {eng_name}（配套对齐模型 · 自动协同 Qwen3-ASR-1.7B）")
+            elif state.detected_engine.strip().lower() == "qwen3_asr_torch":
+                self._hf_engine_label.setText(f"● 兼容 · {eng_name}（下载后自动加入 ASR 模型 · 需隔离 CUDA 环境）")
+            else:
+                self._hf_engine_label.setText(f"● 兼容 · {eng_name}（下载后自动加入 ASR 模型）")
             self._hf_engine_label.setProperty("tone", "ok")
         else:
-            self._hf_engine_label.setText("○ 未识别为 sherpa-onnx ASR 引擎（将下载至 models/hf/）")
+            self._hf_engine_label.setText("○ 未识别为已支持的离线 ASR 引擎（将下载至 models/hf/）")
             self._hf_engine_label.setProperty("tone", "muted")
         self._hf_engine_label.setVisible(True)
         repolish_widget(self._hf_engine_label)
