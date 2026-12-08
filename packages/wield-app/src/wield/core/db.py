@@ -27,7 +27,7 @@ from wield.core.paths import WieldPaths
 
 DEFAULT_WORKSPACE_DB_FILENAME = "workspace.db"
 DEFAULT_BUSY_TIMEOUT_MS = 5000
-LATEST_SCHEMA_VERSION = 1
+LATEST_SCHEMA_VERSION = 2
 
 SQLITE_BUSY_CODE = 5
 SQLITE_LOCKED_CODE = 6
@@ -122,11 +122,81 @@ SCHEMA_V1_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+SCHEMA_V2_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS glossaries (
+        glossary_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        source_language TEXT NOT NULL DEFAULT 'ja',
+        target_language TEXT NOT NULL DEFAULT 'zh-CN',
+        source_provider TEXT NOT NULL DEFAULT 'manual',
+        source_refs_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_glossaries_updated_at
+        ON glossaries (updated_at DESC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS glossary_entries (
+        entry_id TEXT PRIMARY KEY,
+        glossary_id TEXT NOT NULL REFERENCES glossaries(glossary_id) ON DELETE CASCADE,
+        category TEXT NOT NULL DEFAULT 'custom',
+        source_term TEXT NOT NULL,
+        reading TEXT NOT NULL DEFAULT '',
+        target_term TEXT NOT NULL DEFAULT '',
+        aliases_json TEXT NOT NULL DEFAULT '[]',
+        notes TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        source_provider TEXT NOT NULL DEFAULT 'manual',
+        source_ref TEXT NOT NULL DEFAULT '',
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_glossary_entries_glossary_sort
+        ON glossary_entries (glossary_id, sort_order, category, source_term)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_glossary_entries_glossary_enabled
+        ON glossary_entries (glossary_id, enabled)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS media_glossary_bindings (
+        binding_id TEXT PRIMARY KEY,
+        scope_kind TEXT NOT NULL CHECK (scope_kind IN ('media', 'root')),
+        scope_key TEXT NOT NULL,
+        glossary_id TEXT NOT NULL REFERENCES glossaries(glossary_id) ON DELETE CASCADE,
+        priority INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        UNIQUE (scope_kind, scope_key, glossary_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_media_glossary_bindings_scope
+        ON media_glossary_bindings (scope_kind, scope_key, priority)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_media_glossary_bindings_glossary
+        ON media_glossary_bindings (glossary_id)
+    """,
+)
+
 WORKSPACE_MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version=1,
         description="Initial workspace.db media library, transcript segments, and FTS5 index",
         statements=SCHEMA_V1_STATEMENTS,
+    ),
+    SchemaMigration(
+        version=2,
+        description="Add shared glossaries, glossary_entries, and media_glossary_bindings tables",
+        statements=SCHEMA_V2_STATEMENTS,
     ),
 )
 
@@ -482,6 +552,7 @@ __all__ = [
     "SQLITE_BUSY_CODE",
     "SQLITE_LOCKED_CODE",
     "SCHEMA_V1_STATEMENTS",
+    "SCHEMA_V2_STATEMENTS",
     "SchemaMigration",
     "SchemaMigrationError",
     "WORKSPACE_MIGRATIONS",

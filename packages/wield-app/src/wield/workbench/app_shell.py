@@ -1,9 +1,10 @@
-"""Full MVP-1 desktop composition root (`WieldDesktopShell`) wiring all 3 modules and L1 Gateway.
+"""Full MVP-1 desktop composition root (`WieldDesktopShell`) wiring all 4 modules and L1 Gateway.
 
 Composes:
 - `WieldTheme` (System / Light / Dark hot-switching from `config.toml`)
 - `MainDockWindow` (5-region zero-WebView Win11 native workbench shell)
 - `SubtitleStudioModule` (default active module on top Activity Rail)
+- `GlossaryHubModule` (independent `dock_only` Bangumi proper-noun & glossary hub on top Activity Rail)
 - `ModelHubModule` (managed official-source downloader on top Activity Rail)
 - `SettingsCenterModule` (appearance, paths/sources/ASR, About & Licenses on bottom Activity Rail)
 - `GatewayCoordinator` (non-blocking detached L1 Gateway bootstrap + SSE event fan-out)
@@ -36,6 +37,7 @@ import shiboken6
 
 from wield.core.config import ConfigManager, ThemeMode, WieldConfig, config_path_for
 from wield.core.gateway_boot import GatewayCoordinator
+from wield.core.glossary_store import GlossaryStore
 from wield.core.lifecycle import channel_display_name, resolve_launcher_exe, resolve_runtime_version
 from wield.core.logging_setup import configure_app_logging
 from wield.core.media_store import MediaStore
@@ -55,6 +57,7 @@ from wield.sdk.gateway_types import (
     GATEWAY_VRAM_STATUS_PATH,
     GatewayDiscovery,
 )
+from wield.tools.glossary_hub.module import GlossaryHubModule
 from wield.tools.model_hub.module import ModelHubModule
 from wield.tools.settings_center import load_legal_documents, parse_settings_category
 from wield.tools.settings_center.module import SettingsCenterModule
@@ -142,6 +145,7 @@ class WieldDesktopShell(QObject):
             self._effective_paths.models.mkdir(parents=True, exist_ok=True)
 
         self._media_store = MediaStore(self._base_paths.workspace / "workspace.db")
+        self._glossary_store = GlossaryStore(self._base_paths.workspace / "workspace.db")
 
         self._theme = WieldTheme(
             mode=self._config.theme,
@@ -167,14 +171,23 @@ class WieldDesktopShell(QObject):
         # Fail-closed Privacy Lock initialization before registering modules.
         self._main_dock.set_privacy_lock(bool(self._config.privacy_lock), emit_signal=False)
 
-        # Instantiate all 3 MVP-1 modules (zero cross-tool imports).
+        # Instantiate all 4 MVP-1 modules (zero cross-tool imports).
         self._subtitle_studio = SubtitleStudioModule(
             media_store=self._media_store,
+            glossary_store=self._glossary_store,
             theme=self._theme,
             config=self._config,
             config_manager=self._config_manager,
             paths=self._effective_paths,
             readiness_checker=self._check_studio_readiness,
+            parent=self,
+        )
+        self._glossary_hub = GlossaryHubModule(
+            glossary_store=self._glossary_store,
+            paths=self._base_paths,
+            theme=self._theme,
+            config_manager=self._config_manager,
+            config=self._config,
             parent=self,
         )
         self._model_hub = ModelHubModule(
@@ -196,6 +209,7 @@ class WieldDesktopShell(QObject):
 
         # Register modules into MainDockWindow: Subtitle Studio first (default active).
         self._subtitle_studio.register_on(self._main_dock, position="top")
+        self._glossary_hub.register_on(self._main_dock, position="top")
         self._model_hub.register_on(self._main_dock)
         self._settings_center.register_on(self._main_dock)
         self._main_dock.activate_module("subtitle_studio")
@@ -263,6 +277,10 @@ class WieldDesktopShell(QObject):
         return self._media_store
 
     @property
+    def glossary_store(self) -> GlossaryStore:
+        return self._glossary_store
+
+    @property
     def theme(self) -> WieldTheme:
         return self._theme
 
@@ -273,6 +291,10 @@ class WieldDesktopShell(QObject):
     @property
     def subtitle_studio(self) -> SubtitleStudioModule:
         return self._subtitle_studio
+
+    @property
+    def glossary_hub(self) -> GlossaryHubModule:
+        return self._glossary_hub
 
     @property
     def model_hub(self) -> ModelHubModule:
@@ -326,6 +348,8 @@ class WieldDesktopShell(QObject):
         hub_summary = self._model_hub.controller.summary()
         if hub_summary.active_download_count > 0 or hub_summary.bundle_running:
             return True, "正在下载模型或组件"
+        if self._glossary_hub.controller.is_busy:
+            return True, "正在提取 Bangumi 专有名词术语"
         return False, ""
 
     # ------------------------------------------------------------------
@@ -333,6 +357,7 @@ class WieldDesktopShell(QObject):
     # ------------------------------------------------------------------
 
     def _wire_host_signals(self) -> None:
+        self._glossary_hub.glossaries_changed.connect(self._subtitle_studio.refresh_glossaries)
         self._model_hub.asset_changed.connect(self._on_model_hub_asset_changed)
         self._model_hub.config_changed.connect(self._on_model_hub_config_changed)
         self._settings_center.config_changed.connect(self._on_settings_config_changed)
@@ -412,6 +437,7 @@ class WieldDesktopShell(QObject):
         try:
             self._apply_config_to_studio(cfg_obj)
             self._model_hub.controller.reload_config()
+            self._glossary_hub.reload_config(cfg_obj)
         finally:
             self._syncing_config = False
 
@@ -489,8 +515,9 @@ class WieldDesktopShell(QObject):
             self._user_toggled_privacy_lock = True
             self._privacy_lock_state = flag
         self._persist_privacy_lock(flag)
-        # Ensure ModelHub enforces lock immediately (idempotent with ModelHubModule.register_on).
+        # Ensure ModelHub & GlossaryHub enforce lock immediately (idempotent with register_on).
         self._model_hub.set_privacy_lock(flag)
+        self._glossary_hub.set_privacy_lock(flag)
         self._post_privacy_lock_async(flag, reason="user_toggle")
 
     def _post_privacy_lock_async(self, enabled: bool, *, reason: str) -> None:
@@ -749,6 +776,7 @@ class WieldDesktopShell(QObject):
 
         self._main_dock.apply_gateway_event(event_obj)
         self._model_hub.apply_gateway_event(event_obj)
+        self._glossary_hub.apply_gateway_event(event_obj)
 
         if isinstance(event_obj.payload, PrivacyLockChangedEvent):
             if bool(self._config.privacy_lock) != bool(event_obj.payload.enabled):
@@ -806,10 +834,14 @@ class WieldDesktopShell(QObject):
         with contextlib.suppress(Exception):
             self._subtitle_studio.close()
         with contextlib.suppress(Exception):
+            self._glossary_hub.shutdown()
+        with contextlib.suppress(Exception):
             self._model_hub.shutdown()
         if shiboken6.isValid(self._main_dock):
             with contextlib.suppress(Exception):
                 self._main_dock.force_close()
+        with contextlib.suppress(Exception):
+            self._glossary_store.close(checkpoint=True)
         with contextlib.suppress(Exception):
             self._media_store.close(checkpoint=True)
         with contextlib.suppress(Exception):

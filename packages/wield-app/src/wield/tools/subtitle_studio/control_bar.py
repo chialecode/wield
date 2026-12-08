@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QAction, QMouseEvent, QResizeEvent
 from PySide6.QtWidgets import (
@@ -22,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from wield.sdk.glossary_types import GlossaryScopeKind, GlossarySet
 from wield.sdk.media_types import PlaybackSnapshot, PlaybackState
 from wield.tools.subtitle_studio.controller import (
     MAX_ASR_PROMPT_CHARS,
@@ -127,6 +130,29 @@ QPlainTextEdit#SubtitleHotwordsEdit:focus {{
     background-color: {t.surface_elevated};
     border: 2px solid {t.accent_primary};
 }}
+QFrame#SubtitleHotwordsGlossaryBox {{
+    background-color: {t.surface_subtle};
+    border: none;
+    border-radius: 8px;
+}}
+QLabel#SubtitleHotwordsSectionLabel {{
+    font-size: 12px;
+    font-weight: 600;
+    color: {t.text_primary};
+    background: transparent;
+}}
+QComboBox#SubtitleHotwordsCombo {{
+    background-color: {t.surface_elevated};
+    color: {t.text_primary};
+    border: 1px solid {t.border_hairline};
+    border-radius: 7px;
+    padding: 4px 8px;
+    font-size: 12px;
+}}
+QComboBox#SubtitleHotwordsCombo:focus {{
+    border: 2px solid {t.accent_primary};
+    outline: none;
+}}
 QPushButton#SubtitleHotwordsGhostBtn {{
     background: transparent;
     color: {t.text_secondary};
@@ -171,7 +197,7 @@ QPushButton#SubtitleHotwordsPrimaryBtn:focus {{
 
 
 class AsrHotwordsDialog(QDialog):
-    """Lightweight themed modal dialog for editing session ASR hotwords / glossary terms."""
+    """Lightweight themed modal dialog for binding glossaries & editing session ASR hotwords."""
 
     def __init__(
         self,
@@ -181,26 +207,43 @@ class AsrHotwordsDialog(QDialog):
         active_engine_key: str = "",
         active_model_id: str = "",
         active_engine_label: str = "",
+        available_glossaries: Sequence[GlossarySet] = (),
+        media_bound_glossary_ids: Sequence[str] = (),
+        root_bound_glossary_ids: Sequence[str] = (),
+        has_current_media: bool = False,
+        has_current_root: bool = False,
+        current_media_label: str = "",
+        current_root_label: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._theme = theme
+        self._available_glossaries = list(available_glossaries)
+        self._media_bound_ids = list(media_bound_glossary_ids)
+        self._root_bound_ids = list(root_bound_glossary_ids)
+        self._has_current_media = bool(has_current_media)
+        self._has_current_root = bool(has_current_root)
+        self._binding_modified = False
+        self._open_glossary_hub_requested = False
+        self._syncing_glossary_ui = False
+
         self.setObjectName("SubtitleHotwordsDialog")
-        self.setWindowTitle("本次识别热词 / 术语提示")
+        self.setWindowTitle("本次识别热词 / 绑定术语集")
         self.setModal(True)
-        self.setMinimumSize(460, 320)
-        self.resize(520, 360)
+        self.setMinimumSize(480, 400)
+        self.resize(540, 440)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 16)
         root.setSpacing(10)
 
-        title = QLabel("本次识别热词 / 术语提示", self)
+        title = QLabel("本次识别热词 / 绑定术语集", self)
         title.setObjectName("SubtitleHotwordsTitle")
         root.addWidget(title)
 
         hint = QLabel(
-            f"填写角色名、声优名、作品专有名词或高频词汇（每行一条或用逗号分隔，最多 {MAX_ASR_PROMPT_CHARS} 字）。",
+            "可绑定术语集自动注入已启用词条，也可补充额外热词"
+            f"（每行一条或用逗号分隔，总计最多 {MAX_ASR_PROMPT_CHARS} 字）。",
             self,
         )
         hint.setObjectName("SubtitleHotwordsHint")
@@ -218,15 +261,19 @@ class AsrHotwordsDialog(QDialog):
         if is_whisper_torch:
             note_text = (
                 "注意：当前引擎为 Anime-Whisper（whisper_torch）。为避免该模型出现幻觉退化，"
-                "系统在转写时会自动跳过热词提示；切换至 Qwen3-ASR-1.7B 后以下热词将自动生效。"
+                "系统在转写时会自动跳过热词提示；切换至 Qwen3-ASR-1.7B 后以下热词与绑定术语集将自动生效。"
             )
             note_tone = "warn"
         elif is_prompt_capable:
-            note_text = "当前引擎（Qwen3-ASR-1.7B）支持上下文热词注入，提交离线转写时将自动透传。"
+            note_text = (
+                "当前引擎（Qwen3-ASR-1.7B）支持上下文热词注入，提交离线转写时将自动合并绑定术语集与下方热词透传。"
+            )
             note_tone = "ok"
         else:
             eng_name = active_engine_label.strip() or active_engine_key.strip() or "当前引擎"
-            note_text = f"提示：{eng_name} 暂不支持上下文热词注入；保存的热词会在切换至 Qwen3-ASR-1.7B 后自动生效。"
+            note_text = (
+                f"提示：{eng_name} 暂不支持上下文热词注入；保存的热词与绑定术语集会在切换至 Qwen3-ASR-1.7B 后自动生效。"
+            )
             note_tone = "muted"
 
         self._engine_note_label = QLabel(note_text, banner)
@@ -237,9 +284,78 @@ class AsrHotwordsDialog(QDialog):
         banner_layout.addWidget(self._engine_note_label)
         root.addWidget(banner)
 
+        # ---- Glossary Set Binding Section ----
+        glossary_box = QFrame(self)
+        glossary_box.setObjectName("SubtitleHotwordsGlossaryBox")
+        gb_layout = QVBoxLayout(glossary_box)
+        gb_layout.setContentsMargins(12, 10, 12, 10)
+        gb_layout.setSpacing(8)
+
+        gb_head = QHBoxLayout()
+        gb_head.setContentsMargins(0, 0, 0, 0)
+        gb_head.setSpacing(6)
+        gb_title = QLabel("绑定术语集", glossary_box)
+        gb_title.setObjectName("SubtitleHotwordsSectionLabel")
+        gb_head.addWidget(gb_title, 1)
+
+        self._open_glossary_hub_btn = QPushButton("管理术语库...", glossary_box)
+        self._open_glossary_hub_btn.setObjectName("SubtitleHotwordsGhostBtn")
+        self._open_glossary_hub_btn.setAutoDefault(False)
+        self._open_glossary_hub_btn.setDefault(False)
+        self._open_glossary_hub_btn.setMinimumSize(64, 32)
+        self._open_glossary_hub_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._open_glossary_hub_btn.setAccessibleName("打开术语库模块管理或提取 Bangumi 术语集")
+        self._open_glossary_hub_btn.setToolTip("跳转到左侧「术语库」模块，从 Bangumi 提取或编辑专有名词")
+        self._open_glossary_hub_btn.clicked.connect(self._on_open_glossary_hub_clicked)
+        gb_head.addWidget(self._open_glossary_hub_btn, 0)
+        gb_layout.addLayout(gb_head)
+
+        bind_row = QHBoxLayout()
+        bind_row.setContentsMargins(0, 0, 0, 0)
+        bind_row.setSpacing(6)
+
+        self._scope_combo = QComboBox(glossary_box)
+        self._scope_combo.setObjectName("SubtitleHotwordsCombo")
+        self._scope_combo.setMinimumHeight(32)
+        self._scope_combo.setAccessibleName("术语集绑定作用范围")
+        media_caption = f"当前录播（{current_media_label}）" if current_media_label else "当前录播"
+        root_caption = f"当前目录（{current_root_label}）" if current_root_label else "当前目录"
+        if self._has_current_media:
+            self._scope_combo.addItem(media_caption, "media")
+        if self._has_current_root:
+            self._scope_combo.addItem(root_caption, "root")
+        if self._scope_combo.count() == 0:
+            self._scope_combo.addItem("请先选择录播或目录", "media")
+            self._scope_combo.setEnabled(False)
+        self._scope_combo.currentIndexChanged.connect(self._on_scope_combo_changed)
+        bind_row.addWidget(self._scope_combo, 0)
+
+        self._glossary_combo = QComboBox(glossary_box)
+        self._glossary_combo.setObjectName("SubtitleHotwordsCombo")
+        self._glossary_combo.setMinimumHeight(32)
+        self._glossary_combo.setAccessibleName("选择要绑定的术语集")
+        self._glossary_combo.addItem("不绑定术语集", "")
+        for gset in self._available_glossaries:
+            self._glossary_combo.addItem(f"{gset.name} ({gset.enabled_entry_count} 条启用)", gset.glossary_id)
+        self._glossary_combo.setEnabled(self._scope_combo.isEnabled())
+        self._glossary_combo.currentIndexChanged.connect(self._on_glossary_combo_changed)
+        bind_row.addWidget(self._glossary_combo, 1)
+        gb_layout.addLayout(bind_row)
+
+        self._bound_summary_label = QLabel("", glossary_box)
+        self._bound_summary_label.setObjectName("SubtitleHotwordsHint")
+        self._bound_summary_label.setWordWrap(True)
+        gb_layout.addWidget(self._bound_summary_label)
+
+        root.addWidget(glossary_box)
+
+        manual_lbl = QLabel("手动补充热词（与绑定术语集自动合并去重）", self)
+        manual_lbl.setObjectName("SubtitleHotwordsSectionLabel")
+        root.addWidget(manual_lbl)
+
         self._editor = QPlainTextEdit(self)
         self._editor.setObjectName("SubtitleHotwordsEdit")
-        self._editor.setPlaceholderText("例如：作品名、角色名、声优名与昵称（支持由术语库一键导入）")
+        self._editor.setPlaceholderText("例如：作品名、角色名、声优名与昵称（支持与上方术语集叠加使用）")
         self._editor.setAccessibleName("识别热词输入框")
         self._editor.setPlainText(normalize_session_asr_prompt(initial_prompt))
         self._editor.textChanged.connect(self._refresh_char_count)
@@ -265,7 +381,7 @@ class AsrHotwordsDialog(QDialog):
         self._clear_btn.setMinimumSize(64, 32)
         self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._clear_btn.setAccessibleName("清空本次识别热词")
-        self._clear_btn.setToolTip("清空输入框中的所有热词内容")
+        self._clear_btn.setToolTip("清空输入框中的所有手动补充热词")
         self._clear_btn.clicked.connect(self._editor.clear)
         footer.addWidget(self._clear_btn)
 
@@ -288,13 +404,14 @@ class AsrHotwordsDialog(QDialog):
         self._apply_btn.setDefault(True)
         self._apply_btn.setMinimumSize(72, 32)
         self._apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._apply_btn.setAccessibleName("应用本次识别热词")
-        self._apply_btn.setToolTip("保存本次会话热词并在提交离线转写时生效")
+        self._apply_btn.setAccessibleName("应用本次识别热词与术语集绑定")
+        self._apply_btn.setToolTip("保存术语集绑定与手动热词并在提交离线转写时生效")
         self._apply_btn.clicked.connect(self.accept)
         footer.addWidget(self._apply_btn)
 
         root.addLayout(footer)
         self.setStyleSheet(_compile_hotwords_dialog_qss(self._theme))
+        self._sync_glossary_selection_for_scope()
         self._refresh_char_count()
 
     @property
@@ -321,8 +438,84 @@ class AsrHotwordsDialog(QDialog):
     def apply_button(self) -> QPushButton:
         return self._apply_btn
 
+    @property
+    def scope_combo(self) -> QComboBox:
+        return self._scope_combo
+
+    @property
+    def glossary_combo(self) -> QComboBox:
+        return self._glossary_combo
+
+    @property
+    def open_glossary_hub_button(self) -> QPushButton:
+        return self._open_glossary_hub_btn
+
+    @property
+    def bound_summary_label(self) -> QLabel:
+        return self._bound_summary_label
+
+    @property
+    def binding_modified(self) -> bool:
+        return self._binding_modified
+
+    @property
+    def open_glossary_hub_requested(self) -> bool:
+        return self._open_glossary_hub_requested
+
+    def selected_binding_scope(self) -> GlossaryScopeKind:
+        raw = self._scope_combo.currentData()
+        return "root" if raw == "root" else "media"
+
+    def selected_glossary_id(self) -> str | None:
+        raw = self._glossary_combo.currentData()
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        return None
+
     def prompt_text(self) -> str:
         return normalize_session_asr_prompt(self._editor.toPlainText())
+
+    def _on_open_glossary_hub_clicked(self) -> None:
+        self._open_glossary_hub_requested = True
+        self.reject()
+
+    def _on_scope_combo_changed(self, _index: int) -> None:
+        self._sync_glossary_selection_for_scope()
+
+    def _on_glossary_combo_changed(self, _index: int) -> None:
+        if self._syncing_glossary_ui:
+            return
+        self._binding_modified = True
+        self._refresh_bound_summary()
+
+    def _sync_glossary_selection_for_scope(self) -> None:
+        self._syncing_glossary_ui = True
+        try:
+            scope = self.selected_binding_scope()
+            bound_ids = self._root_bound_ids if scope == "root" else self._media_bound_ids
+            target_id = bound_ids[0] if bound_ids else ""
+            idx = self._glossary_combo.findData(target_id)
+            self._glossary_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            self._syncing_glossary_ui = False
+        self._refresh_bound_summary()
+
+    def _refresh_bound_summary(self) -> None:
+        if not self._available_glossaries:
+            self._bound_summary_label.setText("尚未创建术语集；点击右上角「管理术语库...」可从 Bangumi 一键提取。")
+            return
+        name_map = {g.glossary_id: g.name for g in self._available_glossaries}
+        parts: list[str] = []
+        if self._media_bound_ids:
+            names = "、".join(name_map.get(gid, gid) for gid in self._media_bound_ids)
+            parts.append(f"单文件已绑定：{names}")
+        if self._root_bound_ids:
+            names = "、".join(name_map.get(gid, gid) for gid in self._root_bound_ids)
+            parts.append(f"目录已绑定：{names}")
+        if parts:
+            self._bound_summary_label.setText(" · ".join(parts))
+        else:
+            self._bound_summary_label.setText("当前未绑定术语集；选择后将在提交离线识别时自动注入启用的专有名词。")
 
     def _refresh_char_count(self) -> None:
         raw_len = len(self._editor.toPlainText().strip())
@@ -470,6 +663,7 @@ class SubtitleControlBar(QFrame):
     open_module_requested = Signal(str)
     asr_language_changed = Signal(str)
     asr_prompt_changed = Signal(str)
+    glossary_binding_changed = Signal(str, object)  # (scope_kind, glossary_id | None)
 
     def __init__(
         self,
@@ -490,6 +684,15 @@ class SubtitleControlBar(QFrame):
         self._duration_ms = 0
         self._asr_language = "zh"
         self._asr_prompt = ""
+        self._available_glossaries: list[GlossarySet] = []
+        self._media_bound_glossary_ids: list[str] = []
+        self._root_bound_glossary_ids: list[str] = []
+        self._bound_glossary_names: list[str] = []
+        self._bound_glossary_prompt = ""
+        self._has_current_media = False
+        self._has_current_root = False
+        self._current_media_label = ""
+        self._current_root_label = ""
         self._active_engine_key = ""
         self._active_model_id = ""
         self._active_engine_label = ""
@@ -851,29 +1054,69 @@ class SubtitleControlBar(QFrame):
         self._asr_prompt = normalize_session_asr_prompt(prompt)
         self._refresh_hotwords_button_visual()
 
+    def set_glossary_context(
+        self,
+        *,
+        available_glossaries: Sequence[GlossarySet] = (),
+        media_bound_ids: Sequence[str] = (),
+        root_bound_ids: Sequence[str] = (),
+        effective_glossary_names: Sequence[str] = (),
+        bound_prompt: str = "",
+        has_current_media: bool = False,
+        has_current_root: bool = False,
+        current_media_label: str = "",
+        current_root_label: str = "",
+    ) -> None:
+        """Synchronize shared Glossary Hub options and bound-glossary hotword state."""
+        self._available_glossaries = list(available_glossaries)
+        self._media_bound_glossary_ids = list(media_bound_ids)
+        self._root_bound_glossary_ids = list(root_bound_ids)
+        self._bound_glossary_names = [str(n) for n in effective_glossary_names if str(n).strip()]
+        self._bound_glossary_prompt = normalize_session_asr_prompt(bound_prompt)
+        self._has_current_media = bool(has_current_media)
+        self._has_current_root = bool(has_current_root)
+        self._current_media_label = current_media_label.strip()
+        self._current_root_label = current_root_label.strip()
+        self._refresh_hotwords_button_visual()
+
     def build_hotwords_dialog(self, parent: QWidget | None = None) -> AsrHotwordsDialog:
-        """Build a themed `AsrHotwordsDialog` bound to current prompt and active ASR engine."""
+        """Build a themed `AsrHotwordsDialog` bound to current prompt, glossaries, and active ASR engine."""
         return AsrHotwordsDialog(
             theme=self._theme,
             initial_prompt=self._asr_prompt,
             active_engine_key=self._active_engine_key,
             active_model_id=self._active_model_id,
             active_engine_label=self._active_engine_label,
+            available_glossaries=self._available_glossaries,
+            media_bound_glossary_ids=self._media_bound_glossary_ids,
+            root_bound_glossary_ids=self._root_bound_glossary_ids,
+            has_current_media=self._has_current_media,
+            has_current_root=self._has_current_root,
+            current_media_label=self._current_media_label,
+            current_root_label=self._current_root_label,
             parent=parent if parent is not None else self,
         )
 
     def open_hotwords_dialog(self) -> bool:
-        """Open lightweight modal dialog to edit session ASR hotwords; returns True if applied."""
+        """Open lightweight modal dialog to bind glossaries & edit session ASR hotwords."""
         dlg = self.build_hotwords_dialog(self)
-        if dlg.exec() != int(QDialog.DialogCode.Accepted):
+        code = dlg.exec()
+        if dlg.open_glossary_hub_requested:
+            self.open_module_requested.emit("glossary_hub")
             return False
+        if code != int(QDialog.DialogCode.Accepted):
+            return False
+        if dlg.binding_modified and dlg.scope_combo.isEnabled():
+            self.glossary_binding_changed.emit(dlg.selected_binding_scope(), dlg.selected_glossary_id())
         updated = dlg.prompt_text()
         self.set_asr_prompt(updated)
         self.asr_prompt_changed.emit(updated)
         return True
 
     def _refresh_hotwords_button_visual(self) -> None:
-        has_prompt = bool(self._asr_prompt)
+        has_manual = bool(self._asr_prompt)
+        has_bound = bool(self._bound_glossary_prompt or self._bound_glossary_names)
+        has_prompt = has_manual or has_bound
         is_whisper_torch = _is_whisper_torch_active(
             self._active_engine_key,
             self._active_model_id,
@@ -892,14 +1135,18 @@ class SubtitleControlBar(QFrame):
         self._hotwords_btn.setProperty("promptSkipped", is_prompt_skipped)
 
         tip_lines: list[str] = []
-        if has_prompt:
+        if self._bound_glossary_names:
+            tip_lines.append(f"已绑定术语集：{'、'.join(self._bound_glossary_names)}")
+        if has_manual:
             preview = self._asr_prompt.replace("\n", " ")
             if len(preview) > 48:
                 preview = preview[:48] + "…"
             tip_lines.append(f"已设置本次识别热词（{len(self._asr_prompt)} 字）：{preview}")
-            self._hotwords_btn.setAccessibleName(f"本次识别热词已设置（{len(self._asr_prompt)} 字），点击编辑")
+        if has_prompt:
+            total_len = len(self._asr_prompt) + len(self._bound_glossary_prompt)
+            self._hotwords_btn.setAccessibleName(f"本次识别热词或术语集已生效（约 {total_len} 字），点击编辑")
         else:
-            tip_lines.append("编辑本次识别热词 / 术语提示（角色名、声优名与专有名词）")
+            tip_lines.append("编辑本次识别热词 / 绑定术语集（角色名、声优名与专有名词）")
             self._hotwords_btn.setAccessibleName("编辑本次识别热词与术语提示")
 
         if is_whisper_torch:
