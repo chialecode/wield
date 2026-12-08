@@ -1437,7 +1437,7 @@ class SettingsCenterPanel(QWidget):
         lang_copy.setContentsMargins(0, 0, 0, 0)
         lang_copy.setSpacing(2)
         lang_copy.addWidget(self._field_label("默认识别语言", body))
-        lang_copy.addWidget(self._field_hint("中文录播建议保持 zh；混合语种可切换为 auto。", body))
+        lang_copy.addWidget(self._field_hint("中文录播建议保持 zh，日文声优电台可选 ja，混合语种可切换为 auto。", body))
         lang_row.addLayout(lang_copy, 1)
 
         self._asr_language_combo = _CalmComboBox(theme=self._theme, parent=body)
@@ -2447,7 +2447,7 @@ class SettingsCenterPanel(QWidget):
         if 0 <= idx < len(self._asr_options):
             opt = self._asr_options[idx]
             origin = "自定义 HF" if opt.is_custom else "官方精选"
-            env_hint = "  ·  隔离 PyTorch CUDA 环境" if opt.engine == "qwen3_asr_torch" else ""
+            env_hint = "  ·  隔离 PyTorch CUDA 环境" if opt.engine in {"qwen3_asr_torch", "whisper_torch"} else ""
             self._asr_selected_meta_label.setText(
                 f"当前选定：引擎 {opt.engine}  ·  模型 ID {opt.model_id}  ·  {origin}{env_hint}"
             )

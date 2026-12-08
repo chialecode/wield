@@ -16,9 +16,14 @@ from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from wield.gateway.asr_service import AsrService, AsrWorkerRunner, SubprocessAsrWorkerRunner
+from wield.gateway.asr_service import (
+    AsrService,
+    AsrWorkerRunner,
+    SubprocessAsrWorkerRunner,
+    normalize_asr_prompt,
+)
 from wield.gateway.config import (
     OFFLINE_PRIVACY_ERROR_CODE,
     GatewayConfig,
@@ -93,7 +98,17 @@ class AsrJobCreateRequest(BaseModel):
     vad_enabled: bool = True
     use_forced_aligner: bool = True
     aligner_model_id: str = ""
+    prompt: str = ""
     media_key: str = ""
+
+    @field_validator("prompt", mode="before")
+    @classmethod
+    def _normalize_prompt(cls, value: object) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("prompt must be a string")
+        return normalize_asr_prompt(value)
 
 
 def _parse_last_event_id(header_val: str | None, query_val: int | None) -> int | None:
@@ -288,6 +303,7 @@ def create_gateway_app(
             vad_enabled=body.vad_enabled,
             use_forced_aligner=body.use_forced_aligner,
             aligner_model_id=body.aligner_model_id,
+            prompt=body.prompt,
         )
         try:
             progress = asr_service.submit_job(req, media_key=body.media_key)

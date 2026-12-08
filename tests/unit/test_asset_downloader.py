@@ -213,6 +213,7 @@ def test_curated_asset_catalog_uses_official_sources_checksums_and_clean_env() -
         "firered-asr2-ctc-int8",
         "qwen3-asr-1.7b-hf",
         "qwen3-forced-aligner-0.6b-hf",
+        "anime-whisper-hf",
         "asr-env-cpu",
         "asr-env-torch-cuda",
     }
@@ -251,7 +252,7 @@ def test_curated_asset_catalog_uses_official_sources_checksums_and_clean_env() -
     assert get_asset_spec("silero-vad-v5").default_recommended is True
     assert get_asset_spec("silero-vad-v5").official_url.startswith("https://huggingface.co/csukuangfj/vad/")
     assert len(list_assets(AssetKind.BINARY_TOOL)) == 2
-    assert len(list_assets(AssetKind.ASR_MODEL)) == 4
+    assert len(list_assets(AssetKind.ASR_MODEL)) == 5
     assert len(list_assets(AssetKind.COMPONENT_ENV)) == 2
 
     # Verify curated Qwen3-ASR 1.7B HF + ForcedAligner 0.6B HF + Torch CUDA env metadata.
@@ -278,6 +279,69 @@ def test_curated_asset_catalog_uses_official_sources_checksums_and_clean_env() -
     assert {f.rel_path: f.sha256 for f in aligner_recipe.hf_files}["model.safetensors"] == (
         "00568245ceca5af1991d28562a75fe1ddc9bfeb041c27fda66947ea05c47fb86"
     )
+
+    # Verify curated MIT litagin/anime-whisper (10 pinned files, exact byte sum 3,027,594,672 & SHA-256 digests).
+    anime_whisper = get_asset_spec("anime-whisper-hf")
+    assert anime_whisper.kind == AssetKind.ASR_MODEL
+    assert anime_whisper.engine == "whisper_torch"
+    assert anime_whisper.version == "22e2008a8182"
+    assert anime_whisper.license_spdx == "MIT"
+    assert anime_whisper.size_bytes == 3_027_594_672
+    assert anime_whisper.official_url == "https://huggingface.co/litagin/anime-whisper"
+    assert anime_whisper.relative_target == "models/asr/anime-whisper-hf"
+    assert anime_whisper.hf_repo_id == "litagin/anime-whisper"
+    assert anime_whisper.default_recommended is False
+    assert anime_whisper.used_by_apps == ("subtitle_studio",)
+    assert anime_whisper.scene_tags == ("ja", "anime", "gpu")
+
+    anime_recipe = ASSET_INSTALL_RECIPES["anime-whisper-hf"]
+    assert anime_recipe.archive_format == "hf_repo"
+    assert len(anime_recipe.hf_files) == 10
+    assert sum(f.size_bytes for f in anime_recipe.hf_files) == 3_027_594_672
+    expected_anime_files = {
+        "model.safetensors": (
+            3_025_686_376,
+            "15c672f0bf687b1c67aa14325f9c382c6919f1fce976f990513618b464a3c626",
+        ),
+        "added_tokens.json": (
+            34_648,
+            "3c51f66c4c21f9e126970078f11ae77a78c74aee8df606ee9daba86e467108e0",
+        ),
+        "config.json": (
+            1_268,
+            "1b0bf54206d648763dbadbab3fc7ff0577b0f80224f002dbbe8d8c2caa147360",
+        ),
+        "generation_config.json": (
+            3_898,
+            "4e5bccc702f2322fcb497967cff54f890dcb3053c2993884e44313655fa951e0",
+        ),
+        "merges.txt": (
+            493_869,
+            "2df2990a395e35e8dfbc7511e08c12d56018d8d04691e0133e5d63b21e154dc6",
+        ),
+        "normalizer.json": (
+            52_666,
+            "bf1c507dc8724ca9cf9903640dacfb69dae2f00edee4f21ceba106a7392f26dd",
+        ),
+        "preprocessor_config.json": (
+            340,
+            "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711",
+        ),
+        "special_tokens_map.json": (
+            2_186,
+            "baea4ea09372eb4fca86b4e4346139fd73cb807d5087e9de0948e971739c3e74",
+        ),
+        "tokenizer_config.json": (
+            282_863,
+            "c86c7398ba7f81f784569ea0ae165e252c4a006acc56906f04e5ee3300cf043e",
+        ),
+        "vocab.json": (
+            1_036_558,
+            "e2aa043ef015641d363d8288e7c241c85e36a5c761fb303598e0710233344387",
+        ),
+    }
+    assert {f.rel_path: (f.size_bytes, f.sha256) for f in anime_recipe.hf_files} == expected_anime_files
+    assert set(anime_recipe.required_rel_paths) == set(expected_anime_files)
 
     assert {
         "qwen-asr",

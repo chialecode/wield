@@ -58,7 +58,7 @@ def test_network_config_validation_and_embedded_credential_rejection() -> None:
 
 
 def test_asr_config_accepts_all_engines_and_forced_aligner_toggle() -> None:
-    assert len(AsrEngineKind) == 10
+    assert len(AsrEngineKind) == 11
     assert AsrConfig().use_forced_aligner is True
     for kind in AsrEngineKind:
         cfg = AsrConfig(default_engine=kind.value, use_forced_aligner=False)

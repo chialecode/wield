@@ -40,6 +40,7 @@ DEFAULT_MIN_SILENCE_SEC = 0.5
 DEFAULT_MIN_SPEECH_SEC = 0.25
 DEFAULT_MAX_SPEECH_SEC = 20.0
 DEFAULT_VAD_BUFFER_SEC = 60.0
+WHISPER_MAX_CHUNK_SECONDS = 30
 
 SUPPORTED_ASR_ENGINES: tuple[str, ...] = (
     "sensevoice",
@@ -50,6 +51,7 @@ SUPPORTED_ASR_ENGINES: tuple[str, ...] = (
     "qwen3_asr",
     "qwen3_asr_torch",
     "whisper",
+    "whisper_torch",
     "transducer",
     "cohere_transcribe",
 )
@@ -100,6 +102,35 @@ _QWEN3_TORCH_LANGUAGE_MAP: dict[str, str] = {
     "hu": "Hungarian",
     "mk": "Macedonian",
     "ro": "Romanian",
+}
+
+_WHISPER_TORCH_LANGUAGE_MAP: dict[str, str] = {
+    "ja": "japanese",
+    "jp": "japanese",
+    "japanese": "japanese",
+    "zh": "chinese",
+    "zh-cn": "chinese",
+    "zh_cn": "chinese",
+    "zh-hans": "chinese",
+    "zh-tw": "chinese",
+    "zh-hant": "chinese",
+    "chinese": "chinese",
+    "cmn": "chinese",
+    "yue": "cantonese",
+    "cantonese": "cantonese",
+    "en": "english",
+    "en-us": "english",
+    "en-gb": "english",
+    "english": "english",
+    "ko": "korean",
+    "kr": "korean",
+    "korean": "korean",
+    "fr": "french",
+    "de": "german",
+    "es": "spanish",
+    "pt": "portuguese",
+    "ru": "russian",
+    "it": "italian",
 }
 
 _SENSEVOICE_TAG_RE = re.compile(r"<\|[^|>]+\|>")
@@ -917,6 +948,35 @@ def normalize_qwen3_torch_language(language: str) -> str | None:
     return cleaned.title()
 
 
+def normalize_whisper_torch_language(language: str) -> str:
+    """Normalize a language hint for Transformers Whisper Torch (defaulting empty/`auto`/`ja` to `japanese`)."""
+    cleaned = language.strip().lower()
+    if not cleaned or cleaned == "auto":
+        return "japanese"
+    mapped = _WHISPER_TORCH_LANGUAGE_MAP.get(cleaned)
+    if mapped is not None:
+        return mapped
+    return cleaned
+
+
+def _select_torch_device_and_dtype(torch_mod: Any, device: str) -> tuple[str, Any]:
+    cleaned_device = device.strip().lower() if device else "auto"
+    if cleaned_device in {"", "auto"}:
+        resolved_device = "cuda" if torch_mod.cuda.is_available() else "cpu"
+    else:
+        resolved_device = cleaned_device
+
+    is_cuda = resolved_device.startswith("cuda")
+    bf16_checker = getattr(getattr(torch_mod, "cuda", None), "is_bf16_supported", None)
+    if is_cuda and callable(bf16_checker) and bool(bf16_checker()):
+        dtype = torch_mod.bfloat16
+    elif is_cuda:
+        dtype = torch_mod.float16
+    else:
+        dtype = torch_mod.float32
+    return resolved_device, dtype
+
+
 def _resolve_hf_torch_model_dir(model_dir: Path) -> Path:
     """Locate a local Transformers safetensors checkpoint directory (`config.json` + `*.safetensors`)."""
     for directory in _iter_model_dirs(model_dir):
@@ -1078,20 +1138,7 @@ def create_qwen3_asr_torch_engine(
     transformers = importlib.import_module("transformers")
     np = importlib.import_module("numpy")
 
-    cleaned_device = device.strip().lower() if device else "auto"
-    if cleaned_device in {"", "auto"}:
-        resolved_device = "cuda" if torch.cuda.is_available() else "cpu"
-    else:
-        resolved_device = cleaned_device
-
-    is_cuda = resolved_device.startswith("cuda")
-    bf16_checker = getattr(getattr(torch, "cuda", None), "is_bf16_supported", None)
-    if is_cuda and callable(bf16_checker) and bool(bf16_checker()):
-        dtype = torch.bfloat16
-    elif is_cuda:
-        dtype = torch.float16
-    else:
-        dtype = torch.float32
+    resolved_device, dtype = _select_torch_device_and_dtype(torch, device)
 
     processor = transformers.AutoProcessor.from_pretrained(str(resolved_model_dir), local_files_only=True)
     model = _from_pretrained_offline(
@@ -1133,6 +1180,152 @@ def create_qwen3_asr_torch_engine(
         aligner_model=aligner_model,
         language=language,
         prompt=prompt,
+    )
+
+
+class _WhisperTorchAdapter:
+    """Transformers-native Whisper PyTorch adapter (`litagin/anime-whisper` & compatible checkpoints).
+
+    Anti-hallucination hard invariant (DEC-027 / Issue #55):
+    MUST NEVER pass `initial_prompt` or `prompt_ids` into `model.generate(...)`, and feeds raw
+    16 kHz float32 numpy PCM directly into `AutoProcessor` (zero `librosa` / `soundfile`).
+    """
+
+    def __init__(
+        self,
+        *,
+        torch_mod: Any,
+        numpy_mod: Any,
+        processor: Any,
+        model: Any,
+        language: str = "ja",
+    ) -> None:
+        self._torch = torch_mod
+        self._np = numpy_mod
+        self._processor = processor
+        self._model = model
+        self._language = language
+
+    def recognize(self, samples: Any, sample_rate: int = SAMPLE_RATE) -> AsrRecognitionResult:
+        arr = self._np.asarray(samples, dtype=self._np.float32)
+        ndim = getattr(arr, "ndim", 1)
+        if ndim == 0:
+            return AsrRecognitionResult(text="")
+        if ndim > 1:
+            arr = arr.reshape(-1)
+        raw_size = getattr(arr, "size", None)
+        total_samples = int(raw_size) if raw_size is not None else len(arr)
+        if total_samples <= 0:
+            return AsrRecognitionResult(text="")
+
+        eff_sample_rate = max(1, int(sample_rate))
+        max_chunk_samples = WHISPER_MAX_CHUNK_SECONDS * eff_sample_rate
+        if total_samples <= max_chunk_samples:
+            chunks: list[Any] = [arr]
+        else:
+            chunks = [arr[offset : offset + max_chunk_samples] for offset in range(0, total_samples, max_chunk_samples)]
+
+        resolved_lang = normalize_whisper_torch_language(self._language)
+        decoded_parts: list[str] = []
+
+        for chunk in chunks:
+            try:
+                inputs = self._processor(
+                    chunk,
+                    sampling_rate=eff_sample_rate,
+                    return_tensors="pt",
+                    return_attention_mask=True,
+                )
+            except TypeError as exc:
+                if "return_attention_mask" not in str(exc):
+                    raise
+                inputs = self._processor(
+                    chunk,
+                    sampling_rate=eff_sample_rate,
+                    return_tensors="pt",
+                )
+
+            input_features = inputs["input_features"]
+            to_fn = getattr(input_features, "to", None)
+            if callable(to_fn):
+                input_features = to_fn(self._model.device, self._model.dtype)
+
+            generate_kwargs: dict[str, Any] = {
+                "language": resolved_lang,
+                "task": "transcribe",
+                "no_repeat_ngram_size": 0,
+                "repetition_penalty": 1.0,
+            }
+            get_fn = getattr(inputs, "get", None)
+            attention_mask = get_fn("attention_mask") if callable(get_fn) else None
+            if attention_mask is not None:
+                mask_to = getattr(attention_mask, "to", None)
+                if callable(mask_to):
+                    attention_mask = mask_to(self._model.device)
+                generate_kwargs["attention_mask"] = attention_mask
+
+            with self._torch.inference_mode():
+                predicted_ids = self._model.generate(input_features, **generate_kwargs)
+
+            decoded_batch = self._processor.batch_decode(predicted_ids, skip_special_tokens=True)
+            chunk_text = str(decoded_batch[0]).strip() if decoded_batch else ""
+            if chunk_text:
+                decoded_parts.append(chunk_text)
+
+        return AsrRecognitionResult(
+            text=" ".join(decoded_parts),
+            language=resolved_lang,
+            confidence=None,
+        )
+
+
+def create_whisper_torch_engine(
+    model_dir: Path,
+    *,
+    language: str = "ja",
+    device: str = "auto",
+) -> AsrEngineAdapter:
+    """Create the Transformers-native PyTorch Whisper engine (`anime-whisper`, 100% offline, lazy imports)."""
+    # Hard offline + no-kernels guard before importing/calling transformers 5.x (prevents
+    # hidden Hub fetches and Windows `No module named 'triton'` crashes).
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    os.environ["USE_KERNELS"] = "0"
+
+    resolved_model_dir = _resolve_hf_torch_model_dir(model_dir)
+    torch = importlib.import_module("torch")
+    transformers = importlib.import_module("transformers")
+    np = importlib.import_module("numpy")
+
+    resolved_device, dtype = _select_torch_device_and_dtype(torch, device)
+
+    processor = transformers.AutoProcessor.from_pretrained(str(resolved_model_dir), local_files_only=True)
+    model_cls = getattr(transformers, "AutoModelForSpeechSeq2Seq", None) or transformers.WhisperForConditionalGeneration
+    model = _from_pretrained_offline(
+        model_cls,
+        resolved_model_dir,
+        dtype=dtype,
+        device_map=resolved_device,
+        local_files_only=True,
+    )
+    eval_fn = getattr(model, "eval", None)
+    if callable(eval_fn):
+        eval_fn()
+
+    # Clear legacy `forced_decoder_ids` so explicit `language=` / `task="transcribe"` never conflicts.
+    gen_cfg = getattr(model, "generation_config", None)
+    if gen_cfg is not None and getattr(gen_cfg, "forced_decoder_ids", None) is not None:
+        gen_cfg.forced_decoder_ids = None
+    model_cfg = getattr(model, "config", None)
+    if model_cfg is not None and getattr(model_cfg, "forced_decoder_ids", None) is not None:
+        model_cfg.forced_decoder_ids = None
+
+    return _WhisperTorchAdapter(
+        torch_mod=torch,
+        numpy_mod=np,
+        processor=processor,
+        model=model,
+        language=language,
     )
 
 
@@ -1203,6 +1396,13 @@ def create_asr_engine(
             language=language,
             num_threads=num_threads,
             provider=provider,
+        )
+    if normalized == "whisper_torch":
+        # Intentionally never pass `prompt` into Whisper Torch (`anime-whisper` hallucination guard).
+        return create_whisper_torch_engine(
+            model_dir,
+            language=language,
+            device=device,
         )
     if normalized == "transducer":
         return create_transducer_engine(

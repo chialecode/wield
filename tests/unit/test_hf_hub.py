@@ -192,6 +192,24 @@ def test_detect_sherpa_engine_from_files_covers_all_9_engines_and_rejects_unsupp
             "qwen3_forced_aligner",
         ),
         (
+            "litagin/anime-whisper",
+            [
+                "config.json",
+                "generation_config.json",
+                "merges.txt",
+                "model.safetensors",
+                "preprocessor_config.json",
+                "tokenizer_config.json",
+                "vocab.json",
+            ],
+            "whisper_torch",
+        ),
+        (
+            "kotoba-tech/kotoba-whisper-v2.2",
+            ["config.json", "model.safetensors", "preprocessor_config.json", "vocab.json"],
+            "whisper_torch",
+        ),
+        (
             "Qwen/Qwen3-ASR-1.7B",
             ["config.json", "model-00001-of-00002.safetensors", "model.safetensors.index.json", "vocab.json"],
             "",

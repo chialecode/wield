@@ -1006,7 +1006,7 @@ class ModelHubRightSidebar(QWidget):
             eng_name = engine_display_name(state.detected_engine)
             if is_companion_aligner_engine(state.detected_engine):
                 self._hf_engine_label.setText(f"● 兼容 · {eng_name}（配套对齐模型 · 自动协同 Qwen3-ASR-1.7B）")
-            elif state.detected_engine.strip().lower() == "qwen3_asr_torch":
+            elif state.detected_engine.strip().lower() in {"qwen3_asr_torch", "whisper_torch"}:
                 self._hf_engine_label.setText(f"● 兼容 · {eng_name}（下载后自动加入 ASR 模型 · 需隔离 CUDA 环境）")
             else:
                 self._hf_engine_label.setText(f"● 兼容 · {eng_name}（下载后自动加入 ASR 模型）")
