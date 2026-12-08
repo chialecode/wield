@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
+import contextlib
 from dataclasses import dataclass, field
 import json
 import logging
@@ -11,6 +12,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import threading
+import time
 from typing import Protocol
 import uuid
 
@@ -43,7 +45,7 @@ from wield.sdk.media_types import (
     TranscriptStatus,
 )
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("wield.gateway.asr")
 
 DEFAULT_MODEL_ID_BY_ENGINE: Mapping[AsrEngineKind, str] = {
     AsrEngineKind.SENSEVOICE: "sensevoice-small-int8",
@@ -64,6 +66,14 @@ QWEN3_TORCH_VRAM_NO_ALIGNER_MIB = 5120.0
 QWEN3_TORCH_VRAM_WITH_ALIGNER_MIB = 7168.0
 QWEN3_TORCH_BASE_MIN_AVAIL_MIB = 5200.0
 QWEN3_TORCH_ALIGNER_MIN_AVAIL_MIB = 7200.0
+DEFAULT_ASR_LINE_TIMEOUT_SEC = 30.0
+QWEN3_TORCH_LOAD_TIMEOUT_SEC = 120.0
+_MAX_LOGGED_STDERR_CHARS = 4000
+_ASR_WORKER_OFFLINE_ENV: Mapping[str, str] = {
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": "1",
+    "USE_KERNELS": "0",
+}
 
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -87,6 +97,7 @@ class AsrWorkerLaunchPlan:
     estimated_vram_mib: float
     aligner_dir: Path | None = None
     aligner_skipped_reason: str = ""
+    startup_timeout_sec: float = DEFAULT_ASR_LINE_TIMEOUT_SEC
 
 
 def _sanitize_hf_repo_for_dir(repo_id: str) -> str:
@@ -191,7 +202,8 @@ class SubprocessAsrWorkerRunner:
         vad_model_override: Path | None = None,
         model_dir_override: Path | None = None,
         ffmpeg_override: Path | None = None,
-        line_timeout_sec: float = 30.0,
+        line_timeout_sec: float = DEFAULT_ASR_LINE_TIMEOUT_SEC,
+        qwen3_load_timeout_sec: float = QWEN3_TORCH_LOAD_TIMEOUT_SEC,
     ) -> None:
         self._config = config
         self._arbitrator = vram_arbitrator
@@ -202,7 +214,14 @@ class SubprocessAsrWorkerRunner:
         self._vad_model_override = vad_model_override
         self._model_dir_override = model_dir_override
         self._ffmpeg_override = ffmpeg_override
-        self._line_timeout_sec = line_timeout_sec
+        self._line_timeout_sec = float(line_timeout_sec)
+        self._qwen3_load_timeout_sec = float(qwen3_load_timeout_sec)
+
+    def effective_startup_timeout_sec(self, request: AsrJobRequest) -> float:
+        """Return initial worker model-load timeout (`120s` default for PyTorch `qwen3_asr_torch`)."""
+        if request.engine == AsrEngineKind.QWEN3_ASR_TORCH:
+            return max(self._line_timeout_sec, self._qwen3_load_timeout_sec)
+        return self._line_timeout_sec
 
     def _load_runtime_overrides(self) -> RuntimeConfigOverrides:
         return read_runtime_config_overrides(self._config.config_file)
@@ -397,6 +416,7 @@ class SubprocessAsrWorkerRunner:
             self._worker_script,
             worker_args,
             python_override=self._python_override,
+            extra_env=_ASR_WORKER_OFFLINE_ENV,
         )
         if self._python_override is None and not Path(argv[0]).is_file():
             missing_asset = "asr-env-torch-cuda" if env_name == QWEN3_TORCH_ENV_NAME else "asr-env-cpu"
@@ -411,6 +431,7 @@ class SubprocessAsrWorkerRunner:
             estimated_vram_mib=estimated_vram_mib,
             aligner_dir=aligner_dir,
             aligner_skipped_reason=aligner_skipped_reason,
+            startup_timeout_sec=self.effective_startup_timeout_sec(request),
         )
 
     def build_command(self, request: AsrJobRequest) -> tuple[list[str], dict[str, str]]:
@@ -430,6 +451,17 @@ class SubprocessAsrWorkerRunner:
         argv = list(plan.argv)
         env = dict(plan.env)
         model_id = request.model_id or DEFAULT_MODEL_ID_BY_ENGINE.get(request.engine, "sensevoice-small-int8")
+        logger.info(
+            "Launching ASR worker (job_id=%s, engine=%s, model_id=%s, env=%s, "
+            "vram_reservation_mib=%.1f, aligner=%s, startup_timeout_s=%.1f)",
+            request.job_id,
+            request.engine.value,
+            model_id,
+            plan.env_name,
+            plan.estimated_vram_mib,
+            "on" if plan.aligner_dir is not None else "off",
+            plan.startup_timeout_sec,
+        )
         proc_holder: list[ManagedSlotProcess] = []
         loop = asyncio.get_running_loop()
 
@@ -470,16 +502,39 @@ class SubprocessAsrWorkerRunner:
             segment_count = 0
             duration_ms = 0
             worker_error: str | None = None
+            seen_first_segment = False
+            last_activity = time.monotonic()
 
             while not stop_flag.is_set():
+                active_timeout = plan.startup_timeout_sec if not seen_first_segment else self._line_timeout_sec
+                poll_slice = max(0.05, min(0.25, active_timeout))
                 try:
-                    line = proc.read_stdout_line(timeout_sec=min(0.25, self._line_timeout_sec))
+                    line = proc.read_stdout_line(timeout_sec=poll_slice)
                 except TimeoutError:
                     if proc.is_exited():
                         break
+                    elapsed_idle = time.monotonic() - last_activity
+                    if active_timeout > 0.0 and elapsed_idle >= active_timeout:
+                        proc.terminate_job(1)
+                        stderr_tail = proc.drain_stderr().strip()[-_MAX_LOGGED_STDERR_CHARS:]
+                        timeout_msg = (
+                            f"ASR worker timed out after {elapsed_idle:.1f}s "
+                            f"(limit={active_timeout:.1f}s, engine={request.engine.value}, model_id={model_id})"
+                        )
+                        logger.error(
+                            "ASR worker timeout (job_id=%s, engine=%s, model_id=%s, env=%s): %s%s",
+                            request.job_id,
+                            request.engine.value,
+                            model_id,
+                            plan.env_name,
+                            timeout_msg,
+                            f" | stderr: {stderr_tail}" if stderr_tail else "",
+                        )
+                        raise TimeoutError(f"{timeout_msg}: {stderr_tail}" if stderr_tail else timeout_msg) from None
                     continue
                 if line is None:
                     break
+                last_activity = time.monotonic()
                 msg = parse_worker_ndjson_line(line)
                 if msg is None:
                     continue
@@ -487,6 +542,7 @@ class SubprocessAsrWorkerRunner:
                 if msg_type == "segment":
                     raw_seg = msg.get("segment")
                     if isinstance(raw_seg, Mapping):
+                        seen_first_segment = True
                         segment = TranscriptSegment.from_dict(raw_seg)
                         processed_ms = _coerce_int(msg.get("processed_ms"), segment.end_ms)
                         total_ms = _coerce_int(msg.get("total_ms"), 0)
@@ -512,12 +568,34 @@ class SubprocessAsrWorkerRunner:
                 raise AsrJobCancelledError("ASR job cancelled")
 
             if worker_error is not None:
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout_sec=2.0)
+                stderr_tail = proc.drain_stderr().strip()[-_MAX_LOGGED_STDERR_CHARS:]
+                logger.error(
+                    "ASR worker error (job_id=%s, engine=%s, model_id=%s, env=%s): %s%s",
+                    request.job_id,
+                    request.engine.value,
+                    model_id,
+                    plan.env_name,
+                    worker_error,
+                    f" | stderr: {stderr_tail}" if stderr_tail else "",
+                )
                 raise RuntimeError(worker_error)
 
             exit_code = proc.wait(timeout_sec=5.0)
             if exit_code != 0:
-                stderr_text = proc.drain_stderr()
-                raise RuntimeError(f"ASR worker exited with code {exit_code}: {stderr_text or 'no stderr output'}")
+                stderr_text = proc.drain_stderr().strip()
+                stderr_tail = stderr_text[-_MAX_LOGGED_STDERR_CHARS:]
+                err_msg = f"ASR worker exited with code {exit_code}: {stderr_tail or 'no stderr output'}"
+                logger.error(
+                    "ASR worker exited abnormally (job_id=%s, engine=%s, model_id=%s, env=%s): %s",
+                    request.job_id,
+                    request.engine.value,
+                    model_id,
+                    plan.env_name,
+                    err_msg,
+                )
+                raise RuntimeError(err_msg)
             return AsrWorkerRunResult(segment_count=segment_count, duration_ms=duration_ms)
 
         try:
@@ -758,6 +836,14 @@ class AsrService:
             )
 
         try:
+            logger.info(
+                "ASR job started (job_id=%s, engine=%s, model_id=%s, language=%s, vad=%s)",
+                req.job_id,
+                req.engine.value,
+                req.model_id,
+                req.language,
+                req.vad_enabled,
+            )
             result = await self._runner.run(
                 req,
                 cancel_event=rec.cancel_event,
@@ -765,6 +851,13 @@ class AsrService:
                 on_progress=_on_progress,
             )
             if rec.cancel_event.is_set() or rec.terminal_emitted:
+                logger.info(
+                    "ASR job cancelled (job_id=%s, engine=%s, model_id=%s, reason=%s)",
+                    req.job_id,
+                    req.engine.value,
+                    req.model_id,
+                    rec.cancel_reason or "Job cancelled",
+                )
                 self._emit_terminal_failure(
                     rec,
                     error_message=rec.cancel_reason or "Job cancelled",
@@ -773,6 +866,7 @@ class AsrService:
                 return
 
             final_duration = max(result.duration_ms, rec.progress.processed_ms, rec.progress.total_ms)
+            final_segments = max(result.segment_count, len(rec.segments))
             rec.terminal_emitted = True
             rec.progress = AsrJobProgress(
                 job_id=req.job_id,
@@ -783,13 +877,21 @@ class AsrService:
                 latest_segment=rec.progress.latest_segment,
                 error_message="",
             )
+            logger.info(
+                "ASR job completed (job_id=%s, engine=%s, model_id=%s, segments=%d, duration_ms=%d)",
+                req.job_id,
+                req.engine.value,
+                req.model_id,
+                final_segments,
+                final_duration,
+            )
             self._event_bus.publish(
                 GatewayEventKind.ASR_JOB_COMPLETED,
                 AsrJobCompletedEvent(
                     timestamp_utc=utc_now_iso(),
                     job_id=req.job_id,
                     media_key=rec.media_key,
-                    segment_count=max(result.segment_count, len(rec.segments)),
+                    segment_count=final_segments,
                     duration_ms=final_duration,
                     engine=req.engine,
                     model_id=req.model_id,
@@ -797,12 +899,26 @@ class AsrService:
                 ),
             )
         except (AsrJobCancelledError, asyncio.CancelledError):
+            logger.info(
+                "ASR job cancelled (job_id=%s, engine=%s, model_id=%s, reason=%s)",
+                req.job_id,
+                req.engine.value,
+                req.model_id,
+                rec.cancel_reason or "Job cancelled",
+            )
             self._emit_terminal_failure(
                 rec,
                 error_message=rec.cancel_reason or "Job cancelled",
                 cancelled=True,
             )
         except Exception as exc:
+            logger.error(
+                "ASR job failed (job_id=%s, engine=%s, model_id=%s): %s",
+                req.job_id,
+                req.engine.value,
+                req.model_id,
+                exc,
+            )
             self._emit_terminal_failure(
                 rec,
                 error_message=str(exc),

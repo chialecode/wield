@@ -1038,6 +1038,26 @@ class _Qwen3AsrTorchAdapter:
         )
 
 
+def _from_pretrained_offline(model_cls: Any, model_dir: Path | str, **kwargs: Any) -> Any:
+    """Load a local Transformers model strictly offline with `use_kernels=False`.
+
+    Transformers 5.x enables Hugging Face `kernels` auto-dispatch by default, which can
+    trigger hidden Hub lookups and import `triton` (unavailable on Windows). Always passes
+    `use_kernels=False` for real Transformers classes, stripping it only when a lightweight
+    unit-test stub's `from_pretrained` does not accept `use_kernels`.
+    """
+    call_kwargs: dict[str, Any] = dict(kwargs)
+    call_kwargs.setdefault("local_files_only", True)
+    call_kwargs["use_kernels"] = False
+    try:
+        return model_cls.from_pretrained(str(model_dir), **call_kwargs)
+    except TypeError as exc:
+        if "use_kernels" not in str(exc):
+            raise
+        call_kwargs.pop("use_kernels", None)
+        return model_cls.from_pretrained(str(model_dir), **call_kwargs)
+
+
 def create_qwen3_asr_torch_engine(
     model_dir: Path,
     *,
@@ -1047,6 +1067,12 @@ def create_qwen3_asr_torch_engine(
     prompt: str = "",
 ) -> AsrEngineAdapter:
     """Create the Transformers-native PyTorch `Qwen3-ASR-*-hf` engine (100% offline, lazy imports)."""
+    # Hard offline + no-kernels guard before importing/calling transformers 5.x (prevents
+    # hidden Hub fetches and Windows `No module named 'triton'` crashes).
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    os.environ["USE_KERNELS"] = "0"
+
     resolved_model_dir = _resolve_hf_torch_model_dir(model_dir)
     torch = importlib.import_module("torch")
     transformers = importlib.import_module("transformers")
@@ -1068,8 +1094,9 @@ def create_qwen3_asr_torch_engine(
         dtype = torch.float32
 
     processor = transformers.AutoProcessor.from_pretrained(str(resolved_model_dir), local_files_only=True)
-    model = transformers.Qwen3ASRForConditionalGeneration.from_pretrained(
-        str(resolved_model_dir),
+    model = _from_pretrained_offline(
+        transformers.Qwen3ASRForConditionalGeneration,
+        resolved_model_dir,
         dtype=dtype,
         device_map=resolved_device,
         local_files_only=True,
@@ -1086,8 +1113,9 @@ def create_qwen3_asr_torch_engine(
             str(resolved_aligner_dir),
             local_files_only=True,
         )
-        aligner_model = transformers.Qwen3ASRForTokenClassification.from_pretrained(
-            str(resolved_aligner_dir),
+        aligner_model = _from_pretrained_offline(
+            transformers.Qwen3ASRForTokenClassification,
+            resolved_aligner_dir,
             dtype=dtype,
             device_map=resolved_device,
             local_files_only=True,
@@ -1328,6 +1356,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise FileNotFoundError(f"Media file not found: {args.media}")
         if not args.ffmpeg.is_file():
             raise FileNotFoundError(f"FFmpeg executable not found: {args.ffmpeg}")
+
+        _emit_ndjson_stdout(
+            {
+                "type": "progress",
+                "processed_ms": 0,
+                "total_ms": 0,
+                "progress_ratio": 0.0,
+                "status": "loading_model",
+            }
+        )
 
         engine = create_asr_engine(
             args.engine,

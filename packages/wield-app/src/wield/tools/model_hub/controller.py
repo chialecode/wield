@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 import contextlib
 from dataclasses import dataclass, replace
+import logging
 import os
 from pathlib import Path
 import threading
@@ -68,6 +69,8 @@ from wield.sdk.model_types import (
     HfSearchModelSummary,
     ManagedAssetSpec,
 )
+
+logger = logging.getLogger("wield.tools.model_hub")
 
 AssetCategory = Literal["all", "asr_model", "vad_model", "binary_tool", "component_env", "hf_search"]
 StatusTone = Literal["ok", "warn", "err", "accent", "muted"]
@@ -156,15 +159,10 @@ _CURATED_CAPABILITY_ZH: dict[str, str] = {
     "silero-vad-v5": "必选 CPU 静音切分与防幻觉门控模型（官方 Hugging Face 源），保障长录播流式切段。",
     "sensevoice-small-int8": "轻量极速默认首选 · CPU ~20× 实时，支持中/英/日/韩/粤原生 ITN 与自动标点。",
     "firered-asr2-ctc-int8": "2026 普通话 SOTA · 强于中英混说与 20+ 方言口音，非自回归 CTC 高吞吐。",
-    "firered-asr2-aed-int8": "FireRedASR2 完整 Encoder-Decoder 旗舰精度版，面向高难普通话与专业长语料。",
-    "funasr-nano-int8": "LLM-ASR 架构（含 Qwen3-0.6B 分词）· 强于远场噪声、方言口语与自然 ITN。",
-    "qwen3-asr-0.6b-int8": "通义 Qwen3-ASR 0.6B INT8 · 高速语流、粤语及多语种中英混说表现优异。",
     "qwen3-asr-1.7b-hf": "2026 PyTorch CUDA 旗舰 · 需安装隔离 CUDA 环境 · BF16 约 4.5–5.0 GB 显存",
     "qwen3-forced-aligner-0.6b-hf": (
         "配套对齐模型 · 自动协同 Qwen3-ASR-1.7B 提供字/词级毫秒精准时间戳（BF16 约 2.0–2.3 GB 显存）"
     ),
-    "paraformer-zh-int8": "经典轻量普通话非自回归模型 · 体积小巧、长时广播录播稳健低延迟。",
-    "whisper-large-v3-turbo-int8": "MIT 多语种 ONNX 方案 · 仅拉取 3 个 INT8 运行时文件，零 av / faster-whisper。",
     "asr-env-cpu": "独立 uv Python 3.12 隔离运行环境（sherpa-onnx 2.0.3 + numpy，零主进程 CUDA 冲突）。",
     "asr-env-torch-cuda": (
         "独立 uv Python 3.12 PyTorch CUDA 隔离运行环境（torch + transformers>=5.13.0 + "
@@ -633,6 +631,7 @@ class ModelHubController:
                 listener.on_privacy_lock_changed(enabled)
 
     def _notify_error(self, asset_id: str, message: str) -> None:
+        logger.error("Model Hub error (asset_id=%s): %s", asset_id, message)
         for listener in self._snapshot_listeners():
             if listener.on_error is not None:
                 listener.on_error(asset_id, message)

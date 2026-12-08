@@ -719,13 +719,13 @@ def test_controller_privacy_lock_blocks_external_downloads_and_ingests_sse_event
             sequence=4,
             payload=AssetDownloadFailedEvent(
                 timestamp_utc="2026-12-06T12:00:03Z",
-                asset_id="paraformer-zh-int8",
+                asset_id="firered-asr2-ctc-int8",
                 error_message="network timeout",
                 cancelled=False,
             ),
         )
     )
-    assert controller.get_state("paraformer-zh-int8").progress.status == AssetInstallStatus.ERROR
+    assert controller.get_state("firered-asr2-ctc-int8").progress.status == AssetInstallStatus.ERROR
 
 
 def test_controller_config_persistence_manual_tool_custom_url_models_dir_and_readonly(tmp_path: Path) -> None:
@@ -737,10 +737,10 @@ def test_controller_config_persistence_manual_tool_custom_url_models_dir_and_rea
     controller = ModelHubController(paths)
 
     # 1. Set default ASR model -> updates both default_model_id & default_engine, preserves TOML comment!
-    updated = controller.set_default_asr_model("paraformer-zh-int8")
-    assert updated.asr.default_model_id == "paraformer-zh-int8"
-    assert updated.asr.default_engine == "paraformer"
-    assert controller.get_state("paraformer-zh-int8").is_default_asr is True
+    updated = controller.set_default_asr_model("firered-asr2-ctc-int8")
+    assert updated.asr.default_model_id == "firered-asr2-ctc-int8"
+    assert updated.asr.default_engine == "firered_asr2_ctc"
+    assert controller.get_state("firered-asr2-ctc-int8").is_default_asr is True
     assert controller.get_state("sensevoice-small-int8").is_default_asr is False
     assert "# user custom comment" in cfg_path.read_text(encoding="utf-8")
 
@@ -833,7 +833,7 @@ def test_settings_pure_python_legal_documents_and_config_update(tmp_path: Path) 
         custom_hf_endpoint="https://hf.example.test/",
         ffmpeg_path="/usr/local/bin/ffmpeg",
         mpv_path="/usr/local/bin/mpv",
-        asr_engine="paraformer",
+        asr_engine="firered_asr2_ctc",
         asr_language="zh",
         asr_vad_enabled=False,
         asr_num_threads=8,
@@ -843,21 +843,22 @@ def test_settings_pure_python_legal_documents_and_config_update(tmp_path: Path) 
     assert updated.custom_hf_endpoint == "https://hf.example.test"
     assert updated.tool_paths["ffmpeg"] == "/usr/local/bin/ffmpeg"
     assert updated.tool_paths["mpv"] == "/usr/local/bin/mpv"
-    assert updated.asr.default_engine == "paraformer"
-    assert updated.asr.default_model_id == "paraformer-zh-int8"
+    assert updated.asr.default_engine == "firered_asr2_ctc"
+    assert updated.asr.default_model_id == "firered-asr2-ctc-int8"
     assert updated.asr.language == "zh"
     assert updated.asr.vad_enabled is False
     assert updated.asr.num_threads == 8
     assert default_model_id_for_engine("sensevoice") == "sensevoice-small-int8"
-    assert default_model_id_for_engine("paraformer") == "paraformer-zh-int8"
-    assert default_model_id_for_engine("whisper") == "whisper-large-v3-turbo-int8"
-    assert engine_matches_model_id("paraformer", "paraformer-zh-int8") is True
-    assert engine_matches_model_id("paraformer", "sensevoice-small-int8") is False
+    assert default_model_id_for_engine("firered_asr2_ctc") == "firered-asr2-ctc-int8"
+    assert default_model_id_for_engine("qwen3_asr_torch") == "qwen3-asr-1.7b-hf"
+    assert default_model_id_for_engine("paraformer") == ""
+    assert engine_matches_model_id("firered_asr2_ctc", "firered-asr2-ctc-int8") is True
+    assert engine_matches_model_id("firered_asr2_ctc", "sensevoice-small-int8") is False
 
-    # Switching to whisper selects the curated whisper model; switching back to sensevoice restores default.
-    whisper_cfg = apply_settings_update(mgr, asr_engine="whisper")
-    assert whisper_cfg.asr.default_engine == "whisper"
-    assert whisper_cfg.asr.default_model_id == "whisper-large-v3-turbo-int8"
+    # Switching to qwen3_asr_torch selects the curated Qwen3-ASR-1.7B model; switching back restores sensevoice.
+    qwen_cfg = apply_settings_update(mgr, asr_engine="qwen3_asr_torch")
+    assert qwen_cfg.asr.default_engine == "qwen3_asr_torch"
+    assert qwen_cfg.asr.default_model_id == "qwen3-asr-1.7b-hf"
     sv_cfg = apply_settings_update(mgr, asr_engine="sensevoice")
     assert sv_cfg.asr.default_engine == "sensevoice"
     assert sv_cfg.asr.default_model_id == "sensevoice-small-int8"
@@ -873,28 +874,43 @@ def test_controller_all_9_asr_engines_and_custom_hf_models_lifecycle(tmp_path: P
 
     transducer_repo = "csukuangfj2/sherpa-onnx-zipformer-zh-int8"
     cohere_repo = "csukuangfj2/sherpa-onnx-cohere-transcribe-int8"
+    paraformer_repo = "csukuangfj/sherpa-onnx-paraformer-zh-2025-10-07"
+    aed_repo = "csukuangfj/sherpa-onnx-fire-red-asr2-aed-int8"
+    funasr_repo = "csukuangfj/sherpa-onnx-funasr-nano-int8"
+    qwen3_onnx_repo = "csukuangfj/sherpa-onnx-qwen3-asr-0.6B-int8"
+    whisper_repo = "csukuangfj/sherpa-onnx-whisper-turbo"
     transducer_id = custom_hf_asset_id(transducer_repo)
     cohere_id = custom_hf_asset_id(cohere_repo)
+    paraformer_id = custom_hf_asset_id(paraformer_repo)
+    aed_id = custom_hf_asset_id(aed_repo)
+    funasr_id = custom_hf_asset_id(funasr_repo)
+    qwen3_onnx_id = custom_hf_asset_id(qwen3_onnx_repo)
+    whisper_id = custom_hf_asset_id(whisper_repo)
 
-    transducer_entry = CustomAsrModelEntry(
-        asset_id=transducer_id,
-        display_name="Zipformer Transducer INT8",
-        hf_repo_id=transducer_repo,
-        engine="transducer",
-        license_spdx="Apache-2.0",
-        relative_target=f"models/asr/hf/{sanitize_hf_repo_slug(transducer_repo)}",
-        size_bytes=4096,
+    def _custom_entry(aid: str, name: str, repo: str, engine: str, size: int = 2048) -> CustomAsrModelEntry:
+        return CustomAsrModelEntry(
+            asset_id=aid,
+            display_name=name,
+            hf_repo_id=repo,
+            engine=engine,
+            license_spdx="Apache-2.0",
+            relative_target=f"models/asr/hf/{sanitize_hf_repo_slug(repo)}",
+            size_bytes=size,
+        )
+
+    mgr.save(
+        WieldConfig(
+            custom_asr_models=[
+                _custom_entry(transducer_id, "Zipformer Transducer INT8", transducer_repo, "transducer", 4096),
+                _custom_entry(cohere_id, "Cohere Transcribe INT8", cohere_repo, "cohere_transcribe"),
+                _custom_entry(paraformer_id, "Paraformer-zh INT8", paraformer_repo, "paraformer"),
+                _custom_entry(aed_id, "FireRedASR2-AED INT8", aed_repo, "firered_asr2_aed"),
+                _custom_entry(funasr_id, "Fun-ASR-Nano INT8", funasr_repo, "funasr_nano"),
+                _custom_entry(qwen3_onnx_id, "Qwen3-ASR-0.6B INT8", qwen3_onnx_repo, "qwen3_asr"),
+                _custom_entry(whisper_id, "Whisper Turbo INT8", whisper_repo, "whisper"),
+            ]
+        )
     )
-    cohere_entry = CustomAsrModelEntry(
-        asset_id=cohere_id,
-        display_name="Cohere Transcribe INT8",
-        hf_repo_id=cohere_repo,
-        engine="cohere_transcribe",
-        license_spdx="Apache-2.0",
-        relative_target=f"models/asr/hf/{sanitize_hf_repo_slug(cohere_repo)}",
-        size_bytes=2048,
-    )
-    mgr.save(WieldConfig(custom_asr_models=[transducer_entry, cohere_entry]))
 
     # Populate synthetic files on disk for custom transducer model.
     trans_dir = paths.models / "asr" / "hf" / sanitize_hf_repo_slug(transducer_repo)
@@ -924,13 +940,13 @@ def test_controller_all_9_asr_engines_and_custom_hf_models_lifecycle(tmp_path: P
     # set_default_asr_model works atomically across ALL 10 AsrEngineKind engines!
     engine_asset_pairs: list[tuple[str, str]] = [
         ("sensevoice-small-int8", AsrEngineKind.SENSEVOICE.value),
-        ("paraformer-zh-int8", AsrEngineKind.PARAFORMER.value),
+        (paraformer_id, AsrEngineKind.PARAFORMER.value),
         ("firered-asr2-ctc-int8", AsrEngineKind.FIRERED_ASR2_CTC.value),
-        ("firered-asr2-aed-int8", AsrEngineKind.FIRERED_ASR2_AED.value),
-        ("funasr-nano-int8", AsrEngineKind.FUNASR_NANO.value),
-        ("qwen3-asr-0.6b-int8", AsrEngineKind.QWEN3_ASR.value),
+        (aed_id, AsrEngineKind.FIRERED_ASR2_AED.value),
+        (funasr_id, AsrEngineKind.FUNASR_NANO.value),
+        (qwen3_onnx_id, AsrEngineKind.QWEN3_ASR.value),
         ("qwen3-asr-1.7b-hf", AsrEngineKind.QWEN3_ASR_TORCH.value),
-        ("whisper-large-v3-turbo-int8", AsrEngineKind.WHISPER.value),
+        (whisper_id, AsrEngineKind.WHISPER.value),
         (transducer_id, AsrEngineKind.TRANSDUCER.value),
         (cohere_id, AsrEngineKind.COHERE_TRANSCRIBE.value),
     ]
@@ -1636,6 +1652,29 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
     qapp = _create_offscreen_qapp()
 
     paths = _make_paths(tmp_path)
+    custom_models = tmp_path / "settings_models"
+
+    # Populate valid installed ASR weights in both default & custom models_dir for the installed-only dropdown.
+    qwen3_files = {
+        "chat_template.jinja": b"{{ messages }}",
+        "config.json": b'{"model_type":"qwen3_asr"}',
+        "generation_config.json": b"{}",
+        "model.safetensors": b"qw",
+        "processor_config.json": b"{}",
+        "tokenizer.json": b"{}",
+        "tokenizer_config.json": b"{}",
+    }
+    for models_root in (paths.models, custom_models):
+        for rel, files in (
+            ("asr/sensevoice-small-int8", {"model.int8.onnx": b"sv", "tokens.txt": b"a 0\n"}),
+            ("asr/firered-asr2-ctc-int8", {"model.int8.onnx": b"fr", "tokens.txt": b"a 0\n"}),
+            ("asr/qwen3-asr-1.7b-hf", qwen3_files),
+        ):
+            target = models_root / rel
+            target.mkdir(parents=True, exist_ok=True)
+            for fname, payload in files.items():
+                (target / fname).write_bytes(payload)
+
     theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
     theme.apply_to_application(qapp)
 
@@ -1723,7 +1762,6 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
     qapp.processEvents()
     assert opened_dirs and opened_dirs[-1] == getattr(paths, "documents", paths.workspace)
 
-    custom_models = tmp_path / "settings_models"
     settings.panel.models_dir_input.setText(str(custom_models))
 
     settings.left_sidebar.category_button("sources").click()
@@ -1734,8 +1772,9 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
 
     settings.left_sidebar.category_button("asr").click()
     qapp.processEvents()
-    para_idx = settings.panel.asr_engine_combo.findData("paraformer")
-    settings.panel.asr_engine_combo.setCurrentIndex(para_idx)
+    firered_idx = settings.panel.asr_engine_combo.findData("firered_asr2_ctc")
+    assert firered_idx >= 0
+    settings.panel.asr_engine_combo.setCurrentIndex(firered_idx)
     settings.panel.asr_language_combo.setCurrentText("zh")
     settings.panel.asr_vad_checkbox.setChecked(True)
     settings.panel.asr_threads_spinbox.setValue(6)
@@ -1748,23 +1787,23 @@ def _gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer(tmp
     assert saved.custom_hf_endpoint == "https://hf-custom.example.test"
     assert saved.tool_paths["ffmpeg"] == str(tmp_path / "bin_ffmpeg")
     assert saved.tool_paths["mpv"] == str(tmp_path / "bin_mpv")
-    assert saved.asr.default_engine == "paraformer"
-    assert saved.asr.default_model_id == "paraformer-zh-int8"
+    assert saved.asr.default_engine == "firered_asr2_ctc"
+    assert saved.asr.default_model_id == "firered-asr2-ctc-int8"
     assert saved.asr.language == "zh"
     assert saved.asr.vad_enabled is True
     assert saved.asr.num_threads == 6
     assert "已保存" in settings.panel.feedback_label.text()
     assert config_events
 
-    # Switching to whisper in UI selects the curated whisper model
-    whisper_idx = settings.panel.asr_engine_combo.findData("whisper")
-    assert whisper_idx >= 0
-    settings.panel.asr_engine_combo.setCurrentIndex(whisper_idx)
+    # Switching to qwen3_asr_torch in UI selects the installed Qwen3-ASR-1.7B model
+    qwen_idx = settings.panel.asr_engine_combo.findData("qwen3_asr_torch")
+    assert qwen_idx >= 0
+    settings.panel.asr_engine_combo.setCurrentIndex(qwen_idx)
     settings.panel.save_button.click()
     qapp.processEvents()
-    saved_whisper = load_config(config_path_for(paths))
-    assert saved_whisper.asr.default_engine == "whisper"
-    assert saved_whisper.asr.default_model_id == "whisper-large-v3-turbo-int8"
+    saved_qwen = load_config(config_path_for(paths))
+    assert saved_qwen.asr.default_engine == "qwen3_asr_torch"
+    assert saved_qwen.asr.default_model_id == "qwen3-asr-1.7b-hf"
 
     # 3. About & Open Source Licenses viewer (DEC-003)
     settings.left_sidebar.category_button("about").click()
@@ -1940,26 +1979,20 @@ def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path)
         win.show()
         qapp.processEvents()
 
-        # 1. Curated SOTA Mandarin ASR lineup & managed right inspector (HF repo + active URL + multi-file SHA-256)
+        # 1. Curated 4-tier ASR lineup & managed right inspector (HF repo + active URL + multi-file SHA-256)
         hub.left_sidebar.category_button("asr_model").click()
         qapp.processEvents()
         asr_ids = hub.main_panel.visible_asset_ids()
-        for expected_id in (
+        assert asr_ids == [
             "sensevoice-small-int8",
             "firered-asr2-ctc-int8",
-            "firered-asr2-aed-int8",
-            "funasr-nano-int8",
-            "qwen3-asr-0.6b-int8",
             "qwen3-asr-1.7b-hf",
             "qwen3-forced-aligner-0.6b-hf",
-            "paraformer-zh-int8",
-            "whisper-large-v3-turbo-int8",
-        ):
-            assert expected_id in asr_ids
+        ]
 
-        hub.main_panel.asset_selected.emit("qwen3-asr-0.6b-int8")
+        hub.main_panel.asset_selected.emit("qwen3-asr-1.7b-hf")
         qapp.processEvents()
-        assert "sherpa-onnx-qwen3-asr" in hub.right_sidebar.hf_repo_field.text()
+        assert "Qwen/Qwen3-ASR-1.7B-hf" in hub.right_sidebar.hf_repo_field.text()
         assert srv.base_url in hub.right_sidebar.effective_url_field.text()
         assert "SHA-256" in hub.right_sidebar.sha256_field.text()
 

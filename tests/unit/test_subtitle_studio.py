@@ -2190,6 +2190,16 @@ def test_long_subtitle_timeline_click_and_seek_zero_upward_jump(qapp, tmp_path: 
         qapp.processEvents()
         assert sidebar.follow_detached is False
         assert vp.rect().intersects(view.visualRect(idx_350))
+
+        # Issue #52: Error notice in SubtitlePlayerPanel shows "查看日志" ghost button routing to "settings_center:logs"
+        routed_targets: list[str] = []
+        module.open_module_requested.connect(routed_targets.append)
+        module._on_error_occurred("ASR 转写失败：请检查本地运行日志")
+        qapp.processEvents()
+        assert module.main_widget.notice_logs_button.isVisibleTo(module.main_widget) is True
+        module.main_widget.notice_logs_button.click()
+        qapp.processEvents()
+        assert routed_targets == ["settings_center:logs"]
     finally:
         module.close()
         win.close()

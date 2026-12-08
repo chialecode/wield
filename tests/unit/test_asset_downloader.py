@@ -205,22 +205,26 @@ def _build_tar_bz2_bytes(entries: dict[str, bytes]) -> bytes:
 
 def test_curated_asset_catalog_uses_official_sources_checksums_and_clean_env() -> None:
     ids = {spec.asset_id for spec in MANAGED_ASSETS}
-    assert {
+    assert ids == {
         "ffmpeg-essentials",
         "mpv-win64",
         "silero-vad-v5",
         "sensevoice-small-int8",
         "firered-asr2-ctc-int8",
+        "qwen3-asr-1.7b-hf",
+        "qwen3-forced-aligner-0.6b-hf",
+        "asr-env-cpu",
+        "asr-env-torch-cuda",
+    }
+    # Legacy redundant default ASR cards were pruned from curated MANAGED_ASSETS (still available via HF Search).
+    for pruned_id in (
         "firered-asr2-aed-int8",
         "funasr-nano-int8",
         "qwen3-asr-0.6b-int8",
         "paraformer-zh-int8",
         "whisper-large-v3-turbo-int8",
-        "qwen3-asr-1.7b-hf",
-        "qwen3-forced-aligner-0.6b-hf",
-        "asr-env-cpu",
-        "asr-env-torch-cuda",
-    }.issubset(ids)
+    ):
+        assert pruned_id not in ids
 
     sha_re = re.compile(r"^[0-9a-f]{64}$")
     for spec in MANAGED_ASSETS:
@@ -243,10 +247,11 @@ def test_curated_asset_catalog_uses_official_sources_checksums_and_clean_env() -
 
     assert get_asset_spec("sensevoice-small-int8").default_recommended is True
     assert get_asset_spec("firered-asr2-ctc-int8").default_recommended is True
+    assert get_asset_spec("qwen3-asr-1.7b-hf").default_recommended is True
     assert get_asset_spec("silero-vad-v5").default_recommended is True
     assert get_asset_spec("silero-vad-v5").official_url.startswith("https://huggingface.co/csukuangfj/vad/")
     assert len(list_assets(AssetKind.BINARY_TOOL)) == 2
-    assert len(list_assets(AssetKind.ASR_MODEL)) == 9
+    assert len(list_assets(AssetKind.ASR_MODEL)) == 4
     assert len(list_assets(AssetKind.COMPONENT_ENV)) == 2
 
     # Verify curated Qwen3-ASR 1.7B HF + ForcedAligner 0.6B HF + Torch CUDA env metadata.
@@ -255,7 +260,7 @@ def test_curated_asset_catalog_uses_official_sources_checksums_and_clean_env() -
     assert qwen3_17b.hf_repo_id == "Qwen/Qwen3-ASR-1.7B-hf"
     assert qwen3_17b.license_spdx == "Apache-2.0"
     assert qwen3_17b.size_bytes == 4_087_628_216
-    assert qwen3_17b.default_recommended is False
+    assert qwen3_17b.default_recommended is True
     qwen3_17b_recipe = ASSET_INSTALL_RECIPES["qwen3-asr-1.7b-hf"]
     assert len(qwen3_17b_recipe.hf_files) == 7
     assert {f.rel_path: f.sha256 for f in qwen3_17b_recipe.hf_files}["model.safetensors"] == (

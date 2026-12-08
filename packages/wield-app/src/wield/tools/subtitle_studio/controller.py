@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 import contextlib
 from dataclasses import dataclass, replace
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -42,6 +43,7 @@ from wield.media.asset_catalog import (
     make_custom_hf_asset_spec,
     resolve_asset_target_path,
     sanitize_hf_repo_slug,
+    validate_asr_model_dir,
 )
 from wield.media.downloader import AssetDownloader
 from wield.media.mpv_backend import MpvSubprocessPlayer
@@ -73,6 +75,8 @@ from wield.sdk.media_types import (
     TranscriptStatus,
 )
 from wield.sdk.model_types import AssetInstallStatus
+
+logger = logging.getLogger("wield.tools.subtitle_studio")
 
 SPEED_PRESETS: tuple[float, ...] = (0.75, 1.0, 1.25, 1.5, 2.0, 3.0)
 DEFAULT_STEP_MS = 5_000
@@ -456,182 +460,11 @@ class DependencyReadiness:
         return len(self.missing_for_asr) == 0
 
 
-def _iter_model_search_dirs(model_dir: Path) -> Iterator[Path]:
-    if not model_dir.is_dir():
-        return
-    yield model_dir
-    try:
-        children = sorted(model_dir.iterdir())
-    except OSError:
-        return
-    for child in children:
-        if child.is_dir():
-            yield child
-
-
 def _is_nonempty_file(path: Path) -> bool:
     try:
         return path.is_file() and path.stat().st_size > 0
     except OSError:
         return False
-
-
-def _has_onnx_file(
-    directory: Path,
-    *,
-    exact_candidates: Sequence[str] = (),
-    glob_patterns: Sequence[str] = (),
-    exclude_prefixes: Sequence[str] = (),
-) -> bool:
-    for name in exact_candidates:
-        if _is_nonempty_file(directory / name):
-            return True
-    excluded = tuple(prefix.lower() for prefix in exclude_prefixes)
-    for pattern in glob_patterns:
-        for candidate in directory.glob(pattern):
-            lower = candidate.name.lower()
-            if not lower.endswith(".onnx"):
-                continue
-            if excluded and any(lower.startswith(prefix) for prefix in excluded):
-                continue
-            if _is_nonempty_file(candidate):
-                return True
-    return False
-
-
-def _has_tokens_file(directory: Path) -> bool:
-    if _is_nonempty_file(directory / "tokens.txt"):
-        return True
-    return any(_is_nonempty_file(p) for p in directory.glob("*tokens*.txt"))
-
-
-def _is_valid_tokenizer_dir(directory: Path) -> bool:
-    if not directory.is_dir():
-        return False
-    return _is_nonempty_file(directory / "tokenizer.json") or _is_nonempty_file(directory / "vocab.json")
-
-
-def _has_tokenizer_dir(directory: Path) -> bool:
-    for preferred in ("tokenizer", "Qwen3-0.6B"):
-        if _is_valid_tokenizer_dir(directory / preferred):
-            return True
-    try:
-        children = sorted(directory.iterdir())
-    except OSError:
-        children = []
-    for child in children:
-        if child.is_dir() and _is_valid_tokenizer_dir(child):
-            return True
-    return _is_valid_tokenizer_dir(directory)
-
-
-def validate_asr_model_dir(model_dir: Path, engine: AsrEngineKind | str) -> bool:
-    """Validate that `model_dir` contains the required runtime weight layout for `engine`."""
-    if not model_dir.is_dir():
-        return False
-    eng = engine.value if isinstance(engine, AsrEngineKind) else str(engine).strip().lower()
-    if eng == "firered":
-        eng = AsrEngineKind.FIRERED_ASR2_CTC.value
-    elif eng == "funasr-nano":
-        eng = AsrEngineKind.FUNASR_NANO.value
-    elif eng == "qwen3-asr":
-        eng = AsrEngineKind.QWEN3_ASR.value
-    elif eng == "qwen3-asr-torch":
-        eng = AsrEngineKind.QWEN3_ASR_TORCH.value
-
-    for directory in _iter_model_search_dirs(model_dir):
-        if eng in {
-            AsrEngineKind.SENSEVOICE.value,
-            AsrEngineKind.PARAFORMER.value,
-            AsrEngineKind.FIRERED_ASR2_CTC.value,
-        }:
-            if _has_onnx_file(
-                directory,
-                exact_candidates=("model.int8.onnx", "model.onnx"),
-                glob_patterns=("*model*.onnx",),
-            ) and _has_tokens_file(directory):
-                return True
-        elif eng in {
-            AsrEngineKind.FIRERED_ASR2_AED.value,
-            AsrEngineKind.WHISPER.value,
-            AsrEngineKind.COHERE_TRANSCRIBE.value,
-        }:
-            has_enc = _has_onnx_file(
-                directory,
-                exact_candidates=("encoder.int8.onnx", "encoder.onnx"),
-                glob_patterns=("*encoder*.onnx",),
-                exclude_prefixes=("encoder_adaptor",),
-            )
-            has_dec = _has_onnx_file(
-                directory,
-                exact_candidates=("decoder.int8.onnx", "decoder.onnx"),
-                glob_patterns=("*decoder*.onnx",),
-            )
-            if has_enc and has_dec and _has_tokens_file(directory):
-                return True
-        elif eng == AsrEngineKind.FUNASR_NANO.value:
-            has_adaptor = _has_onnx_file(
-                directory,
-                exact_candidates=("encoder_adaptor.int8.onnx", "encoder_adaptor.onnx"),
-                glob_patterns=("*encoder_adaptor*.onnx",),
-            )
-            has_llm = _has_onnx_file(
-                directory,
-                exact_candidates=("llm.int8.onnx", "llm.onnx"),
-                glob_patterns=("*llm*.onnx",),
-            )
-            has_emb = _has_onnx_file(
-                directory,
-                exact_candidates=("embedding.int8.onnx", "embedding.onnx"),
-                glob_patterns=("*embedding*.onnx",),
-            )
-            if has_adaptor and has_llm and has_emb and _has_tokenizer_dir(directory):
-                return True
-        elif eng == AsrEngineKind.QWEN3_ASR.value:
-            has_cf = _has_onnx_file(
-                directory,
-                exact_candidates=("conv_frontend.int8.onnx", "conv_frontend.onnx"),
-                glob_patterns=("*conv_frontend*.onnx",),
-            )
-            has_enc = _has_onnx_file(
-                directory,
-                exact_candidates=("encoder.int8.onnx", "encoder.onnx"),
-                glob_patterns=("*encoder*.onnx",),
-                exclude_prefixes=("encoder_adaptor",),
-            )
-            has_dec = _has_onnx_file(
-                directory,
-                exact_candidates=("decoder.int8.onnx", "decoder.onnx"),
-                glob_patterns=("*decoder*.onnx",),
-            )
-            if has_cf and has_enc and has_dec and _has_tokenizer_dir(directory):
-                return True
-        elif eng == AsrEngineKind.QWEN3_ASR_TORCH.value:
-            has_config = _is_nonempty_file(directory / "config.json")
-            has_weights = any(_is_nonempty_file(p) for p in directory.glob("*.safetensors"))
-            has_tokenizer = _is_valid_tokenizer_dir(directory)
-            if has_config and has_weights and has_tokenizer:
-                return True
-        elif eng == AsrEngineKind.TRANSDUCER.value:
-            has_enc = _has_onnx_file(
-                directory,
-                exact_candidates=("encoder.int8.onnx", "encoder.onnx"),
-                glob_patterns=("*encoder*.onnx",),
-                exclude_prefixes=("encoder_adaptor",),
-            )
-            has_dec = _has_onnx_file(
-                directory,
-                exact_candidates=("decoder.int8.onnx", "decoder.onnx"),
-                glob_patterns=("*decoder*.onnx",),
-            )
-            has_joiner = _has_onnx_file(
-                directory,
-                exact_candidates=("joiner.int8.onnx", "joiner.onnx"),
-                glob_patterns=("*joiner*.onnx",),
-            )
-            if has_enc and has_dec and has_joiner and _has_tokens_file(directory):
-                return True
-    return False
 
 
 def _resolve_asr_model_candidate_dir(
@@ -1214,6 +1047,7 @@ class SubtitleStudioController:
         self._error_listeners.append(cb)
 
     def _emit_error(self, message: str) -> None:
+        logger.error("Subtitle Studio error: %s", message)
         with self._lock:
             self._last_error = message
         for cb in list(self._error_listeners):

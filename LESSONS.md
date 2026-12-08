@@ -33,3 +33,7 @@
   - **原因**：PyPI `onnxruntime-gpu >= 1.27` 的 `[cuda,cudnn]` extra 已切至 CUDA 13，与 CUDA 12 轮子混装易触发 `LoadLibrary Error 126`；此外 `nvidia-cudnn-cu12 9.29.0` 新增延迟加载子库 `cudnn_engines_tensor_ir64_9.dll` 未被 `preload_dlls()` 覆盖，未先注册 `nvidia/*/bin` 会在首个卷积节点静默回退 `CPUExecutionProvider`，导致推理降速 `6.8×`（`128.09 ms` → `873.42 ms`）。
   - **证据**：PR #13（[POC-4 报告](docs/research/2026-12-06-poc-4-portable-ocr-ffmpeg-nvenc.md#verification-b)）
   - **出现次数**：1
+- **规则**：Windows 上在隔离 PyTorch CUDA Worker 中通过 `transformers 5.x` 本地加载权重时，必须在子进程环境与加载前强制写入 `HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1`、`USE_KERNELS=0`，并对所有 `from_pretrained(...)` 显式传入 `local_files_only=True` 与 `use_kernels=False`。
+  - **原因**：`transformers 5.x` 即使传入 `local_files_only=True`，默认仍会经由 `kernels` 尝试隐式查询 Hugging Face Hub 并导入在 Windows 上不存在官方轮子的 `triton`，导致本地已完整下载的模型抛出 `No module named 'triton'` 并触发意外出站请求。
+  - **证据**：PR #51 / Issue #52（[Qwen3-ASR 调研报告](docs/research/2026-12-07-qwen3-asr-1-7b-torch-cuda.md#windows-kernels-offline-smoke)）
+  - **出现次数**：1

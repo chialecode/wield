@@ -6,7 +6,10 @@ import asyncio
 from collections.abc import Collection, Mapping
 import contextlib
 import importlib
+import io
 import json
+import logging
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -30,7 +33,9 @@ from wield.gateway import (
     validate_env_packages,
 )
 from wield.gateway.asr_service import (
+    DEFAULT_ASR_LINE_TIMEOUT_SEC,
     DEFAULT_MODEL_ID_BY_ENGINE,
+    QWEN3_TORCH_LOAD_TIMEOUT_SEC,
     QWEN3_TORCH_VRAM_NO_ALIGNER_MIB,
     QWEN3_TORCH_VRAM_WITH_ALIGNER_MIB,
     SubprocessAsrWorkerRunner,
@@ -920,3 +925,256 @@ def test_subprocess_runner_routes_qwen3_torch_env_aligner_and_vram_arbitration(t
         )
 
     assert "torch" not in sys.modules
+
+
+def test_qwen3_asr_torch_forces_use_kernels_false_offline_env_and_loading_heartbeat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #52: Qwen3-ASR Torch loader sets offline env, passes use_kernels=False, and emits loading heartbeat."""
+    model_dir = tmp_path / "qwen3-asr-1.7b-hf"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text("{}", encoding="utf-8")
+    (model_dir / "model.safetensors").write_bytes(b"weights")
+
+    aligner_dir = tmp_path / "qwen3-forced-aligner-0.6b-hf"
+    aligner_dir.mkdir()
+    (aligner_dir / "config.json").write_text("{}", encoding="utf-8")
+    (aligner_dir / "model.safetensors").write_bytes(b"aligner")
+
+    for var in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "USE_KERNELS"):
+        monkeypatch.delenv(var, raising=False)
+
+    env_at_load: list[dict[str, str | None]] = []
+    kw_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeProc:
+        @classmethod
+        def from_pretrained(cls, path_str: str, **kwargs: Any) -> object:
+            env_at_load.append(
+                {
+                    "HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE"),
+                    "TRANSFORMERS_OFFLINE": os.environ.get("TRANSFORMERS_OFFLINE"),
+                    "USE_KERNELS": os.environ.get("USE_KERNELS"),
+                }
+            )
+            kw_calls.append(("AutoProcessor", {"path": path_str, **kwargs}))
+            return SimpleNamespace()
+
+    class _FakeCondGen:
+        @classmethod
+        def from_pretrained(cls, path_str: str, **kwargs: Any) -> object:
+            kw_calls.append(("Qwen3ASRForConditionalGeneration", {"path": path_str, **kwargs}))
+            return SimpleNamespace(device="cuda", dtype="bf16", eval=lambda: None)
+
+    class _FakeTokenCls:
+        @classmethod
+        def from_pretrained(cls, path_str: str, **kwargs: Any) -> object:
+            kw_calls.append(("Qwen3ASRForTokenClassification", {"path": path_str, **kwargs}))
+            return SimpleNamespace(
+                device="cuda",
+                dtype="bf16",
+                config=SimpleNamespace(timestamp_token_id=151705),
+                eval=lambda: None,
+            )
+
+    fake_torch = SimpleNamespace(
+        bfloat16="bf16",
+        float16="fp16",
+        float32="fp32",
+        cuda=SimpleNamespace(is_available=lambda: True, is_bf16_supported=lambda: True),
+        inference_mode=contextlib.nullcontext,
+    )
+    fake_transformers = SimpleNamespace(
+        AutoProcessor=_FakeProc,
+        Qwen3ASRForConditionalGeneration=_FakeCondGen,
+        Qwen3ASRForTokenClassification=_FakeTokenCls,
+    )
+    orig_import = importlib.import_module
+
+    def _fake_import(name: str, package: str | None = None) -> object:
+        if name == "torch":
+            return fake_torch
+        if name == "transformers":
+            return fake_transformers
+        if name == "numpy":
+            return SimpleNamespace(float32="f32", asarray=lambda data, dtype=None: data)
+        return orig_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _fake_import)
+
+    asr_worker.create_qwen3_asr_torch_engine(model_dir, aligner_dir=aligner_dir, language="zh", device="auto")
+
+    # 1. Hard offline env vars were set BEFORE every from_pretrained() call (both ASR & aligner)!
+    expected_env = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "USE_KERNELS": "0"}
+    assert len(env_at_load) == 2
+    assert all(entry == expected_env for entry in env_at_load)
+    assert os.environ["HF_HUB_OFFLINE"] == "1"
+    assert os.environ["TRANSFORMERS_OFFLINE"] == "1"
+    assert os.environ["USE_KERNELS"] == "0"
+
+    # 2. BOTH model loaders explicitly passed local_files_only=True AND use_kernels=False!
+    cond_kwargs = next(kw for name, kw in kw_calls if name == "Qwen3ASRForConditionalGeneration")
+    align_kwargs = next(kw for name, kw in kw_calls if name == "Qwen3ASRForTokenClassification")
+    assert cond_kwargs["local_files_only"] is True
+    assert cond_kwargs["use_kernels"] is False
+    assert align_kwargs["local_files_only"] is True
+    assert align_kwargs["use_kernels"] is False
+
+    # 3. asr_worker.main() emits a `loading_model` progress heartbeat BEFORE invoking create_asr_engine()!
+    order: list[str] = []
+    stdout_buf = io.StringIO()
+
+    def _stub_create_engine(*_args: Any, **_kwargs: Any) -> Any:
+        # Verify the heartbeat was ALREADY flushed to stdout before engine construction starts!
+        order.append("create_engine")
+        lines = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+        assert lines and lines[0]["type"] == "progress" and lines[0]["status"] == "loading_model"
+        return SimpleNamespace(recognize=lambda *_a, **_k: asr_worker.AsrRecognitionResult(text=""))
+
+    media_file = tmp_path / "clip.mp4"
+    media_file.write_bytes(b"mp4")
+    fake_ffmpeg = tmp_path / "ffmpeg.exe"
+    fake_ffmpeg.write_bytes(b"ff")
+
+    monkeypatch.setattr(asr_worker, "create_asr_engine", _stub_create_engine)
+    monkeypatch.setattr(asr_worker, "iter_ffmpeg_f32le_chunks", lambda *_a, **_k: iter(()))
+    monkeypatch.setattr(sys, "stdout", stdout_buf)
+
+    rc = asr_worker.main(
+        [
+            "--media",
+            str(media_file),
+            "--ffmpeg",
+            str(fake_ffmpeg),
+            "--model-dir",
+            str(model_dir),
+            "--engine",
+            "qwen3_asr_torch",
+            "--no-vad",
+        ]
+    )
+    assert rc == 0
+    assert order == ["create_engine"]
+    emitted = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+    assert emitted[0] == {
+        "type": "progress",
+        "processed_ms": 0,
+        "total_ms": 0,
+        "progress_ratio": 0.0,
+        "status": "loading_model",
+    }
+    assert emitted[-1]["type"] == "done"
+
+
+def test_subprocess_runner_injects_offline_env_120s_qwen3_timeout_and_logs_stderr(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Issue #52: Gateway injects offline env into worker, uses 120s startup timeout for Qwen3, and logs full stderr."""
+    models_root = tmp_path / "models"
+    for rel, files in (
+        ("asr/qwen3-asr-1.7b-hf", ("config.json", "model.safetensors")),
+        ("asr/sensevoice-small-int8", ("model.int8.onnx", "tokens.txt")),
+    ):
+        d = models_root / rel
+        d.mkdir(parents=True)
+        for fname in files:
+            (d / fname).write_bytes(b"ok")
+
+    envs_dir = tmp_path / "envs"
+    for env_name in ("asr-cpu", "asr-torch-cuda"):
+        env_root = envs_dir / env_name
+        py_exe = env_root / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+        py_exe.parent.mkdir(parents=True)
+        py_exe.write_bytes(b"fake-py")
+        (env_root / "pyvenv.cfg").write_text("home = placeholder\n", encoding="utf-8")
+
+    fake_ffmpeg = tmp_path / "ffmpeg.exe"
+    fake_ffmpeg.write_bytes(b"ff")
+
+    class _StubTelemetry:
+        def read_global_vram_mib(self) -> GlobalVramReading:
+            return GlobalVramReading(
+                total_mib=12288.0,
+                used_mib=1000.0,
+                free_mib=11288.0,
+                gpu_name="Synthetic Test GPU",
+                available=True,
+                backend="nvml+pdh",
+            )
+
+        def read_process_vram_mib(self, pids: Collection[int]) -> Mapping[int, ProcessGpuMemory]:
+            del pids
+            return {}
+
+    cfg = GatewayConfig(
+        data_dir=tmp_path,
+        models_dir=models_root,
+        envs_dir=envs_dir,
+        ffmpeg_path=fake_ffmpeg,
+    )
+    arb = VramArbitrator(job_backend=PerSlotJobManager(), telemetry=_StubTelemetry())
+    env_mgr = ComponentEnvManager(envs_dir=envs_dir)
+    runner = SubprocessAsrWorkerRunner(config=cfg, vram_arbitrator=arb, env_manager=env_mgr)
+
+    req_torch = AsrJobRequest(job_id="job-qwen-env", media_path="clip.ts", engine=AsrEngineKind.QWEN3_ASR_TORCH)
+    req_cpu = AsrJobRequest(job_id="job-cpu-env", media_path="clip.ts", engine=AsrEngineKind.SENSEVOICE)
+
+    plan_torch = runner.plan_worker_launch(req_torch)
+    plan_cpu = runner.plan_worker_launch(req_cpu)
+    for plan in (plan_torch, plan_cpu):
+        assert plan.env["HF_HUB_OFFLINE"] == "1"
+        assert plan.env["TRANSFORMERS_OFFLINE"] == "1"
+        assert plan.env["USE_KERNELS"] == "0"
+    assert plan_torch.startup_timeout_sec == QWEN3_TORCH_LOAD_TIMEOUT_SEC == 120.0
+    assert plan_cpu.startup_timeout_sec == DEFAULT_ASR_LINE_TIMEOUT_SEC == 30.0
+
+    # Failing stub worker emits loading_model heartbeat + detailed stderr + error payload -> gateway logs full stderr!
+    failing_worker = tmp_path / "failing_worker.py"
+    failing_worker.write_text(
+        "\n".join(
+            [
+                "import json, os, sys",
+                "assert os.environ.get('HF_HUB_OFFLINE') == '1'",
+                "assert os.environ.get('TRANSFORMERS_OFFLINE') == '1'",
+                "assert os.environ.get('USE_KERNELS') == '0'",
+                "print(json.dumps({'type': 'progress', 'processed_ms': 0, 'total_ms': 0,",
+                "                  'progress_ratio': 0.0, 'status': 'loading_model'}), flush=True)",
+                "sys.stderr.write('Traceback (synthetic):\\nRuntimeError: synthetic worker boom\\n')",
+                "sys.stderr.flush()",
+                "print(json.dumps({'type': 'error', 'message': 'synthetic worker boom'}), flush=True)",
+                "raise SystemExit(1)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    failing_runner = SubprocessAsrWorkerRunner(
+        config=cfg,
+        vram_arbitrator=arb,
+        env_manager=env_mgr,
+        worker_script=failing_worker,
+        python_override=Path(sys.executable),
+    )
+    progress_calls: list[tuple[int, int, float]] = []
+    with caplog.at_level(logging.INFO, logger="wield.gateway.asr"):
+        with pytest.raises(RuntimeError, match="synthetic worker boom"):
+            asyncio.run(
+                failing_runner.run(
+                    req_torch,
+                    cancel_event=asyncio.Event(),
+                    on_segment=lambda *_a: None,
+                    on_progress=lambda p, t, r: progress_calls.append((p, t, r)),
+                )
+            )
+
+    assert progress_calls == [(0, 0, 0.0)]
+    combined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "job-qwen-env" in combined_logs
+    assert "engine=qwen3_asr_torch" in combined_logs
+    assert "env=asr-torch-cuda" in combined_logs
+    assert "synthetic worker boom" in combined_logs
+    assert "Traceback (synthetic):" in combined_logs
+    assert arb.status_snapshot().active_slot_ids == ()

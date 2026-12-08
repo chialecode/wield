@@ -8,7 +8,7 @@ source with verified per-file SHA-256 digests and resumable multi-file downloads
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import re
@@ -17,6 +17,7 @@ from urllib.parse import quote, urlsplit
 
 from wield.core.config import CustomAsrModelEntry
 from wield.core.paths import WieldPaths
+from wield.sdk.media_types import AsrEngineKind
 from wield.sdk.model_types import AssetKind, HfRepoFileEntry, ManagedAssetSpec
 
 AssetArchiveFormat = Literal["file", "zip", "tar.bz2", "tar.gz", "tar", "7z", "hf_repo", "component_env"]
@@ -264,96 +265,6 @@ MANAGED_ASSETS: tuple[ManagedAssetSpec, ...] = (
         hf_repo_id="csukuangfj2/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25",
     ),
     ManagedAssetSpec(
-        asset_id="firered-asr2-aed-int8",
-        kind=AssetKind.ASR_MODEL,
-        display_name="FireRedASR2-AED INT8 (Mandarin High-Accuracy)",
-        engine="firered_asr2_aed",
-        version="2026-02-26",
-        license_spdx="Apache-2.0",
-        size_bytes=1_234_657_933,
-        official_url="https://huggingface.co/csukuangfj2/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26",
-        sha256="",
-        relative_target="models/asr/firered-asr2-aed-int8",
-        description=(
-            "Full FireRedASR2 encoder-decoder (AED) INT8 model for maximum Mandarin and "
-            "code-switching transcription accuracy."
-        ),
-        default_recommended=False,
-        hf_repo_id="csukuangfj2/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26",
-    ),
-    ManagedAssetSpec(
-        asset_id="funasr-nano-int8",
-        kind=AssetKind.ASR_MODEL,
-        display_name="Fun-ASR-Nano INT8 (LLM-ASR Dialects & Code-Switch)",
-        engine="funasr_nano",
-        version="2025-12-30",
-        license_spdx="Apache-2.0",
-        size_bytes=1_009_605_061,
-        official_url="https://huggingface.co/csukuangfj/sherpa-onnx-funasr-nano-int8-2025-12-30",
-        sha256="",
-        relative_target="models/asr/funasr-nano-int8",
-        description=(
-            "LLM-backed Fun-ASR-Nano INT8 model with Qwen3-0.6B tokenizer for Mandarin dialects, "
-            "noisy far-field recordings, and natural ITN."
-        ),
-        default_recommended=False,
-        hf_repo_id="csukuangfj/sherpa-onnx-funasr-nano-int8-2025-12-30",
-    ),
-    ManagedAssetSpec(
-        asset_id="qwen3-asr-0.6b-int8",
-        kind=AssetKind.ASR_MODEL,
-        display_name="Qwen3-ASR 0.6B INT8 (Multilingual & Mandarin)",
-        engine="qwen3_asr",
-        version="2026-03-25",
-        license_spdx="Apache-2.0",
-        size_bytes=987_015_347,
-        official_url="https://huggingface.co/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
-        sha256="",
-        relative_target="models/asr/qwen3-asr-0.6b-int8",
-        description=(
-            "Qwen3-ASR 0.6B INT8 ONNX model supporting Mandarin, Cantonese, fast speech, and "
-            "multilingual code-switching."
-        ),
-        default_recommended=False,
-        hf_repo_id="csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
-    ),
-    ManagedAssetSpec(
-        asset_id="paraformer-zh-int8",
-        kind=AssetKind.ASR_MODEL,
-        display_name="Paraformer-zh INT8 (Mandarin Broadcast)",
-        engine="paraformer",
-        version="2025-10-07",
-        license_spdx="Apache-2.0",
-        size_bytes=238_505_685,
-        official_url="https://huggingface.co/csukuangfj/sherpa-onnx-paraformer-zh-int8-2025-10-07",
-        sha256="",
-        relative_target="models/asr/paraformer-zh-int8",
-        description=(
-            "Compact Mandarin Paraformer INT8 non-autoregressive ASR model optimized for long-form "
-            "broadcast robustness."
-        ),
-        default_recommended=False,
-        hf_repo_id="csukuangfj/sherpa-onnx-paraformer-zh-int8-2025-10-07",
-    ),
-    ManagedAssetSpec(
-        asset_id="whisper-large-v3-turbo-int8",
-        kind=AssetKind.ASR_MODEL,
-        display_name="Whisper Large-v3-Turbo INT8 (Multilingual ONNX)",
-        engine="whisper",
-        version="turbo-int8",
-        license_spdx="MIT",
-        size_bytes=1_036_613_791,
-        official_url="https://huggingface.co/csukuangfj/sherpa-onnx-whisper-turbo",
-        sha256="",
-        relative_target="models/asr/whisper-large-v3-turbo-int8",
-        description=(
-            "MIT-licensed Whisper Large-v3-Turbo INT8 ONNX model (only the 3 INT8 runtime files; "
-            "zero av or faster-whisper dependency)."
-        ),
-        default_recommended=False,
-        hf_repo_id="csukuangfj/sherpa-onnx-whisper-turbo",
-    ),
-    ManagedAssetSpec(
         asset_id="qwen3-asr-1.7b-hf",
         kind=AssetKind.ASR_MODEL,
         display_name="Qwen3-ASR 1.7B HF (GPU PyTorch · SOTA Multilingual)",
@@ -368,7 +279,7 @@ MANAGED_ASSETS: tuple[ManagedAssetSpec, ...] = (
             "Official Transformers-native Qwen3-ASR 1.7B BF16 checkpoint for isolated PyTorch CUDA "
             "slots (high-accuracy Mandarin, Cantonese, dialects, and 30+ languages; zero qwen-asr)."
         ),
-        default_recommended=False,
+        default_recommended=True,
         hf_repo_id="Qwen/Qwen3-ASR-1.7B-hf",
     ),
     ManagedAssetSpec(
@@ -477,155 +388,6 @@ ASSET_INSTALL_RECIPES: Mapping[str, AssetInstallRecipe] = {
                 rel_path="tokens.txt",
                 size_bytes=79_172,
                 sha256="1bc613de2112d257e61a349c3e72d1b1a9cf19c33d3ca954197ad2171e5ea07b",
-            ),
-        ),
-    ),
-    "firered-asr2-aed-int8": AssetInstallRecipe(
-        asset_id="firered-asr2-aed-int8",
-        archive_format="hf_repo",
-        required_rel_paths=("encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt"),
-        hf_files=(
-            AssetFileEntry(
-                rel_path="encoder.int8.onnx",
-                size_bytes=817_286_833,
-                sha256="54048d66b6e8f3c80ea7ce95efe794587b0fd81d7271651d0decd3803852ae82",
-            ),
-            AssetFileEntry(
-                rel_path="decoder.int8.onnx",
-                size_bytes=417_291_928,
-                sha256="b840ce7196ae4a14d05ae84bbf56082b6b61ccec5610fda907dddbcea37354ff",
-            ),
-            AssetFileEntry(
-                rel_path="tokens.txt",
-                size_bytes=79_172,
-                sha256="1bc613de2112d257e61a349c3e72d1b1a9cf19c33d3ca954197ad2171e5ea07b",
-            ),
-        ),
-    ),
-    "funasr-nano-int8": AssetInstallRecipe(
-        asset_id="funasr-nano-int8",
-        archive_format="hf_repo",
-        required_rel_paths=(
-            "encoder_adaptor.int8.onnx",
-            "llm.int8.onnx",
-            "embedding.int8.onnx",
-            "Qwen3-0.6B/tokenizer.json",
-            "Qwen3-0.6B/vocab.json",
-            "Qwen3-0.6B/merges.txt",
-        ),
-        hf_files=(
-            AssetFileEntry(
-                rel_path="encoder_adaptor.int8.onnx",
-                size_bytes=237_792_748,
-                sha256="f36dea2e30fbc33b5db1d7a7265cc976c5e5586c77b042d5adb1ad27c72db422",
-            ),
-            AssetFileEntry(
-                rel_path="llm.int8.onnx",
-                size_bytes=600_356_593,
-                sha256="dfbf9aa3be41bccc257587f151e15c63fbe1b549f2b517f5ccd5bdce3bf4322a",
-            ),
-            AssetFileEntry(
-                rel_path="embedding.int8.onnx",
-                size_bytes=155_584_380,
-                sha256="95e61cd0c9c3b9543339a4cf973c95c116815e745ccc1e0285cbd81f76d18644",
-            ),
-            AssetFileEntry(
-                rel_path="Qwen3-0.6B/merges.txt",
-                size_bytes=1_671_853,
-                sha256="8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
-            ),
-            AssetFileEntry(
-                rel_path="Qwen3-0.6B/tokenizer.json",
-                size_bytes=11_422_654,
-                sha256="aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
-            ),
-            AssetFileEntry(
-                rel_path="Qwen3-0.6B/vocab.json",
-                size_bytes=2_776_833,
-                sha256="ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
-            ),
-        ),
-    ),
-    "qwen3-asr-0.6b-int8": AssetInstallRecipe(
-        asset_id="qwen3-asr-0.6b-int8",
-        archive_format="hf_repo",
-        required_rel_paths=(
-            "conv_frontend.onnx",
-            "encoder.int8.onnx",
-            "decoder.int8.onnx",
-            "tokenizer/merges.txt",
-            "tokenizer/tokenizer_config.json",
-            "tokenizer/vocab.json",
-        ),
-        hf_files=(
-            AssetFileEntry(
-                rel_path="conv_frontend.onnx",
-                size_bytes=44_148_281,
-                sha256="d22dc4423e0940e49884e903d2ea2f7e5567c14fc1aed97e4e26d6b8f208ef9e",
-            ),
-            AssetFileEntry(
-                rel_path="encoder.int8.onnx",
-                size_bytes=182_491_662,
-                sha256="60748d3e6744a57c9c91e1b17424a6c2990567e8adceb0783940c03ed98fa9d9",
-            ),
-            AssetFileEntry(
-                rel_path="decoder.int8.onnx",
-                size_bytes=755_914_231,
-                sha256="4f6885be5959ae26af3089d38ee7972c5fafbeeb1cf8d5e76eab6d8b61ca5771",
-            ),
-            AssetFileEntry(
-                rel_path="tokenizer/merges.txt",
-                size_bytes=1_671_853,
-                sha256="8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
-            ),
-            AssetFileEntry(
-                rel_path="tokenizer/tokenizer_config.json",
-                size_bytes=12_487,
-                sha256="4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c",
-            ),
-            AssetFileEntry(
-                rel_path="tokenizer/vocab.json",
-                size_bytes=2_776_833,
-                sha256="ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
-            ),
-        ),
-    ),
-    "paraformer-zh-int8": AssetInstallRecipe(
-        asset_id="paraformer-zh-int8",
-        archive_format="hf_repo",
-        required_rel_paths=("model.int8.onnx", "tokens.txt"),
-        hf_files=(
-            AssetFileEntry(
-                rel_path="model.int8.onnx",
-                size_bytes=238_429_929,
-                sha256="53813ee1d41722cc6370a571c887e6d0b391d25b8312cf714a31af85ea603812",
-            ),
-            AssetFileEntry(
-                rel_path="tokens.txt",
-                size_bytes=75_756,
-                sha256="59aba8873a2ed1e122c25fee421e25f283b63290efbde85c1f01a853d83cb6e6",
-            ),
-        ),
-    ),
-    "whisper-large-v3-turbo-int8": AssetInstallRecipe(
-        asset_id="whisper-large-v3-turbo-int8",
-        archive_format="hf_repo",
-        required_rel_paths=("turbo-encoder.int8.onnx", "turbo-decoder.int8.onnx", "turbo-tokens.txt"),
-        hf_files=(
-            AssetFileEntry(
-                rel_path="turbo-encoder.int8.onnx",
-                size_bytes=674_716_297,
-                sha256="b02dcdf54f348741e93fe732b67d933c8dcb6735655f710640143081db38878b",
-            ),
-            AssetFileEntry(
-                rel_path="turbo-decoder.int8.onnx",
-                size_bytes=361_080_764,
-                sha256="20accd02388482eb3a46bd615631adfdc85e1eb2c7db9ea3f02a40ffe6b81547",
-            ),
-            AssetFileEntry(
-                rel_path="turbo-tokens.txt",
-                size_bytes=816_730,
-                sha256="b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126",
             ),
         ),
     ),
@@ -1080,6 +842,184 @@ def make_custom_hf_asset_spec(entry: CustomAsrModelEntry) -> ManagedAssetSpec:
     )
 
 
+def _iter_asr_model_search_dirs(model_dir: Path) -> Iterator[Path]:
+    if not model_dir.is_dir():
+        return
+    yield model_dir
+    try:
+        children = sorted(model_dir.iterdir())
+    except OSError:
+        return
+    for child in children:
+        if child.is_dir():
+            yield child
+
+
+def _is_nonempty_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _has_onnx_file(
+    directory: Path,
+    *,
+    exact_candidates: Sequence[str] = (),
+    glob_patterns: Sequence[str] = (),
+    exclude_prefixes: Sequence[str] = (),
+) -> bool:
+    for name in exact_candidates:
+        if _is_nonempty_file(directory / name):
+            return True
+    excluded = tuple(prefix.lower() for prefix in exclude_prefixes)
+    for pattern in glob_patterns:
+        for candidate in directory.glob(pattern):
+            lower = candidate.name.lower()
+            if not lower.endswith(".onnx"):
+                continue
+            if excluded and any(lower.startswith(prefix) for prefix in excluded):
+                continue
+            if _is_nonempty_file(candidate):
+                return True
+    return False
+
+
+def _has_tokens_file(directory: Path) -> bool:
+    if _is_nonempty_file(directory / "tokens.txt"):
+        return True
+    return any(_is_nonempty_file(p) for p in directory.glob("*tokens*.txt"))
+
+
+def _is_valid_tokenizer_dir(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    return _is_nonempty_file(directory / "tokenizer.json") or _is_nonempty_file(directory / "vocab.json")
+
+
+def _has_tokenizer_dir(directory: Path) -> bool:
+    for preferred in ("tokenizer", "Qwen3-0.6B"):
+        if _is_valid_tokenizer_dir(directory / preferred):
+            return True
+    try:
+        children = sorted(directory.iterdir())
+    except OSError:
+        children = []
+    for child in children:
+        if child.is_dir() and _is_valid_tokenizer_dir(child):
+            return True
+    return _is_valid_tokenizer_dir(directory)
+
+
+def validate_asr_model_dir(model_dir: Path, engine: AsrEngineKind | str) -> bool:
+    """Validate that `model_dir` contains the required runtime weight layout for `engine`."""
+    if not model_dir.is_dir():
+        return False
+    eng = engine.value if isinstance(engine, AsrEngineKind) else str(engine).strip().lower()
+    if eng == "firered":
+        eng = AsrEngineKind.FIRERED_ASR2_CTC.value
+    elif eng == "funasr-nano":
+        eng = AsrEngineKind.FUNASR_NANO.value
+    elif eng == "qwen3-asr":
+        eng = AsrEngineKind.QWEN3_ASR.value
+    elif eng == "qwen3-asr-torch":
+        eng = AsrEngineKind.QWEN3_ASR_TORCH.value
+
+    for directory in _iter_asr_model_search_dirs(model_dir):
+        if eng in {
+            AsrEngineKind.SENSEVOICE.value,
+            AsrEngineKind.PARAFORMER.value,
+            AsrEngineKind.FIRERED_ASR2_CTC.value,
+        }:
+            if _has_onnx_file(
+                directory,
+                exact_candidates=("model.int8.onnx", "model.onnx"),
+                glob_patterns=("*model*.onnx",),
+            ) and _has_tokens_file(directory):
+                return True
+        elif eng in {
+            AsrEngineKind.FIRERED_ASR2_AED.value,
+            AsrEngineKind.WHISPER.value,
+            AsrEngineKind.COHERE_TRANSCRIBE.value,
+        }:
+            has_enc = _has_onnx_file(
+                directory,
+                exact_candidates=("encoder.int8.onnx", "encoder.onnx"),
+                glob_patterns=("*encoder*.onnx",),
+                exclude_prefixes=("encoder_adaptor",),
+            )
+            has_dec = _has_onnx_file(
+                directory,
+                exact_candidates=("decoder.int8.onnx", "decoder.onnx"),
+                glob_patterns=("*decoder*.onnx",),
+            )
+            if has_enc and has_dec and _has_tokens_file(directory):
+                return True
+        elif eng == AsrEngineKind.FUNASR_NANO.value:
+            has_adaptor = _has_onnx_file(
+                directory,
+                exact_candidates=("encoder_adaptor.int8.onnx", "encoder_adaptor.onnx"),
+                glob_patterns=("*encoder_adaptor*.onnx",),
+            )
+            has_llm = _has_onnx_file(
+                directory,
+                exact_candidates=("llm.int8.onnx", "llm.onnx"),
+                glob_patterns=("*llm*.onnx",),
+            )
+            has_emb = _has_onnx_file(
+                directory,
+                exact_candidates=("embedding.int8.onnx", "embedding.onnx"),
+                glob_patterns=("*embedding*.onnx",),
+            )
+            if has_adaptor and has_llm and has_emb and _has_tokenizer_dir(directory):
+                return True
+        elif eng == AsrEngineKind.QWEN3_ASR.value:
+            has_cf = _has_onnx_file(
+                directory,
+                exact_candidates=("conv_frontend.int8.onnx", "conv_frontend.onnx"),
+                glob_patterns=("*conv_frontend*.onnx",),
+            )
+            has_enc = _has_onnx_file(
+                directory,
+                exact_candidates=("encoder.int8.onnx", "encoder.onnx"),
+                glob_patterns=("*encoder*.onnx",),
+                exclude_prefixes=("encoder_adaptor",),
+            )
+            has_dec = _has_onnx_file(
+                directory,
+                exact_candidates=("decoder.int8.onnx", "decoder.onnx"),
+                glob_patterns=("*decoder*.onnx",),
+            )
+            if has_cf and has_enc and has_dec and _has_tokenizer_dir(directory):
+                return True
+        elif eng in {AsrEngineKind.QWEN3_ASR_TORCH.value, "qwen3_forced_aligner"}:
+            has_config = _is_nonempty_file(directory / "config.json")
+            has_weights = any(_is_nonempty_file(p) for p in directory.glob("*.safetensors"))
+            has_tokenizer = _is_valid_tokenizer_dir(directory)
+            if has_config and has_weights and has_tokenizer:
+                return True
+        elif eng == AsrEngineKind.TRANSDUCER.value:
+            has_enc = _has_onnx_file(
+                directory,
+                exact_candidates=("encoder.int8.onnx", "encoder.onnx"),
+                glob_patterns=("*encoder*.onnx",),
+                exclude_prefixes=("encoder_adaptor",),
+            )
+            has_dec = _has_onnx_file(
+                directory,
+                exact_candidates=("decoder.int8.onnx", "decoder.onnx"),
+                glob_patterns=("*decoder*.onnx",),
+            )
+            has_joiner = _has_onnx_file(
+                directory,
+                exact_candidates=("joiner.int8.onnx", "joiner.onnx"),
+                glob_patterns=("*joiner*.onnx",),
+            )
+            if has_enc and has_dec and has_joiner and _has_tokens_file(directory):
+                return True
+    return False
+
+
 __all__ = [
     "ASSET_INSTALL_RECIPES",
     "AssetArchiveFormat",
@@ -1100,6 +1040,7 @@ __all__ = [
     "resolve_download_url",
     "sanitize_hf_repo_slug",
     "select_runtime_hf_files",
+    "validate_asr_model_dir",
     "validate_hf_repo_id",
     "validate_http_url",
 ]

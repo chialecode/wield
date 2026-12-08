@@ -652,8 +652,9 @@ class SubtitleStudioModule(QObject):
         )
 
         def _route_open_module(target_id: str) -> None:
-            if target_id in main_dock.registered_module_ids():
-                main_dock.activate_module(target_id)
+            base_id = target_id.strip().partition(":")[0]
+            if base_id in main_dock.registered_module_ids():
+                main_dock.activate_module(base_id)
 
         self.open_module_requested.connect(_route_open_module)
         return reg
@@ -836,7 +837,7 @@ class SubtitleStudioModule(QObject):
             or "asr-torch-cuda" in lower_msg
             or "asr-env-" in lower_msg
         )
-        self._player_panel.set_notice(message, show_model_hub_button=needs_hub)
+        self._player_panel.set_notice(message, show_model_hub_button=needs_hub, show_logs_button=True)
 
     def _on_start_current_transcription(self) -> None:
         self._player_panel.clear_notice()

@@ -90,3 +90,26 @@
   - 仅 `Qwen3-ASR-1.7B-hf`：实测约 `4.3–5.0 GiB` → `VramArbitrator` 预留 **`5120 MiB`**。
   - `Qwen3-ASR-1.7B-hf` + `Qwen3-ForcedAligner-0.6B-hf` 共驻：实测约 `6.5–7.2 GiB` → `VramArbitrator` 预留 **`7168 MiB`**。
   - **8 GB 显卡自适应保底**：若 `VramArbitrator` 探测到的可用净显存（含可驱逐 IDLE 槽位）介于 **`5200`～`7200 MiB`** 之间，网关自动记录日志并平滑跳过 ForcedAligner（回落为 VAD 段落时间戳，预留 `5120 MiB`），避免在 8 GB 显卡上触发 OOM 或 WDDM 共享系统内存严重抖动；作业完成、取消或触发 `Panic Free VRAM` 时由 Per-Slot Windows Job Object 在 `<1.5s` 内连同子进程全树清理。
+
+<a id="windows-kernels-offline-smoke"></a>
+## 7. Windows 实机避坑：`transformers 5.x` 隐式 `kernels`/`triton` 陷阱与离线 BF16 实测（2026-12-08）
+
+### 7.1 根因分析（Issue #52）
+
+在 Windows 10/11 实机上使用 `transformers 5.x`（带可选依赖 `kernels`）调用 `Qwen3ASRForConditionalGeneration.from_pretrained(..., local_files_only=True)` 时，即便仅加载本地权重且未显式开启任何内核优化，`transformers` 仍会默认尝试通过 `kernels` 路径解析/拉取优化算子并动态导入 `triton`：
+
+1. **Windows 无官方 `triton` 轮子**：导入链在加载阶段直接抛出 `ModuleNotFoundError: No module named 'triton'`，导致本地已有完整权重仍转写失败。
+2. **绕过 `local_files_only=True` 的隐式 Hub 请求**：在未开启全局离线锁时，`kernels` 加载器可能暗中向 Hugging Face Hub 发起元数据查询，破坏纯本地离线推理契约。
+
+### 7.2 强制加固方案
+
+1. **子进程与加载前双层硬离线环境变量**：`SubprocessAsrWorkerRunner` 启动 `asr_worker.py` 子进程时即强制注入 `HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1`、`USE_KERNELS=0`；`create_qwen3_asr_torch_engine()` 在导入 `torch`/`transformers` 前再次兜底写入上述三个环境变量。
+2. **显式禁用 `use_kernels=False`**：对 `Qwen3ASRForConditionalGeneration.from_pretrained(...)` 与 `Qwen3ASRForTokenClassification.from_pretrained(...)` 统一强制传递 `local_files_only=True` 与 `use_kernels=False`，彻底走原生 PyTorch CUDA / SDPA 路径，零 `triton` 依赖、零隐式网络请求。
+3. **启动保活心跳与超时分层**：Worker 在加载大模型权重前先输出 `{"type": "progress", "status": "loading_model", ...}` 心跳，网关对 `qwen3_asr_torch` 放宽首段启动空闲超时至 `120.0s`（其余引擎维持 `30.0s`），并将作业参数与失败 `stderr` 尾行完整写入 `logs/gateway.log`。
+
+### 7.3 Windows 实机离线 CUDA BF16 实测记录
+
+在 Windows + NVIDIA 独显环境下，直接使用隔离运行环境 `envs/asr-torch-cuda` 与本地已校验权重 `models/asr/qwen3-asr-1.7b-hf`（同时 monkey-patch 封堵所有出站 `socket.create_connection`）执行 `create_qwen3_asr_torch_engine()` 端到端离线烟雾验证：
+
+- **预热后复现基准**：权重加载约 **`7.36s`**，峰值显存 **`3887 MiB`**（`torch.bfloat16`，`cuda:0`），0 `triton` 导入，0 网络请求。
+- **冷启动全链路验证（1s 16 kHz 合成 PCM `np.float32`）**：冷加载 **`10.47s`**，单段推理 **`0.79s`**，峰值显存 **`3900.2 MiB`**（`torch.bfloat16`，`cuda:0`），`triton_loaded=False`，`HF_HUB_OFFLINE=1` / `TRANSFORMERS_OFFLINE=1` / `USE_KERNELS=0`，全程零出站连接与零报错。
