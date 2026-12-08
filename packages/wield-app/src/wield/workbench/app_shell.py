@@ -30,7 +30,8 @@ import time
 from typing import Any
 
 import httpx
-from PySide6.QtCore import QCoreApplication, QObject, Qt, Signal
+import psutil
+from PySide6.QtCore import QCoreApplication, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 import shiboken6
@@ -240,14 +241,20 @@ class WieldDesktopShell(QObject):
         self._gateway_discovery: GatewayDiscovery | None = None
         self._stop_event = threading.Event()
         self._gateway_thread: threading.Thread | None = None
+        self._vram_poll_thread: threading.Thread | None = None
         self._active_sse_client: httpx.Client | None = None
         self._last_sse_sequence: int = 0
         self._last_forwarded_asr_seq: int = 0
         self._syncing_config = False
         self._closed = False
+        self._cpu_primed = False
+        self._telemetry_timer = QTimer(self)
+        self._telemetry_timer.setInterval(2500)
+        self._telemetry_timer.timeout.connect(self._on_telemetry_tick)
 
         self._wire_host_signals()
         self._sync_subtitle_player_paths()
+        self._prime_system_metrics()
 
         if auto_start_gateway:
             self.start_gateway_bootstrap()
@@ -336,6 +343,7 @@ class WieldDesktopShell(QObject):
             self._main_dock.show()
         self._main_dock.raise_()
         self._main_dock.activateWindow()
+        self._start_resource_telemetry()
         if self._on_window_state_change is not None:
             self._on_window_state_change(True)
 
@@ -370,6 +378,8 @@ class WieldDesktopShell(QObject):
         self._main_dock.right_sidebar_toggled.connect(self._on_right_sidebar_toggled)
         self._main_dock.bottom_bar_toggled.connect(self._on_bottom_bar_toggled)
         self._main_dock.window_visibility_changed.connect(self._on_window_visibility_changed)
+        self._main_dock.window_minimized_changed.connect(self._on_window_minimized_changed)
+        self._main_dock.active_module_changed.connect(self._on_active_module_changed)
 
         self.gateway_connected.connect(self._on_gateway_connected)
         self.gateway_boot_failed.connect(self._on_gateway_boot_failed)
@@ -477,11 +487,115 @@ class WieldDesktopShell(QObject):
             self._subtitle_studio.controller._config.subtitle_studio.right_sidebar_visible = right_vis
             self._subtitle_studio.controller._config.subtitle_studio.bottom_bar_visible = bottom_vis
 
+    def _on_active_module_changed(self, module_id: str) -> None:
+        if self._closed:
+            return
+        if module_id == "model_hub":
+            self._model_hub.controller.schedule_disk_usage_refresh()
+
+    def _prime_system_metrics(self) -> None:
+        """Prime psutil CPU delta baseline and populate initial RAM reading in <1 ms."""
+        with contextlib.suppress(Exception):
+            psutil.cpu_percent(interval=None)
+            self._cpu_primed = True
+            vm = psutil.virtual_memory()
+            gb = 1024.0**3
+            self._main_dock.status_bar.set_system_metrics(
+                None,
+                vm.used / gb,
+                vm.total / gb,
+                mem_percent=float(vm.percent),
+            )
+
+    def _sample_system_metrics_once(self) -> None:
+        """Read current CPU % and RAM usage cleanly without blocking the UI thread."""
+        if self._closed or not shiboken6.isValid(self._main_dock):
+            return
+        try:
+            cpu_pct: float | None = float(psutil.cpu_percent(interval=None))
+            if not self._cpu_primed:
+                self._cpu_primed = True
+                cpu_pct = None
+            vm = psutil.virtual_memory()
+            gb = 1024.0**3
+            self._main_dock.status_bar.set_system_metrics(
+                cpu_pct,
+                vm.used / gb,
+                vm.total / gb,
+                mem_percent=float(vm.percent),
+            )
+        except Exception:
+            pass
+
+    def _start_resource_telemetry(self) -> None:
+        if self._closed or not shiboken6.isValid(self._main_dock):
+            return
+        if self._telemetry_timer.isActive():
+            return
+        self._sample_system_metrics_once()
+        self._poll_vram_status_async()
+        self._telemetry_timer.start()
+
+    def _stop_resource_telemetry(self) -> None:
+        if shiboken6.isValid(self._telemetry_timer) and self._telemetry_timer.isActive():
+            self._telemetry_timer.stop()
+
+    def _on_window_minimized_changed(self, minimized: bool) -> None:
+        if self._closed or not shiboken6.isValid(self._main_dock):
+            return
+        if minimized:
+            self._stop_resource_telemetry()
+        elif self._main_dock.isVisible():
+            self._start_resource_telemetry()
+
+    def _on_telemetry_tick(self) -> None:
+        if self._closed or not shiboken6.isValid(self._main_dock):
+            self._stop_resource_telemetry()
+            return
+        if not self._main_dock.isVisible() or self._main_dock.isMinimized():
+            self._stop_resource_telemetry()
+            return
+        self._sample_system_metrics_once()
+        self._poll_vram_status_async()
+
+    def _poll_vram_status_async(self) -> None:
+        with self._state_lock:
+            if self._closed or self._stop_event.is_set():
+                return
+            disc = self._gateway_discovery
+            existing = self._vram_poll_thread
+            if disc is None or (existing is not None and existing.is_alive()):
+                return
+
+            def _worker(base_url: str) -> None:
+                try:
+                    with httpx.Client(trust_env=False, timeout=0.8) as client:
+                        resp = client.get(f"{base_url}{GATEWAY_VRAM_STATUS_PATH}")
+                    if resp.status_code == 200:
+                        payload = resp.json()
+                        if isinstance(payload, dict):
+                            self._emit_if_alive(self.vram_status_received, payload)
+                except (httpx.HTTPError, ValueError, OSError):
+                    pass
+
+            thread = threading.Thread(
+                target=_worker,
+                args=(disc.base_url,),
+                name="wield-vram-telemetry-poll",
+                daemon=True,
+            )
+            self._vram_poll_thread = thread
+            thread.start()
+
     def _on_window_visibility_changed(self, visible: bool) -> None:
         if self._closed or not shiboken6.isValid(self._main_dock):
             return
         minimized = bool(self._main_dock.isMinimized())
         effectively_open = bool(visible or minimized)
+        if visible and not minimized:
+            self._start_resource_telemetry()
+        else:
+            self._stop_resource_telemetry()
         if not effectively_open:
             # Hide-to-tray: pause active mpv playback cleanly so audio never plays invisibly.
             if self._subtitle_studio.controller.player.is_running:
@@ -753,21 +867,59 @@ class WieldDesktopShell(QObject):
         telemetry = payload_obj.get("telemetry")
         if not isinstance(telemetry, dict):
             return
-        global_vram = telemetry.get("global_vram")
-        if not isinstance(global_vram, dict):
-            return
-        used_mb = int(float(global_vram.get("used_mib", 0.0) or 0.0))
-        total_mb = int(float(global_vram.get("total_mib", 0.0) or 0.0))
-        sysmem = telemetry.get("sysmem_alert")
-        shared_mb = int(float(sysmem.get("shared_mib", 0.0) or 0.0)) if isinstance(sysmem, dict) else 0
-        raw_slots = payload_obj.get("active_slot_ids")
-        active_slots = [str(s) for s in raw_slots] if isinstance(raw_slots, list) else []
+
+        # Support canonical `HardwareTelemetrySnapshot.to_dict()` keys AND legacy nested `global_vram`.
+        gpu_available: bool | None = None
+        if "dedicated_total_mb" in telemetry or "dedicated_used_mb" in telemetry:
+            used_mb = int(float(telemetry.get("dedicated_used_mb", 0) or 0))
+            total_mb = int(float(telemetry.get("dedicated_total_mb", 0) or 0))
+            shared_mb = int(float(telemetry.get("shared_used_mb", 0) or 0))
+            raw_avail = telemetry.get("available")
+            if isinstance(raw_avail, bool):
+                gpu_available = raw_avail
+        else:
+            global_vram = telemetry.get("global_vram")
+            if not isinstance(global_vram, dict):
+                return
+            used_mb = int(float(global_vram.get("used_mib", 0.0) or 0.0))
+            total_mb = int(float(global_vram.get("total_mib", 0.0) or 0.0))
+            sysmem = telemetry.get("sysmem_alert")
+            shared_mb = int(float(sysmem.get("shared_mib", 0.0) or 0.0)) if isinstance(sysmem, dict) else 0
+
+        raw_util = telemetry.get("gpu_util_percent")
+        gpu_util: int | None = None
+        if raw_util is not None and not isinstance(raw_util, bool):
+            with contextlib.suppress(TypeError, ValueError):
+                gpu_util = max(0, min(100, int(float(raw_util))))
+
+        gpu_name = str(telemetry.get("gpu_name", "") or "").strip()
+
+        raw_slots = payload_obj.get("active_slots")
+        if not isinstance(raw_slots, list):
+            raw_slots = payload_obj.get("active_slot_ids")
+        active_slots: list[str] = []
+        raw_slot_objs = payload_obj.get("slots")
+        if isinstance(raw_slot_objs, list) and raw_slot_objs:
+            for item in raw_slot_objs:
+                if not isinstance(item, dict):
+                    continue
+                label = str(item.get("model_id") or item.get("capability") or item.get("slot_id") or "").strip()
+                if label:
+                    active_slots.append(label)
+        elif isinstance(raw_slots, list):
+            active_slots = [str(s) for s in raw_slots if str(s).strip()]
+
         self._main_dock.status_bar.set_vram_usage(
             used_mb,
             total_mb,
             shared_used_mb=shared_mb,
             active_slots=active_slots,
+            gpu_util_percent=gpu_util,
+            gpu_name=gpu_name,
+            gpu_available=gpu_available,
         )
+        if not active_slots:
+            self._main_dock.status_bar.set_active_model("空闲")
 
     def apply_gateway_event(self, event_obj: object) -> None:
         """Fan out a typed L1 `GatewayEvent` across `MainDockWindow`, `ModelHub`, and `SubtitleStudio`."""
@@ -816,6 +968,7 @@ class WieldDesktopShell(QObject):
             return
         self._closed = True
         self._stop_event.set()
+        self._stop_resource_telemetry()
 
         self._persist_pane_visibility()
 
@@ -824,12 +977,16 @@ class WieldDesktopShell(QObject):
             self._active_sse_client = None
             gw_thread = self._gateway_thread
             self._gateway_thread = None
+            vram_thread = self._vram_poll_thread
+            self._vram_poll_thread = None
 
         if sse_client is not None:
             with contextlib.suppress(Exception):
                 sse_client.close()
         if gw_thread is not None and gw_thread.is_alive() and gw_thread is not threading.current_thread():
             gw_thread.join(timeout=2.0)
+        if vram_thread is not None and vram_thread.is_alive() and vram_thread is not threading.current_thread():
+            vram_thread.join(timeout=1.5)
 
         with contextlib.suppress(Exception):
             self._subtitle_studio.close()

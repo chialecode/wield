@@ -506,6 +506,7 @@ class ModelHubModule(QObject):
 
     def _on_refresh_requested(self) -> None:
         self._controller.refresh_all()
+        self._controller.schedule_disk_usage_refresh()
 
     def _on_download_requested(self, asset_id: str) -> None:
         self._controller.start_download(asset_id)

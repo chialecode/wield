@@ -596,6 +596,10 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
             time.sleep(0.05)
         assert gw_locked is True, "Privacy Lock toggle did not propagate to L1 Gateway"
 
+        # Pause live background telemetry polling before asserting synthetic VRAM/GPU snapshots.
+        shell._stop_resource_telemetry()
+        QCoreApplication.processEvents()
+
         # Live SSE / GatewayEvent fan-out updates GlobalStatusBar (VRAM + active jobs) cleanly.
         shell.apply_gateway_event(
             GatewayEvent(
@@ -627,8 +631,42 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
             )
         )
         QCoreApplication.processEvents()
-        assert "VRAM 2.0/8.0G" in dock.status_bar.vram_label.text()
+        vram_text = dock.status_bar.vram_label.text()
+        assert vram_text.startswith("GPU ") and "2.0/8.0G" in vram_text, vram_text
+        assert "CPU 模式" not in vram_text
         assert dock.status_bar.active_job_count == 1
+
+        # Canonical `/internal/vram/status` JSON snapshot updates GPU utilization, VRAM, and compact model label.
+        shell._apply_vram_status_snapshot(
+            {
+                "telemetry": {
+                    "available": True,
+                    "backend": "nvml+pdh",
+                    "gpu_name": "Synthetic Discrete GPU",
+                    "gpu_util_percent": 38,
+                    "dedicated_total_mb": 12288,
+                    "dedicated_used_mb": 6144,
+                    "shared_used_mb": 0,
+                },
+                "active_slots": ["slot-001"],
+                "slots": [
+                    {
+                        "slot_id": "slot-001",
+                        "capability": "slot:asr-batch",
+                        "model_id": "qwen3_asr_torch:qwen3-asr-1.7b-hf",
+                    }
+                ],
+            }
+        )
+        assert "GPU 38% · 6.0/12.0G" in dock.status_bar.vram_label.text()
+        assert "qwen3-asr-1.7b-hf" in dock.status_bar.model_label.text()
+        assert "内存 " in dock.status_bar.mem_label.text()
+
+        # Visibility-guarded resource telemetry timer runs while visible and pauses when hidden to tray.
+        shell.present()
+        QCoreApplication.processEvents()
+        assert shell._telemetry_timer.isActive() is True
+
         shell.apply_gateway_event(
             GatewayEvent(
                 event_type=GatewayEventKind.ASR_JOB_COMPLETED,
@@ -654,10 +692,11 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
         dock.set_bottom_bar_visible(False, module_id="subtitle_studio")
         QCoreApplication.processEvents()
 
-        # Hide-to-tray on close reports windowOpen=False while keeping detached L1 Gateway warm.
+        # Hide-to-tray on close reports windowOpen=False, pauses telemetry polling, and keeps L1 Gateway warm.
         dock.close()
         QCoreApplication.processEvents()
         assert shell.is_window_open() is False
+        assert shell._telemetry_timer.isActive() is False
         assert win_states[-1] is False
         assert psutil.pid_exists(gw_pid), "Hide-to-tray must keep detached L1 Gateway alive"
     finally:

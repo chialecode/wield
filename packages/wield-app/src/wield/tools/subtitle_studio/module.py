@@ -983,6 +983,7 @@ class SubtitleStudioModule(QObject):
     def close(self) -> None:
         """Cleanly terminate background directory scanners, SSE listeners, and owned player."""
         self._left_sidebar.shutdown()
+        self._right_sidebar.shutdown()
         self._controller.close()
 
 

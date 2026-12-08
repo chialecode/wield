@@ -1161,6 +1161,19 @@ def run_gui_app(
 
     if not background:
         _present_window()
+    else:
+        # Gently pre-import `app_shell` after tray icon appears so first tray click pops open fast.
+        from PySide6.QtCore import QTimer
+
+        def _prewarm_shell_imports() -> None:
+            if quitting or "shell" in shell_holder:
+                return
+            try:
+                import wield.workbench.app_shell  # noqa: F401
+            except Exception:
+                pass
+
+        QTimer.singleShot(600, _prewarm_shell_imports)
 
     try:
         return int(app.exec())

@@ -64,6 +64,7 @@ class WieldFramelessChrome(QWidget):
 
     window_visibility_changed = Signal(bool)
     window_maximized_changed = Signal(bool)
+    window_minimized_changed = Signal(bool)
 
     def __init__(
         self,
@@ -101,6 +102,7 @@ class WieldFramelessChrome(QWidget):
         self._max_button: QWidget | None = None
         self._interactive_titlebar_widgets: list[QWidget] = []
         self._last_visible_emitted: bool | None = None
+        self._last_minimized_emitted: bool = False
         self._nc_max_hovered: bool = False
         self._edge_cursor_active: bool = False
 
@@ -463,6 +465,10 @@ class WieldFramelessChrome(QWidget):
         etype = event.type()
         if etype == QEvent.Type.WindowStateChange:
             self.window_maximized_changed.emit(self.isMaximized())
+            minimized = bool(self.isMinimized())
+            if minimized != self._last_minimized_emitted:
+                self._last_minimized_emitted = minimized
+                self.window_minimized_changed.emit(minimized)
         elif etype == QEvent.Type.WindowActivate:
             self.setProperty("windowActive", True)
             _repolish_widget(self)

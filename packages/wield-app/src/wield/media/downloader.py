@@ -651,6 +651,57 @@ def _parse_content_range(header_value: str | None) -> tuple[int | None, int | No
     return start, end, total
 
 
+def _fast_dir_size_bytes(root: Path, *, max_entries: int = 100_000) -> int:
+    """Compute directory byte size iteratively using `os.scandir` without following symlinks."""
+    if not root.exists() or root.is_symlink():
+        return 0
+    if root.is_file():
+        try:
+            return max(0, int(root.stat().st_size))
+        except OSError:
+            return 0
+    total = 0
+    seen = 0
+    stack: list[Path] = [root]
+    while stack and seen < max_entries:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    seen += 1
+                    if seen >= max_entries:
+                        break
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += max(0, int(entry.stat(follow_symlinks=False).st_size))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def _read_marker_disk_bytes(target_dir: Path) -> int | None:
+    """Read cached `disk_bytes` from `.wield-asset-ready.json` or `.wield-env-ready.json` in O(1)."""
+    for marker_name in (ASSET_MARKER_FILENAME, ".wield-env-ready.json"):
+        marker_path = target_dir / marker_name
+        if not marker_path.is_file():
+            continue
+        try:
+            raw = json.loads(marker_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(raw, dict):
+            val = raw.get("disk_bytes")
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+    return None
+
+
 def _write_asset_marker(
     target_dir: Path,
     *,
@@ -661,6 +712,7 @@ def _write_asset_marker(
     sha256: str = "",
     hf_repo_id: str = "",
     file_hashes: Mapping[str, str] | None = None,
+    disk_bytes: int | None = None,
 ) -> None:
     payload: dict[str, object] = {
         "asset_id": asset_id,
@@ -674,6 +726,8 @@ def _write_asset_marker(
         payload["hf_repo_id"] = hf_repo_id
     if file_hashes:
         payload["files"] = dict(file_hashes)
+    if disk_bytes is not None and disk_bytes > 0:
+        payload["disk_bytes"] = int(disk_bytes)
     atomic_write_text(target_dir / ASSET_MARKER_FILENAME, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
 
 
@@ -1922,6 +1976,7 @@ class AssetDownloader:
                 )
                 raise AssetDownloadError(msg)
 
+        measured_disk_bytes = _fast_dir_size_bytes(target_path)
         _write_asset_marker(
             target_path,
             asset_id=spec.asset_id,
@@ -1929,6 +1984,7 @@ class AssetDownloader:
             engine=spec.engine,
             source_url=index_url,
             sha256="",
+            disk_bytes=measured_disk_bytes if measured_disk_bytes > 0 else spec.size_bytes,
         )
         return self._emit_progress(
             progress_callback,
@@ -2162,7 +2218,37 @@ class AssetDownloader:
                 local_path=str(target_path),
             )
 
-        total_disk_bytes = sum(p.stat().st_size for p in target_path.rglob("*") if p.is_file())
+        if recipe.archive_format == "component_env":
+            # O(1) startup-safe inspection: NEVER walk 30,000+ venv files on the UI thread.
+            cached_bytes = _read_marker_disk_bytes(target_path)
+            env_bytes = cached_bytes if cached_bytes is not None else max(0, int(spec.size_bytes))
+            return AssetDownloadProgress(
+                asset_id=spec.asset_id,
+                status=AssetInstallStatus.INSTALLED,
+                downloaded_bytes=env_bytes,
+                total_bytes=env_bytes,
+                message="Installed",
+                local_path=str(target_path),
+            )
+
+        total_disk_bytes: int | None = None
+        if recipe.archive_format == "hf_repo" and recipe.hf_files:
+            known_total = 0
+            all_present = True
+            for hf_entry in recipe.hf_files:
+                candidate = target_path / hf_entry.rel_path
+                try:
+                    known_total += max(0, int(candidate.stat().st_size))
+                except OSError:
+                    all_present = False
+                    break
+            if all_present and known_total > 0:
+                total_disk_bytes = known_total
+
+        if total_disk_bytes is None:
+            cached_bytes = _read_marker_disk_bytes(target_path)
+            total_disk_bytes = cached_bytes if cached_bytes is not None else _fast_dir_size_bytes(target_path)
+
         return AssetDownloadProgress(
             asset_id=spec.asset_id,
             status=AssetInstallStatus.INSTALLED,

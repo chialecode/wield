@@ -1,11 +1,11 @@
-"""28px global workbench status bar with Privacy Lock, VRAM guardrail, and SSE event ingestion."""
+"""28px global workbench status bar with Privacy Lock, live CPU/RAM/GPU metrics, and SSE event ingestion."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QToolButton, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QWidget
 
 from wield.sdk.events import (
     AsrJobCompletedEvent,
@@ -32,18 +32,23 @@ def _make_separator(parent: QWidget) -> QFrame:
     return sep
 
 
+def _format_gb_compact(gb: float) -> str:
+    val = max(0.0, float(gb))
+    if val >= 100.0:
+        return f"{val:.0f}"
+    return f"{val:.1f}"
+
+
 class GlobalStatusBar(QFrame):
-    """28px always-visible bottom status bar synced with L1 gateway SSE events.
+    """28px always-visible bottom status bar synced with system telemetry and L1 gateway SSE events.
 
     Every status indicator provides icon/glyph + text + accessibleName (never color-only).
+    Pane layout toggle buttons live exclusively in the top titlebar to avoid duplication.
     """
 
     privacy_lock_toggled = Signal(bool)
     panic_free_vram_requested = Signal()
     jobs_clicked = Signal()
-    left_pane_toggle_requested = Signal()
-    bottom_pane_toggle_requested = Signal()
-    right_pane_toggle_requested = Signal()
 
     def __init__(self, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -54,9 +59,16 @@ class GlobalStatusBar(QFrame):
         self._active_jobs: set[str] = set()
         self._active_job_count = 0
         self._active_slots: dict[str, str] = {}
+        self._cpu_percent: float | None = None
+        self._mem_used_gb: float = 0.0
+        self._mem_total_gb: float = 0.0
+        self._mem_percent: float = 0.0
         self._vram_used_mb = 0
         self._vram_total_mb = 0
         self._vram_shared_mb = 0
+        self._gpu_util_percent: int | None = None
+        self._gpu_name: str = ""
+        self._gpu_probed = False
 
         self.setObjectName("WieldStatusBar")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -64,7 +76,7 @@ class GlobalStatusBar(QFrame):
         self.setProperty("privacyLock", False)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 0, 8, 0)
+        layout.setContentsMargins(10, 0, 10, 0)
         layout.setSpacing(8)
 
         # 1. Gateway status indicator (symbol + text + accessibleName)
@@ -104,22 +116,42 @@ class GlobalStatusBar(QFrame):
 
         layout.addStretch(1)
 
-        # 4. VRAM gauge + label + Panic Free VRAM button
+        # 4. Real-time system CPU & RAM telemetry (replaces fixed compute mode labels)
+        self._cpu_label = QLabel("CPU --%", self)
+        self._cpu_label.setObjectName("WieldStatusMetricLabel")
+        self._cpu_label.setProperty("metricLevel", "ok")
+        self._cpu_label.setAccessibleName("CPU 占用：等待采样")
+        self._cpu_label.setToolTip("本机 CPU 实时占用率")
+        layout.addWidget(self._cpu_label)
+
+        layout.addWidget(_make_separator(self))
+
+        self._mem_label = QLabel("内存 --", self)
+        self._mem_label.setObjectName("WieldStatusMetricLabel")
+        self._mem_label.setProperty("metricLevel", "ok")
+        self._mem_label.setAccessibleName("系统内存占用：等待采样")
+        self._mem_label.setToolTip("本机系统内存实时占用")
+        layout.addWidget(self._mem_label)
+
+        layout.addWidget(_make_separator(self))
+
+        # 5. GPU utilization + VRAM gauge + Panic Free VRAM button
         self._vram_bar = QProgressBar(self)
         self._vram_bar.setObjectName("WieldVramBar")
         self._vram_bar.setRange(0, 100)
         self._vram_bar.setValue(0)
         self._vram_bar.setTextVisible(False)
-        self._vram_bar.setFixedSize(68, 8)
+        self._vram_bar.setFixedSize(60, 8)
         self._vram_bar.setProperty("vramLevel", "ok")
         self._vram_bar.setAccessibleName("GPU 显存水位")
+        self._vram_bar.setVisible(False)
         layout.addWidget(self._vram_bar, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._vram_label = QLabel("CPU 模式", self)
+        self._vram_label = QLabel("GPU --", self)
         self._vram_label.setObjectName("WieldStatusVramLabel")
         self._vram_label.setProperty("vramLevel", "ok")
-        self._vram_label.setAccessibleName("显存状态：CPU 模式")
-        self._vram_label.setToolTip("GPU 独显与共享内存水位（含 Sysmem 溢出预警）")
+        self._vram_label.setAccessibleName("显卡状态：等待采样")
+        self._vram_label.setToolTip("GPU 核心占用与独立显存水位（含 Sysmem 溢出预警）")
         layout.addWidget(self._vram_label)
 
         self._panic_vram_button = QPushButton("清显存", self)
@@ -136,7 +168,7 @@ class GlobalStatusBar(QFrame):
 
         layout.addWidget(_make_separator(self))
 
-        # 5. Active job queue count
+        # 6. Active job queue count
         self._jobs_button = QPushButton("后台: 0", self)
         self._jobs_button.setObjectName("WieldStatusJobsButton")
         self._jobs_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -148,56 +180,8 @@ class GlobalStatusBar(QFrame):
         self._jobs_button.clicked.connect(self.jobs_clicked.emit)
         layout.addWidget(self._jobs_button)
 
-        layout.addWidget(_make_separator(self))
-
-        # 6. Quick pane toggle buttons
-        self._left_pane_btn = self._create_pane_toggle(
-            "sidebar_left",
-            "状态栏：切换左侧边栏",
-            "切换左侧边栏 (Ctrl+B)",
-            self.left_pane_toggle_requested.emit,
-        )
-        self._bottom_pane_btn = self._create_pane_toggle(
-            "bottom_panel",
-            "状态栏：切换底部控制栏",
-            "切换底部控制栏 (Ctrl+J)",
-            self.bottom_pane_toggle_requested.emit,
-        )
-        self._right_pane_btn = self._create_pane_toggle(
-            "sidebar_right",
-            "状态栏：切换右侧边栏",
-            "切换右侧边栏 (Ctrl+Alt+B)",
-            self.right_pane_toggle_requested.emit,
-        )
-        layout.addWidget(self._left_pane_btn)
-        layout.addWidget(self._bottom_pane_btn)
-        layout.addWidget(self._right_pane_btn)
-
         self._refresh_icons()
         self._theme.theme_changed.connect(self._on_theme_changed)
-
-    def _create_pane_toggle(
-        self,
-        icon_name: str,
-        accessible_name: str,
-        tooltip: str,
-        callback: object,
-    ) -> QToolButton:
-        btn = QToolButton(self)
-        btn.setObjectName("WieldStatusPaneButton")
-        btn.setCheckable(True)
-        btn.setChecked(True)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        btn.setFixedSize(24, 22)
-        btn.setIconSize(QSize(13, 13))
-        btn.setAccessibleName(accessible_name)
-        btn.setAccessibleDescription(tooltip)
-        btn.setToolTip(tooltip)
-        btn.setProperty("wieldIconName", icon_name)
-        if callable(callback):
-            btn.clicked.connect(callback)
-        return btn
 
     @property
     def privacy_lock_enabled(self) -> bool:
@@ -218,6 +202,14 @@ class GlobalStatusBar(QFrame):
     @property
     def model_label(self) -> QLabel:
         return self._model_label
+
+    @property
+    def cpu_label(self) -> QLabel:
+        return self._cpu_label
+
+    @property
+    def mem_label(self) -> QLabel:
+        return self._mem_label
 
     @property
     def vram_bar(self) -> QProgressBar:
@@ -254,18 +246,6 @@ class GlobalStatusBar(QFrame):
                 ),
             )
         )
-
-        for btn in (self._left_pane_btn, self._bottom_pane_btn, self._right_pane_btn):
-            icon_name = str(btn.property("wieldIconName"))
-            resolver = make_theme_icon_resolver(
-                self._theme,
-                normal_attr="text_secondary",
-                active_attr="text_primary",
-                checked_attr="text_primary",
-                checked_getter=btn.isChecked,
-            )
-            btn.setIcon(make_tinted_icon(icon_name, resolver))
-            btn.update()
 
     def _on_theme_changed(self, _resolved: str) -> None:
         self._refresh_icons()
@@ -334,11 +314,62 @@ class GlobalStatusBar(QFrame):
             self.privacy_lock_toggled.emit(flag)
 
     def set_active_model(self, summary: str) -> None:
-        """Update the active loaded model summary text."""
+        """Update the active loaded model summary text (compact on bar, full name in tooltip)."""
         cleaned = summary.strip() or "空闲"
-        self._model_label.setText(f"已载: {cleaned}")
+        display = cleaned
+        if ":" in display and " " not in display:
+            display = display.rsplit(":", 1)[-1]
+        if len(display) > 28:
+            display = display[:27] + "…"
+        self._model_label.setText(f"已载: {display}")
         self._model_label.setAccessibleName(f"当前驻留模型：{cleaned}")
         self._model_label.setToolTip(f"当前由 L1 网关托管的模型：{cleaned}")
+
+    def set_system_metrics(
+        self,
+        cpu_percent: float | None,
+        mem_used_gb: float,
+        mem_total_gb: float,
+        *,
+        mem_percent: float = 0.0,
+    ) -> None:
+        """Update live CPU and system RAM telemetry indicators."""
+        self._cpu_percent = None if cpu_percent is None else max(0.0, min(100.0, float(cpu_percent)))
+        self._mem_used_gb = max(0.0, float(mem_used_gb))
+        self._mem_total_gb = max(0.0, float(mem_total_gb))
+        self._mem_percent = max(0.0, min(100.0, float(mem_percent)))
+
+        if self._cpu_percent is None:
+            self._cpu_label.setText("CPU --%")
+            self._cpu_label.setProperty("metricLevel", "ok")
+            self._cpu_label.setAccessibleName("CPU 占用：等待采样")
+            self._cpu_label.setToolTip("本机 CPU 实时占用率")
+        else:
+            cpu_int = round(self._cpu_percent)
+            cpu_level = "err" if cpu_int >= 92 else ("warn" if cpu_int >= 80 else "ok")
+            self._cpu_label.setText(f"CPU {cpu_int}%")
+            self._cpu_label.setProperty("metricLevel", cpu_level)
+            cpu_desc = f"CPU 实时占用 {cpu_int}%"
+            self._cpu_label.setAccessibleName(cpu_desc)
+            self._cpu_label.setToolTip(cpu_desc)
+        repolish_widget(self._cpu_label)
+
+        if self._mem_total_gb <= 0.0:
+            self._mem_label.setText("内存 --")
+            self._mem_label.setProperty("metricLevel", "ok")
+            self._mem_label.setAccessibleName("系统内存占用：等待采样")
+            self._mem_label.setToolTip("本机系统内存实时占用")
+        else:
+            pct = round(self._mem_percent if self._mem_percent > 0 else (self._mem_used_gb / self._mem_total_gb) * 100)
+            mem_level = "err" if pct >= 92 else ("warn" if pct >= 82 else "ok")
+            used_str = _format_gb_compact(self._mem_used_gb)
+            total_str = _format_gb_compact(self._mem_total_gb)
+            self._mem_label.setText(f"内存 {used_str}/{total_str}G")
+            self._mem_label.setProperty("metricLevel", mem_level)
+            mem_desc = f"系统内存占用 {used_str} GB / {total_str} GB（{pct}%）"
+            self._mem_label.setAccessibleName(mem_desc)
+            self._mem_label.setToolTip(mem_desc)
+        repolish_widget(self._mem_label)
 
     def set_vram_usage(
         self,
@@ -347,19 +378,33 @@ class GlobalStatusBar(QFrame):
         *,
         shared_used_mb: int = 0,
         active_slots: Sequence[str] = (),
+        gpu_util_percent: int | None = None,
+        gpu_name: str = "",
+        gpu_available: bool | None = None,
     ) -> None:
-        """Update VRAM guardrail progress bar and text (green/yellow/red + glyph + Sysmem warning)."""
+        """Update GPU utilization & VRAM guardrail bar (green/yellow/red + Sysmem warning, never 'CPU 模式')."""
         self._vram_used_mb = max(0, int(used_mb))
         self._vram_total_mb = max(0, int(total_mb))
         self._vram_shared_mb = max(0, int(shared_used_mb))
+        if gpu_util_percent is not None:
+            self._gpu_util_percent = max(0, min(100, int(gpu_util_percent)))
+        elif self._vram_total_mb <= 0:
+            self._gpu_util_percent = None
+        if gpu_name.strip():
+            self._gpu_name = gpu_name.strip()
+        self._gpu_probed = True
 
-        if self._vram_total_mb <= 0:
+        has_gpu = self._vram_total_mb > 0 and (gpu_available is not False)
+        if not has_gpu:
             self._vram_bar.setValue(0)
             self._vram_bar.setProperty("vramLevel", "ok")
-            self._vram_label.setText("CPU 模式")
+            self._vram_bar.setVisible(False)
+            self._vram_label.setText("GPU 无独显")
             self._vram_label.setProperty("vramLevel", "ok")
-            self._vram_label.setAccessibleName("显存状态：CPU 模式（未检测到独立显存）")
-            self._vram_bar.setAccessibleName("显存水位：CPU 模式")
+            no_gpu_desc = "未检测到独立显卡或驱动遥测不可用"
+            self._vram_label.setAccessibleName(no_gpu_desc)
+            self._vram_label.setToolTip(no_gpu_desc)
+            self._vram_bar.setAccessibleName(no_gpu_desc)
         else:
             ratio = min(1.0, self._vram_used_mb / float(self._vram_total_mb))
             pct = round(ratio * 100)
@@ -369,23 +414,35 @@ class GlobalStatusBar(QFrame):
 
             if ratio >= 0.90:
                 level = "err"
-                tag = "[紧张]"
+                tag = " [紧张]"
             elif ratio >= 0.75 or sysmem_overflow:
                 level = "warn"
-                tag = "[偏高]"
+                tag = " [偏高]"
             else:
                 level = "ok"
-                tag = "[正常]"
+                tag = ""
 
             overflow_suffix = " Sysmem!" if sysmem_overflow else ""
-            text = f"VRAM {used_gb:.1f}/{total_gb:.1f}G {tag}{overflow_suffix}"
+            if self._gpu_util_percent is not None:
+                text = f"GPU {self._gpu_util_percent}% · {used_gb:.1f}/{total_gb:.1f}G{tag}{overflow_suffix}"
+            else:
+                text = f"GPU {used_gb:.1f}/{total_gb:.1f}G{tag}{overflow_suffix}"
+
+            self._vram_bar.setVisible(True)
             self._vram_bar.setValue(pct)
             self._vram_bar.setProperty("vramLevel", level)
             self._vram_label.setText(text)
             self._vram_label.setProperty("vramLevel", level)
-            accessible = f"显存占用 {used_gb:.1f} GB / {total_gb:.1f} GB（{pct}%）"
+
+            parts: list[str] = []
+            if self._gpu_name:
+                parts.append(self._gpu_name)
+            if self._gpu_util_percent is not None:
+                parts.append(f"核心占用 {self._gpu_util_percent}%")
+            parts.append(f"显存 {used_gb:.1f} GB / {total_gb:.1f} GB（{pct}%）")
             if sysmem_overflow:
-                accessible += f"，检测到共享内存溢出 {self._vram_shared_mb} MB"
+                parts.append(f"检测到共享内存溢出 {self._vram_shared_mb} MB")
+            accessible = " · ".join(parts)
             self._vram_label.setAccessibleName(accessible)
             self._vram_bar.setAccessibleName(accessible)
             self._vram_label.setToolTip(accessible)
@@ -405,28 +462,6 @@ class GlobalStatusBar(QFrame):
         self._jobs_button.setAccessibleName(f"后台活跃任务：{clamped}")
         repolish_widget(self._jobs_button)
 
-    def sync_pane_toggle_states(
-        self,
-        *,
-        left_visible: bool,
-        left_enabled: bool,
-        bottom_visible: bool,
-        bottom_enabled: bool,
-        right_visible: bool,
-        right_enabled: bool,
-    ) -> None:
-        """Keep status bar quick pane toggle buttons synchronized with `MainDockWindow`."""
-        for btn, visible, enabled in (
-            (self._left_pane_btn, left_visible, left_enabled),
-            (self._bottom_pane_btn, bottom_visible, bottom_enabled),
-            (self._right_pane_btn, right_visible, right_enabled),
-        ):
-            btn.blockSignals(True)
-            btn.setEnabled(enabled)
-            btn.setChecked(visible and enabled)
-            btn.blockSignals(False)
-        self._refresh_icons()
-
     def apply_gateway_event(self, event: GatewayEvent) -> None:
         """Ingest a typed `wield.sdk.events.GatewayEvent` from L1 SSE and update status widgets."""
         payload = event.payload
@@ -436,6 +471,7 @@ class GlobalStatusBar(QFrame):
                 payload.dedicated_total_mb,
                 shared_used_mb=payload.shared_used_mb,
                 active_slots=payload.active_slots,
+                gpu_util_percent=payload.gpu_util_percent,
             )
             if not payload.active_slots:
                 self._active_slots.clear()
