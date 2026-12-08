@@ -77,6 +77,7 @@ ASR_ENGINE_OPTIONS: tuple[tuple[AsrEngineName, str], ...] = (
     ("funasr_nano", "Fun-ASR-Nano INT8（方言与口语 LLM-ASR）"),
     ("qwen3_asr", "Qwen3-ASR 0.6B INT8（多语种与高速语流）"),
     ("qwen3_asr_torch", "Qwen3-ASR-1.7B (PyTorch CUDA 旗舰)"),
+    ("whisper_torch", "Anime-Whisper (PyTorch CUDA · 日文动漫/声优)"),
     ("paraformer", "Paraformer-zh INT8（中文长播稳健）"),
     ("whisper", "Whisper Large-v3-Turbo INT8（多语种可选）"),
 )
@@ -85,6 +86,7 @@ _COMPANION_ALIGNER_ENGINE = "qwen3_forced_aligner"
 
 _CURATED_ASR_OPTION_LABELS: dict[str, str] = {
     "qwen3-asr-1.7b-hf": "Qwen3-ASR-1.7B (PyTorch CUDA 旗舰)",
+    "anime-whisper-hf": "Anime-Whisper (PyTorch CUDA · 日文动漫/声优)",
 }
 
 ASR_LANGUAGE_PRESETS: tuple[str, ...] = ("zh", "auto", "en", "ja", "ko", "yue")
@@ -175,6 +177,8 @@ def parse_asr_engine(engine: str) -> AsrEngineName | None:
         return "qwen3_asr_torch"
     if cleaned == "whisper":
         return "whisper"
+    if cleaned == "whisper_torch":
+        return "whisper_torch"
     if cleaned == "transducer":
         return "transducer"
     if cleaned == "cohere_transcribe":

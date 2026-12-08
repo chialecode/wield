@@ -15,6 +15,7 @@ import sys
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from wield.gateway import (
@@ -30,18 +31,23 @@ from wield.gateway import (
     VramArbitrator,
     build_asr_torch_cuda_env_spec,
     build_install_command,
+    create_gateway_app,
     validate_env_packages,
 )
 from wield.gateway.asr_service import (
     DEFAULT_ASR_LINE_TIMEOUT_SEC,
     DEFAULT_MODEL_ID_BY_ENGINE,
+    MAX_ASR_PROMPT_CHARS,
     QWEN3_TORCH_LOAD_TIMEOUT_SEC,
     QWEN3_TORCH_VRAM_NO_ALIGNER_MIB,
     QWEN3_TORCH_VRAM_WITH_ALIGNER_MIB,
+    WHISPER_TORCH_VRAM_MIB,
+    AsrWorkerRunResult,
     SubprocessAsrWorkerRunner,
 )
 from wield.gateway.env_manager import CommandOutput
 from wield.gateway.workers import asr_worker
+from wield.sdk.gateway_types import GATEWAY_ASR_JOBS_PATH
 from wield.sdk.media_types import AsrEngineKind, AsrJobRequest, TranscriptSegment
 
 
@@ -1178,3 +1184,456 @@ def test_subprocess_runner_injects_offline_env_120s_qwen3_timeout_and_logs_stder
     assert "synthetic worker boom" in combined_logs
     assert "Traceback (synthetic):" in combined_logs
     assert arb.status_snapshot().active_slot_ids == ()
+
+
+def test_whisper_torch_adapter_strict_offline_no_kernels_and_forbids_initial_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #55: `_WhisperTorchAdapter` loads strictly offline, sets use_kernels=False, and NEVER passes prompt."""
+    assert asr_worker.normalize_whisper_torch_language("") == "japanese"
+    assert asr_worker.normalize_whisper_torch_language("auto") == "japanese"
+    assert asr_worker.normalize_whisper_torch_language("ja") == "japanese"
+    assert asr_worker.normalize_whisper_torch_language("JP") == "japanese"
+    assert asr_worker.normalize_whisper_torch_language("zh") == "chinese"
+    assert asr_worker.normalize_whisper_torch_language("en") == "english"
+
+    model_dir = tmp_path / "anime-whisper-hf"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"model_type": "whisper"}', encoding="utf-8")
+    (model_dir / "model.safetensors").write_bytes(b"anime-whisper-weights")
+
+    for var in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "USE_KERNELS"):
+        monkeypatch.delenv(var, raising=False)
+
+    trace: dict[str, Any] = {
+        "env_at_load": [],
+        "from_pretrained": [],
+        "processor_calls": [],
+        "generate_calls": [],
+        "batch_decode_calls": [],
+    }
+
+    class _FakeArray:
+        def __init__(self, data: list[float]) -> None:
+            self._data = list(data)
+            self.ndim = 1
+            self.size = len(self._data)
+            self.shape = (len(self._data),)
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+        def reshape(self, *_args: int) -> _FakeArray:
+            return self
+
+    class _FakeFeatures:
+        def __init__(self, n_samples: int) -> None:
+            self.n_samples = n_samples
+            self.moved_to: tuple[object, object] | None = None
+
+        def to(self, device: object, dtype: object) -> _FakeFeatures:
+            self.moved_to = (device, dtype)
+            return self
+
+    class _FakeWhisperProcessor:
+        def __call__(self, audio: object, *, sampling_rate: int, return_tensors: str) -> dict[str, _FakeFeatures]:
+            trace["processor_calls"].append(
+                {
+                    "audio_len": len(audio),  # type: ignore[arg-type]
+                    "sampling_rate": sampling_rate,
+                    "return_tensors": return_tensors,
+                }
+            )
+            return {"input_features": _FakeFeatures(len(audio))}  # type: ignore[arg-type]
+
+        def batch_decode(self, predicted_ids: object, *, skip_special_tokens: bool = False) -> list[str]:
+            trace["batch_decode_calls"].append(
+                {"predicted_ids": predicted_ids, "skip_special_tokens": skip_special_tokens}
+            )
+            return ["こんにちは、アニメの世界へようこそ！"]
+
+    class _FakeWhisperModel:
+        def __init__(self, device: str, dtype: str) -> None:
+            self.device = device
+            self.dtype = dtype
+            self.eval_called = False
+            self.generation_config = SimpleNamespace(forced_decoder_ids=[(1, 50259)])
+            self.config = SimpleNamespace(forced_decoder_ids=[(1, 50259)])
+
+        def eval(self) -> None:
+            self.eval_called = True
+
+        def generate(self, input_features: object, **kwargs: object) -> list[list[int]]:
+            trace["generate_calls"].append({"input_features": input_features, "kwargs": dict(kwargs)})
+            return [[50258, 50266, 1234, 50257]]
+
+    loaded_models: list[_FakeWhisperModel] = []
+
+    class _FakeAutoProcessor:
+        @classmethod
+        def from_pretrained(cls, path_str: str, **kwargs: Any) -> _FakeWhisperProcessor:
+            trace["env_at_load"].append(
+                {
+                    "HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE"),
+                    "TRANSFORMERS_OFFLINE": os.environ.get("TRANSFORMERS_OFFLINE"),
+                    "USE_KERNELS": os.environ.get("USE_KERNELS"),
+                }
+            )
+            trace["from_pretrained"].append(("AutoProcessor", path_str, dict(kwargs)))
+            return _FakeWhisperProcessor()
+
+    class _FakeSpeechSeq2Seq:
+        @classmethod
+        def from_pretrained(cls, path_str: str, **kwargs: Any) -> _FakeWhisperModel:
+            trace["from_pretrained"].append(("AutoModelForSpeechSeq2Seq", path_str, dict(kwargs)))
+            model = _FakeWhisperModel(device=str(kwargs["device_map"]), dtype=str(kwargs["dtype"]))
+            loaded_models.append(model)
+            return model
+
+    fake_torch = SimpleNamespace(
+        bfloat16="bf16",
+        float16="fp16",
+        float32="fp32",
+        cuda=SimpleNamespace(is_available=lambda: True, is_bf16_supported=lambda: True),
+        inference_mode=contextlib.nullcontext,
+    )
+    fake_transformers = SimpleNamespace(
+        AutoProcessor=_FakeAutoProcessor,
+        AutoModelForSpeechSeq2Seq=_FakeSpeechSeq2Seq,
+    )
+    fake_numpy = SimpleNamespace(
+        float32="f32",
+        asarray=lambda data, dtype=None: _FakeArray(list(data)),
+    )
+
+    orig_import = importlib.import_module
+
+    def _fake_import(name: str, package: str | None = None) -> object:
+        if name == "torch":
+            return fake_torch
+        if name == "transformers":
+            return fake_transformers
+        if name == "numpy":
+            return fake_numpy
+        return orig_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _fake_import)
+
+    # Dispatch via create_asr_engine with an explicit prompt -> MUST be ignored for whisper_torch!
+    engine = asr_worker.create_asr_engine(
+        "whisper_torch",
+        model_dir=model_dir,
+        language="auto",
+        device="auto",
+        prompt="千早爱音, 高松灯 — MUST NOT REACH MODEL.GENERATE",
+    )
+    rec = engine.recognize([0.05] * 16000, sample_rate=16000)
+    assert rec.text == "こんにちは、アニメの世界へようこそ！"
+    assert rec.language == "japanese"
+
+    # 1. Hard offline env vars set before from_pretrained, local_files_only=True & use_kernels=False enforced.
+    assert trace["env_at_load"] == [{"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "USE_KERNELS": "0"}]
+    proc_call = next(kw for name, _p, kw in trace["from_pretrained"] if name == "AutoProcessor")
+    model_call = next(kw for name, _p, kw in trace["from_pretrained"] if name == "AutoModelForSpeechSeq2Seq")
+    assert proc_call["local_files_only"] is True
+    assert model_call["local_files_only"] is True
+    assert model_call["use_kernels"] is False
+    assert model_call["dtype"] == "bf16"
+    assert model_call["device_map"] == "cuda"
+    assert loaded_models[0].eval_called is True
+    assert loaded_models[0].generation_config.forced_decoder_ids is None
+    assert loaded_models[0].config.forced_decoder_ids is None
+
+    # 2. Raw 16kHz float32 PCM fed directly into AutoProcessor (zero librosa/soundfile).
+    assert trace["processor_calls"] == [{"audio_len": 16000, "sampling_rate": 16000, "return_tensors": "pt"}]
+    gen_call = trace["generate_calls"][-1]
+    assert gen_call["input_features"].moved_to == ("cuda", "bf16")
+    assert gen_call["kwargs"] == {
+        "language": "japanese",
+        "task": "transcribe",
+        "no_repeat_ngram_size": 0,
+        "repetition_penalty": 1.0,
+    }
+    assert "initial_prompt" not in gen_call["kwargs"]
+    assert "prompt_ids" not in gen_call["kwargs"]
+    assert trace["batch_decode_calls"][-1]["skip_special_tokens"] is True
+    assert "torch" not in sys.modules
+    assert "librosa" not in sys.modules
+    assert "soundfile" not in sys.modules
+
+    # 3. `asr_worker.main()` emits `loading_model` heartbeat before constructing whisper_torch engine.
+    stdout_buf = io.StringIO()
+    seen_engine_args: list[dict[str, object]] = []
+
+    def _stub_create_engine(engine_kind: str, **kwargs: Any) -> Any:
+        lines = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+        assert lines and lines[0]["type"] == "progress" and lines[0]["status"] == "loading_model"
+        seen_engine_args.append({"engine": engine_kind, **kwargs})
+        return SimpleNamespace(recognize=lambda *_a, **_k: asr_worker.AsrRecognitionResult(text=""))
+
+    media_file = tmp_path / "radio.mp4"
+    media_file.write_bytes(b"mp4")
+    fake_ffmpeg = tmp_path / "ffmpeg.exe"
+    fake_ffmpeg.write_bytes(b"ff")
+    monkeypatch.setattr(asr_worker, "create_asr_engine", _stub_create_engine)
+    monkeypatch.setattr(asr_worker, "iter_ffmpeg_f32le_chunks", lambda *_a, **_k: iter(()))
+    monkeypatch.setattr(sys, "stdout", stdout_buf)
+
+    rc = asr_worker.main(
+        [
+            "--media",
+            str(media_file),
+            "--ffmpeg",
+            str(fake_ffmpeg),
+            "--model-dir",
+            str(model_dir),
+            "--engine",
+            "whisper_torch",
+            "--language",
+            "ja",
+            "--no-vad",
+        ]
+    )
+    assert rc == 0
+    assert seen_engine_args[0]["engine"] == "whisper_torch"
+    assert seen_engine_args[0]["language"] == "ja"
+
+
+def test_whisper_torch_vram_3072_reservation_and_prompt_passthrough_vs_stripping(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Issue #55: WHISPER_TORCH reserves 3072 MiB & strips prompt; QWEN3_ASR_TORCH forwards --language ja & --prompt."""
+    assert DEFAULT_MODEL_ID_BY_ENGINE[AsrEngineKind.WHISPER_TORCH] == "anime-whisper-hf"
+    assert WHISPER_TORCH_VRAM_MIB == 3072.0
+
+    models_root = tmp_path / "models"
+    for rel, files in (
+        ("asr/anime-whisper-hf", ("config.json", "model.safetensors", "vocab.json")),
+        ("asr/qwen3-asr-1.7b-hf", ("config.json", "model.safetensors", "tokenizer.json")),
+    ):
+        d = models_root / rel
+        d.mkdir(parents=True)
+        for fname in files:
+            (d / fname).write_bytes(b"ok")
+
+    envs_dir = tmp_path / "envs"
+    env_root = envs_dir / "asr-torch-cuda"
+    py_exe = env_root / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    py_exe.parent.mkdir(parents=True)
+    py_exe.write_bytes(b"fake-py")
+    (env_root / "pyvenv.cfg").write_text("home = placeholder\n", encoding="utf-8")
+
+    fake_ffmpeg = tmp_path / "ffmpeg.exe"
+    fake_ffmpeg.write_bytes(b"ff")
+
+    class _StubTelemetry:
+        def __init__(self, total_mib: float, used_mib: float) -> None:
+            self.total_mib = total_mib
+            self.used_mib = used_mib
+
+        def read_global_vram_mib(self) -> GlobalVramReading:
+            return GlobalVramReading(
+                total_mib=self.total_mib,
+                used_mib=self.used_mib,
+                free_mib=max(0.0, self.total_mib - self.used_mib),
+                gpu_name="Synthetic Test GPU",
+                available=True,
+                backend="nvml+pdh",
+            )
+
+        def read_process_vram_mib(self, pids: Collection[int]) -> Mapping[int, ProcessGpuMemory]:
+            del pids
+            return {}
+
+    cfg = GatewayConfig(
+        data_dir=tmp_path,
+        models_dir=models_root,
+        envs_dir=envs_dir,
+        ffmpeg_path=fake_ffmpeg,
+    )
+    env_mgr = ComponentEnvManager(envs_dir=envs_dir)
+    arb_8g = VramArbitrator(job_backend=PerSlotJobManager(), telemetry=_StubTelemetry(8192.0, 1000.0))
+    runner = SubprocessAsrWorkerRunner(config=cfg, vram_arbitrator=arb_8g, env_manager=env_mgr)
+
+    hotwords = "千早爱音, 高松灯, 羊宫妃那"
+    req_qwen = AsrJobRequest(
+        job_id="ja-qwen-1",
+        media_path="seiyuu_radio.mp4",
+        language="ja",
+        engine=AsrEngineKind.QWEN3_ASR_TORCH,
+        prompt=f"  {hotwords}  ",
+    )
+    req_whisper = AsrJobRequest(
+        job_id="ja-whisper-1",
+        media_path="seiyuu_radio.mp4",
+        language="ja",
+        engine=AsrEngineKind.WHISPER_TORCH,
+        prompt=hotwords,
+    )
+
+    # 1. Qwen3-ASR forwards `--language ja` AND `--prompt <stripped>`.
+    plan_qwen = runner.plan_worker_launch(req_qwen)
+    assert plan_qwen.env_name == "asr-torch-cuda"
+    assert plan_qwen.argv[plan_qwen.argv.index("--language") + 1] == "ja"
+    assert "--prompt" in plan_qwen.argv
+    assert plan_qwen.argv[plan_qwen.argv.index("--prompt") + 1] == hotwords
+
+    # 2. Whisper Torch routes to `envs/asr-torch-cuda`, 3072 MiB VRAM, 120s timeout, offline env, NEVER passes --prompt!
+    with caplog.at_level(logging.INFO, logger="wield.gateway.asr"):
+        plan_whisper = runner.plan_worker_launch(req_whisper)
+    assert plan_whisper.env_name == "asr-torch-cuda"
+    assert "asr-torch-cuda" in plan_whisper.argv[0]
+    assert plan_whisper.estimated_vram_mib == WHISPER_TORCH_VRAM_MIB == 3072.0
+    assert plan_whisper.startup_timeout_sec == QWEN3_TORCH_LOAD_TIMEOUT_SEC == 120.0
+    assert plan_whisper.env["HF_HUB_OFFLINE"] == "1"
+    assert plan_whisper.env["TRANSFORMERS_OFFLINE"] == "1"
+    assert plan_whisper.env["USE_KERNELS"] == "0"
+    assert plan_whisper.argv[plan_whisper.argv.index("--language") + 1] == "ja"
+    assert "--device" in plan_whisper.argv
+    assert "--aligner-dir" not in plan_whisper.argv
+    assert "--prompt" not in plan_whisper.argv
+    assert any("Skipping user ASR prompt for whisper_torch" in rec.getMessage() for rec in caplog.records)
+
+    # 3. End-to-end `run()` reserves 3072 MiB under real Per-Slot Job Object and cleans up active slots!
+    fake_worker = tmp_path / "stub_whisper_worker.py"
+    fake_worker.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "assert '--prompt' not in sys.argv",
+                "seg = {'index': 0, 'start_ms': 0, 'end_ms': 1200, 'text': '声優ラジオテスト', 'tokens': []}",
+                "print(json.dumps({'type': 'segment', 'segment': seg, 'processed_ms': 1200, "
+                "'total_ms': 1200, 'progress_ratio': 1.0}, ensure_ascii=False), flush=True)",
+                "print(json.dumps({'type': 'done', 'segment_count': 1, 'duration_ms': 1200}), flush=True)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    reserved_vram: list[float] = []
+    orig_acquire = arb_8g.acquire_slot
+
+    def _spy_acquire(*args: Any, **kwargs: Any) -> Any:
+        reserved_vram.append(float(kwargs["estimated_vram_mib"]))
+        return orig_acquire(*args, **kwargs)
+
+    arb_8g.acquire_slot = _spy_acquire
+    runner_exec = SubprocessAsrWorkerRunner(
+        config=cfg,
+        vram_arbitrator=arb_8g,
+        env_manager=env_mgr,
+        worker_script=fake_worker,
+        python_override=Path(sys.executable),
+    )
+    segs: list[TranscriptSegment] = []
+
+    async def _run_job() -> None:
+        res = await runner_exec.run(
+            req_whisper,
+            cancel_event=asyncio.Event(),
+            on_segment=lambda seg, _p, _t, _r: segs.append(seg),
+            on_progress=lambda _p, _t, _r: None,
+        )
+        assert res.segment_count == 1
+
+    asyncio.run(_run_job())
+    assert reserved_vram == [3072.0]
+    assert len(segs) == 1 and segs[0].text == "声優ラジオテスト"
+    assert arb_8g.status_snapshot().active_slot_ids == ()
+
+    # 4. Insufficient VRAM (< 3072 MiB) raises InsufficientVramError without spawning worker!
+    arb_2g = VramArbitrator(job_backend=PerSlotJobManager(), telemetry=_StubTelemetry(2048.0, 200.0))
+    runner_2g = SubprocessAsrWorkerRunner(
+        config=cfg,
+        vram_arbitrator=arb_2g,
+        env_manager=env_mgr,
+        worker_script=fake_worker,
+        python_override=Path(sys.executable),
+    )
+    with pytest.raises(InsufficientVramError):
+        asyncio.run(
+            runner_2g.run(
+                req_whisper,
+                cancel_event=asyncio.Event(),
+                on_segment=lambda *_a: None,
+                on_progress=lambda *_a: None,
+            )
+        )
+
+
+def test_gateway_http_endpoint_normalizes_bounds_and_forwards_prompt() -> None:
+    """POST /internal/asr/jobs strips prompt, bounds <= 4096 chars, rejects NUL bytes, and delivers to worker runner."""
+    captured: list[AsrJobRequest] = []
+    done_ev = asyncio.Event()
+
+    class _CapturingRunner:
+        async def run(
+            self,
+            request: AsrJobRequest,
+            *,
+            cancel_event: asyncio.Event,
+            on_segment: Any,
+            on_progress: Any,
+        ) -> AsrWorkerRunResult:
+            del cancel_event, on_segment, on_progress
+            captured.append(request)
+            if len(captured) >= 2:
+                done_ev.set()
+            return AsrWorkerRunResult(segment_count=0, duration_ms=0)
+
+    async def _exercise() -> None:
+        app = create_gateway_app(GatewayConfig(channel="wield-dev-test"), asr_worker_runner=_CapturingRunner())
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1",
+            trust_env=False,
+        ) as client:
+            # 1. Valid stripped Japanese + hotwords payload
+            r1 = await client.post(
+                GATEWAY_ASR_JOBS_PATH,
+                json={
+                    "job_id": "http-ja-1",
+                    "media_path": "radio.mp4",
+                    "language": "ja",
+                    "engine": "qwen3_asr_torch",
+                    "prompt": "  千早爱音\r\n高松灯  ",
+                },
+            )
+            assert r1.status_code == 202
+
+            # 2. Oversized prompt (> 4096 chars) is cleanly bounded to <= 4096 chars
+            r2 = await client.post(
+                GATEWAY_ASR_JOBS_PATH,
+                json={
+                    "job_id": "http-ja-2",
+                    "media_path": "radio2.mp4",
+                    "language": "ja",
+                    "engine": "qwen3_asr_torch",
+                    "prompt": "あ" * (MAX_ASR_PROMPT_CHARS + 500),
+                },
+            )
+            assert r2.status_code == 202
+
+            # 3. NUL byte inside prompt is rejected with 422
+            r3 = await client.post(
+                GATEWAY_ASR_JOBS_PATH,
+                json={
+                    "job_id": "http-bad-nul",
+                    "media_path": "radio3.mp4",
+                    "prompt": "bad\x00prompt",
+                },
+            )
+            assert r3.status_code == 422
+
+            await asyncio.wait_for(done_ev.wait(), timeout=2.0)
+
+        await app.state.asr_service.shutdown()
+
+    asyncio.run(_exercise())
+    assert len(captured) == 2
+    assert captured[0].language == "ja"
+    assert captured[0].prompt == "千早爱音\n高松灯"
+    assert len(captured[1].prompt) == MAX_ASR_PROMPT_CHARS

@@ -316,6 +316,26 @@ MANAGED_ASSETS: tuple[ManagedAssetSpec, ...] = (
         scene_tags=("aligner", "gpu"),
     ),
     ManagedAssetSpec(
+        asset_id="anime-whisper-hf",
+        kind=AssetKind.ASR_MODEL,
+        display_name="Anime-Whisper HF (GPU PyTorch · 日文动漫/声优)",
+        engine="whisper_torch",
+        version="22e2008a8182",
+        license_spdx="MIT",
+        size_bytes=3_027_594_672,
+        official_url="https://huggingface.co/litagin/anime-whisper",
+        sha256="",
+        relative_target="models/asr/anime-whisper-hf",
+        description=(
+            "MIT-licensed Japanese anime, game, and seiyuu radio Whisper checkpoint (litagin/anime-whisper) "
+            "reusing isolated PyTorch CUDA env with strict offline loading and anti-hallucination decoding."
+        ),
+        default_recommended=False,
+        hf_repo_id="litagin/anime-whisper",
+        used_by_apps=("subtitle_studio",),
+        scene_tags=("ja", "anime", "gpu"),
+    ),
+    ManagedAssetSpec(
         asset_id="asr-env-cpu",
         kind=AssetKind.COMPONENT_ENV,
         display_name="Isolated ASR Runtime Env (CPU, sherpa-onnx)",
@@ -385,6 +405,23 @@ APP_BUNDLES: tuple[AppBundleSpec, ...] = (
             "mpv-win64",
             "silero-vad-v5",
             "qwen3-asr-1.7b-hf",
+            "asr-env-torch-cuda",
+        ),
+        default_preset=False,
+    ),
+    AppBundleSpec(
+        bundle_id="subtitle-studio-ja-anime",
+        app_id="subtitle_studio",
+        display_name="日文动漫/声优套件（Anime-Whisper）",
+        description=(
+            "按序安装 FFmpeg、mpv、Silero VAD、Anime-Whisper HF（MIT）与隔离 PyTorch CUDA 环境，"
+            "专精日文动漫、游戏与声优电台高表现力语音。"
+        ),
+        asset_ids=(
+            "ffmpeg-essentials",
+            "mpv-win64",
+            "silero-vad-v5",
+            "anime-whisper-hf",
             "asr-env-torch-cuda",
         ),
         default_preset=False,
@@ -550,6 +587,74 @@ ASSET_INSTALL_RECIPES: Mapping[str, AssetInstallRecipe] = {
                 rel_path="tokenizer_config.json",
                 size_bytes=998,
                 sha256="945e980986de2ca7768f3326bfdbb4fbea3406f972b8ae0be233089f2b253c11",
+            ),
+        ),
+    ),
+    "anime-whisper-hf": AssetInstallRecipe(
+        asset_id="anime-whisper-hf",
+        archive_format="hf_repo",
+        required_rel_paths=(
+            "added_tokens.json",
+            "config.json",
+            "generation_config.json",
+            "merges.txt",
+            "model.safetensors",
+            "normalizer.json",
+            "preprocessor_config.json",
+            "special_tokens_map.json",
+            "tokenizer_config.json",
+            "vocab.json",
+        ),
+        hf_files=(
+            AssetFileEntry(
+                rel_path="added_tokens.json",
+                size_bytes=34_648,
+                sha256="3c51f66c4c21f9e126970078f11ae77a78c74aee8df606ee9daba86e467108e0",
+            ),
+            AssetFileEntry(
+                rel_path="config.json",
+                size_bytes=1_268,
+                sha256="1b0bf54206d648763dbadbab3fc7ff0577b0f80224f002dbbe8d8c2caa147360",
+            ),
+            AssetFileEntry(
+                rel_path="generation_config.json",
+                size_bytes=3_898,
+                sha256="4e5bccc702f2322fcb497967cff54f890dcb3053c2993884e44313655fa951e0",
+            ),
+            AssetFileEntry(
+                rel_path="merges.txt",
+                size_bytes=493_869,
+                sha256="2df2990a395e35e8dfbc7511e08c12d56018d8d04691e0133e5d63b21e154dc6",
+            ),
+            AssetFileEntry(
+                rel_path="model.safetensors",
+                size_bytes=3_025_686_376,
+                sha256="15c672f0bf687b1c67aa14325f9c382c6919f1fce976f990513618b464a3c626",
+            ),
+            AssetFileEntry(
+                rel_path="normalizer.json",
+                size_bytes=52_666,
+                sha256="bf1c507dc8724ca9cf9903640dacfb69dae2f00edee4f21ceba106a7392f26dd",
+            ),
+            AssetFileEntry(
+                rel_path="preprocessor_config.json",
+                size_bytes=340,
+                sha256="7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711",
+            ),
+            AssetFileEntry(
+                rel_path="special_tokens_map.json",
+                size_bytes=2_186,
+                sha256="baea4ea09372eb4fca86b4e4346139fd73cb807d5087e9de0948e971739c3e74",
+            ),
+            AssetFileEntry(
+                rel_path="tokenizer_config.json",
+                size_bytes=282_863,
+                sha256="c86c7398ba7f81f784569ea0ae165e252c4a006acc56906f04e5ee3300cf043e",
+            ),
+            AssetFileEntry(
+                rel_path="vocab.json",
+                size_bytes=1_036_558,
+                sha256="e2aa043ef015641d363d8288e7c241c85e36a5c761fb303598e0710233344387",
             ),
         ),
     ),
@@ -845,6 +950,15 @@ def detect_sherpa_engine_from_files(file_paths: Sequence[str], repo_id: str = ""
         if "qwen3-asr" in repo_lower or "qwen3_asr" in repo_lower:
             return "qwen3_asr_torch"
 
+    if (
+        has_config_json
+        and has_safetensors
+        and not onnx_names
+        and "whisper" in repo_lower
+        and ("preprocessor_config.json" in basenames or "vocab.json" in basenames or "tokenizer.json" in basenames)
+    ):
+        return "whisper_torch"
+
     return ""
 
 
@@ -921,7 +1035,7 @@ def make_custom_hf_asset_spec(entry: CustomAsrModelEntry) -> ManagedAssetSpec:
     validated_repo = validate_hf_repo_id(entry.hf_repo_id)
     relative_target = entry.relative_target.strip() or f"models/asr/hf/{sanitize_hf_repo_slug(validated_repo)}"
     eng_lower = entry.engine.strip().lower()
-    scene_tags = ("hf", "gpu") if eng_lower in {"qwen3_asr_torch", "qwen3_forced_aligner"} else ("hf",)
+    scene_tags = ("hf", "gpu") if eng_lower in {"qwen3_asr_torch", "qwen3_forced_aligner", "whisper_torch"} else ("hf",)
     return ManagedAssetSpec(
         asset_id=entry.asset_id,
         kind=AssetKind.ASR_MODEL,
@@ -1023,6 +1137,8 @@ def validate_asr_model_dir(model_dir: Path, engine: AsrEngineKind | str) -> bool
         eng = AsrEngineKind.QWEN3_ASR.value
     elif eng == "qwen3-asr-torch":
         eng = AsrEngineKind.QWEN3_ASR_TORCH.value
+    elif eng == "whisper-torch":
+        eng = AsrEngineKind.WHISPER_TORCH.value
 
     for directory in _iter_asr_model_search_dirs(model_dir):
         if eng in {
@@ -1091,7 +1207,7 @@ def validate_asr_model_dir(model_dir: Path, engine: AsrEngineKind | str) -> bool
             )
             if has_cf and has_enc and has_dec and _has_tokenizer_dir(directory):
                 return True
-        elif eng in {AsrEngineKind.QWEN3_ASR_TORCH.value, "qwen3_forced_aligner"}:
+        elif eng in {AsrEngineKind.QWEN3_ASR_TORCH.value, AsrEngineKind.WHISPER_TORCH.value, "qwen3_forced_aligner"}:
             has_config = _is_nonempty_file(directory / "config.json")
             has_weights = any(_is_nonempty_file(p) for p in directory.glob("*.safetensors"))
             has_tokenizer = _is_valid_tokenizer_dir(directory)

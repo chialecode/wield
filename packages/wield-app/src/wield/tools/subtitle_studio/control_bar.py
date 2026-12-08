@@ -6,10 +6,12 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QAction, QMouseEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QComboBox,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QMenu,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -22,16 +24,19 @@ from PySide6.QtWidgets import (
 
 from wield.sdk.media_types import PlaybackSnapshot, PlaybackState
 from wield.tools.subtitle_studio.controller import (
+    MAX_ASR_PROMPT_CHARS,
+    QUICK_ASR_LANGUAGE_OPTIONS,
     SPEED_PRESETS,
     AsrStateSnapshot,
     DependencyReadiness,
     format_missing_asr_dependency_zh,
     format_time_hms,
+    normalize_session_asr_prompt,
 )
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.widgets import WieldIconButton, repolish_widget
 
-CONTROL_BAR_HEIGHT = 84
+CONTROL_BAR_HEIGHT = 112
 
 _COMPACT_ASR_LABEL_BY_ID: dict[str, str] = {
     "firered-asr2-ctc-int8": "FireRed2-CTC",
@@ -39,12 +44,15 @@ _COMPACT_ASR_LABEL_BY_ID: dict[str, str] = {
     "funasr-nano-int8": "Fun-ASR-Nano",
     "qwen3-asr-0.6b-int8": "Qwen3-ASR",
     "qwen3-asr-1.7b-hf": "Qwen3-1.7B",
+    "anime-whisper-hf": "Anime-Whisper",
     "sensevoice-small-int8": "SenseVoice",
     "paraformer-zh-int8": "Paraformer",
     "whisper-large-v3-turbo-int8": "Whisper",
 }
 
 _COMPACT_ASR_LABEL_BY_PREFIX: tuple[tuple[str, str], ...] = (
+    ("anime-whisper", "Anime-Whisper"),
+    ("anime whisper", "Anime-Whisper"),
     ("fireredasr2-ctc", "FireRed2-CTC"),
     ("fireredasr2-aed", "FireRed2-AED"),
     ("fun-asr-nano", "Fun-ASR-Nano"),
@@ -55,6 +63,252 @@ _COMPACT_ASR_LABEL_BY_PREFIX: tuple[tuple[str, str], ...] = (
     ("paraformer", "Paraformer"),
     ("whisper", "Whisper"),
 )
+
+
+def _is_whisper_torch_active(engine_key: str, model_id: str, engine_label: str) -> bool:
+    ek = engine_key.strip().lower()
+    mid = model_id.strip().lower()
+    el = engine_label.strip().lower()
+    return ek == "whisper_torch" or "anime-whisper" in mid or "whisper (pytorch" in el
+
+
+def _is_prompt_capable_active(engine_key: str, model_id: str, engine_label: str) -> bool:
+    ek = engine_key.strip().lower()
+    mid = model_id.strip().lower()
+    el = engine_label.strip().lower()
+    return ek == "qwen3_asr_torch" or mid.startswith("qwen3-asr-1.7b") or "qwen3-asr (pytorch" in el
+
+
+def _compile_hotwords_dialog_qss(theme: WieldTheme) -> str:
+    t = theme.tokens
+    return f"""
+QDialog#SubtitleHotwordsDialog {{
+    background-color: {t.surface_canvas};
+    color: {t.text_primary};
+}}
+QLabel#SubtitleHotwordsTitle {{
+    font-size: 15px;
+    font-weight: 600;
+    color: {t.text_primary};
+    background: transparent;
+}}
+QLabel#SubtitleHotwordsHint,
+QLabel#SubtitleHotwordsCount {{
+    font-size: 12px;
+    color: {t.text_muted};
+    background: transparent;
+}}
+QFrame#SubtitleHotwordsBanner {{
+    background-color: {t.surface_subtle};
+    border: none;
+    border-radius: 8px;
+}}
+QLabel#SubtitleHotwordsEngineNote {{
+    font-size: 12px;
+    color: {t.text_secondary};
+    background: transparent;
+}}
+QLabel#SubtitleHotwordsEngineNote[tone="warn"] {{
+    color: {t.status_warn};
+    font-weight: 500;
+}}
+QLabel#SubtitleHotwordsEngineNote[tone="ok"] {{
+    color: {t.status_ok};
+}}
+QPlainTextEdit#SubtitleHotwordsEdit {{
+    background-color: {t.surface_subtle};
+    color: {t.text_primary};
+    border: 1px solid {t.border_hairline};
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 13px;
+}}
+QPlainTextEdit#SubtitleHotwordsEdit:focus {{
+    background-color: {t.surface_elevated};
+    border: 2px solid {t.accent_primary};
+}}
+QPushButton#SubtitleHotwordsGhostBtn {{
+    background: transparent;
+    color: {t.text_secondary};
+    border: none;
+    border-radius: 7px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QPushButton#SubtitleHotwordsGhostBtn:hover {{
+    background-color: {t.surface_hover};
+    color: {t.text_primary};
+}}
+QPushButton#SubtitleHotwordsPrimaryBtn {{
+    background-color: {t.accent_primary};
+    color: {t.accent_text};
+    border: none;
+    border-radius: 7px;
+    padding: 6px 14px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+QPushButton#SubtitleHotwordsPrimaryBtn:hover {{
+    background-color: {t.accent_hover};
+}}
+"""
+
+
+class AsrHotwordsDialog(QDialog):
+    """Lightweight themed modal dialog for editing session ASR hotwords / glossary terms."""
+
+    def __init__(
+        self,
+        *,
+        theme: WieldTheme,
+        initial_prompt: str = "",
+        active_engine_key: str = "",
+        active_model_id: str = "",
+        active_engine_label: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._theme = theme
+        self.setObjectName("SubtitleHotwordsDialog")
+        self.setWindowTitle("本次识别热词 / 术语提示")
+        self.setModal(True)
+        self.setMinimumSize(460, 320)
+        self.resize(520, 360)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(10)
+
+        title = QLabel("本次识别热词 / 术语提示", self)
+        title.setObjectName("SubtitleHotwordsTitle")
+        root.addWidget(title)
+
+        hint = QLabel(
+            f"填写角色名、声优名、作品专有名词或高频词汇（每行一条或用逗号分隔，最多 {MAX_ASR_PROMPT_CHARS} 字）。",
+            self,
+        )
+        hint.setObjectName("SubtitleHotwordsHint")
+        hint.setWordWrap(True)
+        root.addWidget(hint)
+
+        banner = QFrame(self)
+        banner.setObjectName("SubtitleHotwordsBanner")
+        banner_layout = QVBoxLayout(banner)
+        banner_layout.setContentsMargins(12, 8, 12, 8)
+        banner_layout.setSpacing(0)
+
+        is_whisper_torch = _is_whisper_torch_active(active_engine_key, active_model_id, active_engine_label)
+        is_prompt_capable = _is_prompt_capable_active(active_engine_key, active_model_id, active_engine_label)
+        if is_whisper_torch:
+            note_text = (
+                "注意：当前引擎为 Anime-Whisper（whisper_torch）。为避免该模型出现幻觉退化，"
+                "系统在转写时会自动跳过热词提示；切换至 Qwen3-ASR-1.7B 后以下热词将自动生效。"
+            )
+            note_tone = "warn"
+        elif is_prompt_capable:
+            note_text = "当前引擎（Qwen3-ASR-1.7B）支持上下文热词注入，提交离线转写时将自动透传。"
+            note_tone = "ok"
+        else:
+            eng_name = active_engine_label.strip() or active_engine_key.strip() or "当前引擎"
+            note_text = f"提示：{eng_name} 暂不支持上下文热词注入；保存的热词会在切换至 Qwen3-ASR-1.7B 后自动生效。"
+            note_tone = "muted"
+
+        self._engine_note_label = QLabel(note_text, banner)
+        self._engine_note_label.setObjectName("SubtitleHotwordsEngineNote")
+        self._engine_note_label.setProperty("tone", note_tone)
+        self._engine_note_label.setWordWrap(True)
+        self._engine_note_label.setAccessibleName("热词引擎兼容性提示")
+        banner_layout.addWidget(self._engine_note_label)
+        root.addWidget(banner)
+
+        self._editor = QPlainTextEdit(self)
+        self._editor.setObjectName("SubtitleHotwordsEdit")
+        self._editor.setPlaceholderText("例如：作品名、角色名、声优名与昵称（支持由术语库一键导入）")
+        self._editor.setAccessibleName("识别热词输入框")
+        self._editor.setPlainText(normalize_session_asr_prompt(initial_prompt))
+        self._editor.textChanged.connect(self._refresh_char_count)
+        root.addWidget(self._editor, 1)
+
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(8)
+        self._count_label = QLabel("", self)
+        self._count_label.setObjectName("SubtitleHotwordsCount")
+        meta_row.addWidget(self._count_label)
+        meta_row.addStretch(1)
+        root.addLayout(meta_row)
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 4, 0, 0)
+        footer.setSpacing(8)
+
+        self._clear_btn = QPushButton("清空", self)
+        self._clear_btn.setObjectName("SubtitleHotwordsGhostBtn")
+        self._clear_btn.setMinimumSize(64, 32)
+        self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._clear_btn.setAccessibleName("清空本次识别热词")
+        self._clear_btn.setToolTip("清空输入框中的所有热词内容")
+        self._clear_btn.clicked.connect(self._editor.clear)
+        footer.addWidget(self._clear_btn)
+
+        footer.addStretch(1)
+
+        self._cancel_btn = QPushButton("取消", self)
+        self._cancel_btn.setObjectName("SubtitleHotwordsGhostBtn")
+        self._cancel_btn.setMinimumSize(64, 32)
+        self._cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._cancel_btn.setAccessibleName("取消编辑热词")
+        self._cancel_btn.setToolTip("放弃未保存的热词修改并关闭窗口")
+        self._cancel_btn.clicked.connect(self.reject)
+        footer.addWidget(self._cancel_btn)
+
+        self._apply_btn = QPushButton("应用", self)
+        self._apply_btn.setObjectName("SubtitleHotwordsPrimaryBtn")
+        self._apply_btn.setMinimumSize(72, 32)
+        self._apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._apply_btn.setAccessibleName("应用本次识别热词")
+        self._apply_btn.setToolTip("保存本次会话热词并在提交离线转写时生效")
+        self._apply_btn.clicked.connect(self.accept)
+        footer.addWidget(self._apply_btn)
+
+        root.addLayout(footer)
+        self.setStyleSheet(_compile_hotwords_dialog_qss(self._theme))
+        self._refresh_char_count()
+
+    @property
+    def editor(self) -> QPlainTextEdit:
+        return self._editor
+
+    @property
+    def engine_note_label(self) -> QLabel:
+        return self._engine_note_label
+
+    @property
+    def count_label(self) -> QLabel:
+        return self._count_label
+
+    @property
+    def clear_button(self) -> QPushButton:
+        return self._clear_btn
+
+    @property
+    def cancel_button(self) -> QPushButton:
+        return self._cancel_btn
+
+    @property
+    def apply_button(self) -> QPushButton:
+        return self._apply_btn
+
+    def prompt_text(self) -> str:
+        return normalize_session_asr_prompt(self._editor.toPlainText())
+
+    def _refresh_char_count(self) -> None:
+        raw_len = len(self._editor.toPlainText().strip())
+        if raw_len > MAX_ASR_PROMPT_CHARS:
+            self._count_label.setText(f"{raw_len} / {MAX_ASR_PROMPT_CHARS} 字（保存时将自动截断至上限）")
+        else:
+            self._count_label.setText(f"{raw_len} / {MAX_ASR_PROMPT_CHARS} 字")
 
 
 def compact_asr_model_label(display_name: str, *, model_id: str = "") -> str:
@@ -70,6 +324,25 @@ def compact_asr_model_label(display_name: str, *, model_id: str = "") -> str:
     return cleaned
 
 
+class _CompactToolButton(QToolButton):
+    """Text-only `QToolButton` whose `sizeHint()` matches text + padding without hidden menu-arrow bloat."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        if text:
+            self.setText(text)
+
+    def sizeHint(self) -> QSize:
+        text_w = self.fontMetrics().horizontalAdvance(self.text()) if self.text() else 0
+        width = max(40, text_w + 16)
+        height = max(32, super().sizeHint().height())
+        return QSize(width, height)
+
+    def minimumSizeHint(self) -> QSize:
+        return self.sizeHint()
+
+
 class _ElidedLabel(QLabel):
     """Single-line label that shrinks cleanly to 0px and right-elides text without pushing siblings."""
 
@@ -78,7 +351,7 @@ class _ElidedLabel(QLabel):
         self._full_text = text
         self.setMinimumWidth(0)
         self.setMaximumWidth(max_width)
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
     def full_text(self) -> str:
         return self._full_text
@@ -174,6 +447,8 @@ class SubtitleControlBar(QFrame):
     export_srt_requested = Signal()
     export_txt_requested = Signal(bool)  # include_timestamps
     open_module_requested = Signal(str)
+    asr_language_changed = Signal(str)
+    asr_prompt_changed = Signal(str)
 
     def __init__(
         self,
@@ -192,9 +467,15 @@ class SubtitleControlBar(QFrame):
         self._is_transcribing = False
         self._is_scrubbing = False
         self._duration_ms = 0
+        self._asr_language = "zh"
+        self._asr_prompt = ""
+        self._active_engine_key = ""
+        self._active_model_id = ""
+        self._active_engine_label = ""
 
         self._build_ui()
         self._wire_signals()
+        self._refresh_hotwords_button_visual()
 
     @property
     def play_pause_button(self) -> WieldIconButton:
@@ -249,12 +530,30 @@ class SubtitleControlBar(QFrame):
         return self._asr_model_label
 
     @property
+    def language_combo(self) -> QComboBox:
+        return self._language_combo
+
+    @property
+    def hotwords_button(self) -> QPushButton:
+        return self._hotwords_btn
+
+    @property
     def export_button(self) -> QToolButton:
         return self._export_btn
 
     @property
+    def transport_row_widgets(self) -> tuple[QWidget, ...]:
+        """Return ordered widgets placed on playback transport row (row 2)."""
+        return self._transport_row_widgets
+
+    @property
+    def asr_row_widgets(self) -> tuple[QWidget, ...]:
+        """Return ordered widgets placed on AI ASR & export row (row 3)."""
+        return self._asr_row_widgets
+
+    @property
     def row2_widgets(self) -> tuple[QWidget, ...]:
-        """Return ordered widgets placed on bottom control bar row 2 (useful for geometry checks)."""
+        """Return all ordered control widgets across transport & ASR rows (for geometry/overlap checks)."""
         return self._row2_widgets
 
     def _make_transport_btn(self, text: str, accessible_name: str, tooltip: str) -> QPushButton:
@@ -271,15 +570,16 @@ class SubtitleControlBar(QFrame):
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(12, 6, 12, 10)
-        outer.setSpacing(6)
+        outer.setContentsMargins(8, 6, 8, 8)
+        outer.setSpacing(4)
 
         # ---- Row 1: Seekable Timeline Slider + Monospace `00:00:00 / 00:00:00` ----
         row1 = QHBoxLayout()
         row1.setContentsMargins(0, 0, 0, 0)
-        row1.setSpacing(10)
+        row1.setSpacing(8)
 
         self._timeline_slider = _ClickableTimelineSlider(self)
+        self._timeline_slider.setMinimumHeight(22)
         self._timeline_slider.setAccessibleName("播放进度条")
         self._timeline_slider.setToolTip("拖拽或点击跳转到指定时间位置")
         row1.addWidget(self._timeline_slider, 1)
@@ -293,15 +593,15 @@ class SubtitleControlBar(QFrame):
 
         outer.addLayout(row1)
 
-        # ---- Row 2: Transport, Speed, Volume, Primary AI CTA & Export ----
+        # ---- Row 2: Playback Transport, Speed & Volume (compact, narrow-safe at 960x640) ----
         row2 = QHBoxLayout()
         row2.setContentsMargins(0, 0, 0, 0)
-        row2.setSpacing(3)
+        row2.setSpacing(2)
 
         self._prev_seg_btn = self._make_transport_btn("上一句", "上一句字幕", "跳转到上一句字幕 (↑)")
-        self._prev_seg_btn.setFixedWidth(48)
+        self._prev_seg_btn.setFixedWidth(44)
         self._back_5s_btn = self._make_transport_btn("-5s", "快退 5 秒", "快退 5 秒 (←)")
-        self._back_5s_btn.setFixedWidth(36)
+        self._back_5s_btn.setFixedWidth(34)
         self._play_pause_btn = WieldIconButton(
             "play",
             theme=self._theme,
@@ -313,9 +613,9 @@ class SubtitleControlBar(QFrame):
         )
         self._play_pause_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._fwd_5s_btn = self._make_transport_btn("+5s", "快进 5 秒", "快进 5 秒 (→)")
-        self._fwd_5s_btn.setFixedWidth(36)
+        self._fwd_5s_btn.setFixedWidth(34)
         self._next_seg_btn = self._make_transport_btn("下一句", "下一句字幕", "跳转到下一句字幕 (↓)")
-        self._next_seg_btn.setFixedWidth(48)
+        self._next_seg_btn.setFixedWidth(44)
 
         row2.addWidget(self._prev_seg_btn)
         row2.addWidget(self._back_5s_btn)
@@ -323,11 +623,13 @@ class SubtitleControlBar(QFrame):
         row2.addWidget(self._fwd_5s_btn)
         row2.addWidget(self._next_seg_btn)
 
+        row2.addStretch(1)
+
         # Playback speed selector (flat borderless trigger)
         self._speed_combo = QComboBox(self)
         self._speed_combo.setObjectName("SubtitleFlatComboBox")
         self._speed_combo.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._speed_combo.setMinimumSize(54, 32)
+        self._speed_combo.setMinimumHeight(32)
         self._speed_combo.setMaximumWidth(62)
         self._speed_combo.setAccessibleName("播放倍速")
         self._speed_combo.setToolTip("选择播放倍速 ([ 减速 / ] 加速)")
@@ -348,32 +650,68 @@ class SubtitleControlBar(QFrame):
         self._volume_slider.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._volume_slider.setRange(0, 100)
         self._volume_slider.setValue(100)
-        self._volume_slider.setFixedWidth(40)
+        self._volume_slider.setFixedWidth(42)
         self._volume_slider.setMinimumHeight(32)
         self._volume_slider.setAccessibleName("播放音量")
         self._volume_slider.setToolTip("调节播放音量 (0-100)")
         row2.addWidget(self._volume_slider)
 
-        row2.addStretch(1)
+        outer.addLayout(row2)
 
-        # Quiet borderless active ASR model readout (elides gracefully down to 0px, never overlaps buttons)
-        self._asr_model_label = _ElidedLabel("", max_width=120, parent=self)
+        # ---- Row 3: Active ASR Model, Quick Language, Hotwords, Primary AI CTA & Export ----
+        row3 = QHBoxLayout()
+        row3.setContentsMargins(0, 0, 0, 0)
+        row3.setSpacing(2)
+
+        # Quiet borderless active ASR model readout (elides gracefully down to 0px, never shrinks sibling buttons)
+        self._asr_model_label = _ElidedLabel("", max_width=136, parent=self)
         self._asr_model_label.setObjectName("SubtitleAsrModelLabel")
-        self._asr_model_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._asr_model_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self._asr_model_label.setAccessibleName("当前离线 ASR 模型")
         self._asr_model_label.setVisible(False)
-        row2.addWidget(self._asr_model_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        row3.addWidget(self._asr_model_label, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        # Compact quick source-language override (`自动` / `中文` / `日语` / `英语`, >=32px hit height)
+        self._language_combo = QComboBox(self)
+        self._language_combo.setObjectName("SubtitleFlatComboBox")
+        self._language_combo.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._language_combo.setMinimumHeight(32)
+        self._language_combo.setMaximumWidth(68)
+        self._language_combo.setAccessibleName("源语言快速切换")
+        self._language_combo.setToolTip("本次识别源语言（自动 / 中文 / 日语 / 英语；默认跟随全局设置）")
+        for lang_code, lang_label in QUICK_ASR_LANGUAGE_OPTIONS:
+            self._language_combo.addItem(lang_label, lang_code)
+        zh_idx = self._language_combo.findData("zh")
+        if zh_idx >= 0:
+            self._language_combo.setCurrentIndex(zh_idx)
+        row3.addWidget(self._language_combo)
+
+        # Compact hotwords / glossary prompt button opening lightweight modal editor
+        self._hotwords_btn = QPushButton("热词", self)
+        self._hotwords_btn.setObjectName("SubtitleHotwordsButton")
+        self._hotwords_btn.setProperty("active", False)
+        self._hotwords_btn.setProperty("promptSkipped", False)
+        self._hotwords_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._hotwords_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self._hotwords_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._hotwords_btn.setMinimumHeight(32)
+        self._hotwords_btn.setAccessibleName("编辑本次识别热词与术语提示")
+        self._hotwords_btn.setAccessibleDescription("打开热词编辑窗口，为支持上下文的离线 ASR 引擎注入专有名词")
+        self._hotwords_btn.setToolTip("编辑本次识别热词 / 术语提示（角色名、声优名与专有名词）")
+        row3.addWidget(self._hotwords_btn)
+
+        row3.addStretch(1)
 
         # Missing dependency guidance button (shown only if ffmpeg / ASR model / env missing)
         self._missing_deps_btn = QPushButton("装组件", self)
         self._missing_deps_btn.setObjectName("SubtitleWarnButton")
         self._missing_deps_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._missing_deps_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._missing_deps_btn.setMinimumSize(52, 32)
+        self._missing_deps_btn.setMinimumHeight(32)
         self._missing_deps_btn.setAccessibleName("前往模型与组件中心安装识别依赖")
         self._missing_deps_btn.setToolTip("缺少 FFmpeg、VAD/ASR 模型或隔离环境，点击前往模型与组件中心下载")
         self._missing_deps_btn.setVisible(False)
-        row2.addWidget(self._missing_deps_btn)
+        row3.addWidget(self._missing_deps_btn)
 
         # Primary CTA: Start / Cancel AI Subtitle Recognition
         self._transcribe_btn = QPushButton("开始 AI 字幕识别", self)
@@ -381,19 +719,18 @@ class SubtitleControlBar(QFrame):
         self._transcribe_btn.setProperty("transcribing", False)
         self._transcribe_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._transcribe_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._transcribe_btn.setMinimumSize(112, 32)
+        self._transcribe_btn.setMinimumHeight(32)
         self._transcribe_btn.setAccessibleName("开始 AI 字幕识别")
-        self._transcribe_btn.setToolTip("调用本地 L1 网关离线识别当前录播普通话字幕并实时推送时间轴")
-        row2.addWidget(self._transcribe_btn)
+        self._transcribe_btn.setToolTip("调用本地 L1 网关离线识别当前录播字幕并实时推送时间轴")
+        row3.addWidget(self._transcribe_btn)
 
         # Export button menu (SRT / TXT)
-        self._export_btn = QToolButton(self)
+        self._export_btn = _CompactToolButton("导出", self)
         self._export_btn.setObjectName("SubtitleExportButton")
-        self._export_btn.setText("导出")
         self._export_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._export_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._export_btn.setFixedSize(48, 32)
+        self._export_btn.setMinimumHeight(32)
         self._export_btn.setAccessibleName("导出字幕")
         self._export_btn.setToolTip("将当前录播字幕导出为 SRT 或 TXT 文件")
 
@@ -405,9 +742,9 @@ class SubtitleControlBar(QFrame):
         self._export_menu.addAction(self._action_export_txt)
         self._export_menu.addAction(self._action_export_txt_ts)
         self._export_btn.setMenu(self._export_menu)
-        row2.addWidget(self._export_btn)
+        row3.addWidget(self._export_btn)
 
-        self._row2_widgets: tuple[QWidget, ...] = (
+        self._transport_row_widgets: tuple[QWidget, ...] = (
             self._prev_seg_btn,
             self._back_5s_btn,
             self._play_pause_btn,
@@ -416,13 +753,21 @@ class SubtitleControlBar(QFrame):
             self._speed_combo,
             self._mute_btn,
             self._volume_slider,
+        )
+        self._asr_row_widgets: tuple[QWidget, ...] = (
             self._asr_model_label,
+            self._language_combo,
+            self._hotwords_btn,
             self._missing_deps_btn,
             self._transcribe_btn,
             self._export_btn,
         )
+        self._row2_widgets: tuple[QWidget, ...] = (
+            *self._transport_row_widgets,
+            *self._asr_row_widgets,
+        )
 
-        outer.addLayout(row2)
+        outer.addLayout(row3)
 
     def _wire_signals(self) -> None:
         self._play_pause_btn.clicked.connect(self.play_pause_clicked.emit)
@@ -439,12 +784,100 @@ class SubtitleControlBar(QFrame):
         self._speed_combo.currentIndexChanged.connect(self._on_speed_combo_changed)
         self._mute_btn.toggled.connect(self._on_mute_toggled)
         self._volume_slider.valueChanged.connect(self.volume_changed.emit)
+        self._language_combo.currentIndexChanged.connect(self._on_language_combo_changed)
+        self._hotwords_btn.clicked.connect(self.open_hotwords_dialog)
         self._transcribe_btn.clicked.connect(self._on_transcribe_clicked)
         self._missing_deps_btn.clicked.connect(lambda: self.open_module_requested.emit("model_hub"))
 
         self._action_export_srt.triggered.connect(self.export_srt_requested.emit)
         self._action_export_txt.triggered.connect(lambda: self.export_txt_requested.emit(False))
         self._action_export_txt_ts.triggered.connect(lambda: self.export_txt_requested.emit(True))
+
+    def _on_language_combo_changed(self, index: int) -> None:
+        raw = self._language_combo.itemData(index)
+        if isinstance(raw, str) and raw.strip():
+            self._asr_language = raw.strip().lower()
+            self.asr_language_changed.emit(self._asr_language)
+
+    def current_asr_language(self) -> str:
+        raw = self._language_combo.currentData()
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip().lower()
+        return self._asr_language
+
+    def current_asr_prompt(self) -> str:
+        return self._asr_prompt
+
+    def set_asr_language(self, lang: str) -> None:
+        """Synchronize the quick language selector without emitting `asr_language_changed`."""
+        cleaned = lang.strip().lower() or "zh"
+        self._asr_language = cleaned
+        self._language_combo.blockSignals(True)
+        try:
+            idx = self._language_combo.findData(cleaned)
+            if idx < 0:
+                base_count = len(QUICK_ASR_LANGUAGE_OPTIONS)
+                while self._language_combo.count() > base_count:
+                    self._language_combo.removeItem(self._language_combo.count() - 1)
+                self._language_combo.addItem(cleaned, cleaned)
+                idx = self._language_combo.count() - 1
+            self._language_combo.setCurrentIndex(idx)
+        finally:
+            self._language_combo.blockSignals(False)
+
+    def set_asr_prompt(self, prompt: str) -> None:
+        """Synchronize session hotwords text & active badge indicator without re-emitting."""
+        self._asr_prompt = normalize_session_asr_prompt(prompt)
+        self._refresh_hotwords_button_visual()
+
+    def build_hotwords_dialog(self, parent: QWidget | None = None) -> AsrHotwordsDialog:
+        """Build a themed `AsrHotwordsDialog` bound to current prompt and active ASR engine."""
+        return AsrHotwordsDialog(
+            theme=self._theme,
+            initial_prompt=self._asr_prompt,
+            active_engine_key=self._active_engine_key,
+            active_model_id=self._active_model_id,
+            active_engine_label=self._active_engine_label,
+            parent=parent if parent is not None else self,
+        )
+
+    def open_hotwords_dialog(self) -> bool:
+        """Open lightweight modal dialog to edit session ASR hotwords; returns True if applied."""
+        dlg = self.build_hotwords_dialog(self)
+        if dlg.exec() != int(QDialog.DialogCode.Accepted):
+            return False
+        updated = dlg.prompt_text()
+        self.set_asr_prompt(updated)
+        self.asr_prompt_changed.emit(updated)
+        return True
+
+    def _refresh_hotwords_button_visual(self) -> None:
+        has_prompt = bool(self._asr_prompt)
+        is_whisper_torch = _is_whisper_torch_active(
+            self._active_engine_key,
+            self._active_model_id,
+            self._active_engine_label,
+        )
+        self._hotwords_btn.setText("热词•" if has_prompt else "热词")
+        self._hotwords_btn.setProperty("active", has_prompt)
+        self._hotwords_btn.setProperty("promptSkipped", is_whisper_torch)
+
+        tip_lines: list[str] = []
+        if has_prompt:
+            preview = self._asr_prompt.replace("\n", " ")
+            if len(preview) > 48:
+                preview = preview[:48] + "…"
+            tip_lines.append(f"已设置本次识别热词（{len(self._asr_prompt)} 字）：{preview}")
+            self._hotwords_btn.setAccessibleName(f"本次识别热词已设置（{len(self._asr_prompt)} 字），点击编辑")
+        else:
+            tip_lines.append("编辑本次识别热词 / 术语提示（角色名、声优名与专有名词）")
+            self._hotwords_btn.setAccessibleName("编辑本次识别热词与术语提示")
+
+        if is_whisper_torch:
+            tip_lines.append("提示：当前引擎为 Anime-Whisper，为防幻觉转写时将自动跳过热词提示。")
+        self._hotwords_btn.setToolTip("\n".join(tip_lines))
+        repolish_widget(self._hotwords_btn)
+        self._hotwords_btn.updateGeometry()
 
     def _on_slider_pressed(self) -> None:
         self._is_scrubbing = True
@@ -521,6 +954,7 @@ class SubtitleControlBar(QFrame):
         self._transcribe_btn.setAccessibleName("取消当前 AI 字幕识别" if self._is_transcribing else "开始 AI 字幕识别")
         self._transcribe_btn.setProperty("transcribing", self._is_transcribing)
         repolish_widget(self._transcribe_btn)
+        self._transcribe_btn.updateGeometry()
 
     def set_readiness(
         self,
@@ -530,6 +964,7 @@ class SubtitleControlBar(QFrame):
         active_model_label: str = "",
         active_engine_label: str = "",
         active_model_id: str = "",
+        active_engine_key: str = "",
     ) -> None:
         show_missing = (not allow_injected_gateway) and (not readiness.is_asr_ready)
         self._missing_deps_btn.setVisible(show_missing)
@@ -543,6 +978,10 @@ class SubtitleControlBar(QFrame):
         model_name = (readiness.active_asr_display_name or active_model_label).strip()
         engine_name = (readiness.active_asr_engine or active_engine_label).strip()
         model_id = (readiness.active_asr_model_id or active_model_id).strip()
+        self._active_engine_key = active_engine_key.strip()
+        self._active_model_id = model_id
+        self._active_engine_label = engine_name
+
         if model_name:
             compact = compact_asr_model_label(model_name, model_id=model_id)
             self._asr_model_label.set_full_text(compact)
@@ -562,10 +1001,12 @@ class SubtitleControlBar(QFrame):
         else:
             self._asr_model_label.set_full_text("")
             self._asr_model_label.setVisible(False)
+        self._refresh_hotwords_button_visual()
 
 
 __all__ = [
     "CONTROL_BAR_HEIGHT",
+    "AsrHotwordsDialog",
     "SubtitleControlBar",
     "compact_asr_model_label",
 ]

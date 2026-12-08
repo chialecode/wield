@@ -29,6 +29,7 @@ class AsrEngineKind(StrEnum):
     QWEN3_ASR = "qwen3_asr"
     QWEN3_ASR_TORCH = "qwen3_asr_torch"
     WHISPER = "whisper"
+    WHISPER_TORCH = "whisper_torch"
     TRANSDUCER = "transducer"
     COHERE_TRANSCRIBE = "cohere_transcribe"
 
@@ -373,6 +374,7 @@ class AsrJobRequest:
     vad_enabled: bool = True
     use_forced_aligner: bool = True
     aligner_model_id: str = ""
+    prompt: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -384,11 +386,13 @@ class AsrJobRequest:
             "vad_enabled": self.vad_enabled,
             "use_forced_aligner": self.use_forced_aligner,
             "aligner_model_id": self.aligner_model_id,
+            "prompt": self.prompt,
         }
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, object]) -> AsrJobRequest:
         raw_aligner_id = payload.get("aligner_model_id")
+        raw_prompt = payload.get("prompt")
         return cls(
             job_id=str(payload.get("job_id", "")),
             media_path=str(payload.get("media_path", "")),
@@ -398,6 +402,7 @@ class AsrJobRequest:
             vad_enabled=_coerce_bool(payload.get("vad_enabled"), True),
             use_forced_aligner=_coerce_bool(payload.get("use_forced_aligner"), True),
             aligner_model_id="" if raw_aligner_id is None else str(raw_aligner_id),
+            prompt="" if raw_prompt is None else str(raw_prompt),
         )
 
 

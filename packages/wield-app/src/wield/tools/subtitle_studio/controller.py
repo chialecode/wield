@@ -82,6 +82,22 @@ SPEED_PRESETS: tuple[float, ...] = (0.75, 1.0, 1.25, 1.5, 2.0, 3.0)
 DEFAULT_STEP_MS = 5_000
 SEEK_GUARD_WINDOW_SEC = 0.65
 SEEK_GUARD_TOLERANCE_MS = 1_500
+MAX_ASR_PROMPT_CHARS = 4096
+
+QUICK_ASR_LANGUAGE_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("auto", "自动"),
+    ("zh", "中文"),
+    ("ja", "日语"),
+    ("en", "英语"),
+)
+
+PROMPT_CAPABLE_ASR_ENGINES: frozenset[str] = frozenset({AsrEngineKind.QWEN3_ASR_TORCH.value})
+_TORCH_CUDA_ASR_ENGINES: frozenset[str] = frozenset(
+    {
+        AsrEngineKind.QWEN3_ASR_TORCH.value,
+        AsrEngineKind.WHISPER_TORCH.value,
+    }
+)
 
 DEFAULT_MODEL_ID_BY_ENGINE: dict[AsrEngineKind, str] = {
     AsrEngineKind.SENSEVOICE: "sensevoice-small-int8",
@@ -92,6 +108,7 @@ DEFAULT_MODEL_ID_BY_ENGINE: dict[AsrEngineKind, str] = {
     AsrEngineKind.QWEN3_ASR: "qwen3-asr-0.6b-int8",
     AsrEngineKind.QWEN3_ASR_TORCH: "qwen3-asr-1.7b-hf",
     AsrEngineKind.WHISPER: "whisper-large-v3-turbo-int8",
+    AsrEngineKind.WHISPER_TORCH: "anime-whisper-hf",
     AsrEngineKind.TRANSDUCER: "",
     AsrEngineKind.COHERE_TRANSCRIBE: "",
 }
@@ -105,6 +122,7 @@ ASR_ENGINE_DISPLAY_NAMES: dict[str, str] = {
     AsrEngineKind.QWEN3_ASR.value: "Qwen3-ASR",
     AsrEngineKind.QWEN3_ASR_TORCH.value: "Qwen3-ASR (PyTorch CUDA)",
     AsrEngineKind.WHISPER.value: "Whisper",
+    AsrEngineKind.WHISPER_TORCH.value: "Whisper (PyTorch CUDA)",
     AsrEngineKind.TRANSDUCER.value: "Transducer",
     AsrEngineKind.COHERE_TRANSCRIBE.value: "Cohere Transcribe",
 }
@@ -116,6 +134,7 @@ _CURATED_SHORT_ASR_LABELS: dict[str, str] = {
     "funasr-nano-int8": "Fun-ASR-Nano INT8",
     "qwen3-asr-0.6b-int8": "Qwen3-ASR 0.6B INT8",
     "qwen3-asr-1.7b-hf": "Qwen3-ASR-1.7B (PyTorch CUDA)",
+    "anime-whisper-hf": "Anime-Whisper (PyTorch CUDA)",
     "paraformer-zh-int8": "Paraformer-zh INT8",
     "whisper-large-v3-turbo-int8": "Whisper Turbo INT8",
 }
@@ -126,7 +145,18 @@ _MISSING_ASR_DEP_LABELS_ZH: dict[str, str] = {
     "asr-env-cpu": "隔离 ASR CPU 环境 (envs/asr-cpu)",
     "asr-env-torch-cuda": "隔离 ASR PyTorch CUDA 环境 (envs/asr-torch-cuda)",
     "qwen3-asr-1.7b-hf": "Qwen3-ASR-1.7B 模型 (qwen3-asr-1.7b-hf)",
+    "anime-whisper-hf": "Anime-Whisper 模型 (anime-whisper-hf)",
 }
+
+
+def normalize_session_asr_prompt(raw: str | None) -> str:
+    """Normalize session ASR hotword prompt (strip NUL/outer whitespace, bound <= 4096 chars)."""
+    if raw is None:
+        return ""
+    cleaned = str(raw).replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if len(cleaned) > MAX_ASR_PROMPT_CHARS:
+        cleaned = cleaned[:MAX_ASR_PROMPT_CHARS].strip()
+    return cleaned
 
 
 def asr_engine_display_name(engine: AsrEngineKind | str) -> str:
@@ -552,10 +582,10 @@ def inspect_studio_dependencies(
     *,
     search_system_path: bool = False,
 ) -> DependencyReadiness:
-    """Inspect local availability of `mpv`, `ffmpeg`, VAD, configured ASR model (all 10 engines), and isolated env."""
+    """Inspect local availability of `mpv`, `ffmpeg`, VAD, configured ASR model (all 11 engines), and isolated env."""
     model_id, display_name, engine_label = describe_active_asr_model(config)
     missing_model_label = model_id or f"{config.asr.default_engine}-model"
-    default_uses_torch_cuda = config.asr.default_engine.strip().lower() == AsrEngineKind.QWEN3_ASR_TORCH.value
+    default_uses_torch_cuda = config.asr.default_engine.strip().lower() in _TORCH_CUDA_ASR_ENGINES
 
     if paths is None:
         default_env_id = "asr-env-torch-cuda" if default_uses_torch_cuda else "asr-env-cpu"
@@ -604,7 +634,7 @@ def inspect_studio_dependencies(
             pass
 
     effective_engine = (candidate_engine or config.asr.default_engine).strip().lower()
-    uses_torch_cuda_env = effective_engine == AsrEngineKind.QWEN3_ASR_TORCH.value
+    uses_torch_cuda_env = effective_engine in _TORCH_CUDA_ASR_ENGINES
     required_env_asset_id = "asr-env-torch-cuda" if uses_torch_cuda_env else "asr-env-cpu"
     required_env_dir = effective_paths.envs / ("asr-torch-cuda" if uses_torch_cuda_env else "asr-cpu")
     asr_env_python = _resolve_isolated_env_python(required_env_dir)
@@ -896,6 +926,8 @@ class SubtitleStudioController:
         self._active_asr_media_key: str | None = None
         self._active_asr_engine: AsrEngineKind = self._default_engine()
         self._active_asr_model_id: str = self._default_model_id(self._active_asr_engine)
+        self._asr_language_override: str | None = None
+        self._asr_prompt: str = ""
         self._asr_queue: list[str] = []
         self._job_media_keys: dict[str, str] = {}
         self._asr_state = AsrStateSnapshot()
@@ -914,6 +946,7 @@ class SubtitleStudioController:
         self._playback_listeners: list[Callable[[PlaybackSnapshot, int, TranscriptSegment | None], None]] = []
         self._segment_appended_listeners: list[Callable[[str, TranscriptSegment, float, int, int], None]] = []
         self._asr_state_listeners: list[Callable[[AsrStateSnapshot], None]] = []
+        self._asr_options_listeners: list[Callable[[str, str], None]] = []
         self._error_listeners: list[Callable[[str], None]] = []
 
         self._unsubscribe_player = self._player.add_listener(self._on_player_snapshot)
@@ -989,6 +1022,26 @@ class SubtitleStudioController:
             return self._asr_state
 
     @property
+    def asr_language_override(self) -> str | None:
+        """Per-session source language override (`None` follows global `config.asr.language`)."""
+        with self._lock:
+            return self._asr_language_override
+
+    @property
+    def effective_asr_language(self) -> str:
+        """Active source language forwarded to L1 ASR jobs (session override or global config)."""
+        with self._lock:
+            if self._asr_language_override:
+                return self._asr_language_override
+            return self._config.asr.language.strip() or "zh"
+
+    @property
+    def asr_prompt(self) -> str:
+        """Per-session ASR hotwords / glossary context prompt forwarded to prompt-capable engines."""
+        with self._lock:
+            return self._asr_prompt
+
+    @property
     def last_error(self) -> str:
         with self._lock:
             return self._last_error
@@ -1043,6 +1096,10 @@ class SubtitleStudioController:
     def add_asr_state_listener(self, cb: Callable[[AsrStateSnapshot], None]) -> None:
         self._asr_state_listeners.append(cb)
 
+    def add_asr_options_listener(self, cb: Callable[[str, str], None]) -> None:
+        """Subscribe to `(effective_language, prompt)` updates triggered by UI or glossary hub."""
+        self._asr_options_listeners.append(cb)
+
     def add_error_listener(self, cb: Callable[[str], None]) -> None:
         self._error_listeners.append(cb)
 
@@ -1068,6 +1125,30 @@ class SubtitleStudioController:
         for cb in list(self._asr_state_listeners):
             cb(snap)
 
+    def _emit_asr_options(self) -> None:
+        with self._lock:
+            lang = self._asr_language_override or (self._config.asr.language.strip() or "zh")
+            prompt = self._asr_prompt
+        for cb in list(self._asr_options_listeners):
+            cb(lang, prompt)
+
+    def set_asr_language(self, lang: str | None) -> str:
+        """Set per-session source language override (`None`/empty resets to global setting)."""
+        cleaned = "" if lang is None else str(lang).strip().lower()
+        with self._lock:
+            self._asr_language_override = cleaned or None
+            effective = self._asr_language_override or (self._config.asr.language.strip() or "zh")
+        self._emit_asr_options()
+        return effective
+
+    def set_asr_prompt(self, prompt: str | None) -> str:
+        """Set per-session ASR hotwords / glossary prompt (normalized, bounded <= 4096 chars)."""
+        cleaned = normalize_session_asr_prompt(prompt)
+        with self._lock:
+            self._asr_prompt = cleaned
+        self._emit_asr_options()
+        return cleaned
+
     # ------------------------------------------------------------------
     # Dependency Readiness & Config Helpers
     # ------------------------------------------------------------------
@@ -1076,6 +1157,10 @@ class SubtitleStudioController:
         if self._readiness_checker is not None:
             return self._readiness_checker()
         return inspect_studio_dependencies(self._paths, self._config)
+
+    def check_asr_dependencies(self) -> DependencyReadiness:
+        """Inspect playback & ASR dependency readiness (including `whisper_torch` CUDA env)."""
+        return self.check_readiness()
 
     def active_asr_summary(self) -> tuple[str, str, str]:
         """Return `(model_id, display_name, engine_label)` for the active configured ASR model."""
@@ -1656,6 +1741,8 @@ class SubtitleStudioController:
         *,
         engine: AsrEngineKind | None = None,
         model_id: str | None = None,
+        language: str | None = None,
+        prompt: str | None = None,
         start_sse: bool = True,
     ) -> str | None:
         """Submit an offline ASR job to the L1 gateway for `media_key` (or active media)."""
@@ -1718,14 +1805,19 @@ class SubtitleStudioController:
                 cb(reloaded_current[0], reloaded_current[1], [])
 
         client = self._ensure_gateway_client()
+        eff_language = (
+            language.strip().lower() if language is not None and language.strip() else self.effective_asr_language
+        )
+        eff_prompt = normalize_session_asr_prompt(prompt) if prompt is not None else self.asr_prompt
         req = AsrJobRequest(
             job_id=job_id,
             media_path=str(media_path),
-            language=self._config.asr.language or "zh",
+            language=eff_language or "zh",
             engine=eff_engine,
             model_id=eff_model_id,
             vad_enabled=bool(self._config.asr.vad_enabled),
             use_forced_aligner=bool(self._config.asr.use_forced_aligner),
+            prompt=eff_prompt,
         )
         try:
             progress = client.submit_asr_job(req, media_key=target_key)
@@ -2058,6 +2150,9 @@ __all__ = [
     "DependencyReadiness",
     "ExportFormat",
     "HttpAsrGatewayClient",
+    "MAX_ASR_PROMPT_CHARS",
+    "PROMPT_CAPABLE_ASR_ENGINES",
+    "QUICK_ASR_LANGUAGE_OPTIONS",
     "SEEK_GUARD_TOLERANCE_MS",
     "SEEK_GUARD_WINDOW_SEC",
     "SPEED_PRESETS",
@@ -2073,6 +2168,7 @@ __all__ = [
     "format_missing_asr_dependency_zh",
     "format_time_hms",
     "inspect_studio_dependencies",
+    "normalize_session_asr_prompt",
     "parse_sse_lines",
     "resolve_media_store_db_path",
     "reveal_path_in_file_manager",

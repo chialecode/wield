@@ -56,6 +56,7 @@ DEFAULT_MODEL_ID_BY_ENGINE: Mapping[AsrEngineKind, str] = {
     AsrEngineKind.QWEN3_ASR: "qwen3-asr-0.6b-int8",
     AsrEngineKind.QWEN3_ASR_TORCH: "qwen3-asr-1.7b-hf",
     AsrEngineKind.WHISPER: "whisper-large-v3-turbo-int8",
+    AsrEngineKind.WHISPER_TORCH: "anime-whisper-hf",
     AsrEngineKind.TRANSDUCER: "",
     AsrEngineKind.COHERE_TRANSCRIBE: "",
 }
@@ -66,8 +67,17 @@ QWEN3_TORCH_VRAM_NO_ALIGNER_MIB = 5120.0
 QWEN3_TORCH_VRAM_WITH_ALIGNER_MIB = 7168.0
 QWEN3_TORCH_BASE_MIN_AVAIL_MIB = 5200.0
 QWEN3_TORCH_ALIGNER_MIN_AVAIL_MIB = 7200.0
+WHISPER_TORCH_VRAM_MIB = 3072.0
 DEFAULT_ASR_LINE_TIMEOUT_SEC = 30.0
 QWEN3_TORCH_LOAD_TIMEOUT_SEC = 120.0
+MAX_ASR_PROMPT_CHARS = 4096
+PROMPT_CAPABLE_ASR_ENGINES: frozenset[AsrEngineKind] = frozenset({AsrEngineKind.QWEN3_ASR_TORCH})
+_TORCH_CUDA_ASR_ENGINES: frozenset[AsrEngineKind] = frozenset(
+    {
+        AsrEngineKind.QWEN3_ASR_TORCH,
+        AsrEngineKind.WHISPER_TORCH,
+    }
+)
 _MAX_LOGGED_STDERR_CHARS = 4000
 _ASR_WORKER_OFFLINE_ENV: Mapping[str, str] = {
     "HF_HUB_OFFLINE": "1",
@@ -76,6 +86,18 @@ _ASR_WORKER_OFFLINE_ENV: Mapping[str, str] = {
 }
 
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def normalize_asr_prompt(raw: str | None) -> str:
+    """Normalize an optional ASR hotword/context prompt (stripped, NUL-free, bounded <= 4096 chars)."""
+    if raw is None:
+        return ""
+    if "\x00" in raw:
+        raise ValueError("ASR prompt must not contain NUL bytes")
+    cleaned = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if len(cleaned) > MAX_ASR_PROMPT_CHARS:
+        cleaned = cleaned[:MAX_ASR_PROMPT_CHARS].strip()
+    return cleaned
 
 
 def _is_hf_safetensors_dir(directory: Path) -> bool:
@@ -218,8 +240,8 @@ class SubprocessAsrWorkerRunner:
         self._qwen3_load_timeout_sec = float(qwen3_load_timeout_sec)
 
     def effective_startup_timeout_sec(self, request: AsrJobRequest) -> float:
-        """Return initial worker model-load timeout (`120s` default for PyTorch `qwen3_asr_torch`)."""
-        if request.engine == AsrEngineKind.QWEN3_ASR_TORCH:
+        """Return initial worker model-load timeout (`120s` default for PyTorch CUDA ASR engines)."""
+        if request.engine in _TORCH_CUDA_ASR_ENGINES:
             return max(self._line_timeout_sec, self._qwen3_load_timeout_sec)
         return self._line_timeout_sec
 
@@ -318,7 +340,7 @@ class SubprocessAsrWorkerRunner:
         return self._resolve_named_asr_dir(model_id, effective_overrides)
 
     def _resolve_env_name(self, request: AsrJobRequest) -> str:
-        if request.engine == AsrEngineKind.QWEN3_ASR_TORCH:
+        if request.engine in _TORCH_CUDA_ASR_ENGINES:
             return QWEN3_TORCH_ENV_NAME
         return self._env_name
 
@@ -385,6 +407,10 @@ class SubprocessAsrWorkerRunner:
             else:
                 # CPU-only or quiet headless environment without GPU telemetry: reserve 0 VRAM.
                 estimated_vram_mib = 0.0
+        elif request.engine == AsrEngineKind.WHISPER_TORCH:
+            vram_status = self._arbitrator.status_snapshot()
+            gpu_available = vram_status.telemetry.available and vram_status.budget.total_vram_mib > 0.0
+            estimated_vram_mib = WHISPER_TORCH_VRAM_MIB if gpu_available else 0.0
 
         worker_args: list[str] = [
             "--media",
@@ -402,10 +428,29 @@ class SubprocessAsrWorkerRunner:
             "--num-threads",
             str(num_threads),
         ]
-        if request.engine == AsrEngineKind.QWEN3_ASR_TORCH:
+        if request.engine in _TORCH_CUDA_ASR_ENGINES:
             worker_args.extend(["--device", "auto"])
-            if aligner_dir is not None:
+            if request.engine == AsrEngineKind.QWEN3_ASR_TORCH and aligner_dir is not None:
                 worker_args.extend(["--aligner-dir", str(aligner_dir)])
+        cleaned_prompt = normalize_asr_prompt(request.prompt)
+        if cleaned_prompt:
+            if request.engine in PROMPT_CAPABLE_ASR_ENGINES:
+                worker_args.extend(["--prompt", cleaned_prompt])
+            elif request.engine == AsrEngineKind.WHISPER_TORCH:
+                logger.info(
+                    "Skipping user ASR prompt for whisper_torch (job_id=%s, model_id=%s) "
+                    "to prevent anime-whisper hallucination degradation.",
+                    request.job_id,
+                    model_id,
+                )
+            else:
+                logger.info(
+                    "Skipping user ASR prompt for engine=%s (job_id=%s, model_id=%s): "
+                    "engine does not support context prompts.",
+                    request.engine.value,
+                    request.job_id,
+                    model_id,
+                )
         if request.vad_enabled:
             worker_args.extend(["--vad-model", str(self._resolve_vad_model(overrides))])
         else:
@@ -658,6 +703,7 @@ class AsrService:
             raise FileExistsError(f"ASR job_id {job_id!r} already exists")
 
         effective_model_id = request.model_id or DEFAULT_MODEL_ID_BY_ENGINE.get(request.engine, "sensevoice-small-int8")
+        normalized_prompt = normalize_asr_prompt(request.prompt)
         normalized_req = AsrJobRequest(
             job_id=job_id,
             media_path=request.media_path,
@@ -667,6 +713,7 @@ class AsrService:
             vad_enabled=request.vad_enabled,
             use_forced_aligner=request.use_forced_aligner,
             aligner_model_id=request.aligner_model_id,
+            prompt=normalized_prompt,
         )
         initial = AsrJobProgress(
             job_id=job_id,
