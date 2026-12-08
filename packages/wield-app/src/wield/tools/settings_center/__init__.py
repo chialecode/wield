@@ -9,7 +9,7 @@ without Qt GUI dependencies. Qt widgets are loaded lazily via PEP 562 `__getattr
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -22,10 +22,19 @@ from wield.core.config import (
     WieldConfig,
 )
 from wield.core.lifecycle import resolve_launcher_exe, resolve_runtime_version
+from wield.core.logging_setup import LogLevelFilter, LogSource, read_recent_logs
 from wield.core.paths import WieldPaths
-from wield.media.asset_catalog import MANAGED_ASSETS, OFFICIAL_HUGGINGFACE_BASE, validate_http_url
+from wield.media.asset_catalog import (
+    MANAGED_ASSETS,
+    OFFICIAL_HUGGINGFACE_BASE,
+    make_custom_hf_asset_spec,
+    resolve_asset_target_path,
+    validate_asr_model_dir,
+    validate_http_url,
+)
+from wield.media.downloader import AssetDownloader
 from wield.media.network import validate_proxy_url
-from wield.sdk.model_types import AssetKind
+from wield.sdk.model_types import AssetInstallStatus, AssetKind
 
 if TYPE_CHECKING:
     from wield.tools.settings_center.left_sidebar import (
@@ -34,7 +43,7 @@ if TYPE_CHECKING:
     from wield.tools.settings_center.module import SettingsCenterModule as SettingsCenterModule
     from wield.tools.settings_center.panel import SettingsCenterPanel as SettingsCenterPanel
 
-SettingsCategoryId = Literal["appearance", "storage", "network", "sources", "asr", "about"]
+SettingsCategoryId = Literal["appearance", "storage", "network", "sources", "asr", "logs", "about"]
 
 SETTINGS_CATEGORIES: tuple[tuple[SettingsCategoryId, str, str], ...] = (
     ("appearance", "外观与界面", "切换浅色、深色或跟随系统外观，并按需控制强调色风格"),
@@ -42,6 +51,7 @@ SETTINGS_CATEGORIES: tuple[tuple[SettingsCategoryId, str, str], ...] = (
     ("network", "网络与代理", "配置出站代理模式、绕过规则与连通性探测，严格服从纯离线隐私锁"),
     ("sources", "下载源与工具", "官方源直连策略、自定义端点覆写与本机外部工具路径"),
     ("asr", "语音识别（ASR）", "配置字幕工坊离线语音识别的默认模型、语言、静音检测与线程数"),
+    ("logs", "运行日志", "查看网关、ASR 与主程序运行日志，支持按来源、级别与关键词筛选"),
     ("about", "关于与许可", "查看版本通道摘要、MIT 许可证与第三方开源软件声明"),
 )
 
@@ -66,9 +76,16 @@ ASR_ENGINE_OPTIONS: tuple[tuple[AsrEngineName, str], ...] = (
     ("firered_asr2_aed", "FireRedASR2-AED INT8（高精度编解码）"),
     ("funasr_nano", "Fun-ASR-Nano INT8（方言与口语 LLM-ASR）"),
     ("qwen3_asr", "Qwen3-ASR 0.6B INT8（多语种与高速语流）"),
+    ("qwen3_asr_torch", "Qwen3-ASR-1.7B (PyTorch CUDA 旗舰)"),
     ("paraformer", "Paraformer-zh INT8（中文长播稳健）"),
     ("whisper", "Whisper Large-v3-Turbo INT8（多语种可选）"),
 )
+
+_COMPANION_ALIGNER_ENGINE = "qwen3_forced_aligner"
+
+_CURATED_ASR_OPTION_LABELS: dict[str, str] = {
+    "qwen3-asr-1.7b-hf": "Qwen3-ASR-1.7B (PyTorch CUDA 旗舰)",
+}
 
 ASR_LANGUAGE_PRESETS: tuple[str, ...] = ("zh", "auto", "en", "ja", "ko", "yue")
 
@@ -120,6 +137,8 @@ def parse_settings_category(category_id: str) -> SettingsCategoryId:
         return "sources"
     if category_id == "asr":
         return "asr"
+    if category_id == "logs":
+        return "logs"
     if category_id == "about":
         return "about"
     raise KeyError(f"Unknown settings category: {category_id!r}")
@@ -152,6 +171,8 @@ def parse_asr_engine(engine: str) -> AsrEngineName | None:
         return "funasr_nano"
     if cleaned == "qwen3_asr":
         return "qwen3_asr"
+    if cleaned == "qwen3_asr_torch":
+        return "qwen3_asr_torch"
     if cleaned == "whisper":
         return "whisper"
     if cleaned == "transducer":
@@ -308,24 +329,27 @@ def load_legal_documents(
 
 
 def list_asr_model_options(config: WieldConfig | None = None) -> tuple[AsrModelOption, ...]:
-    """Build the ordered list of selectable ASR models (all curated models + user HF models)."""
+    """Build the ordered list of selectable primary ASR models (excluding companion aligners)."""
     options: list[AsrModelOption] = []
     seen_ids: set[str] = set()
 
     for spec in MANAGED_ASSETS:
         if spec.kind != AssetKind.ASR_MODEL:
             continue
+        if spec.engine.strip().lower() == _COMPANION_ALIGNER_ENGINE:
+            continue
         engine = parse_asr_engine(spec.engine)
         if engine is None or spec.asset_id in seen_ids:
             continue
         seen_ids.add(spec.asset_id)
         suffix = " · 推荐" if spec.default_recommended else ""
+        display_name = _CURATED_ASR_OPTION_LABELS.get(spec.asset_id, spec.display_name)
         options.append(
             AsrModelOption(
                 model_id=spec.asset_id,
                 engine=engine,
-                display_name=spec.display_name,
-                label=f"{spec.display_name}{suffix}",
+                display_name=display_name,
+                label=f"{display_name}{suffix}",
                 is_custom=False,
                 hf_repo_id=spec.hf_repo_id,
             )
@@ -336,8 +360,91 @@ def list_asr_model_options(config: WieldConfig | None = None) -> tuple[AsrModelO
         asset_id = entry.asset_id.strip()
         if not asset_id or asset_id in seen_ids:
             continue
+        if entry.engine.strip().lower() == _COMPANION_ALIGNER_ENGINE:
+            continue
         engine = parse_asr_engine(entry.engine)
         if engine is None:
+            continue
+        seen_ids.add(asset_id)
+        repo_tag = f" · {entry.hf_repo_id}" if entry.hf_repo_id.strip() else ""
+        options.append(
+            AsrModelOption(
+                model_id=asset_id,
+                engine=engine,
+                display_name=entry.display_name,
+                label=f"{entry.display_name}（自定义 HF{repo_tag}）",
+                is_custom=True,
+                hf_repo_id=entry.hf_repo_id,
+            )
+        )
+
+    return tuple(options)
+
+
+def list_installed_asr_model_options(
+    paths: WieldPaths,
+    config: WieldConfig,
+) -> tuple[AsrModelOption, ...]:
+    """Return ONLY locally installed & weight-validated ASR models (curated + custom HF, excluding aligners)."""
+    effective_models = resolve_effective_models_dir(paths, config)
+    effective_paths = replace(paths, models=effective_models) if effective_models != paths.models else paths
+    downloader = AssetDownloader(
+        effective_paths,
+        privacy_lock=config.privacy_lock,
+        custom_download_urls=config.custom_download_urls,
+        custom_hf_endpoint=config.custom_hf_endpoint,
+        tool_paths=config.tool_paths,
+    )
+
+    options: list[AsrModelOption] = []
+    seen_ids: set[str] = set()
+
+    for spec in MANAGED_ASSETS:
+        if spec.kind != AssetKind.ASR_MODEL:
+            continue
+        if spec.engine.strip().lower() == _COMPANION_ALIGNER_ENGINE:
+            continue
+        engine = parse_asr_engine(spec.engine)
+        if engine is None or spec.asset_id in seen_ids:
+            continue
+        try:
+            status = downloader.inspect_asset(spec)
+            target_dir = (
+                Path(status.local_path) if status.local_path else resolve_asset_target_path(spec, effective_paths)
+            )
+        except (KeyError, ValueError, OSError):
+            continue
+        if status.status != AssetInstallStatus.INSTALLED or not validate_asr_model_dir(target_dir, engine):
+            continue
+        seen_ids.add(spec.asset_id)
+        suffix = " · 推荐" if spec.default_recommended else ""
+        display_name = _CURATED_ASR_OPTION_LABELS.get(spec.asset_id, spec.display_name)
+        options.append(
+            AsrModelOption(
+                model_id=spec.asset_id,
+                engine=engine,
+                display_name=display_name,
+                label=f"{display_name}{suffix}",
+                is_custom=False,
+                hf_repo_id=spec.hf_repo_id,
+            )
+        )
+
+    for entry in config.custom_asr_models:
+        asset_id = entry.asset_id.strip()
+        if not asset_id or asset_id in seen_ids:
+            continue
+        if entry.engine.strip().lower() == _COMPANION_ALIGNER_ENGINE:
+            continue
+        engine = parse_asr_engine(entry.engine)
+        if engine is None:
+            continue
+        try:
+            custom_spec = make_custom_hf_asset_spec(entry)
+            target_dir = resolve_asset_target_path(custom_spec, effective_paths)
+        except (ValueError, OSError):
+            continue
+        if not target_dir.is_dir() or not validate_asr_model_dir(target_dir, engine):
             continue
         seen_ids.add(asset_id)
         repo_tag = f" · {entry.hf_repo_id}" if entry.hf_repo_id.strip() else ""
@@ -423,6 +530,7 @@ def apply_settings_update(
     asr_model_id: str | None = None,
     asr_language: str | None = None,
     asr_vad_enabled: bool | None = None,
+    asr_use_forced_aligner: bool | None = None,
     asr_num_threads: int | None = None,
 ) -> WieldConfig:
     """Validate and atomically persist updated settings into `config.toml`."""
@@ -489,6 +597,11 @@ def apply_settings_update(
 
         if asr_model_id is not None:
             cleaned_mid = asr_model_id.strip()
+            if cleaned_mid and any(
+                spec.asset_id == cleaned_mid and spec.engine.strip().lower() == _COMPANION_ALIGNER_ENGINE
+                for spec in MANAGED_ASSETS
+            ):
+                raise ValueError(f"{cleaned_mid} 是可选配套对齐模型，不能设为默认主 ASR 模型。")
             inferred_engine = resolve_engine_for_model_id(cleaned_mid, custom_models=cfg.custom_asr_models)
             if cleaned_mid:
                 cfg.asr.default_model_id = cleaned_mid
@@ -518,6 +631,8 @@ def apply_settings_update(
             cfg.asr.language = asr_language.strip() or "zh"
         if asr_vad_enabled is not None:
             cfg.asr.vad_enabled = bool(asr_vad_enabled)
+        if asr_use_forced_aligner is not None:
+            cfg.asr.use_forced_aligner = bool(asr_use_forced_aligner)
         if asr_num_threads is not None:
             cfg.asr.num_threads = max(1, min(64, int(asr_num_threads)))
         return cfg
@@ -546,6 +661,8 @@ __all__ = [
     "ASR_LANGUAGE_PRESETS",
     "AsrModelOption",
     "LegalDocuments",
+    "LogLevelFilter",
+    "LogSource",
     "PROXY_MODE_OPTIONS",
     "PYSIDE6_REPO_URL",
     "QT_LGPL_SOURCE_URL",
@@ -562,11 +679,13 @@ __all__ = [
     "format_proxy_url_error_zh",
     "get_follow_system_accent",
     "list_asr_model_options",
+    "list_installed_asr_model_options",
     "load_legal_documents",
     "locate_legal_file",
     "parse_asr_engine",
     "parse_proxy_mode",
     "parse_settings_category",
+    "read_recent_logs",
     "resolve_connectivity_probe_url",
     "resolve_documents_dir",
     "resolve_effective_models_dir",

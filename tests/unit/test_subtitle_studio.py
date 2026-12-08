@@ -69,6 +69,7 @@ from wield.tools.subtitle_studio.controller import (
     status_display_label,
     status_symbol_glyph,
     step_speed,
+    validate_asr_model_dir,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -716,6 +717,89 @@ def test_dependency_readiness_supports_all_9_asr_engines_and_custom_hf_models(tm
     assert cohere_ready.asr_model_dir == cohere_dir.resolve()
     assert cohere_ready.active_asr_display_name == "Cohere Transcribe 14-Lang INT8"
     assert cohere_ready.active_asr_engine == "Cohere Transcribe"
+
+    # 10th engine: qwen3_asr_torch -> requires safetensors + config.json + tokenizer AND envs/asr-torch-cuda!
+    qwen3_torch_cfg = WieldConfig(asr=AsrConfig(default_engine="qwen3_asr_torch", default_model_id="qwen3-asr-1.7b-hf"))
+    qwen3_torch_dir = paths.models / "asr" / "qwen3-asr-1.7b-hf"
+
+    # validate_asr_model_dir rejects missing config, empty safetensors, or missing tokenizer
+    assert validate_asr_model_dir(qwen3_torch_dir, "qwen3_asr_torch") is False
+    qwen3_torch_dir.mkdir(parents=True, exist_ok=True)
+    (qwen3_torch_dir / "config.json").write_text('{"model_type": "qwen3_asr"}', encoding="utf-8")
+    (qwen3_torch_dir / "model.safetensors").write_bytes(b"")  # empty -> invalid!
+    (qwen3_torch_dir / "tokenizer.json").write_text('{"version": "1.0"}', encoding="utf-8")
+    assert validate_asr_model_dir(qwen3_torch_dir, "qwen3_asr_torch") is False
+
+    (qwen3_torch_dir / "model.safetensors").write_bytes(b"SAFETENSORS-BYTES")
+    assert validate_asr_model_dir(qwen3_torch_dir, "qwen3_asr_torch") is True
+
+    # Also accepts vocab.json when tokenizer.json is absent
+    (qwen3_torch_dir / "tokenizer.json").unlink()
+    assert validate_asr_model_dir(qwen3_torch_dir, "qwen3_asr_torch") is False
+    (qwen3_torch_dir / "vocab.json").write_text('{"a": 0}', encoding="utf-8")
+    assert validate_asr_model_dir(qwen3_torch_dir, "qwen3_asr_torch") is True
+
+    # Even though envs/asr-cpu is installed, qwen3_asr_torch requires envs/asr-torch-cuda!
+    missing_cuda_env = inspect_studio_dependencies(paths, qwen3_torch_cfg)
+    assert missing_cuda_env.is_asr_ready is False
+    assert missing_cuda_env.asr_model_dir == qwen3_torch_dir.resolve()
+    assert missing_cuda_env.asr_env_python is None
+    assert "asr-env-torch-cuda" in missing_cuda_env.missing_for_asr
+    assert "asr-env-cpu" not in missing_cuda_env.missing_for_asr
+    assert "隔离 ASR PyTorch CUDA 环境 (envs/asr-torch-cuda)" in missing_cuda_env.asr_readiness_hint
+
+    # Missing pyvenv.cfg inside envs/asr-torch-cuda stays not ready
+    torch_env_dir = paths.envs / "asr-torch-cuda"
+    torch_py_bin = torch_env_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    torch_py_bin.parent.mkdir(parents=True, exist_ok=True)
+    torch_py_bin.write_bytes(b"py-torch")
+    assert inspect_studio_dependencies(paths, qwen3_torch_cfg).is_asr_ready is False
+
+    # Adding pyvenv.cfg completes envs/asr-torch-cuda readiness!
+    (torch_env_dir / "pyvenv.cfg").write_text("home = .\n", encoding="utf-8")
+    qwen3_torch_ready = inspect_studio_dependencies(paths, qwen3_torch_cfg)
+    assert qwen3_torch_ready.is_asr_ready is True
+    assert qwen3_torch_ready.asr_env_python == torch_py_bin
+    assert qwen3_torch_ready.active_asr_display_name == "Qwen3-ASR-1.7B (PyTorch CUDA)"
+    assert qwen3_torch_ready.active_asr_engine == "Qwen3-ASR (PyTorch CUDA)"
+    assert qwen3_torch_ready.asr_readiness_hint == ""
+
+    # SubtitleStudioController propagates config.asr.use_forced_aligner in AsrJobRequest!
+    media_root = tmp_path / "qwen3_media"
+    media_root.mkdir()
+    sample_vid = media_root / "qwen3_align_test.mp4"
+    sample_vid.write_bytes(b"mp4")
+    store = MediaStore(":memory:")
+    store.scan_directory(media_root)
+    vid_key = compute_media_key(sample_vid)
+    fake_gw = _FakeAsrGatewayClient()
+    ctrl_true = SubtitleStudioController(
+        media_store=store,
+        config=WieldConfig(
+            asr=AsrConfig(
+                default_engine="qwen3_asr_torch",
+                default_model_id="qwen3-asr-1.7b-hf",
+                use_forced_aligner=True,
+            )
+        ),
+        paths=paths,
+        player=MockMediaPlayerBackend(),
+        gateway_client=fake_gw,
+    )
+    try:
+        assert ctrl_true.start_transcription(vid_key, start_sse=False) is not None
+        req_true = fake_gw.submitted[-1][0]
+        assert req_true.engine == AsrEngineKind.QWEN3_ASR_TORCH
+        assert req_true.model_id == "qwen3-asr-1.7b-hf"
+        assert req_true.use_forced_aligner is True
+
+        ctrl_true._config.asr.use_forced_aligner = False
+        assert ctrl_true.start_transcription(vid_key, start_sse=False) is not None
+        req_false = fake_gw.submitted[-1][0]
+        assert req_false.use_forced_aligner is False
+    finally:
+        ctrl_true.close()
+        store.close()
 
 
 def test_multithreaded_sse_streaming_and_background_player_snapshot_on_disk_db(
@@ -1708,6 +1792,38 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         qapp.processEvents()
         assert module.bottom_bar.missing_deps_button.isVisibleTo(module.bottom_bar) is True
         _assert_zero_row2_overlap("1280x800-firered-missing-deps")
+
+        # Qwen3-ASR-1.7B displays compact "Qwen3-1.7B" (full name + PyTorch CUDA in tooltip) with ZERO overlap!
+        module.controller._config.asr.default_engine = "qwen3_asr_torch"
+        module.controller._config.asr.default_model_id = "qwen3-asr-1.7b-hf"
+        module.refresh_readiness()
+        qapp.processEvents()
+        qapp.processEvents()
+        assert module.bottom_bar.asr_model_label.full_text() == "Qwen3-1.7B"
+        assert module.bottom_bar.asr_model_label.text().startswith("Qwen3")
+        qwen_lbl = module.bottom_bar.asr_model_label
+        assert qwen_lbl.fontMetrics().horizontalAdvance(qwen_lbl.text()) <= qwen_lbl.contentsRect().width() + 1
+        qwen_tip = qwen_lbl.toolTip()
+        assert "Qwen3-ASR-1.7B" in qwen_tip and "PyTorch CUDA" in qwen_tip
+        _assert_zero_row2_overlap("1280x800-qwen3-1.7b-ready")
+
+        module.bottom_bar.set_readiness(
+            DependencyReadiness(
+                missing_for_asr=("asr-env-torch-cuda",),
+                active_asr_display_name="Qwen3-ASR-1.7B (PyTorch CUDA)",
+                active_asr_engine="Qwen3-ASR (PyTorch CUDA)",
+                active_asr_model_id="qwen3-asr-1.7b-hf",
+                asr_readiness_hint=(
+                    "缺少：隔离 ASR PyTorch CUDA 环境 (envs/asr-torch-cuda)；请前往「模型与组件中心」安装。"
+                ),
+            ),
+            allow_injected_gateway=False,
+        )
+        qapp.processEvents()
+        qapp.processEvents()
+        assert module.bottom_bar.missing_deps_button.isVisibleTo(module.bottom_bar) is True
+        assert "隔离 ASR PyTorch CUDA 环境 (envs/asr-torch-cuda)" in module.bottom_bar.missing_deps_button.toolTip()
+        _assert_zero_row2_overlap("1280x800-qwen3-1.7b-missing-deps")
         module.refresh_readiness()
         qapp.processEvents()
 
@@ -2074,6 +2190,16 @@ def test_long_subtitle_timeline_click_and_seek_zero_upward_jump(qapp, tmp_path: 
         qapp.processEvents()
         assert sidebar.follow_detached is False
         assert vp.rect().intersects(view.visualRect(idx_350))
+
+        # Issue #52: Error notice in SubtitlePlayerPanel shows "查看日志" ghost button routing to "settings_center:logs"
+        routed_targets: list[str] = []
+        module.open_module_requested.connect(routed_targets.append)
+        module._on_error_occurred("ASR 转写失败：请检查本地运行日志")
+        qapp.processEvents()
+        assert module.main_widget.notice_logs_button.isVisibleTo(module.main_widget) is True
+        module.main_widget.notice_logs_button.click()
+        qapp.processEvents()
+        assert routed_targets == ["settings_center:logs"]
     finally:
         module.close()
         win.close()

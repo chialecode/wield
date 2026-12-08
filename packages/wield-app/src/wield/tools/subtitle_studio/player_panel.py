@@ -339,6 +339,10 @@ class SubtitlePlayerPanel(QWidget):
         return self._missing_mpv_btn
 
     @property
+    def notice_logs_button(self) -> QPushButton:
+        return self._notice_logs_btn
+
+    @property
     def caption_text_label(self) -> QLabel:
         return self._caption_text
 
@@ -407,6 +411,16 @@ class SubtitlePlayerPanel(QWidget):
         self._notice_action_btn.setToolTip("切换到模型与组件下载管理页")
         self._notice_action_btn.clicked.connect(lambda: self.open_module_requested.emit("model_hub"))
         notice_layout.addWidget(self._notice_action_btn, 0)
+
+        self._notice_logs_btn = QPushButton("查看日志", self._notice_bar)
+        self._notice_logs_btn.setObjectName("SubtitleGhostButton")
+        self._notice_logs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._notice_logs_btn.setMinimumSize(32, 32)
+        self._notice_logs_btn.setAccessibleName("查看运行日志")
+        self._notice_logs_btn.setToolTip("前往设置中的运行日志页面排查详细错误信息")
+        self._notice_logs_btn.clicked.connect(lambda: self.open_module_requested.emit("settings_center:logs"))
+        self._notice_logs_btn.setVisible(False)
+        notice_layout.addWidget(self._notice_logs_btn, 0)
         layout.addWidget(self._notice_bar)
 
         # ---- Video Viewport Stack (Native mpv Surface vs Missing mpv Empty State) ----
@@ -513,15 +527,24 @@ class SubtitlePlayerPanel(QWidget):
         else:
             self._viewport_stack.setCurrentWidget(self._video_surface)
 
-    def set_notice(self, message: str, *, show_model_hub_button: bool = False) -> None:
+    def set_notice(
+        self,
+        message: str,
+        *,
+        show_model_hub_button: bool = False,
+        show_logs_button: bool = False,
+    ) -> None:
         cleaned = message.strip()
         self._notice_bar.setVisible(bool(cleaned))
         self._notice_label.setText(cleaned)
         self._notice_action_btn.setVisible(show_model_hub_button)
+        self._notice_logs_btn.setVisible(show_logs_button)
 
     def clear_notice(self) -> None:
         self._notice_bar.setVisible(False)
         self._notice_label.setText("")
+        self._notice_action_btn.setVisible(False)
+        self._notice_logs_btn.setVisible(False)
 
     def set_media_entry(self, entry: MediaFileEntry | None) -> None:
         self._current_entry = entry

@@ -25,6 +25,7 @@ from wield.tools.subtitle_studio.controller import (
     SPEED_PRESETS,
     AsrStateSnapshot,
     DependencyReadiness,
+    format_missing_asr_dependency_zh,
     format_time_hms,
 )
 from wield.ui_kit.theme import WieldTheme
@@ -37,6 +38,7 @@ _COMPACT_ASR_LABEL_BY_ID: dict[str, str] = {
     "firered-asr2-aed-int8": "FireRed2-AED",
     "funasr-nano-int8": "Fun-ASR-Nano",
     "qwen3-asr-0.6b-int8": "Qwen3-ASR",
+    "qwen3-asr-1.7b-hf": "Qwen3-1.7B",
     "sensevoice-small-int8": "SenseVoice",
     "paraformer-zh-int8": "Paraformer",
     "whisper-large-v3-turbo-int8": "Whisper",
@@ -46,6 +48,8 @@ _COMPACT_ASR_LABEL_BY_PREFIX: tuple[tuple[str, str], ...] = (
     ("fireredasr2-ctc", "FireRed2-CTC"),
     ("fireredasr2-aed", "FireRed2-AED"),
     ("fun-asr-nano", "Fun-ASR-Nano"),
+    ("qwen3-asr-1.7b", "Qwen3-1.7B"),
+    ("qwen3-asr 1.7b", "Qwen3-1.7B"),
     ("qwen3-asr", "Qwen3-ASR"),
     ("sensevoice", "SenseVoice"),
     ("paraformer", "Paraformer"),
@@ -530,8 +534,11 @@ class SubtitleControlBar(QFrame):
         show_missing = (not allow_injected_gateway) and (not readiness.is_asr_ready)
         self._missing_deps_btn.setVisible(show_missing)
         if show_missing:
-            missing_str = "、".join(readiness.missing_for_asr)
-            self._missing_deps_btn.setToolTip(f"缺少识别依赖：{missing_str}；点击前往模型与组件中心安装")
+            if readiness.asr_readiness_hint:
+                self._missing_deps_btn.setToolTip(readiness.asr_readiness_hint)
+            else:
+                missing_str = "、".join(format_missing_asr_dependency_zh(item) for item in readiness.missing_for_asr)
+                self._missing_deps_btn.setToolTip(f"缺少识别依赖：{missing_str}；点击前往模型与组件中心安装")
 
         model_name = (readiness.active_asr_display_name or active_model_label).strip()
         engine_name = (readiness.active_asr_engine or active_engine_label).strip()

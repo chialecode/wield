@@ -28,6 +28,7 @@ import sys
 import time
 from typing import Any
 
+from wield.core.logging_setup import close_app_logging, configure_app_logging
 from wield.core.paths import Channel, WieldPaths, atomic_write_text, resolve_paths
 from wield.version import __version__
 
@@ -1013,6 +1014,7 @@ def run_gui_app(
 
     set_process_aumid(channel_aumid(paths.channel))
     paths.ensure_dirs()
+    configure_app_logging(paths.logs)
 
     configure_qt_application_attributes()
     from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
@@ -1169,4 +1171,5 @@ def run_gui_app(
                 shell_obj.close_all(shutdown_gateway=False)
             server.stop()
             clear_runtime_state_on_exit(paths, pid=pid, launcher_pid=launcher_pid)
+        close_app_logging()
         mutex.release()

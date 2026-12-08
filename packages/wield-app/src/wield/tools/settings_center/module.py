@@ -10,6 +10,7 @@ from wield.core.paths import WieldPaths
 from wield.tools.settings_center import LegalDocuments, SettingsCategoryId, parse_settings_category
 from wield.tools.settings_center.left_sidebar import SettingsCenterLeftSidebar
 from wield.tools.settings_center.panel import (
+    ClipboardWriter,
     ConnectivityTester,
     DirectoryOpener,
     DirPicker,
@@ -28,6 +29,7 @@ class SettingsCenterModule(QObject):
     theme_mode_changed = Signal(str)
     config_changed = Signal(object)
     category_changed = Signal(str)
+    open_module_requested = Signal(str)
 
     def __init__(
         self,
@@ -41,6 +43,7 @@ class SettingsCenterModule(QObject):
         file_picker: FilePicker | None = None,
         dir_picker: DirPicker | None = None,
         directory_opener: DirectoryOpener | None = None,
+        clipboard_writer: ClipboardWriter | None = None,
         system_proxy_detector: SystemProxyDetector | None = None,
         connectivity_tester: ConnectivityTester | None = None,
         connectivity_transport: httpx.BaseTransport | None = None,
@@ -58,6 +61,7 @@ class SettingsCenterModule(QObject):
             file_picker=file_picker,
             dir_picker=dir_picker,
             directory_opener=directory_opener,
+            clipboard_writer=clipboard_writer,
             system_proxy_detector=system_proxy_detector,
             connectivity_tester=connectivity_tester,
             connectivity_transport=connectivity_transport,
@@ -66,6 +70,7 @@ class SettingsCenterModule(QObject):
         self._panel.category_changed.connect(self._on_panel_category_changed)
         self._panel.theme_mode_changed.connect(self.theme_mode_changed.emit)
         self._panel.config_changed.connect(self.config_changed.emit)
+        self._panel.open_module_requested.connect(self.open_module_requested.emit)
 
     @property
     def left_sidebar(self) -> SettingsCenterLeftSidebar:

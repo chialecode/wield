@@ -65,6 +65,7 @@ class RuntimeConfigOverrides:
     models_dir: Path | None = None
     ffmpeg_path: Path | None = None
     asr_num_threads: int | None = None
+    use_forced_aligner: bool | None = None
     privacy_lock: bool | None = None
     custom_asr_targets: Mapping[str, str] = field(default_factory=dict)
 
@@ -97,11 +98,15 @@ def read_runtime_config_overrides(config_file: Path | None) -> RuntimeConfigOver
             ffmpeg_path = Path(raw_ffmpeg.strip()).expanduser().resolve()
 
     asr_num_threads: int | None = None
+    use_forced_aligner: bool | None = None
     raw_asr = parsed.get("asr")
     if isinstance(raw_asr, dict):
         raw_threads = raw_asr.get("num_threads")
         if isinstance(raw_threads, int) and not isinstance(raw_threads, bool) and 1 <= raw_threads <= 64:
             asr_num_threads = raw_threads
+        raw_aligner = raw_asr.get("use_forced_aligner")
+        if isinstance(raw_aligner, bool):
+            use_forced_aligner = raw_aligner
 
     privacy_lock: bool | None = None
     raw_privacy = parsed.get("privacy_lock")
@@ -129,6 +134,7 @@ def read_runtime_config_overrides(config_file: Path | None) -> RuntimeConfigOver
         models_dir=models_dir,
         ffmpeg_path=ffmpeg_path,
         asr_num_threads=asr_num_threads,
+        use_forced_aligner=use_forced_aligner,
         privacy_lock=privacy_lock,
         custom_asr_targets=custom_asr_targets,
     )

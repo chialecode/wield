@@ -1,9 +1,10 @@
 """Isolated component venv manager (`envs/asr-*`) with `<1ms` atomic `pyvenv.cfg` self-heal.
 
 Architecture rules:
-- Manages isolated Python 3.12 worker environments (`envs/asr-cpu`, `envs/asr-cuda`) via `uv`.
-- Strictly blocks forbidden GPL/contaminated packages (`av`, `faster-whisper`, mixed ORT, etc.).
+- Manages isolated Python 3.12 worker environments (`envs/asr-cpu`, `envs/asr-cuda`, `envs/asr-torch-cuda`) via `uv`.
+- Strictly blocks forbidden GPL/contaminated packages (`av`, `faster-whisper`, `qwen-asr`, `soynlp`, mixed ORT, etc.).
 - Default PyPI installs connect directly to official sources (zero preset domestic mirrors).
+- PyTorch CUDA environments MUST use `uv --torch-backend` (never `--extra-index-url` for PyTorch).
 - Atomically self-heals `pyvenv.cfg` `home` before launching workers so portable / moved dirs work.
 - Always launches isolated workers with `python.exe -I -X utf8`, `PYTHONUTF8=1`,
   `PYTHONNOUSERSITE=1`, stripped `PYTHONPATH`/`PYTHONHOME`, and `CREATE_NO_WINDOW`.
@@ -21,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import time
+from urllib.parse import urlparse
 import uuid
 
 from wield.gateway.config import OfflinePrivacyBlockedError
@@ -50,8 +52,16 @@ FORBIDDEN_ASR_ENV_PACKAGES: frozenset[str] = frozenset(
         "llama-cpp-python",
         "soundcard",
         "modelscope",
+        "qwen-asr",
+        "soynlp",
+        "qwen-omni-utils",
+        "librosa",
+        "soundfile",
+        "soxr",
     }
 )
+
+FORBIDDEN_ENV_PACKAGES: frozenset[str] = FORBIDDEN_ASR_ENV_PACKAGES
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +73,30 @@ class ComponentEnvSpec:
     forbidden_packages: frozenset[str] = frozenset()
     python_version: str = "3.12"
     description: str = ""
+    torch_backend: str | None = None
+
+
+def build_asr_torch_cuda_env_spec(*, torch_backend: str = "auto") -> ComponentEnvSpec:
+    """Build the curated isolated PyTorch CUDA spec for `envs/asr-torch-cuda` (`Qwen3-ASR-1.7B-hf`)."""
+    cleaned_backend = torch_backend.strip() or "auto"
+    return ComponentEnvSpec(
+        env_name="asr-torch-cuda",
+        packages=(
+            "torch>=2.6",
+            "transformers>=5.13.0",
+            "accelerate>=1.1.0",
+            "safetensors>=0.8.0",
+            "sherpa-onnx>=2.0.3",
+            "numpy>=2.0",
+        ),
+        forbidden_packages=frozenset({"onnxruntime-gpu", "onnxruntime-directml"}),
+        python_version="3.12",
+        description=(
+            "Isolated PyTorch CUDA ASR environment (transformers>=5.13.0 + Qwen3-ASR-1.7B-hf + "
+            "optional Qwen3-ForcedAligner-0.6B-hf + CPU sherpa-onnx Silero VAD)"
+        ),
+        torch_backend=cleaned_backend,
+    )
 
 
 BUILTIN_COMPONENT_ENVS: Mapping[str, ComponentEnvSpec] = {
@@ -80,6 +114,7 @@ BUILTIN_COMPONENT_ENVS: Mapping[str, ComponentEnvSpec] = {
         python_version="3.12",
         description="Isolated CUDA/hybrid ASR environment (sherpa-onnx + optional zero-av CTranslate2 Whisper)",
     ),
+    "asr-torch-cuda": build_asr_torch_cuda_env_spec(),
 }
 
 
@@ -136,6 +171,46 @@ def validate_env_packages(
     if len(ort_variants) > 1:
         raise ValueError(f"Conflicting onnxruntime variants cannot be mixed in one venv: {sorted(ort_variants)}")
     return tuple(validated)
+
+
+def _is_pytorch_wheel_index(url: str) -> bool:
+    """Return True when `url` targets a PyTorch wheel host (e.g. `download.pytorch.org`)."""
+    raw = url.strip()
+    if not raw:
+        return False
+    parsed = urlparse(raw)
+    if not parsed.scheme and not parsed.netloc:
+        parsed = urlparse(f"https://{raw}")
+    host = (parsed.hostname or "").lower().rstrip(".")
+    labels = host.split(".")
+    return len(labels) >= 2 and labels[-2:] == ["pytorch", "org"]
+
+
+def build_install_command(
+    uv_executable: str | Path,
+    python_exe: str | Path,
+    spec: ComponentEnvSpec,
+    *,
+    extra_index_url: str | None = None,
+) -> list[str]:
+    """Build `uv pip install` argv for `spec`, using `--torch-backend` for PyTorch envs.
+
+    CRITICAL: Never emits `--extra-index-url` for PyTorch specs because `uv` gives
+    `--extra-index-url` higher priority than `--index-url` and would silently pull CPU torch.
+    """
+    packages = validate_env_packages(spec.packages, extra_forbidden=spec.forbidden_packages)
+    cmd = [str(uv_executable), "pip", "install", "--python", str(python_exe)]
+    torch_backend = (spec.torch_backend or "").strip()
+    if torch_backend:
+        cmd.extend(["--torch-backend", torch_backend])
+    elif extra_index_url:
+        if _is_pytorch_wheel_index(extra_index_url):
+            raise ValueError(
+                "Never use --extra-index-url for PyTorch wheels in uv; set ComponentEnvSpec.torch_backend instead."
+            )
+        cmd.extend(["--extra-index-url", extra_index_url])
+    cmd.extend(packages)
+    return cmd
 
 
 def parse_pyvenv_cfg(text: str) -> dict[str, str]:
@@ -382,6 +457,21 @@ class ComponentEnvManager:
             executable=base_exe if base_exe.is_file() else None,
         )
 
+    def build_install_command(
+        self,
+        env_name: str,
+        *,
+        extra_index_url: str | None = None,
+    ) -> list[str]:
+        """Build the validated `uv pip install` argv for a registered component env spec."""
+        cleaned = self._validate_env_name(env_name)
+        spec = self._specs.get(cleaned)
+        if spec is None:
+            raise KeyError(f"Unknown component env specification: {cleaned!r}")
+        uv = self._resolve_uv()
+        python_exe = self.python_executable(cleaned)
+        return build_install_command(uv, python_exe, spec, extra_index_url=extra_index_url)
+
     def ensure_env(
         self,
         env_name: str = "asr-cpu",
@@ -421,9 +511,7 @@ class ComponentEnvManager:
             raise RuntimeError(f"Failed to create isolated venv {cleaned!r}: {res_venv.stderr or res_venv.stdout}")
 
         python_exe = self.python_executable(cleaned)
-        pip_cmd = [uv, "pip", "install", "--python", str(python_exe), *packages]
-        if extra_index_url:
-            pip_cmd.extend(["--extra-index-url", extra_index_url])
+        pip_cmd = build_install_command(uv, python_exe, spec, extra_index_url=extra_index_url)
         res_pip = self._runner(pip_cmd, target_dir.parent, cmd_env)
         if res_pip.returncode != 0:
             raise RuntimeError(
@@ -432,11 +520,13 @@ class ComponentEnvManager:
 
         self.heal_env(cleaned)
         marker_path = target_dir / ".wield-env-ready.json"
-        marker_payload = {
+        marker_payload: dict[str, object] = {
             "env_name": cleaned,
             "packages": list(packages),
             "python_version": spec.python_version,
         }
+        if spec.torch_backend:
+            marker_payload["torch_backend"] = spec.torch_backend
         marker_path.write_text(json.dumps(marker_payload, indent=2) + "\n", encoding="utf-8", newline="\n")
         return python_exe
 

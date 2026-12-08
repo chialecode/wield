@@ -30,6 +30,7 @@ _CATEGORY_ICON_MAP: dict[SettingsCategoryId, str] = {
     "network": "shortcut",
     "sources": "download",
     "asr": "subtitle_studio",
+    "logs": "terminal",
     "about": "wield_brand",
 }
 

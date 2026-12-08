@@ -205,19 +205,26 @@ def _build_tar_bz2_bytes(entries: dict[str, bytes]) -> bytes:
 
 def test_curated_asset_catalog_uses_official_sources_checksums_and_clean_env() -> None:
     ids = {spec.asset_id for spec in MANAGED_ASSETS}
-    assert {
+    assert ids == {
         "ffmpeg-essentials",
         "mpv-win64",
         "silero-vad-v5",
         "sensevoice-small-int8",
         "firered-asr2-ctc-int8",
+        "qwen3-asr-1.7b-hf",
+        "qwen3-forced-aligner-0.6b-hf",
+        "asr-env-cpu",
+        "asr-env-torch-cuda",
+    }
+    # Legacy redundant default ASR cards were pruned from curated MANAGED_ASSETS (still available via HF Search).
+    for pruned_id in (
         "firered-asr2-aed-int8",
         "funasr-nano-int8",
         "qwen3-asr-0.6b-int8",
         "paraformer-zh-int8",
         "whisper-large-v3-turbo-int8",
-        "asr-env-cpu",
-    }.issubset(ids)
+    ):
+        assert pruned_id not in ids
 
     sha_re = re.compile(r"^[0-9a-f]{64}$")
     for spec in MANAGED_ASSETS:
@@ -240,17 +247,61 @@ def test_curated_asset_catalog_uses_official_sources_checksums_and_clean_env() -
 
     assert get_asset_spec("sensevoice-small-int8").default_recommended is True
     assert get_asset_spec("firered-asr2-ctc-int8").default_recommended is True
+    assert get_asset_spec("qwen3-asr-1.7b-hf").default_recommended is True
     assert get_asset_spec("silero-vad-v5").default_recommended is True
     assert get_asset_spec("silero-vad-v5").official_url.startswith("https://huggingface.co/csukuangfj/vad/")
     assert len(list_assets(AssetKind.BINARY_TOOL)) == 2
-    assert len(list_assets(AssetKind.ASR_MODEL)) == 7
+    assert len(list_assets(AssetKind.ASR_MODEL)) == 4
+    assert len(list_assets(AssetKind.COMPONENT_ENV)) == 2
 
-    asr_env_recipe = ASSET_INSTALL_RECIPES["asr-env-cpu"]
-    assert any(pkg.startswith("sherpa-onnx") for pkg in asr_env_recipe.env_packages)
-    assert any(pkg.startswith("numpy") for pkg in asr_env_recipe.env_packages)
-    for pkg in asr_env_recipe.env_packages:
-        pkg_name = pkg.split("==")[0].split(">=")[0].strip().lower()
-        assert pkg_name not in FORBIDDEN_COMPONENT_PACKAGES
+    # Verify curated Qwen3-ASR 1.7B HF + ForcedAligner 0.6B HF + Torch CUDA env metadata.
+    qwen3_17b = get_asset_spec("qwen3-asr-1.7b-hf")
+    assert qwen3_17b.engine == "qwen3_asr_torch"
+    assert qwen3_17b.hf_repo_id == "Qwen/Qwen3-ASR-1.7B-hf"
+    assert qwen3_17b.license_spdx == "Apache-2.0"
+    assert qwen3_17b.size_bytes == 4_087_628_216
+    assert qwen3_17b.default_recommended is True
+    qwen3_17b_recipe = ASSET_INSTALL_RECIPES["qwen3-asr-1.7b-hf"]
+    assert len(qwen3_17b_recipe.hf_files) == 7
+    assert {f.rel_path: f.sha256 for f in qwen3_17b_recipe.hf_files}["model.safetensors"] == (
+        "2db53c7d81bd9b8cbc6a074e89be2c968a0d373fb4ee68bb1b1e14f7042dfee1"
+    )
+
+    aligner = get_asset_spec("qwen3-forced-aligner-0.6b-hf")
+    assert aligner.engine == "qwen3_forced_aligner"
+    assert aligner.hf_repo_id == "Qwen/Qwen3-ForcedAligner-0.6B-hf"
+    assert aligner.license_spdx == "Apache-2.0"
+    assert aligner.size_bytes == 1_847_225_867
+    assert aligner.default_recommended is False
+    aligner_recipe = ASSET_INSTALL_RECIPES["qwen3-forced-aligner-0.6b-hf"]
+    assert len(aligner_recipe.hf_files) == 6
+    assert {f.rel_path: f.sha256 for f in aligner_recipe.hf_files}["model.safetensors"] == (
+        "00568245ceca5af1991d28562a75fe1ddc9bfeb041c27fda66947ea05c47fb86"
+    )
+
+    assert {
+        "qwen-asr",
+        "soynlp",
+        "qwen-omni-utils",
+        "librosa",
+        "soundfile",
+        "soxr",
+    }.issubset(FORBIDDEN_COMPONENT_PACKAGES)
+
+    for env_id in ("asr-env-cpu", "asr-env-torch-cuda"):
+        env_recipe = ASSET_INSTALL_RECIPES[env_id]
+        assert any(pkg.startswith("sherpa-onnx") for pkg in env_recipe.env_packages)
+        assert any(pkg.startswith("numpy") for pkg in env_recipe.env_packages)
+        for pkg in env_recipe.env_packages:
+            pkg_name = pkg.split("==")[0].split(">=")[0].strip().lower()
+            assert pkg_name not in FORBIDDEN_COMPONENT_PACKAGES
+
+    torch_env_spec = get_asset_spec("asr-env-torch-cuda")
+    assert torch_env_spec.official_url == "https://pypi.org/simple"
+    torch_env_recipe = ASSET_INSTALL_RECIPES["asr-env-torch-cuda"]
+    assert torch_env_recipe.torch_backend == "auto"
+    assert "torch>=2.6" in torch_env_recipe.env_packages
+    assert "transformers>=5.13.0" in torch_env_recipe.env_packages
 
 
 def test_resolve_asset_target_path_honors_models_dir_and_custom_urls(tmp_path: Path) -> None:
@@ -691,7 +742,30 @@ def test_dynamic_privacy_lock_toggle_and_component_env_offline_isolation(
             (env_dir / "pyvenv.cfg").write_text("home = fake\n", encoding="utf-8", newline="\n")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
+    class _FakeUvPopen:
+        def __init__(self, cmd: list[str], **kwargs: object) -> None:
+            raw_env = kwargs.get("env")
+            assert isinstance(raw_env, dict)
+            seen_calls.append((list(cmd), dict(raw_env)))
+            self.returncode: int | None = 0
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 0
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.returncode = -9
+
     monkeypatch.setattr(subprocess, "run", _fake_uv_run)
+    monkeypatch.setattr(subprocess, "Popen", _FakeUvPopen)
     offline_dl = AssetDownloader(paths, privacy_lock=True)
     res = offline_dl.download_asset(
         "asr-env-cpu",
@@ -702,6 +776,7 @@ def test_dynamic_privacy_lock_toggle_and_component_env_offline_isolation(
     assert len(seen_calls) == 2
     venv_cmd, venv_env = seen_calls[0]
     pip_cmd, pip_env = seen_calls[1]
+    assert "--clear" in venv_cmd
     assert "--no-python-downloads" in venv_cmd
     assert "--index-url" in pip_cmd and "http://127.0.0.1:9999/simple" in pip_cmd
     for env_map in (venv_env, pip_env):

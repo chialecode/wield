@@ -27,6 +27,7 @@ class AsrEngineKind(StrEnum):
     FIRERED_ASR2_AED = "firered_asr2_aed"
     FUNASR_NANO = "funasr_nano"
     QWEN3_ASR = "qwen3_asr"
+    QWEN3_ASR_TORCH = "qwen3_asr_torch"
     WHISPER = "whisper"
     TRANSDUCER = "transducer"
     COHERE_TRANSCRIBE = "cohere_transcribe"
@@ -370,6 +371,8 @@ class AsrJobRequest:
     engine: AsrEngineKind = AsrEngineKind.SENSEVOICE
     model_id: str = ""
     vad_enabled: bool = True
+    use_forced_aligner: bool = True
+    aligner_model_id: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -379,10 +382,13 @@ class AsrJobRequest:
             "engine": self.engine.value,
             "model_id": self.model_id,
             "vad_enabled": self.vad_enabled,
+            "use_forced_aligner": self.use_forced_aligner,
+            "aligner_model_id": self.aligner_model_id,
         }
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, object]) -> AsrJobRequest:
+        raw_aligner_id = payload.get("aligner_model_id")
         return cls(
             job_id=str(payload.get("job_id", "")),
             media_path=str(payload.get("media_path", "")),
@@ -390,6 +396,8 @@ class AsrJobRequest:
             engine=_coerce_asr_engine(payload.get("engine"), AsrEngineKind.SENSEVOICE),
             model_id=str(payload.get("model_id", "")),
             vad_enabled=_coerce_bool(payload.get("vad_enabled"), True),
+            use_forced_aligner=_coerce_bool(payload.get("use_forced_aligner"), True),
+            aligner_model_id="" if raw_aligner_id is None else str(raw_aligner_id),
         )
 
 

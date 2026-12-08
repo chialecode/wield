@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
+import contextlib
 from dataclasses import dataclass, field
 import json
+import logging
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import threading
+import time
 from typing import Protocol
 import uuid
 
@@ -18,6 +21,7 @@ from wield.gateway.env_manager import ComponentEnvManager
 from wield.gateway.events_sse import GatewayEventBus
 from wield.gateway.telemetry import utc_now_iso
 from wield.gateway.vram_arbitrator import (
+    ArbitratorSlotState,
     ManagedSlotProcess,
     PerSlotJobManager,
     SlotPriority,
@@ -41,6 +45,8 @@ from wield.sdk.media_types import (
     TranscriptStatus,
 )
 
+logger = logging.getLogger("wield.gateway.asr")
+
 DEFAULT_MODEL_ID_BY_ENGINE: Mapping[AsrEngineKind, str] = {
     AsrEngineKind.SENSEVOICE: "sensevoice-small-int8",
     AsrEngineKind.PARAFORMER: "paraformer-zh-int8",
@@ -48,12 +54,50 @@ DEFAULT_MODEL_ID_BY_ENGINE: Mapping[AsrEngineKind, str] = {
     AsrEngineKind.FIRERED_ASR2_AED: "firered-asr2-aed-int8",
     AsrEngineKind.FUNASR_NANO: "funasr-nano-int8",
     AsrEngineKind.QWEN3_ASR: "qwen3-asr-0.6b-int8",
+    AsrEngineKind.QWEN3_ASR_TORCH: "qwen3-asr-1.7b-hf",
     AsrEngineKind.WHISPER: "whisper-large-v3-turbo-int8",
     AsrEngineKind.TRANSDUCER: "",
     AsrEngineKind.COHERE_TRANSCRIBE: "",
 }
 
+DEFAULT_FORCED_ALIGNER_MODEL_ID = "qwen3-forced-aligner-0.6b-hf"
+QWEN3_TORCH_ENV_NAME = "asr-torch-cuda"
+QWEN3_TORCH_VRAM_NO_ALIGNER_MIB = 5120.0
+QWEN3_TORCH_VRAM_WITH_ALIGNER_MIB = 7168.0
+QWEN3_TORCH_BASE_MIN_AVAIL_MIB = 5200.0
+QWEN3_TORCH_ALIGNER_MIN_AVAIL_MIB = 7200.0
+DEFAULT_ASR_LINE_TIMEOUT_SEC = 30.0
+QWEN3_TORCH_LOAD_TIMEOUT_SEC = 120.0
+_MAX_LOGGED_STDERR_CHARS = 4000
+_ASR_WORKER_OFFLINE_ENV: Mapping[str, str] = {
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": "1",
+    "USE_KERNELS": "0",
+}
+
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _is_hf_safetensors_dir(directory: Path) -> bool:
+    """Return True iff `directory` contains a Transformers safetensors checkpoint (`config.json` + `*.safetensors`)."""
+    if not directory.is_dir():
+        return False
+    if not (directory / "config.json").is_file():
+        return False
+    return any(p.is_file() for p in directory.glob("*.safetensors"))
+
+
+@dataclass(frozen=True, slots=True)
+class AsrWorkerLaunchPlan:
+    """Resolved worker command, isolated env, VRAM estimate, and optional aligner downgrade note."""
+
+    argv: tuple[str, ...]
+    env: Mapping[str, str]
+    env_name: str
+    estimated_vram_mib: float
+    aligner_dir: Path | None = None
+    aligner_skipped_reason: str = ""
+    startup_timeout_sec: float = DEFAULT_ASR_LINE_TIMEOUT_SEC
 
 
 def _sanitize_hf_repo_for_dir(repo_id: str) -> str:
@@ -158,7 +202,8 @@ class SubprocessAsrWorkerRunner:
         vad_model_override: Path | None = None,
         model_dir_override: Path | None = None,
         ffmpeg_override: Path | None = None,
-        line_timeout_sec: float = 30.0,
+        line_timeout_sec: float = DEFAULT_ASR_LINE_TIMEOUT_SEC,
+        qwen3_load_timeout_sec: float = QWEN3_TORCH_LOAD_TIMEOUT_SEC,
     ) -> None:
         self._config = config
         self._arbitrator = vram_arbitrator
@@ -169,7 +214,14 @@ class SubprocessAsrWorkerRunner:
         self._vad_model_override = vad_model_override
         self._model_dir_override = model_dir_override
         self._ffmpeg_override = ffmpeg_override
-        self._line_timeout_sec = line_timeout_sec
+        self._line_timeout_sec = float(line_timeout_sec)
+        self._qwen3_load_timeout_sec = float(qwen3_load_timeout_sec)
+
+    def effective_startup_timeout_sec(self, request: AsrJobRequest) -> float:
+        """Return initial worker model-load timeout (`120s` default for PyTorch `qwen3_asr_torch`)."""
+        if request.engine == AsrEngineKind.QWEN3_ASR_TORCH:
+            return max(self._line_timeout_sec, self._qwen3_load_timeout_sec)
+        return self._line_timeout_sec
 
     def _load_runtime_overrides(self) -> RuntimeConfigOverrides:
         return read_runtime_config_overrides(self._config.config_file)
@@ -213,36 +265,37 @@ class SubprocessAsrWorkerRunner:
                 return candidate
         return vad_dir
 
-    def _resolve_model_dir(self, request: AsrJobRequest, overrides: RuntimeConfigOverrides | None = None) -> Path:
-        if self._model_dir_override is not None:
-            return self._model_dir_override
-        effective_overrides = overrides if overrides is not None else self._load_runtime_overrides()
-        models_root = self._resolve_models_root(effective_overrides)
-        model_id = request.model_id.strip() or DEFAULT_MODEL_ID_BY_ENGINE.get(request.engine, "sensevoice-small-int8")
-        if not model_id or "\x00" in model_id or ".." in model_id or ":" in model_id:
-            raise ValueError(f"Unsafe or empty ASR model_id: {model_id!r}")
+    def _resolve_named_asr_dir(
+        self,
+        model_id: str,
+        overrides: RuntimeConfigOverrides,
+    ) -> Path:
+        models_root = self._resolve_models_root(overrides)
+        cleaned_id = model_id.strip()
+        if not cleaned_id or "\x00" in cleaned_id or ".." in cleaned_id or ":" in cleaned_id:
+            raise ValueError(f"Unsafe or empty ASR model_id: {cleaned_id!r}")
 
-        custom_rel = effective_overrides.custom_asr_targets.get(model_id)
+        custom_rel = overrides.custom_asr_targets.get(cleaned_id)
         if custom_rel:
             return _resolve_relative_under_models(models_root, custom_rel)
 
         asr_root = (models_root / "asr").resolve()
         hf_root = (asr_root / "hf").resolve()
 
-        normalized_id = model_id.replace("\\", "/").strip("/")
+        normalized_id = cleaned_id.replace("\\", "/").strip("/")
         if normalized_id.startswith("hf/"):
             hf_tail = normalized_id[len("hf/") :]
             if not hf_tail or "/" in hf_tail:
                 hf_tail = _sanitize_hf_repo_for_dir(hf_tail)
             candidate_hf = (hf_root / hf_tail).resolve()
             if not candidate_hf.is_relative_to(hf_root):
-                raise ValueError(f"Unsafe HF model_id: {model_id!r}")
+                raise ValueError(f"Unsafe HF model_id: {cleaned_id!r}")
             return candidate_hf
 
         if "/" not in normalized_id:
             direct = (asr_root / normalized_id).resolve()
             if not direct.is_relative_to(asr_root):
-                raise ValueError(f"Unsafe ASR model_id: {model_id!r}")
+                raise ValueError(f"Unsafe ASR model_id: {cleaned_id!r}")
             if direct.is_dir():
                 return direct
             hf_direct = (hf_root / normalized_id).resolve()
@@ -254,11 +307,39 @@ class SubprocessAsrWorkerRunner:
         slug = _sanitize_hf_repo_for_dir(normalized_id)
         hf_slug_dir = (hf_root / slug).resolve()
         if not hf_slug_dir.is_relative_to(hf_root):
-            raise ValueError(f"Unsafe HF model_id: {model_id!r}")
+            raise ValueError(f"Unsafe HF model_id: {cleaned_id!r}")
         return hf_slug_dir
 
-    def build_command(self, request: AsrJobRequest) -> tuple[list[str], dict[str, str]]:
-        """Build isolated `python -I -X utf8 asr_worker.py ...` command and sanitized env."""
+    def _resolve_model_dir(self, request: AsrJobRequest, overrides: RuntimeConfigOverrides | None = None) -> Path:
+        if self._model_dir_override is not None:
+            return self._model_dir_override
+        effective_overrides = overrides if overrides is not None else self._load_runtime_overrides()
+        model_id = request.model_id.strip() or DEFAULT_MODEL_ID_BY_ENGINE.get(request.engine, "sensevoice-small-int8")
+        return self._resolve_named_asr_dir(model_id, effective_overrides)
+
+    def _resolve_env_name(self, request: AsrJobRequest) -> str:
+        if request.engine == AsrEngineKind.QWEN3_ASR_TORCH:
+            return QWEN3_TORCH_ENV_NAME
+        return self._env_name
+
+    def _resolve_aligner_dir(
+        self,
+        request: AsrJobRequest,
+        overrides: RuntimeConfigOverrides,
+    ) -> Path | None:
+        if request.engine != AsrEngineKind.QWEN3_ASR_TORCH:
+            return None
+        config_enabled = overrides.use_forced_aligner if overrides.use_forced_aligner is not None else True
+        if not (request.use_forced_aligner and config_enabled):
+            return None
+        aligner_id = request.aligner_model_id.strip() or DEFAULT_FORCED_ALIGNER_MODEL_ID
+        candidate = self._resolve_named_asr_dir(aligner_id, overrides)
+        if _is_hf_safetensors_dir(candidate):
+            return candidate
+        return None
+
+    def plan_worker_launch(self, request: AsrJobRequest) -> AsrWorkerLaunchPlan:
+        """Resolve isolated env, optional forced aligner, VRAM reservation, and worker argv."""
         overrides = self._load_runtime_overrides()
         ffmpeg_path = self._resolve_ffmpeg(overrides)
         model_dir = self._resolve_model_dir(request, overrides)
@@ -266,6 +347,44 @@ class SubprocessAsrWorkerRunner:
         num_threads = (
             overrides.asr_num_threads if overrides.asr_num_threads is not None else self._config.asr_num_threads
         )
+        env_name = self._resolve_env_name(request)
+
+        aligner_dir: Path | None = None
+        aligner_skipped_reason = ""
+        estimated_vram_mib = self._config.asr_slot_vram_estimate_mib
+
+        if request.engine == AsrEngineKind.QWEN3_ASR_TORCH:
+            aligner_dir = self._resolve_aligner_dir(request, overrides)
+            vram_status = self._arbitrator.status_snapshot()
+            gpu_available = vram_status.telemetry.available and vram_status.budget.total_vram_mib > 0.0
+            if gpu_available:
+                evictable_mib = sum(
+                    slot.estimated_vram_mib
+                    for slot in vram_status.slots
+                    if (
+                        slot.state == ArbitratorSlotState.IDLE
+                        and slot.active_leases == 0
+                        and slot.residency != SlotResidency.PINNED
+                    )
+                )
+                available_vram_mb = vram_status.budget.net_available_mib + evictable_mib
+                if aligner_dir is not None:
+                    if QWEN3_TORCH_BASE_MIN_AVAIL_MIB <= available_vram_mb < QWEN3_TORCH_ALIGNER_MIN_AVAIL_MIB:
+                        aligner_skipped_reason = (
+                            f"Skipping Qwen3-ForcedAligner: available VRAM {available_vram_mb:.1f} MiB is between "
+                            f"{QWEN3_TORCH_BASE_MIN_AVAIL_MIB:.0f} and {QWEN3_TORCH_ALIGNER_MIN_AVAIL_MIB:.0f} MiB; "
+                            f"reserving {QWEN3_TORCH_VRAM_NO_ALIGNER_MIB:.0f} MiB for Qwen3-ASR-1.7B only."
+                        )
+                        logger.info("%s", aligner_skipped_reason)
+                        aligner_dir = None
+                        estimated_vram_mib = QWEN3_TORCH_VRAM_NO_ALIGNER_MIB
+                    else:
+                        estimated_vram_mib = QWEN3_TORCH_VRAM_WITH_ALIGNER_MIB
+                else:
+                    estimated_vram_mib = QWEN3_TORCH_VRAM_NO_ALIGNER_MIB
+            else:
+                # CPU-only or quiet headless environment without GPU telemetry: reserve 0 VRAM.
+                estimated_vram_mib = 0.0
 
         worker_args: list[str] = [
             "--media",
@@ -283,23 +402,42 @@ class SubprocessAsrWorkerRunner:
             "--num-threads",
             str(num_threads),
         ]
+        if request.engine == AsrEngineKind.QWEN3_ASR_TORCH:
+            worker_args.extend(["--device", "auto"])
+            if aligner_dir is not None:
+                worker_args.extend(["--aligner-dir", str(aligner_dir)])
         if request.vad_enabled:
             worker_args.extend(["--vad-model", str(self._resolve_vad_model(overrides))])
         else:
             worker_args.append("--no-vad")
 
         argv, env = self._env_manager.build_worker_command(
-            self._env_name,
+            env_name,
             self._worker_script,
             worker_args,
             python_override=self._python_override,
+            extra_env=_ASR_WORKER_OFFLINE_ENV,
         )
         if self._python_override is None and not Path(argv[0]).is_file():
+            missing_asset = "asr-env-torch-cuda" if env_name == QWEN3_TORCH_ENV_NAME else "asr-env-cpu"
             raise FileNotFoundError(
                 f"Isolated ASR runtime environment not installed ({argv[0]}); "
-                "install 'asr-env-cpu' in Model Hub before running offline transcription."
+                f"install '{missing_asset}' in Model Hub before running offline transcription."
             )
-        return argv, env
+        return AsrWorkerLaunchPlan(
+            argv=tuple(argv),
+            env=env,
+            env_name=env_name,
+            estimated_vram_mib=estimated_vram_mib,
+            aligner_dir=aligner_dir,
+            aligner_skipped_reason=aligner_skipped_reason,
+            startup_timeout_sec=self.effective_startup_timeout_sec(request),
+        )
+
+    def build_command(self, request: AsrJobRequest) -> tuple[list[str], dict[str, str]]:
+        """Build isolated `python -I -X utf8 asr_worker.py ...` command and sanitized env."""
+        plan = self.plan_worker_launch(request)
+        return list(plan.argv), dict(plan.env)
 
     async def run(
         self,
@@ -309,8 +447,21 @@ class SubprocessAsrWorkerRunner:
         on_segment: Callable[[TranscriptSegment, int, int, float], None],
         on_progress: Callable[[int, int, float], None],
     ) -> AsrWorkerRunResult:
-        argv, env = self.build_command(request)
+        plan = self.plan_worker_launch(request)
+        argv = list(plan.argv)
+        env = dict(plan.env)
         model_id = request.model_id or DEFAULT_MODEL_ID_BY_ENGINE.get(request.engine, "sensevoice-small-int8")
+        logger.info(
+            "Launching ASR worker (job_id=%s, engine=%s, model_id=%s, env=%s, "
+            "vram_reservation_mib=%.1f, aligner=%s, startup_timeout_s=%.1f)",
+            request.job_id,
+            request.engine.value,
+            model_id,
+            plan.env_name,
+            plan.estimated_vram_mib,
+            "on" if plan.aligner_dir is not None else "off",
+            plan.startup_timeout_sec,
+        )
         proc_holder: list[ManagedSlotProcess] = []
         loop = asyncio.get_running_loop()
 
@@ -325,7 +476,7 @@ class SubprocessAsrWorkerRunner:
 
         acquire = self._arbitrator.acquire_slot(
             model_id=f"{request.engine.value}:{model_id}",
-            estimated_vram_mib=self._config.asr_slot_vram_estimate_mib,
+            estimated_vram_mib=plan.estimated_vram_mib,
             capability=CapabilitySlot.ASR_BATCH,
             priority=SlotPriority.P2_BATCH_MEDIA,
             residency=SlotResidency.JIT_TTL,
@@ -351,16 +502,39 @@ class SubprocessAsrWorkerRunner:
             segment_count = 0
             duration_ms = 0
             worker_error: str | None = None
+            seen_first_segment = False
+            last_activity = time.monotonic()
 
             while not stop_flag.is_set():
+                active_timeout = plan.startup_timeout_sec if not seen_first_segment else self._line_timeout_sec
+                poll_slice = max(0.05, min(0.25, active_timeout))
                 try:
-                    line = proc.read_stdout_line(timeout_sec=min(0.25, self._line_timeout_sec))
+                    line = proc.read_stdout_line(timeout_sec=poll_slice)
                 except TimeoutError:
                     if proc.is_exited():
                         break
+                    elapsed_idle = time.monotonic() - last_activity
+                    if active_timeout > 0.0 and elapsed_idle >= active_timeout:
+                        proc.terminate_job(1)
+                        stderr_tail = proc.drain_stderr().strip()[-_MAX_LOGGED_STDERR_CHARS:]
+                        timeout_msg = (
+                            f"ASR worker timed out after {elapsed_idle:.1f}s "
+                            f"(limit={active_timeout:.1f}s, engine={request.engine.value}, model_id={model_id})"
+                        )
+                        logger.error(
+                            "ASR worker timeout (job_id=%s, engine=%s, model_id=%s, env=%s): %s%s",
+                            request.job_id,
+                            request.engine.value,
+                            model_id,
+                            plan.env_name,
+                            timeout_msg,
+                            f" | stderr: {stderr_tail}" if stderr_tail else "",
+                        )
+                        raise TimeoutError(f"{timeout_msg}: {stderr_tail}" if stderr_tail else timeout_msg) from None
                     continue
                 if line is None:
                     break
+                last_activity = time.monotonic()
                 msg = parse_worker_ndjson_line(line)
                 if msg is None:
                     continue
@@ -368,6 +542,7 @@ class SubprocessAsrWorkerRunner:
                 if msg_type == "segment":
                     raw_seg = msg.get("segment")
                     if isinstance(raw_seg, Mapping):
+                        seen_first_segment = True
                         segment = TranscriptSegment.from_dict(raw_seg)
                         processed_ms = _coerce_int(msg.get("processed_ms"), segment.end_ms)
                         total_ms = _coerce_int(msg.get("total_ms"), 0)
@@ -393,12 +568,34 @@ class SubprocessAsrWorkerRunner:
                 raise AsrJobCancelledError("ASR job cancelled")
 
             if worker_error is not None:
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout_sec=2.0)
+                stderr_tail = proc.drain_stderr().strip()[-_MAX_LOGGED_STDERR_CHARS:]
+                logger.error(
+                    "ASR worker error (job_id=%s, engine=%s, model_id=%s, env=%s): %s%s",
+                    request.job_id,
+                    request.engine.value,
+                    model_id,
+                    plan.env_name,
+                    worker_error,
+                    f" | stderr: {stderr_tail}" if stderr_tail else "",
+                )
                 raise RuntimeError(worker_error)
 
             exit_code = proc.wait(timeout_sec=5.0)
             if exit_code != 0:
-                stderr_text = proc.drain_stderr()
-                raise RuntimeError(f"ASR worker exited with code {exit_code}: {stderr_text or 'no stderr output'}")
+                stderr_text = proc.drain_stderr().strip()
+                stderr_tail = stderr_text[-_MAX_LOGGED_STDERR_CHARS:]
+                err_msg = f"ASR worker exited with code {exit_code}: {stderr_tail or 'no stderr output'}"
+                logger.error(
+                    "ASR worker exited abnormally (job_id=%s, engine=%s, model_id=%s, env=%s): %s",
+                    request.job_id,
+                    request.engine.value,
+                    model_id,
+                    plan.env_name,
+                    err_msg,
+                )
+                raise RuntimeError(err_msg)
             return AsrWorkerRunResult(segment_count=segment_count, duration_ms=duration_ms)
 
         try:
@@ -468,6 +665,8 @@ class AsrService:
             engine=request.engine,
             model_id=effective_model_id,
             vad_enabled=request.vad_enabled,
+            use_forced_aligner=request.use_forced_aligner,
+            aligner_model_id=request.aligner_model_id,
         )
         initial = AsrJobProgress(
             job_id=job_id,
@@ -637,6 +836,14 @@ class AsrService:
             )
 
         try:
+            logger.info(
+                "ASR job started (job_id=%s, engine=%s, model_id=%s, language=%s, vad=%s)",
+                req.job_id,
+                req.engine.value,
+                req.model_id,
+                req.language,
+                req.vad_enabled,
+            )
             result = await self._runner.run(
                 req,
                 cancel_event=rec.cancel_event,
@@ -644,6 +851,13 @@ class AsrService:
                 on_progress=_on_progress,
             )
             if rec.cancel_event.is_set() or rec.terminal_emitted:
+                logger.info(
+                    "ASR job cancelled (job_id=%s, engine=%s, model_id=%s, reason=%s)",
+                    req.job_id,
+                    req.engine.value,
+                    req.model_id,
+                    rec.cancel_reason or "Job cancelled",
+                )
                 self._emit_terminal_failure(
                     rec,
                     error_message=rec.cancel_reason or "Job cancelled",
@@ -652,6 +866,7 @@ class AsrService:
                 return
 
             final_duration = max(result.duration_ms, rec.progress.processed_ms, rec.progress.total_ms)
+            final_segments = max(result.segment_count, len(rec.segments))
             rec.terminal_emitted = True
             rec.progress = AsrJobProgress(
                 job_id=req.job_id,
@@ -662,13 +877,21 @@ class AsrService:
                 latest_segment=rec.progress.latest_segment,
                 error_message="",
             )
+            logger.info(
+                "ASR job completed (job_id=%s, engine=%s, model_id=%s, segments=%d, duration_ms=%d)",
+                req.job_id,
+                req.engine.value,
+                req.model_id,
+                final_segments,
+                final_duration,
+            )
             self._event_bus.publish(
                 GatewayEventKind.ASR_JOB_COMPLETED,
                 AsrJobCompletedEvent(
                     timestamp_utc=utc_now_iso(),
                     job_id=req.job_id,
                     media_key=rec.media_key,
-                    segment_count=max(result.segment_count, len(rec.segments)),
+                    segment_count=final_segments,
                     duration_ms=final_duration,
                     engine=req.engine,
                     model_id=req.model_id,
@@ -676,12 +899,26 @@ class AsrService:
                 ),
             )
         except (AsrJobCancelledError, asyncio.CancelledError):
+            logger.info(
+                "ASR job cancelled (job_id=%s, engine=%s, model_id=%s, reason=%s)",
+                req.job_id,
+                req.engine.value,
+                req.model_id,
+                rec.cancel_reason or "Job cancelled",
+            )
             self._emit_terminal_failure(
                 rec,
                 error_message=rec.cancel_reason or "Job cancelled",
                 cancelled=True,
             )
         except Exception as exc:
+            logger.error(
+                "ASR job failed (job_id=%s, engine=%s, model_id=%s): %s",
+                req.job_id,
+                req.engine.value,
+                req.model_id,
+                exc,
+            )
             self._emit_terminal_failure(
                 rec,
                 error_message=str(exc),
