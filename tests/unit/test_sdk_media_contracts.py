@@ -19,6 +19,7 @@ from wield.sdk import (
     GATEWAY_VRAM_PANIC_FREE_PATH,
     GATEWAY_VRAM_STATUS_PATH,
     SSE_EVENT_KINDS,
+    AppBundleSpec,
     AsrEngineKind,
     AsrJobCompletedEvent,
     AsrJobFailedEvent,
@@ -290,13 +291,40 @@ def test_model_hub_asset_dtos_json_roundtrip() -> None:
         description="Fast Mandarin + multilingual offline ASR with punctuation and ITN.",
         default_recommended=True,
         hf_repo_id="csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09",
+        used_by_apps=("subtitle_studio", "media_forge"),
+        scene_tags=("zh", "multilingual", "cpu"),
     )
     assert ManagedAssetSpec.from_dict(_json_roundtrip(spec.to_dict())) == spec
 
-    # Backward-compatible deserialization when hf_repo_id is omitted from legacy payload.
+    # Backward-compatible deserialization when hf_repo_id / used_by_apps / scene_tags are omitted.
     legacy_payload = _json_roundtrip(spec.to_dict())
     legacy_payload.pop("hf_repo_id", None)
-    assert ManagedAssetSpec.from_dict(legacy_payload).hf_repo_id == ""
+    legacy_payload.pop("used_by_apps", None)
+    legacy_payload.pop("scene_tags", None)
+    restored_legacy = ManagedAssetSpec.from_dict(legacy_payload)
+    assert restored_legacy.hf_repo_id == ""
+    assert restored_legacy.used_by_apps == ()
+    assert restored_legacy.scene_tags == ()
+
+    bundle = AppBundleSpec(
+        bundle_id="subtitle-studio-cpu",
+        app_id="subtitle_studio",
+        display_name="轻量 CPU 套件",
+        description="按序安装 FFmpeg、mpv、Silero VAD、SenseVoice 与 CPU 隔离环境。",
+        asset_ids=("ffmpeg-essentials", "mpv-win64", "silero-vad-v5"),
+        default_preset=True,
+    )
+    assert AppBundleSpec.from_dict(_json_roundtrip(bundle.to_dict())) == bundle
+
+    minimal_bundle = AppBundleSpec(
+        bundle_id="media-forge-core",
+        app_id="media_forge",
+        display_name="媒体工坊基础套件",
+    )
+    assert minimal_bundle.description == ""
+    assert minimal_bundle.asset_ids == ()
+    assert minimal_bundle.default_preset is False
+    assert AppBundleSpec.from_dict(_json_roundtrip(minimal_bundle.to_dict())) == minimal_bundle
 
     file_entry = HfRepoFileEntry(
         path="model.int8.onnx",
@@ -478,6 +506,7 @@ def test_media_and_event_contracts_are_strictly_frozen() -> None:
         AsrJobCompletedEvent("2026-12-06T00:00:00Z", "j"),
         AsrJobFailedEvent("2026-12-06T00:00:00Z", "j", "err"),
         ManagedAssetSpec("a", AssetKind.VAD_MODEL, "Silero VAD"),
+        AppBundleSpec("b", "subtitle_studio", "Bundle"),
         HfRepoFileEntry("model.int8.onnx", 1024, "a" * 64, True),
         HfSearchModelSummary("owner/repo"),
         AssetDownloadProgress("a", AssetInstallStatus.DOWNLOADING),

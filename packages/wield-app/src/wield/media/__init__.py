@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from wield.media.asset_catalog import (
+    APP_BUNDLES,
     ASSET_INSTALL_RECIPES,
     FORBIDDEN_COMPONENT_PACKAGES,
     MANAGED_ASSETS,
     AssetArchiveFormat,
     AssetFileEntry,
     AssetInstallRecipe,
+    app_display_name_zh,
     build_hf_file_url,
     detect_sherpa_engine_from_files,
+    get_app_bundles,
     get_asset_spec,
     get_install_recipe,
     infer_archive_format,
@@ -93,6 +96,7 @@ from wield.media.player_protocol import (
 )
 
 __all__ = [
+    "APP_BUNDLES",
     "ASSET_INSTALL_RECIPES",
     "ASSET_MARKER_FILENAME",
     "AssetArchiveFormat",
@@ -129,6 +133,7 @@ __all__ = [
     "ReadOnlyAssetError",
     "SystemProxyInfo",
     "UnsafeArchiveError",
+    "app_display_name_zh",
     "assert_url_allowed_by_privacy_lock",
     "build_ffmpeg_pcm_command",
     "build_ffprobe_command",
@@ -144,6 +149,7 @@ __all__ = [
     "extract_pcm_f32le",
     "extract_tar_safe",
     "extract_zip_safe",
+    "get_app_bundles",
     "get_asset_spec",
     "get_install_recipe",
     "infer_archive_format",

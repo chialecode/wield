@@ -71,6 +71,7 @@ from wield.sdk.media_types import (
     TranscriptToken,
 )
 from wield.sdk.model_types import (
+    AppBundleSpec,
     AssetDownloadProgress,
     AssetInstallStatus,
     AssetKind,
@@ -81,6 +82,7 @@ from wield.sdk.model_types import (
 from wield.sdk.tool import ToolContext, WieldTool
 
 __all__ = [
+    "AppBundleSpec",
     "AsrEngineKind",
     "AsrJobCompletedEvent",
     "AsrJobFailedEvent",

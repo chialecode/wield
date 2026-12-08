@@ -8,7 +8,7 @@ Linux CI without Qt GUI dependencies.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass, replace
 import logging
@@ -28,9 +28,12 @@ from wield.core.config import (
 )
 from wield.core.paths import WieldPaths
 from wield.media.asset_catalog import (
+    APP_BUNDLES,
     MANAGED_ASSETS,
     OFFICIAL_HUGGINGFACE_BASE,
+    app_display_name_zh,
     detect_sherpa_engine_from_files,
+    get_app_bundles,
     get_install_recipe,
     infer_archive_format_from_url,
     make_custom_hf_asset_spec,
@@ -62,6 +65,7 @@ from wield.sdk.events import (
     PrivacyLockChangedEvent,
 )
 from wield.sdk.model_types import (
+    AppBundleSpec,
     AssetDownloadProgress,
     AssetInstallStatus,
     AssetKind,
@@ -72,8 +76,11 @@ from wield.sdk.model_types import (
 
 logger = logging.getLogger("wield.tools.model_hub")
 
+AssetKindFilter = Literal["all", "asr_model", "vad_model", "binary_tool", "component_env"]
 AssetCategory = Literal["all", "asr_model", "vad_model", "binary_tool", "component_env", "hf_search"]
 StatusTone = Literal["ok", "warn", "err", "accent", "muted"]
+
+DEFAULT_SUBTITLE_BUNDLE_ID = "subtitle-studio-cpu"
 
 ESSENTIAL_SUBTITLE_BUNDLE_IDS: tuple[str, ...] = (
     "ffmpeg-essentials",
@@ -81,6 +88,14 @@ ESSENTIAL_SUBTITLE_BUNDLE_IDS: tuple[str, ...] = (
     "silero-vad-v5",
     "sensevoice-small-int8",
     "asr-env-cpu",
+)
+
+KIND_FILTER_ENTRIES: tuple[tuple[AssetKindFilter, str], ...] = (
+    ("all", "全部类型"),
+    ("asr_model", "ASR 语音模型"),
+    ("vad_model", "VAD"),
+    ("binary_tool", "独立工具"),
+    ("component_env", "隔离运行环境"),
 )
 
 CATEGORY_ENTRIES: tuple[tuple[AssetCategory, str], ...] = (
@@ -199,6 +214,63 @@ _STATUS_TONES: dict[AssetInstallStatus, StatusTone] = {
     AssetInstallStatus.CANCELLED: "warn",
     AssetInstallStatus.ERROR: "err",
 }
+
+_SCENE_TAG_LABELS_ZH: dict[str, str] = {
+    "zh": "中文",
+    "en": "英文",
+    "ja": "日文",
+    "multilingual": "多语",
+    "anime": "动漫/声优",
+    "cpu": "CPU",
+    "gpu": "GPU",
+    "cuda": "CUDA",
+    "fast": "轻量高速",
+    "vad": "语音检测",
+    "media": "音视频",
+    "transcode": "转码",
+    "playback": "播放",
+    "aligner": "字级对齐",
+    "runtime": "运行环境",
+    "hf": "HF",
+}
+
+
+def format_used_by_apps_zh(used_by_apps: Sequence[str]) -> str:
+    """Format an asset's `used_by_apps` tool IDs into concise localized Chinese usage text."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for raw in used_by_apps:
+        aid = str(raw).strip()
+        if not aid or aid in seen:
+            continue
+        seen.add(aid)
+        names.append(app_display_name_zh(aid))
+    if not names:
+        return ""
+    if len(names) >= 2:
+        return f"{' · '.join(names)} 共用"
+    return names[0]
+
+
+def scene_tag_label_zh(tag: str) -> str:
+    """Return a concise localized label for one asset `scene_tags` entry."""
+    cleaned = tag.strip()
+    if not cleaned:
+        return ""
+    return _SCENE_TAG_LABELS_ZH.get(cleaned.lower(), cleaned)
+
+
+def format_scene_tags_zh(scene_tags: Sequence[str]) -> str:
+    """Format an asset's `scene_tags` sequence into quiet card metadata text."""
+    labels: list[str] = []
+    seen: set[str] = set()
+    for raw in scene_tags:
+        label = scene_tag_label_zh(str(raw))
+        if not label or label in seen:
+            continue
+        seen.add(label)
+        labels.append(label)
+    return " / ".join(labels)
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -381,8 +453,26 @@ class AssetItemState:
 
 
 @dataclass(frozen=True, slots=True)
+class BundleReadiness:
+    """Per-bundle installation readiness snapshot computed from current local asset states."""
+
+    bundle: AppBundleSpec
+    ready_asset_ids: tuple[str, ...]
+    missing_asset_ids: tuple[str, ...]
+    ready_count: int
+    total_count: int
+    missing_size_bytes: int
+    is_running: bool
+    is_blocked_by_privacy_lock: bool
+
+    @property
+    def all_ready(self) -> bool:
+        return self.total_count > 0 and len(self.missing_asset_ids) == 0
+
+
+@dataclass(frozen=True, slots=True)
 class HubSummary:
-    """Aggregate status summary rendered in the left sidebar cards."""
+    """Aggregate status summary rendered in the left sidebar and contextual bundle strips."""
 
     ready_count: int
     total_count: int
@@ -395,6 +485,10 @@ class HubSummary:
     bundle_running: bool
     privacy_lock: bool
     category_counts: dict[str, int]
+    app_counts: dict[str, int]
+    discovered_apps: tuple[str, ...]
+    bundle_readiness: dict[str, BundleReadiness]
+    active_bundle_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -450,6 +544,7 @@ class ModelHubController:
         downloader: AssetDownloader | None = None,
         hf_client: HuggingFaceHubClient | None = None,
         catalog: Sequence[ManagedAssetSpec] | None = None,
+        app_bundles: Sequence[AppBundleSpec] | None = None,
         readonly_mounts: Sequence[Path] = (),
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         tar_executable: Path | str | None = None,
@@ -464,6 +559,8 @@ class ModelHubController:
         self._uv_executable = uv_executable
         self._readonly_mounts: list[Path] = [Path(p).expanduser().resolve() for p in readonly_mounts]
         self._injected_downloader = downloader is not None
+        self._custom_bundles_provided = app_bundles is not None
+        self._app_bundles: tuple[AppBundleSpec, ...] = tuple(app_bundles) if app_bundles is not None else APP_BUNDLES
 
         if downloader is not None:
             self._base_catalog: tuple[ManagedAssetSpec, ...] = (
@@ -506,6 +603,8 @@ class ModelHubController:
         self._queued_ids: list[str] = []
         self._bundle_cancel: threading.Event | None = None
         self._bundle_thread: threading.Thread | None = None
+        self._active_bundle_id: str | None = None
+        self._bundle_active_asset_id: str | None = None
         self._listeners: list[ModelHubListener] = []
 
         # Hugging Face search, inspection, and ad-hoc repo download state
@@ -571,6 +670,11 @@ class ModelHubController:
     def catalog(self) -> tuple[ManagedAssetSpec, ...]:
         with self._lock:
             return self._catalog
+
+    @property
+    def app_bundles(self) -> tuple[AppBundleSpec, ...]:
+        with self._lock:
+            return self._active_bundles_locked()
 
     @property
     def privacy_lock(self) -> bool:
@@ -873,13 +977,106 @@ class ModelHubController:
             spec = self._specs_by_id[asset_id]
             return self._build_item_state_locked(spec)
 
-    def list_states(self, category: AssetCategory = "all") -> list[AssetItemState]:
-        if category == "hf_search":
+    def _active_bundles_locked(self) -> tuple[AppBundleSpec, ...]:
+        if self._custom_bundles_provided:
+            return self._app_bundles
+        return tuple(
+            bundle for bundle in self._app_bundles if any(aid in self._specs_by_id for aid in bundle.asset_ids)
+        )
+
+    def _discovered_app_ids_locked(self) -> tuple[str, ...]:
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for bundle in self._active_bundles_locked():
+            aid = bundle.app_id.strip()
+            if aid and aid not in seen:
+                seen.add(aid)
+                ordered.append(aid)
+        for spec in self._catalog:
+            for raw_app in spec.used_by_apps:
+                aid = raw_app.strip()
+                if aid and aid not in seen:
+                    seen.add(aid)
+                    ordered.append(aid)
+        return tuple(ordered)
+
+    def discovered_app_ids(self) -> tuple[str, ...]:
+        """Return ordered Wield application/module IDs derived from catalog `used_by_apps` and active bundles."""
+        with self._lock:
+            return self._discovered_app_ids_locked()
+
+    def get_bundles_for_app(self, app_id: str) -> tuple[AppBundleSpec, ...]:
+        """Return declarative `AppBundleSpec` presets active for `app_id`, default preset first."""
+        with self._lock:
+            return get_app_bundles(app_id, bundles=self._active_bundles_locked())
+
+    def kind_counts_for_app(self, app_id: str = "all") -> dict[str, int]:
+        """Return per-`AssetKindFilter` counts scoped to `app_id` (`"all"` or a specific module ID)."""
+        with self._lock:
+            if app_id == "all":
+                scoped = list(self._catalog)
+            else:
+                scoped = [spec for spec in self._catalog if app_id in spec.used_by_apps]
+            counts: dict[str, int] = {"all": len(scoped)}
+            for kind in AssetKind:
+                counts[kind.value] = sum(1 for spec in scoped if spec.kind == kind)
+            return counts
+
+    def _compute_bundle_readiness_locked(
+        self,
+        bundle: AppBundleSpec,
+        by_id: Mapping[str, AssetItemState],
+        *,
+        bundle_running: bool,
+    ) -> BundleReadiness:
+        effective_ids = tuple(aid for aid in bundle.asset_ids if aid in by_id)
+        ready_ids = tuple(aid for aid in effective_ids if by_id[aid].progress.status == AssetInstallStatus.INSTALLED)
+        missing_ids = tuple(aid for aid in effective_ids if by_id[aid].progress.status != AssetInstallStatus.INSTALLED)
+        missing_size = sum(max(0, by_id[aid].spec.size_bytes) for aid in missing_ids)
+        is_blocked = any(self._is_url_blocked_locked(by_id[aid].effective_url) for aid in missing_ids)
+        is_running = bundle_running and (self._active_bundle_id == bundle.bundle_id)
+        return BundleReadiness(
+            bundle=bundle,
+            ready_asset_ids=ready_ids,
+            missing_asset_ids=missing_ids,
+            ready_count=len(ready_ids),
+            total_count=len(effective_ids),
+            missing_size_bytes=missing_size,
+            is_running=is_running,
+            is_blocked_by_privacy_lock=is_blocked,
+        )
+
+    def get_bundle_readiness_for_app(
+        self,
+        app_id: str,
+        *,
+        summary: HubSummary | None = None,
+    ) -> tuple[BundleReadiness, ...]:
+        """Return `BundleReadiness` entries for `app_id` in canonical preset order (default first)."""
+        snap = summary if summary is not None else self.summary()
+        ordered_specs = self.get_bundles_for_app(app_id)
+        return tuple(
+            snap.bundle_readiness[spec.bundle_id] for spec in ordered_specs if spec.bundle_id in snap.bundle_readiness
+        )
+
+    def list_states(
+        self,
+        category: AssetCategory = "all",
+        *,
+        app_id: str = "all",
+        kind_filter: AssetKindFilter = "all",
+    ) -> list[AssetItemState]:
+        """Return asset states filtered by app/module ID and/or asset kind (preserving legacy `category`)."""
+        if category == "hf_search" or app_id == "hf_search":
             return []
         with self._lock:
             result: list[AssetItemState] = []
             for spec in self._catalog:
+                if app_id != "all" and app_id not in spec.used_by_apps:
+                    continue
                 if category != "all" and spec.kind.value != category:
+                    continue
+                if kind_filter != "all" and spec.kind.value != kind_filter:
                     continue
                 result.append(self._build_item_state_locked(spec))
             return result
@@ -890,14 +1087,41 @@ class ModelHubController:
             by_id = {st.spec.asset_id: st for st in states}
             ready_count = sum(1 for st in states if st.progress.status == AssetInstallStatus.INSTALLED)
             active_count = sum(1 for st in states if st.is_active_download) + len(self._hf_active_repos)
-            missing_essential = tuple(
-                aid
-                for aid in ESSENTIAL_SUBTITLE_BUNDLE_IDS
-                if aid in by_id and by_id[aid].progress.status != AssetInstallStatus.INSTALLED
+            bundle_running = (
+                self._active_bundle_id is not None
+                and self._bundle_thread is not None
+                and self._bundle_thread.is_alive()
             )
+            active_bundle_id = self._active_bundle_id if bundle_running else None
+
+            active_bundles = self._active_bundles_locked()
+            bundle_readiness: dict[str, BundleReadiness] = {
+                bundle.bundle_id: self._compute_bundle_readiness_locked(
+                    bundle,
+                    by_id,
+                    bundle_running=bundle_running,
+                )
+                for bundle in active_bundles
+            }
+
+            default_readiness = bundle_readiness.get(DEFAULT_SUBTITLE_BUNDLE_ID)
+            if default_readiness is not None:
+                missing_essential = default_readiness.missing_asset_ids
+            else:
+                missing_essential = tuple(
+                    aid
+                    for aid in ESSENTIAL_SUBTITLE_BUNDLE_IDS
+                    if aid in by_id and by_id[aid].progress.status != AssetInstallStatus.INSTALLED
+                )
+
             counts: dict[str, int] = {"all": len(states)}
             for kind in AssetKind:
                 counts[kind.value] = sum(1 for st in states if st.spec.kind == kind)
+
+            discovered_apps = self._discovered_app_ids_locked()
+            app_counts: dict[str, int] = {"all": len(states)}
+            for aid in discovered_apps:
+                app_counts[aid] = sum(1 for st in states if aid in st.spec.used_by_apps)
 
             models_path = self._effective_paths.models.resolve()
             bin_path = self._effective_paths.bin.resolve()
@@ -905,7 +1129,6 @@ class ModelHubController:
             models_bytes = _directory_disk_bytes(models_path)
             bin_bytes = 0 if bin_path == models_path else _directory_disk_bytes(bin_path)
             envs_bytes = 0 if envs_path in {models_path, bin_path} else _directory_disk_bytes(envs_path)
-            bundle_running = self._bundle_thread is not None and self._bundle_thread.is_alive()
             privacy_lock = bool(self._config.privacy_lock)
 
         return HubSummary(
@@ -920,6 +1143,10 @@ class ModelHubController:
             bundle_running=bundle_running,
             privacy_lock=privacy_lock,
             category_counts=counts,
+            app_counts=app_counts,
+            discovered_apps=discovered_apps,
+            bundle_readiness=bundle_readiness,
+            active_bundle_id=active_bundle_id,
         )
 
     def resolved_open_directory(self, asset_id: str) -> Path:
@@ -2043,18 +2270,24 @@ class ModelHubController:
             self._notify_state_changed()
         return cancelled
 
-    def start_essential_bundle(
+    def install_bundle(
         self,
+        bundle_id: str,
         *,
         allow_unverified: bool = False,
     ) -> list[str]:
-        """Sequentially queue and install missing required Subtitle Studio components."""
+        """Sequentially queue and install missing assets for declarative bundle `bundle_id`."""
+        cleaned_id = bundle_id.strip()
         with self._lock:
+            bundle = next((b for b in self._app_bundles if b.bundle_id == cleaned_id), None)
+            if bundle is None:
+                raise KeyError(f"Unknown app bundle_id: {bundle_id!r}")
+
             if self._bundle_thread is not None and self._bundle_thread.is_alive():
                 return list(self._queued_ids)
 
             missing: list[str] = []
-            for aid in ESSENTIAL_SUBTITLE_BUNDLE_IDS:
+            for aid in bundle.asset_ids:
                 if aid not in self._specs_by_id:
                     continue
                 existing_worker = self._worker_threads.get(aid)
@@ -2082,6 +2315,7 @@ class ModelHubController:
             return []
 
         bundle_cancel = threading.Event()
+        target_bundle_id = bundle.bundle_id
 
         def _bundle_worker() -> None:
             try:
@@ -2104,6 +2338,7 @@ class ModelHubController:
                             continue
                         self._active_downloads.add(aid)
                         self._cancel_events[aid] = item_cancel
+                        self._bundle_active_asset_id = aid
                     try:
                         self._run_single_download(
                             aid,
@@ -2119,6 +2354,8 @@ class ModelHubController:
                             self._active_downloads.discard(aid)
                             if self._cancel_events.get(aid) is item_cancel:
                                 self._cancel_events.pop(aid, None)
+                            if self._bundle_active_asset_id == aid:
+                                self._bundle_active_asset_id = None
                             if aid in self._queued_ids:
                                 self._queued_ids.remove(aid)
             finally:
@@ -2128,27 +2365,50 @@ class ModelHubController:
                         self._bundle_cancel = None
                     if self._bundle_thread is thread:
                         self._bundle_thread = None
+                        self._active_bundle_id = None
+                        self._bundle_active_asset_id = None
                 self._notify_state_changed()
 
         thread = threading.Thread(
             target=_bundle_worker,
-            name="wield-asset-bundle-queue",
+            name=f"wield-asset-bundle-{target_bundle_id[:24]}",
             daemon=True,
         )
         with self._lock:
             self._bundle_cancel = bundle_cancel
             self._bundle_thread = thread
+            self._active_bundle_id = target_bundle_id
+            self._bundle_active_asset_id = None
             self._queued_ids = list(missing)
-        self._notify_state_changed()
         thread.start()
+        self._notify_state_changed()
         return list(missing)
 
+    def install_essential_bundle(
+        self,
+        *,
+        allow_unverified: bool = False,
+    ) -> list[str]:
+        """Install the default Subtitle Studio CPU bundle (`subtitle-studio-cpu`)."""
+        return self.install_bundle(DEFAULT_SUBTITLE_BUNDLE_ID, allow_unverified=allow_unverified)
+
+    def start_essential_bundle(
+        self,
+        *,
+        allow_unverified: bool = False,
+    ) -> list[str]:
+        """Backward-compatible alias delegating to `install_essential_bundle()`."""
+        return self.install_essential_bundle(allow_unverified=allow_unverified)
+
     def cancel_bundle(self) -> None:
-        """Cancel the sequential essential bundle queue and its currently active download."""
+        """Cancel the sequential app bundle queue and its currently active download."""
         with self._lock:
             if self._bundle_cancel is not None:
                 self._bundle_cancel.set()
-            for aid in list(self._queued_ids):
+            cancel_ids = list(self._queued_ids)
+            if self._bundle_active_asset_id and self._bundle_active_asset_id not in cancel_ids:
+                cancel_ids.append(self._bundle_active_asset_id)
+            for aid in cancel_ids:
                 ev = self._cancel_events.get(aid)
                 if ev is not None:
                     ev.set()
@@ -2461,15 +2721,19 @@ class ModelHubController:
 __all__ = [
     "AssetCategory",
     "AssetItemState",
+    "AssetKindFilter",
+    "BundleReadiness",
     "CATEGORY_ENTRIES",
     "COMPANION_ALIGNER_ENGINE",
     "COMPANION_ALIGNER_HINT_ZH",
+    "DEFAULT_SUBTITLE_BUNDLE_ID",
     "ESSENTIAL_SUBTITLE_BUNDLE_IDS",
     "HF_PRIVACY_LOCK_NOTICE",
     "HF_SEARCH_PRESETS",
     "HfRepoInspectState",
     "HfSearchState",
     "HubSummary",
+    "KIND_FILTER_ENTRIES",
     "ModelHubController",
     "ModelHubListener",
     "PRIVACY_LOCK_BANNER_TEXT",
@@ -2480,9 +2744,12 @@ __all__ = [
     "engine_display_name",
     "format_bytes",
     "format_count",
+    "format_scene_tags_zh",
     "format_speed",
+    "format_used_by_apps_zh",
     "is_companion_aligner_engine",
     "license_pill_text",
+    "scene_tag_label_zh",
     "status_label_zh",
     "status_pill_text",
     "status_semantic_tone",
