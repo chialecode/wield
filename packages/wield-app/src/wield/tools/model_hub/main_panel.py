@@ -1584,48 +1584,68 @@ class ModelHubMainPanel(QWidget):
         self._bundle_strip.setAccessibleName("当前应用推荐套件就绪条")
         strip_layout = QVBoxLayout(self._bundle_strip)
         strip_layout.setContentsMargins(16, 12, 16, 12)
-        strip_layout.setSpacing(6)
+        strip_layout.setSpacing(8)
 
-        strip_top = QHBoxLayout()
-        strip_top.setContentsMargins(0, 0, 0, 0)
-        strip_top.setSpacing(10)
+        # Row 1: App/suite title + right-aligned readiness counter (zero horizontal crowding)
+        strip_header_row = QHBoxLayout()
+        strip_header_row.setContentsMargins(0, 0, 0, 0)
+        strip_header_row.setSpacing(10)
 
         self._bundle_title_label = QLabel("", self._bundle_strip)
         self._bundle_title_label.setObjectName("ModelHubBundleTitle")
-        strip_top.addWidget(self._bundle_title_label, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        self._bundle_preset_combo = QComboBox(self._bundle_strip)
-        self._bundle_preset_combo.setObjectName("ModelHubBundleCombo")
-        self._bundle_preset_combo.setMinimumSize(170, 32)
-        self._bundle_preset_combo.setAccessibleName("选择应用推荐套件预设")
-        self._bundle_preset_combo.setToolTip("切换当前应用的推荐组件套件预设方案")
-        self._bundle_preset_combo.currentIndexChanged.connect(self._on_bundle_combo_changed)
-        strip_top.addWidget(self._bundle_preset_combo, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        strip_top.addStretch(1)
+        self._bundle_title_label.setWordWrap(True)
+        self._bundle_title_label.setMinimumWidth(0)
+        self._bundle_title_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        strip_header_row.addWidget(self._bundle_title_label, 1, Qt.AlignmentFlag.AlignVCenter)
 
         self._bundle_readiness_label = QLabel("已就绪 0 / 0", self._bundle_strip)
         self._bundle_readiness_label.setObjectName("ModelHubBundleReadiness")
         self._bundle_readiness_label.setProperty("allReady", False)
+        self._bundle_readiness_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._bundle_readiness_label.setAccessibleName("应用套件已就绪组件数")
-        strip_top.addWidget(self._bundle_readiness_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        strip_header_row.addWidget(self._bundle_readiness_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        strip_layout.addLayout(strip_header_row)
+
+        # Row 2: Elide-safe preset selector (when >1 preset) + unclipped primary action CTA
+        strip_controls_row = QHBoxLayout()
+        strip_controls_row.setContentsMargins(0, 0, 0, 0)
+        strip_controls_row.setSpacing(10)
+
+        self._bundle_preset_combo = QComboBox(self._bundle_strip)
+        self._bundle_preset_combo.setObjectName("ModelHubBundleCombo")
+        self._bundle_preset_combo.setMinimumSize(64, 32)
+        self._bundle_preset_combo.setMaximumWidth(280)
+        self._bundle_preset_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._bundle_preset_combo.setMinimumContentsLength(4)
+        self._bundle_preset_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._bundle_preset_combo.view().setMinimumWidth(240)
+        self._bundle_preset_combo.setAccessibleName("选择应用推荐套件预设")
+        self._bundle_preset_combo.setToolTip("切换当前应用的推荐组件套件预设方案")
+        self._bundle_preset_combo.currentIndexChanged.connect(self._on_bundle_combo_changed)
+        strip_controls_row.addWidget(self._bundle_preset_combo, 100, Qt.AlignmentFlag.AlignVCenter)
+
+        strip_controls_row.addStretch(1)
 
         self._bundle_action_btn = QPushButton("一键安装缺失项", self._bundle_strip)
         self._bundle_action_btn.setObjectName("ModelHubBundleAction")
         self._bundle_action_btn.setProperty("running", False)
         self._bundle_action_btn.setMinimumSize(32, 34)
+        self._bundle_action_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._bundle_action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._bundle_action_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._bundle_action_btn.setAccessibleName("一键安装当前应用套件缺失项")
         self._bundle_action_btn.setToolTip("按序下载并校验当前应用推荐套件中缺失的组件")
         self._bundle_action_btn.clicked.connect(self._on_bundle_action_clicked)
-        strip_top.addWidget(self._bundle_action_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        strip_controls_row.addWidget(self._bundle_action_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        strip_layout.addLayout(strip_top)
+        strip_layout.addLayout(strip_controls_row)
 
+        # Row 3: Concise wrapping bundle description
         self._bundle_desc_label = QLabel("", self._bundle_strip)
         self._bundle_desc_label.setObjectName("ModelHubBundleDesc")
         self._bundle_desc_label.setWordWrap(True)
+        self._bundle_desc_label.setMinimumWidth(0)
         strip_layout.addWidget(self._bundle_desc_label)
 
         bundle_wrap_layout.addWidget(self._bundle_strip)
@@ -1857,6 +1877,10 @@ class ModelHubMainPanel(QWidget):
         return self._bundle_strip
 
     @property
+    def bundle_title_label(self) -> QLabel:
+        return self._bundle_title_label
+
+    @property
     def bundle_preset_combo(self) -> QComboBox:
         return self._bundle_preset_combo
 
@@ -1993,6 +2017,11 @@ class ModelHubMainPanel(QWidget):
             self._bundle_action_btn.setText("已全部就绪")
             self._bundle_action_btn.setAccessibleName(f"{entry.bundle.display_name} 已全部就绪")
             self._bundle_action_btn.setToolTip("当前预设包含的全部组件均已安装就绪")
+        elif entry.total_count == 0 or missing_n == 0:
+            self._bundle_action_btn.setEnabled(False)
+            self._bundle_action_btn.setText("暂无可安装组件")
+            self._bundle_action_btn.setAccessibleName(f"{entry.bundle.display_name} 暂无可安装组件")
+            self._bundle_action_btn.setToolTip("当前预设未匹配到可托管安装的目录组件")
         elif entry.is_blocked_by_privacy_lock:
             self._bundle_action_btn.setEnabled(False)
             self._bundle_action_btn.setText(f"一键安装缺失项 ({missing_n})")
@@ -2005,6 +2034,7 @@ class ModelHubMainPanel(QWidget):
             missing_list = ", ".join(entry.missing_asset_ids)
             self._bundle_action_btn.setToolTip(f"按序安装缺失的 {missing_n} 项组件：{missing_list}")
         repolish_widget(self._bundle_action_btn)
+        self._bundle_action_btn.updateGeometry()
 
     def _on_bundle_combo_changed(self, index: int) -> None:
         if index < 0:

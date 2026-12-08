@@ -604,6 +604,7 @@ class ModelHubController:
         self._bundle_cancel: threading.Event | None = None
         self._bundle_thread: threading.Thread | None = None
         self._active_bundle_id: str | None = None
+        self._bundle_active_asset_id: str | None = None
         self._listeners: list[ModelHubListener] = []
 
         # Hugging Face search, inspection, and ad-hoc repo download state
@@ -1086,7 +1087,11 @@ class ModelHubController:
             by_id = {st.spec.asset_id: st for st in states}
             ready_count = sum(1 for st in states if st.progress.status == AssetInstallStatus.INSTALLED)
             active_count = sum(1 for st in states if st.is_active_download) + len(self._hf_active_repos)
-            bundle_running = self._bundle_thread is not None and self._bundle_thread.is_alive()
+            bundle_running = (
+                self._active_bundle_id is not None
+                and self._bundle_thread is not None
+                and self._bundle_thread.is_alive()
+            )
             active_bundle_id = self._active_bundle_id if bundle_running else None
 
             active_bundles = self._active_bundles_locked()
@@ -2333,6 +2338,7 @@ class ModelHubController:
                             continue
                         self._active_downloads.add(aid)
                         self._cancel_events[aid] = item_cancel
+                        self._bundle_active_asset_id = aid
                     try:
                         self._run_single_download(
                             aid,
@@ -2348,6 +2354,8 @@ class ModelHubController:
                             self._active_downloads.discard(aid)
                             if self._cancel_events.get(aid) is item_cancel:
                                 self._cancel_events.pop(aid, None)
+                            if self._bundle_active_asset_id == aid:
+                                self._bundle_active_asset_id = None
                             if aid in self._queued_ids:
                                 self._queued_ids.remove(aid)
             finally:
@@ -2358,6 +2366,7 @@ class ModelHubController:
                     if self._bundle_thread is thread:
                         self._bundle_thread = None
                         self._active_bundle_id = None
+                        self._bundle_active_asset_id = None
                 self._notify_state_changed()
 
         thread = threading.Thread(
@@ -2369,9 +2378,10 @@ class ModelHubController:
             self._bundle_cancel = bundle_cancel
             self._bundle_thread = thread
             self._active_bundle_id = target_bundle_id
+            self._bundle_active_asset_id = None
             self._queued_ids = list(missing)
-        self._notify_state_changed()
         thread.start()
+        self._notify_state_changed()
         return list(missing)
 
     def install_essential_bundle(
@@ -2391,11 +2401,14 @@ class ModelHubController:
         return self.install_essential_bundle(allow_unverified=allow_unverified)
 
     def cancel_bundle(self) -> None:
-        """Cancel the sequential essential bundle queue and its currently active download."""
+        """Cancel the sequential app bundle queue and its currently active download."""
         with self._lock:
             if self._bundle_cancel is not None:
                 self._bundle_cancel.set()
-            for aid in list(self._queued_ids):
+            cancel_ids = list(self._queued_ids)
+            if self._bundle_active_asset_id and self._bundle_active_asset_id not in cancel_ids:
+                cancel_ids.append(self._bundle_active_asset_id)
+            for aid in cancel_ids:
                 ev = self._cancel_events.get(aid)
                 if ev is not None:
                     ev.set()

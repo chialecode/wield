@@ -1728,6 +1728,39 @@ def _gui_case_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: P
     assert hub.main_panel.selected_bundle_id == "subtitle-studio-gpu"
     assert "Qwen3-ASR-1.7B" in hub.main_panel.bundle_description_label.text()
 
+    # Responsive layout audit (P2 regression): zero clipping & zero widget overlap at 1280x800, 1100x720, and 960x640!
+    strip = hub.main_panel.bundle_strip
+    strip_widgets = (
+        hub.main_panel.bundle_title_label,
+        hub.main_panel.bundle_readiness_label,
+        hub.main_panel.bundle_preset_combo,
+        hub.main_panel.bundle_action_button,
+        hub.main_panel.bundle_description_label,
+    )
+    for win_w, win_h in ((1280, 800), (1100, 720), (960, 640)):
+        win.resize(win_w, win_h)
+        for _ in range(3):
+            qapp.processEvents()
+        strip_rect = strip.rect()
+        btn = hub.main_panel.bundle_action_button
+        rd = hub.main_panel.bundle_readiness_label
+        assert btn.width() >= btn.sizeHint().width(), (
+            f"CTA clipped at {win_w}x{win_h}: width={btn.width()} < sizeHint={btn.sizeHint().width()}"
+        )
+        assert rd.width() >= rd.sizeHint().width(), (
+            f"Readiness clipped at {win_w}x{win_h}: width={rd.width()} < sizeHint={rd.sizeHint().width()}"
+        )
+        visible_rects = [(w.objectName(), w.geometry()) for w in strip_widgets if w.isVisibleTo(strip)]
+        for name, rect in visible_rects:
+            assert strip_rect.contains(rect), (
+                f"{name} overflows bundle_strip at {win_w}x{win_h}: {rect} not in {strip_rect}"
+            )
+        for idx_a, (name_a, rect_a) in enumerate(visible_rects):
+            for name_b, rect_b in visible_rects[idx_a + 1 :]:
+                assert not rect_a.intersects(rect_b), (
+                    f"{name_a} ({rect_a}) overlaps {name_b} ({rect_b}) at {win_w}x{win_h}"
+                )
+
     # Privacy Lock on status bar shows teal banner & blocks external card/bundle downloads while keeping local picker.
     assert hub.main_panel.is_privacy_banner_visible() is False
     win.status_bar.privacy_button.click()
@@ -2667,6 +2700,14 @@ def _gui_case_dynamic_app_bundles_preset_switch_loopback_install_and_extensibili
                 asset_ids=("ocr-det-future",),
                 default_preset=True,
             ),
+            AppBundleSpec(
+                bundle_id="empty-unmatched",
+                app_id="snap_pin",
+                display_name="空占位套件",
+                description="未匹配任何目录组件的边界预设。",
+                asset_ids=("does-not-exist",),
+                default_preset=True,
+            ),
         )
         controller = ModelHubController(paths, catalog=catalog, app_bundles=bundles, chunk_size=2048)
         theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
@@ -2685,10 +2726,18 @@ def _gui_case_dynamic_app_bundles_preset_switch_loopback_install_and_extensibili
         win.show()
         qapp.processEvents()
 
-        # Left sidebar dynamically discovers subtitle_studio, batch_ocr, and voice_dictation!
-        assert hub.left_sidebar.app_nav_keys() == ("all", "subtitle_studio", "batch_ocr", "voice_dictation")
+        # Left sidebar dynamically discovers subtitle_studio, batch_ocr, snap_pin, and voice_dictation!
+        assert hub.left_sidebar.app_nav_keys() == ("all", "subtitle_studio", "batch_ocr", "snap_pin", "voice_dictation")
         assert "批量离线 OCR (1)" in hub.left_sidebar.app_button("batch_ocr").text()
         assert "实时语音听写 (1)" in hub.left_sidebar.app_button("voice_dictation").text()
+
+        # Empty / unmatched custom bundle renders disabled instead of enabled "一键安装缺失项 (0)"
+        hub.left_sidebar.app_button("snap_pin").click()
+        qapp.processEvents()
+        assert hub.main_panel.is_bundle_strip_visible() is True
+        assert "0 / 0" in hub.main_panel.bundle_readiness_label.text()
+        assert hub.main_panel.bundle_action_button.isEnabled() is False
+        assert hub.main_panel.bundle_action_button.text() == "暂无可安装组件"
 
         # voice_dictation has no registered bundles -> strip hidden, shared asset shown
         hub.left_sidebar.app_button("voice_dictation").click()
@@ -2699,17 +2748,60 @@ def _gui_case_dynamic_app_bundles_preset_switch_loopback_install_and_extensibili
         assert shared_card is not None
         assert "字幕工坊 · 实时语音听写 共用" in shared_card.usage_label.text()
 
-        # subtitle_studio has 2 presets -> switch to GPU preset and install via contextual CTA!
+        # subtitle_studio has 2 presets -> test gated mid-asset-#1 running state, preset-switch disable, and cancel!
         hub.left_sidebar.app_button("subtitle_studio").click()
         qapp.processEvents()
         assert hub.main_panel.is_bundle_strip_visible() is True
         assert hub.main_panel.bundle_preset_combo.isVisibleTo(hub.main_panel) is True
         gpu_idx = hub.main_panel.bundle_preset_combo.findData("sub-gpu")
-        assert gpu_idx >= 0
+        cpu_idx = hub.main_panel.bundle_preset_combo.findData("sub-cpu")
+        assert gpu_idx >= 0 and cpu_idx >= 0
         hub.main_panel.bundle_preset_combo.setCurrentIndex(gpu_idx)
         qapp.processEvents()
         assert "一键安装缺失项 (2)" in hub.main_panel.bundle_action_button.text()
 
+        # P1 regression: gate asset #1 mid-stream and verify immediate "取消安装", preset disable, and click-to-cancel!
+        srv.first_chunk_sent.clear()
+        srv.release_gate = threading.Event()
+        hub.main_panel.bundle_action_button.click()
+        qapp.processEvents()
+        assert srv.first_chunk_sent.wait(timeout=3.0)
+        qapp.processEvents()
+
+        mid_snap = controller.summary()
+        assert mid_snap.bundle_running is True
+        assert mid_snap.active_bundle_id == "sub-gpu"
+        assert hub.main_panel.bundle_action_button.text() == "取消安装"
+        assert hub.main_panel.bundle_action_button.isEnabled() is True
+
+        # Switching to another preset while sub-gpu is running disables its CTA cleanly
+        hub.main_panel.bundle_preset_combo.setCurrentIndex(cpu_idx)
+        qapp.processEvents()
+        assert hub.main_panel.bundle_action_button.text() == "其他套件安装中..."
+        assert hub.main_panel.bundle_action_button.isEnabled() is False
+
+        # Switching back to active sub-gpu restores enabled "取消安装", and clicking cancels cleanly!
+        hub.main_panel.bundle_preset_combo.setCurrentIndex(gpu_idx)
+        qapp.processEvents()
+        assert hub.main_panel.bundle_action_button.text() == "取消安装"
+        assert hub.main_panel.bundle_action_button.isEnabled() is True
+
+        hub.main_panel.bundle_action_button.click()
+        srv.release_gate.set()
+        assert controller.wait_for_idle(timeout=5.0)
+        for _ in range(3):
+            qapp.processEvents()
+        srv.release_gate = None
+
+        after_cancel = controller.summary()
+        assert after_cancel.bundle_running is False
+        assert after_cancel.active_bundle_id is None
+        assert controller.get_state("shared-vad").progress.status == AssetInstallStatus.CANCELLED
+        assert controller.get_state("asr-gpu-pro").progress.status == AssetInstallStatus.NOT_INSTALLED
+        assert "一键安装缺失项 (2)" in hub.main_panel.bundle_action_button.text()
+        assert hub.main_panel.bundle_action_button.isEnabled() is True
+
+        # Clicking install again resumes and completes sub-gpu cleanly!
         hub.main_panel.bundle_action_button.click()
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
@@ -2726,7 +2818,6 @@ def _gui_case_dynamic_app_bundles_preset_switch_loopback_install_and_extensibili
         assert "2 / 2" in hub.main_panel.bundle_readiness_label.text()
 
         # Switching back to CPU preset reflects shared-vad is already ready (1 / 2) and only 1 item missing!
-        cpu_idx = hub.main_panel.bundle_preset_combo.findData("sub-cpu")
         hub.main_panel.bundle_preset_combo.setCurrentIndex(cpu_idx)
         qapp.processEvents()
         assert "1 / 2" in hub.main_panel.bundle_readiness_label.text()
