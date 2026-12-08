@@ -435,7 +435,8 @@ class SubprocessAsrWorkerRunner:
         cleaned_prompt = normalize_asr_prompt(request.prompt)
         if cleaned_prompt:
             if request.engine in PROMPT_CAPABLE_ASR_ENGINES:
-                worker_args.extend(["--prompt", cleaned_prompt])
+                # Use inline `=` so leading-dash / Markdown-bullet prompts never confuse argparse.
+                worker_args.append(f"--prompt={cleaned_prompt}")
             elif request.engine == AsrEngineKind.WHISPER_TORCH:
                 logger.info(
                     "Skipping user ASR prompt for whisper_torch (job_id=%s, model_id=%s) "

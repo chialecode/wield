@@ -1917,10 +1917,19 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         assert module.controller.asr_language_override == "ja"
         assert module.controller.effective_asr_language == "ja"
 
-        # Hotwords modal shows clear anti-hallucination auto-skip note when active engine is Anime-Whisper
+        # Hotwords modal shows clear anti-hallucination auto-skip note, safe button defaults, and :focus rings!
         anime_dlg = module.bottom_bar.build_hotwords_dialog()
         assert "Anime-Whisper" in anime_dlg.engine_note_label.text()
         assert "跳过" in anime_dlg.engine_note_label.text()
+        assert anime_dlg.clear_button.isDefault() is False
+        assert anime_dlg.clear_button.autoDefault() is False
+        assert anime_dlg.cancel_button.isDefault() is False
+        assert anime_dlg.cancel_button.autoDefault() is False
+        assert anime_dlg.apply_button.isDefault() is True
+        dlg_qss = anime_dlg.styleSheet()
+        assert "SubtitleHotwordsGhostBtn:focus" in dlg_qss
+        assert "SubtitleHotwordsPrimaryBtn:focus" in dlg_qss
+        assert "2px solid" in dlg_qss
         anime_dlg.editor.setPlainText("千早爱音、高松灯、羊宫妃那")
         assert anime_dlg.prompt_text() == "千早爱音、高松灯、羊宫妃那"
         anime_dlg.close()
@@ -1932,6 +1941,14 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         assert module.bottom_bar.hotwords_button.property("active") is True
         assert module.bottom_bar.hotwords_button.property("promptSkipped") is True
         assert "Anime-Whisper" in module.bottom_bar.hotwords_button.toolTip()
+
+        # Non-prompt CPU engine (SenseVoice) also sets promptSkipped=True with clear tooltip notice!
+        module.controller._config.asr.default_engine = "sensevoice"
+        module.controller._config.asr.default_model_id = "sensevoice-small-int8"
+        module.refresh_readiness()
+        qapp.processEvents()
+        assert module.bottom_bar.hotwords_button.property("promptSkipped") is True
+        assert "暂不支持热词提示" in module.bottom_bar.hotwords_button.toolTip()
 
         # Switching to Qwen3-ASR-1.7B updates hotwords dialog note to prompt-supported and submits ja + prompt!
         module.controller._config.asr.default_engine = "qwen3_asr_torch"

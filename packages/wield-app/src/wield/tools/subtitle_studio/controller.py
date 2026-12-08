@@ -160,7 +160,7 @@ def normalize_session_asr_prompt(raw: str | None) -> str:
 
 
 def asr_engine_display_name(engine: AsrEngineKind | str) -> str:
-    """Return concise human-readable label for any of the 10 supported offline ASR engines."""
+    """Return concise human-readable label for any of the 11 supported offline ASR engines."""
     key = engine.value if isinstance(engine, AsrEngineKind) else str(engine).strip().lower()
     return ASR_ENGINE_DISPLAY_NAMES.get(key, key or "ASR")
 

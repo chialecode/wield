@@ -1473,12 +1473,29 @@ def test_whisper_torch_vram_3072_reservation_and_prompt_passthrough_vs_stripping
         prompt=hotwords,
     )
 
-    # 1. Qwen3-ASR forwards `--language ja` AND `--prompt <stripped>`.
+    # 1. Qwen3-ASR forwards `--language ja` and inline `--prompt=<stripped>` (leading-dash safe).
     plan_qwen = runner.plan_worker_launch(req_qwen)
     assert plan_qwen.env_name == "asr-torch-cuda"
     assert plan_qwen.argv[plan_qwen.argv.index("--language") + 1] == "ja"
-    assert "--prompt" in plan_qwen.argv
-    assert plan_qwen.argv[plan_qwen.argv.index("--prompt") + 1] == hotwords
+    assert f"--prompt={hotwords}" in plan_qwen.argv
+    worker_cli_start = plan_qwen.argv.index("--media")
+    parsed_qwen = asr_worker.parse_worker_args(plan_qwen.argv[worker_cli_start:])
+    assert parsed_qwen.language == "ja"
+    assert parsed_qwen.prompt == hotwords
+
+    # P1 regression: leading-dash / Markdown-bullet prompts NEVER crash argparse (`rc=2`)!
+    for tricky_prompt in ("-千早爱音\n-高松灯", "--glossary--", "---", "-a -b\n--end"):
+        req_dash = AsrJobRequest(
+            job_id=f"ja-dash-{abs(hash(tricky_prompt)) % 10000}",
+            media_path="seiyuu_radio.mp4",
+            language="ja",
+            engine=AsrEngineKind.QWEN3_ASR_TORCH,
+            prompt=tricky_prompt,
+        )
+        plan_dash = runner.plan_worker_launch(req_dash)
+        assert f"--prompt={tricky_prompt}" in plan_dash.argv
+        parsed_dash = asr_worker.parse_worker_args(plan_dash.argv[plan_dash.argv.index("--media") :])
+        assert parsed_dash.prompt == tricky_prompt
 
     # 2. Whisper Torch routes to `envs/asr-torch-cuda`, 3072 MiB VRAM, 120s timeout, offline env, NEVER passes --prompt!
     with caplog.at_level(logging.INFO, logger="wield.gateway.asr"):
@@ -1493,7 +1510,7 @@ def test_whisper_torch_vram_3072_reservation_and_prompt_passthrough_vs_stripping
     assert plan_whisper.argv[plan_whisper.argv.index("--language") + 1] == "ja"
     assert "--device" in plan_whisper.argv
     assert "--aligner-dir" not in plan_whisper.argv
-    assert "--prompt" not in plan_whisper.argv
+    assert not any(arg == "--prompt" or arg.startswith("--prompt=") for arg in plan_whisper.argv)
     assert any("Skipping user ASR prompt for whisper_torch" in rec.getMessage() for rec in caplog.records)
 
     # 3. End-to-end `run()` reserves 3072 MiB under real Per-Slot Job Object and cleans up active slots!
@@ -1502,7 +1519,7 @@ def test_whisper_torch_vram_3072_reservation_and_prompt_passthrough_vs_stripping
         "\n".join(
             [
                 "import json, sys",
-                "assert '--prompt' not in sys.argv",
+                "assert not any(a == '--prompt' or a.startswith('--prompt=') for a in sys.argv)",
                 "seg = {'index': 0, 'start_ms': 0, 'end_ms': 1200, 'text': '声優ラジオテスト', 'tokens': []}",
                 "print(json.dumps({'type': 'segment', 'segment': seg, 'processed_ms': 1200, "
                 "'total_ms': 1200, 'progress_ratio': 1.0}, ensure_ascii=False), flush=True)",
@@ -1637,3 +1654,107 @@ def test_gateway_http_endpoint_normalizes_bounds_and_forwards_prompt() -> None:
     assert captured[0].language == "ja"
     assert captured[0].prompt == "千早爱音\n高松灯"
     assert len(captured[1].prompt) == MAX_ASR_PROMPT_CHARS
+
+
+def test_whisper_torch_adapter_long_chunking_0d_2d_empty_and_attention_mask() -> None:
+    """P2 regression: `_WhisperTorchAdapter` chunks >30s audio, handles empty/0-d/2D safely, & forwards mask."""
+
+    class _SliceableArray:
+        def __init__(self, data: list[float], *, ndim: int = 1) -> None:
+            self._data = list(data)
+            self.ndim = ndim
+            self.size = len(self._data)
+
+        def __len__(self) -> int:
+            if self.ndim == 0:
+                raise TypeError("len() of unsized object")
+            return len(self._data)
+
+        def __getitem__(self, item: slice) -> _SliceableArray:
+            return _SliceableArray(self._data[item], ndim=1)
+
+        def reshape(self, *_args: int) -> _SliceableArray:
+            return _SliceableArray(self._data, ndim=1)
+
+    class _FakeTensor:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self.moved_args: tuple[object, ...] = ()
+
+        def to(self, *args: object) -> _FakeTensor:
+            self.moved_args = args
+            return self
+
+    chunk_lengths: list[int] = []
+    generate_kwargs_seen: list[dict[str, object]] = []
+    decode_index = 0
+    chunk_outputs = ["前半三十秒のセリフ", "後半十五秒のセリフ", "二维数组测试"]
+
+    class _MaskCapableProcessor:
+        def __call__(
+            self,
+            audio: _SliceableArray,
+            *,
+            sampling_rate: int,
+            return_tensors: str,
+            return_attention_mask: bool = False,
+        ) -> dict[str, _FakeTensor]:
+            assert sampling_rate == 16000
+            assert return_tensors == "pt"
+            assert return_attention_mask is True
+            chunk_lengths.append(audio.size)
+            return {
+                "input_features": _FakeTensor(f"feat-{audio.size}"),
+                "attention_mask": _FakeTensor(f"mask-{audio.size}"),
+            }
+
+        def batch_decode(self, _ids: object, *, skip_special_tokens: bool = False) -> list[str]:
+            nonlocal decode_index
+            assert skip_special_tokens is True
+            text = chunk_outputs[decode_index]
+            decode_index += 1
+            return [text]
+
+    class _StubModel:
+        device = "cuda"
+        dtype = "bf16"
+
+        def generate(self, _features: object, **kwargs: object) -> list[list[int]]:
+            generate_kwargs_seen.append(dict(kwargs))
+            return [[1, 2, 3]]
+
+    def _fake_asarray(data: object, dtype: object = None) -> _SliceableArray:
+        del dtype
+        if isinstance(data, _SliceableArray):
+            return data
+        return _SliceableArray(list(data))  # type: ignore[arg-type]
+
+    adapter = asr_worker._WhisperTorchAdapter(
+        torch_mod=SimpleNamespace(inference_mode=contextlib.nullcontext),
+        numpy_mod=SimpleNamespace(float32="f32", asarray=_fake_asarray),
+        processor=_MaskCapableProcessor(),
+        model=_StubModel(),
+        language="ja",
+    )
+
+    # 1. Empty [] and 0-d scalar array return empty cleanly without invoking processor or len() on 0-d!
+    assert adapter.recognize([]).text == ""
+    assert adapter.recognize(_SliceableArray([0.1], ndim=0)).text == ""
+    assert chunk_lengths == []
+
+    # 2. >30s audio (45s @ 16 kHz = 720,000 samples) chunks into [480_000, 240_000] & joins both transcripts!
+    long_rec = adapter.recognize([0.02] * 720_000, sample_rate=16000)
+    assert chunk_lengths == [480_000, 240_000]
+    assert long_rec.text == "前半三十秒のセリフ 後半十五秒のセリフ"
+    assert long_rec.language == "japanese"
+    assert len(generate_kwargs_seen) == 2
+    for gw in generate_kwargs_seen:
+        assert "attention_mask" in gw
+        assert gw["attention_mask"].moved_args == ("cuda",)  # type: ignore[attr-defined]
+        assert "initial_prompt" not in gw
+        assert "prompt_ids" not in gw
+
+    # 3. 2D (1, N) array reshapes cleanly to 1D and decodes in a single fast-path chunk.
+    rec_2d = adapter.recognize(_SliceableArray([0.05] * 8000, ndim=2), sample_rate=16000)
+    assert chunk_lengths == [480_000, 240_000, 8000]
+    assert rec_2d.text == "二维数组测试"

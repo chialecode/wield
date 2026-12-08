@@ -140,6 +140,14 @@ QPushButton#SubtitleHotwordsGhostBtn:hover {{
     background-color: {t.surface_hover};
     color: {t.text_primary};
 }}
+QPushButton#SubtitleHotwordsGhostBtn:pressed {{
+    background-color: {t.surface_selected};
+    color: {t.text_primary};
+}}
+QPushButton#SubtitleHotwordsGhostBtn:focus {{
+    border: 2px solid {t.accent_primary};
+    outline: none;
+}}
 QPushButton#SubtitleHotwordsPrimaryBtn {{
     background-color: {t.accent_primary};
     color: {t.accent_text};
@@ -151,6 +159,13 @@ QPushButton#SubtitleHotwordsPrimaryBtn {{
 }}
 QPushButton#SubtitleHotwordsPrimaryBtn:hover {{
     background-color: {t.accent_hover};
+}}
+QPushButton#SubtitleHotwordsPrimaryBtn:pressed {{
+    background-color: {t.accent_pressed};
+}}
+QPushButton#SubtitleHotwordsPrimaryBtn:focus {{
+    border: 2px solid {t.text_primary};
+    outline: none;
 }}
 """
 
@@ -245,6 +260,8 @@ class AsrHotwordsDialog(QDialog):
 
         self._clear_btn = QPushButton("清空", self)
         self._clear_btn.setObjectName("SubtitleHotwordsGhostBtn")
+        self._clear_btn.setAutoDefault(False)
+        self._clear_btn.setDefault(False)
         self._clear_btn.setMinimumSize(64, 32)
         self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._clear_btn.setAccessibleName("清空本次识别热词")
@@ -256,6 +273,8 @@ class AsrHotwordsDialog(QDialog):
 
         self._cancel_btn = QPushButton("取消", self)
         self._cancel_btn.setObjectName("SubtitleHotwordsGhostBtn")
+        self._cancel_btn.setAutoDefault(False)
+        self._cancel_btn.setDefault(False)
         self._cancel_btn.setMinimumSize(64, 32)
         self._cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._cancel_btn.setAccessibleName("取消编辑热词")
@@ -265,6 +284,8 @@ class AsrHotwordsDialog(QDialog):
 
         self._apply_btn = QPushButton("应用", self)
         self._apply_btn.setObjectName("SubtitleHotwordsPrimaryBtn")
+        self._apply_btn.setAutoDefault(True)
+        self._apply_btn.setDefault(True)
         self._apply_btn.setMinimumSize(72, 32)
         self._apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._apply_btn.setAccessibleName("应用本次识别热词")
@@ -858,9 +879,17 @@ class SubtitleControlBar(QFrame):
             self._active_model_id,
             self._active_engine_label,
         )
+        is_prompt_capable = _is_prompt_capable_active(
+            self._active_engine_key,
+            self._active_model_id,
+            self._active_engine_label,
+        )
+        has_known_engine = bool(self._active_engine_key or self._active_model_id or self._active_engine_label)
+        is_prompt_skipped = is_whisper_torch or (has_known_engine and not is_prompt_capable)
+
         self._hotwords_btn.setText("热词•" if has_prompt else "热词")
         self._hotwords_btn.setProperty("active", has_prompt)
-        self._hotwords_btn.setProperty("promptSkipped", is_whisper_torch)
+        self._hotwords_btn.setProperty("promptSkipped", is_prompt_skipped)
 
         tip_lines: list[str] = []
         if has_prompt:
@@ -875,6 +904,9 @@ class SubtitleControlBar(QFrame):
 
         if is_whisper_torch:
             tip_lines.append("提示：当前引擎为 Anime-Whisper，为防幻觉转写时将自动跳过热词提示。")
+        elif is_prompt_skipped:
+            eng_name = self._active_engine_label or self._active_engine_key or "当前引擎"
+            tip_lines.append(f"提示：{eng_name} 暂不支持热词提示，转写时将自动跳过；切换至 Qwen3-ASR-1.7B 后生效。")
         self._hotwords_btn.setToolTip("\n".join(tip_lines))
         repolish_widget(self._hotwords_btn)
         self._hotwords_btn.updateGeometry()

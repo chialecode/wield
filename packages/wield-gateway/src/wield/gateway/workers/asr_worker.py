@@ -40,6 +40,7 @@ DEFAULT_MIN_SILENCE_SEC = 0.5
 DEFAULT_MIN_SPEECH_SEC = 0.25
 DEFAULT_MAX_SPEECH_SEC = 20.0
 DEFAULT_VAD_BUFFER_SEC = 60.0
+WHISPER_MAX_CHUNK_SECONDS = 30
 
 SUPPORTED_ASR_ENGINES: tuple[str, ...] = (
     "sensevoice",
@@ -1207,35 +1208,72 @@ class _WhisperTorchAdapter:
 
     def recognize(self, samples: Any, sample_rate: int = SAMPLE_RATE) -> AsrRecognitionResult:
         arr = self._np.asarray(samples, dtype=self._np.float32)
-        if getattr(arr, "ndim", 1) > 1:
+        ndim = getattr(arr, "ndim", 1)
+        if ndim == 0:
+            return AsrRecognitionResult(text="")
+        if ndim > 1:
             arr = arr.reshape(-1)
-        if getattr(arr, "size", len(arr)) <= 0:
+        raw_size = getattr(arr, "size", None)
+        total_samples = int(raw_size) if raw_size is not None else len(arr)
+        if total_samples <= 0:
             return AsrRecognitionResult(text="")
 
-        inputs = self._processor(
-            arr,
-            sampling_rate=sample_rate,
-            return_tensors="pt",
-        )
-        input_features = inputs["input_features"]
-        to_fn = getattr(input_features, "to", None)
-        if callable(to_fn):
-            input_features = to_fn(self._model.device, self._model.dtype)
+        eff_sample_rate = max(1, int(sample_rate))
+        max_chunk_samples = WHISPER_MAX_CHUNK_SECONDS * eff_sample_rate
+        if total_samples <= max_chunk_samples:
+            chunks: list[Any] = [arr]
+        else:
+            chunks = [arr[offset : offset + max_chunk_samples] for offset in range(0, total_samples, max_chunk_samples)]
 
         resolved_lang = normalize_whisper_torch_language(self._language)
-        with self._torch.inference_mode():
-            predicted_ids = self._model.generate(
-                input_features,
-                language=resolved_lang,
-                task="transcribe",
-                no_repeat_ngram_size=0,
-                repetition_penalty=1.0,
-            )
+        decoded_parts: list[str] = []
 
-        decoded_batch = self._processor.batch_decode(predicted_ids, skip_special_tokens=True)
-        text = str(decoded_batch[0]).strip() if decoded_batch else ""
+        for chunk in chunks:
+            try:
+                inputs = self._processor(
+                    chunk,
+                    sampling_rate=eff_sample_rate,
+                    return_tensors="pt",
+                    return_attention_mask=True,
+                )
+            except TypeError as exc:
+                if "return_attention_mask" not in str(exc):
+                    raise
+                inputs = self._processor(
+                    chunk,
+                    sampling_rate=eff_sample_rate,
+                    return_tensors="pt",
+                )
+
+            input_features = inputs["input_features"]
+            to_fn = getattr(input_features, "to", None)
+            if callable(to_fn):
+                input_features = to_fn(self._model.device, self._model.dtype)
+
+            generate_kwargs: dict[str, Any] = {
+                "language": resolved_lang,
+                "task": "transcribe",
+                "no_repeat_ngram_size": 0,
+                "repetition_penalty": 1.0,
+            }
+            get_fn = getattr(inputs, "get", None)
+            attention_mask = get_fn("attention_mask") if callable(get_fn) else None
+            if attention_mask is not None:
+                mask_to = getattr(attention_mask, "to", None)
+                if callable(mask_to):
+                    attention_mask = mask_to(self._model.device)
+                generate_kwargs["attention_mask"] = attention_mask
+
+            with self._torch.inference_mode():
+                predicted_ids = self._model.generate(input_features, **generate_kwargs)
+
+            decoded_batch = self._processor.batch_decode(predicted_ids, skip_special_tokens=True)
+            chunk_text = str(decoded_batch[0]).strip() if decoded_batch else ""
+            if chunk_text:
+                decoded_parts.append(chunk_text)
+
         return AsrRecognitionResult(
-            text=text,
+            text=" ".join(decoded_parts),
             language=resolved_lang,
             confidence=None,
         )
