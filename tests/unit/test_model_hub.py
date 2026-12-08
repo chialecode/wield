@@ -29,7 +29,14 @@ import pytest
 
 from wield.core.config import ConfigManager, CustomAsrModelEntry, WieldConfig, config_path_for, load_config
 from wield.core.paths import WieldPaths, resolve_paths
-from wield.media.asset_catalog import MANAGED_ASSETS, sanitize_hf_repo_slug
+from wield.media.asset_catalog import (
+    APP_BUNDLES,
+    MANAGED_ASSETS,
+    app_display_name_zh,
+    get_app_bundles,
+    make_custom_hf_asset_spec,
+    sanitize_hf_repo_slug,
+)
 from wield.media.downloader import (
     AssetDownloader,
     AssetDownloadError,
@@ -48,6 +55,7 @@ from wield.sdk.events import (
 )
 from wield.sdk.media_types import AsrEngineKind
 from wield.sdk.model_types import (
+    AppBundleSpec,
     AssetDownloadProgress,
     AssetInstallStatus,
     AssetKind,
@@ -56,8 +64,10 @@ from wield.sdk.model_types import (
 from wield.tools.model_hub.controller import (
     CATEGORY_ENTRIES,
     COMPANION_ALIGNER_HINT_ZH,
+    DEFAULT_SUBTITLE_BUNDLE_ID,
     ESSENTIAL_SUBTITLE_BUNDLE_IDS,
     HF_PRIVACY_LOCK_NOTICE,
+    KIND_FILTER_ENTRIES,
     PRIVACY_LOCK_BANNER_TEXT,
     HfRepoInspectState,
     HfSearchState,
@@ -66,7 +76,9 @@ from wield.tools.model_hub.controller import (
     asset_display_title,
     custom_hf_asset_id,
     format_bytes,
+    format_scene_tags_zh,
     format_speed,
+    format_used_by_apps_zh,
     license_pill_text,
     status_label_zh,
 )
@@ -543,6 +555,206 @@ def test_controller_essential_bundle_sequential_install(tmp_path: Path) -> None:
         assert controller.get_state("silero-vad-v5").progress.status == AssetInstallStatus.INSTALLED
         assert controller.get_state("sensevoice-small-int8").progress.status == AssetInstallStatus.INSTALLED
         assert controller.summary().missing_essential_ids == ()
+
+
+def test_catalog_app_filter_cross_filtering_dynamic_bundles_and_synthetic_extensibility(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+
+    # 1. Every curated asset declares used_by_apps & scene_tags; ffmpeg is shared across subtitle_studio & media_forge.
+    for spec in MANAGED_ASSETS:
+        assert spec.used_by_apps, f"{spec.asset_id} must declare used_by_apps"
+        assert spec.scene_tags, f"{spec.asset_id} must declare scene_tags"
+    ffmpeg_spec = next(s for s in MANAGED_ASSETS if s.asset_id == "ffmpeg-essentials")
+    assert ffmpeg_spec.used_by_apps == ("subtitle_studio", "media_forge")
+
+    custom_spec = make_custom_hf_asset_spec(
+        CustomAsrModelEntry(
+            asset_id="hf-demo-model",
+            display_name="Demo HF ASR",
+            hf_repo_id="demo-org/sherpa-demo",
+            engine="sensevoice",
+            license_spdx="Apache-2.0",
+        )
+    )
+    assert custom_spec.used_by_apps == ("subtitle_studio",)
+
+    # 2. Declarative APP_BUNDLES registry & localization helpers.
+    assert len(APP_BUNDLES) == 2
+    sub_bundles = get_app_bundles("subtitle_studio")
+    assert [b.bundle_id for b in sub_bundles] == ["subtitle-studio-cpu", "subtitle-studio-gpu"]
+    assert sub_bundles[0].default_preset is True
+    assert sub_bundles[0].asset_ids == ESSENTIAL_SUBTITLE_BUNDLE_IDS
+    assert sub_bundles[1].asset_ids == (
+        "ffmpeg-essentials",
+        "mpv-win64",
+        "silero-vad-v5",
+        "qwen3-asr-1.7b-hf",
+        "asr-env-torch-cuda",
+    )
+    assert get_app_bundles("media_forge") == ()
+    assert app_display_name_zh("subtitle_studio") == "字幕工坊"
+    assert app_display_name_zh("media_forge") == "媒体工坊"
+    assert app_display_name_zh("batch_ocr") == "批量离线 OCR"
+    assert app_display_name_zh("future_custom_app") == "future_custom_app"
+    assert format_used_by_apps_zh(("subtitle_studio", "media_forge")) == "字幕工坊 · 媒体工坊 共用"
+    assert format_used_by_apps_zh(("subtitle_studio",)) == "字幕工坊"
+    assert format_used_by_apps_zh(()) == ""
+    assert "中文" in format_scene_tags_zh(("zh", "gpu"))
+    assert "GPU" in format_scene_tags_zh(("zh", "gpu"))
+    assert [k for k, _ in KIND_FILTER_ENTRIES] == ["all", "asr_model", "vad_model", "binary_tool", "component_env"]
+
+    # 3. Controller app discovery, app × kind cross-filtering, and per-bundle readiness sharing.
+    controller = ModelHubController(paths)
+    assert controller.discovered_app_ids() == ("subtitle_studio", "media_forge")
+    snap = controller.summary()
+    assert snap.discovered_apps == ("subtitle_studio", "media_forge")
+    assert snap.app_counts == {"all": len(MANAGED_ASSETS), "subtitle_studio": len(MANAGED_ASSETS), "media_forge": 1}
+    assert snap.active_bundle_id is None
+    assert set(snap.bundle_readiness.keys()) == {"subtitle-studio-cpu", "subtitle-studio-gpu"}
+    assert snap.bundle_readiness["subtitle-studio-cpu"].ready_count == 0
+    assert snap.bundle_readiness["subtitle-studio-cpu"].total_count == 5
+    assert snap.bundle_readiness["subtitle-studio-gpu"].ready_count == 0
+    assert snap.bundle_readiness["subtitle-studio-gpu"].total_count == 5
+
+    # Cross-filtering: media_forge only owns ffmpeg-essentials (binary_tool)
+    assert [st.spec.asset_id for st in controller.list_states(app_id="media_forge")] == ["ffmpeg-essentials"]
+    assert [st.spec.asset_id for st in controller.list_states(app_id="media_forge", kind_filter="binary_tool")] == [
+        "ffmpeg-essentials"
+    ]
+    assert controller.list_states(app_id="media_forge", kind_filter="asr_model") == []
+    assert controller.kind_counts_for_app("media_forge") == {
+        "all": 1,
+        "asr_model": 0,
+        "vad_model": 0,
+        "binary_tool": 1,
+        "component_env": 0,
+    }
+    assert [st.spec.asset_id for st in controller.list_states(app_id="subtitle_studio", kind_filter="vad_model")] == [
+        "silero-vad-v5"
+    ]
+
+    # Installing shared ffmpeg-essentials increments readiness for BOTH subtitle-studio-cpu and subtitle-studio-gpu!
+    ffmpeg_dir = paths.bin / "ffmpeg"
+    ffmpeg_dir.mkdir(parents=True, exist_ok=True)
+    (ffmpeg_dir / "ffmpeg.exe").write_bytes(b"F" * 1024)
+    (ffmpeg_dir / "ffprobe.exe").write_bytes(b"P" * 1024)
+    controller.refresh_all()
+    snap_after = controller.summary()
+    assert snap_after.bundle_readiness["subtitle-studio-cpu"].ready_count == 1
+    assert "ffmpeg-essentials" in snap_after.bundle_readiness["subtitle-studio-cpu"].ready_asset_ids
+    assert snap_after.bundle_readiness["subtitle-studio-gpu"].ready_count == 1
+    assert "ffmpeg-essentials" in snap_after.bundle_readiness["subtitle-studio-gpu"].ready_asset_ids
+
+    # Privacy Lock marks bundle readiness blocked and refuses install_bundle on external URLs.
+    controller.set_privacy_lock(True)
+    snap_locked = controller.summary()
+    assert snap_locked.bundle_readiness["subtitle-studio-gpu"].is_blocked_by_privacy_lock is True
+    assert controller.install_bundle("subtitle-studio-gpu") == []
+    with pytest.raises(KeyError):
+        controller.install_bundle("nonexistent-bundle")
+
+    # 4. Generalized install_bundle() + declarative extensibility with a synthetic future app & bundle!
+    ocr_det_bytes = b"OCR-DET-SYNTHETIC-" * 128
+    ocr_rec_bytes = b"OCR-REC-SYNTHETIC-" * 128
+    shared_bin_bytes = b"SHARED-TOOL-SYNTHETIC-" * 128
+    with _serve_loopback(
+        {
+            "/ocr-det.onnx": ocr_det_bytes,
+            "/ocr-rec.onnx": ocr_rec_bytes,
+            "/shared-tool.bin": shared_bin_bytes,
+        }
+    ) as srv:
+        future_catalog = (
+            ManagedAssetSpec(
+                asset_id="ocr-det-v5",
+                kind=AssetKind.VAD_MODEL,
+                display_name="PP-OCRv5 Det",
+                engine="paddle-ocr",
+                version="5.0",
+                license_spdx="Apache-2.0",
+                size_bytes=len(ocr_det_bytes),
+                official_url=f"{srv.base_url}/ocr-det.onnx",
+                sha256=_sha256(ocr_det_bytes),
+                relative_target="models/ocr/det.onnx",
+                used_by_apps=("batch_ocr", "lingua_ocr"),
+                scene_tags=("zh", "cpu"),
+            ),
+            ManagedAssetSpec(
+                asset_id="ocr-rec-v5",
+                kind=AssetKind.ASR_MODEL,
+                display_name="PP-OCRv5 Rec",
+                engine="paddle-ocr",
+                version="5.0",
+                license_spdx="Apache-2.0",
+                size_bytes=len(ocr_rec_bytes),
+                official_url=f"{srv.base_url}/ocr-rec.onnx",
+                sha256=_sha256(ocr_rec_bytes),
+                relative_target="models/ocr/rec.onnx",
+                used_by_apps=("batch_ocr",),
+                scene_tags=("zh", "cpu"),
+            ),
+            ManagedAssetSpec(
+                asset_id="shared-tool-v1",
+                kind=AssetKind.BINARY_TOOL,
+                display_name="Shared Media Helper",
+                engine="helper",
+                version="1.0",
+                license_spdx="MIT",
+                size_bytes=len(shared_bin_bytes),
+                official_url=f"{srv.base_url}/shared-tool.bin",
+                sha256=_sha256(shared_bin_bytes),
+                relative_target="bin/helper/tool.bin",
+                used_by_apps=("subtitle_studio", "batch_ocr"),
+                scene_tags=("media",),
+            ),
+        )
+        future_bundles = (
+            AppBundleSpec(
+                bundle_id="batch-ocr-core",
+                app_id="batch_ocr",
+                display_name="批量 OCR 基础套件",
+                description="安装文本检测与识别模型。",
+                asset_ids=("ocr-det-v5", "ocr-rec-v5"),
+                default_preset=True,
+            ),
+            AppBundleSpec(
+                bundle_id="batch-ocr-full",
+                app_id="batch_ocr",
+                display_name="批量 OCR 全量套件",
+                description="包含共享辅助工具。",
+                asset_ids=("ocr-det-v5", "ocr-rec-v5", "shared-tool-v1"),
+                default_preset=False,
+            ),
+        )
+        ext_ctrl = ModelHubController(
+            _make_paths(tmp_path / "ext"),
+            catalog=future_catalog,
+            app_bundles=future_bundles,
+        )
+        assert ext_ctrl.discovered_app_ids() == ("batch_ocr", "lingua_ocr", "subtitle_studio")
+        ext_snap = ext_ctrl.summary()
+        assert ext_snap.app_counts == {"all": 3, "batch_ocr": 3, "lingua_ocr": 1, "subtitle_studio": 1}
+        assert [b.bundle.bundle_id for b in ext_ctrl.get_bundle_readiness_for_app("batch_ocr")] == [
+            "batch-ocr-core",
+            "batch-ocr-full",
+        ]
+        assert ext_ctrl.get_bundle_readiness_for_app("lingua_ocr") == ()
+
+        queued = ext_ctrl.install_bundle("batch-ocr-core")
+        assert queued == ["ocr-det-v5", "ocr-rec-v5"]
+        assert ext_ctrl.wait_for_idle(timeout=5.0)
+        ext_done = ext_ctrl.summary()
+        assert ext_done.bundle_readiness["batch-ocr-core"].all_ready is True
+        assert ext_done.bundle_readiness["batch-ocr-core"].ready_count == 2
+        assert ext_done.bundle_readiness["batch-ocr-full"].ready_count == 2
+        assert ext_done.bundle_readiness["batch-ocr-full"].missing_asset_ids == ("shared-tool-v1",)
+        assert ext_done.active_bundle_id is None
+
+        # install_essential_bundle delegates cleanly to DEFAULT_SUBTITLE_BUNDLE_ID on default catalog
+        default_ctrl = ModelHubController(_make_paths(tmp_path / "default_delegate"))
+        default_ctrl.set_privacy_lock(True)
+        assert DEFAULT_SUBTITLE_BUNDLE_ID in default_ctrl.summary().bundle_readiness
+        assert default_ctrl.install_essential_bundle() == []
 
 
 def test_controller_privacy_lock_blocks_external_downloads_and_ingests_sse_events(tmp_path: Path) -> None:
@@ -1338,7 +1550,9 @@ def test_controller_torch_cuda_env_download_no_pytorch_default_index_retry_clean
 
 
 def _gui_case_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: Path) -> None:
-    from PySide6.QtWidgets import QAbstractButton
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QAbstractButton, QApplication, QPushButton
 
     from wield.tools.model_hub import ModelHubModule
     from wield.tools.settings_center import SettingsCenterModule
@@ -1371,7 +1585,18 @@ def _gui_case_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: P
     assert win.is_right_sidebar_visible() is True
     assert win.is_bottom_bar_visible() is False
 
-    # All managed assets rendered with clean single status label & inline metadata line
+    # DEC-027 / Issue #53: NO hardcoded "一键安装字幕工坊必备套件" button in the left sidebar!
+    assert not hasattr(hub.left_sidebar, "bundle_button")
+    left_button_texts = [btn.text() for btn in hub.left_sidebar.findChildren(QPushButton)]
+    assert all("一键安装" not in text for text in left_button_texts)
+    assert hub.left_sidebar.app_nav_keys() == ("all", "subtitle_studio", "media_forge")
+    assert f"全部资产 ({len(MANAGED_ASSETS)})" in hub.left_sidebar.app_button("all").text()
+    assert f"字幕工坊 ({len(MANAGED_ASSETS)})" in hub.left_sidebar.app_button("subtitle_studio").text()
+    assert "媒体工坊 (1)" in hub.left_sidebar.app_button("media_forge").text()
+    # On "all" view, contextual bundle strip is hidden
+    assert hub.main_panel.is_bundle_strip_visible() is False
+
+    # All managed assets rendered with clean single status label, inline metadata line & shared app usage line
     assert len(hub.main_panel.visible_asset_ids()) == len(MANAGED_ASSETS)
     sv_card = hub.main_panel.card_for("sensevoice-small-int8")
     vad_card = hub.main_panel.card_for("silero-vad-v5")
@@ -1385,7 +1610,15 @@ def _gui_case_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: P
     assert "推荐" in vad_card.meta_label.text()
     assert "未安装" in sv_card.status_pill.text()
     assert "独立进程隔离" in ff_card.meta_label.text()
+    assert "字幕工坊 · 媒体工坊 共用" in ff_card.usage_label.text()
+    assert "适用：字幕工坊" in sv_card.usage_label.text()
     assert sv_card.progress_bar.maximumHeight() == 4
+
+    # Right sidebar inspector displays read-only 适用应用
+    hub.main_panel.asset_selected.emit("ffmpeg-essentials")
+    qapp.processEvents()
+    assert hub.right_sidebar.used_by_apps_field.isReadOnly() is True
+    assert hub.right_sidebar.used_by_apps_field.text() == "字幕工坊 · 媒体工坊 共用"
 
     # Qwen3-ASR-1.7B, companion ForcedAligner-0.6B, and isolated PyTorch CUDA env cards
     assert qwen3_card.title_label.text() == "Qwen3-ASR-1.7B · PyTorch CUDA 旗舰"
@@ -1416,22 +1649,86 @@ def _gui_case_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: P
     assert aligner_installed_card.set_default_button.isVisibleTo(aligner_installed_card) is False
     assert aligner_installed_card.companion_hint_label.isVisibleTo(aligner_installed_card) is True
 
-    # Category filter buttons filter cards cleanly
-    hub.left_sidebar.category_button("asr_model").click()
+    # Kind filter pills filter cards cleanly in "all" view
+    hub.main_panel.kind_filter_button("asr_model").click()
     qapp.processEvents()
     assert hub.main_panel.visible_asset_ids() == [
         spec.asset_id for spec in MANAGED_ASSETS if spec.kind == AssetKind.ASR_MODEL
     ]
 
-    hub.left_sidebar.category_button("binary_tool").click()
+    hub.main_panel.kind_filter_button("binary_tool").click()
     qapp.processEvents()
     assert hub.main_panel.visible_asset_ids() == ["ffmpeg-essentials", "mpv-win64"]
 
-    hub.left_sidebar.category_button("all").click()
+    hub.main_panel.kind_filter_button("all").click()
     qapp.processEvents()
     assert len(hub.main_panel.visible_asset_ids()) == len(MANAGED_ASSETS)
 
-    # Privacy Lock on status bar shows teal banner & blocks external downloads while keeping local picker enabled.
+    # App filter + cross-filtering: media_forge shows only shared ffmpeg-essentials and hides bundle strip
+    hub.left_sidebar.app_button("media_forge").click()
+    qapp.processEvents()
+    assert hub.main_panel.is_bundle_strip_visible() is False
+    assert hub.main_panel.visible_asset_ids() == ["ffmpeg-essentials"]
+    assert "全部类型 (1)" in hub.main_panel.kind_filter_button("all").text()
+    assert "独立工具 (1)" in hub.main_panel.kind_filter_button("binary_tool").text()
+    assert "ASR 语音模型 (0)" in hub.main_panel.kind_filter_button("asr_model").text()
+
+    # Cross-filter with 0 matches shows empty guidance and allows resetting to all kinds
+    hub.main_panel.kind_filter_button("asr_model").click()
+    qapp.processEvents()
+    assert hub.main_panel.visible_asset_ids() == []
+    hub.main_panel.kind_filter_button("all").click()
+    qapp.processEvents()
+    assert hub.main_panel.visible_asset_ids() == ["ffmpeg-essentials"]
+
+    # Left sidebar Up/Down/Home/End keyboard navigation across dynamic app entries + HF Search
+    mf_btn = hub.left_sidebar.app_button("media_forge")
+    mf_btn.setFocus()
+    QApplication.sendEvent(
+        mf_btn,
+        QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Home, Qt.KeyboardModifier.NoModifier),
+    )
+    qapp.processEvents()
+    assert hub.left_sidebar.active_nav == "all"
+    QApplication.sendEvent(
+        hub.left_sidebar.app_button("all"),
+        QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Down, Qt.KeyboardModifier.NoModifier),
+    )
+    qapp.processEvents()
+    assert hub.left_sidebar.active_nav == "subtitle_studio"
+    QApplication.sendEvent(
+        hub.left_sidebar.app_button("subtitle_studio"),
+        QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_End, Qt.KeyboardModifier.NoModifier),
+    )
+    qapp.processEvents()
+    assert hub.left_sidebar.active_nav == "hf_search"
+    QApplication.sendEvent(
+        hub.left_sidebar.hf_search_button,
+        QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Up, Qt.KeyboardModifier.NoModifier),
+    )
+    qapp.processEvents()
+    assert hub.left_sidebar.active_nav == "media_forge"
+
+    # Selecting subtitle_studio reveals dynamic contextual App Bundle Readiness Strip with 2 presets!
+    hub.left_sidebar.app_button("subtitle_studio").click()
+    qapp.processEvents()
+    assert hub.main_panel.is_bundle_strip_visible() is True
+    assert hub.main_panel.bundle_preset_combo.isVisibleTo(hub.main_panel) is True
+    assert hub.main_panel.bundle_preset_combo.count() == 2
+    assert hub.main_panel.selected_bundle_id == "subtitle-studio-cpu"
+    assert "0 / 5" in hub.main_panel.bundle_readiness_label.text()
+    assert "一键安装缺失项 (5)" in hub.main_panel.bundle_action_button.text()
+    assert hub.main_panel.bundle_action_button.isEnabled() is True
+
+    # Switching preset dropdown to GPU preset updates strip cleanly
+    gpu_idx = hub.main_panel.bundle_preset_combo.findData("subtitle-studio-gpu")
+    assert gpu_idx >= 0
+    hub.main_panel.bundle_preset_combo.setCurrentIndex(gpu_idx)
+    qapp.processEvents()
+    assert hub.main_panel.selected_bundle_id == "subtitle-studio-gpu"
+    assert "Qwen3-ASR-1.7B" in hub.main_panel.bundle_description_label.text()
+
+    # Privacy Lock on status bar shows teal banner & blocks external card/bundle downloads while keeping local picker.
     assert hub.main_panel.is_privacy_banner_visible() is False
     win.status_bar.privacy_button.click()
     qapp.processEvents()
@@ -1443,11 +1740,11 @@ def _gui_case_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: P
     ff_card_locked = hub.main_panel.card_for("ffmpeg-essentials")
     assert sv_card_locked is not None and ff_card_locked is not None
     assert sv_card_locked.download_button.isEnabled() is False
-    assert hub.left_sidebar.bundle_button.isEnabled() is False
+    assert hub.main_panel.bundle_action_button.isEnabled() is False
     # Manual local binary picker stays available even in Offline Privacy Lock!
     assert ff_card_locked.locate_button.isEnabled() is True
 
-    # Accessibility & >=32x32 hit-target audit across model_hub panes
+    # Accessibility & >=32x32 hit-target audit across model_hub panes (with contextual bundle strip visible!)
     for pane in (hub.left_sidebar, hub.main_panel, hub.right_sidebar):
         for btn in pane.findChildren(QAbstractButton):
             if not btn.isVisibleTo(pane):
@@ -1980,7 +2277,7 @@ def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path)
         qapp.processEvents()
 
         # 1. Curated 4-tier ASR lineup & managed right inspector (HF repo + active URL + multi-file SHA-256)
-        hub.left_sidebar.category_button("asr_model").click()
+        hub.main_panel.kind_filter_button("asr_model").click()
         qapp.processEvents()
         asr_ids = hub.main_panel.visible_asset_ids()
         assert asr_ids == [
@@ -1995,9 +2292,10 @@ def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path)
         assert "Qwen/Qwen3-ASR-1.7B-hf" in hub.right_sidebar.hf_repo_field.text()
         assert srv.base_url in hub.right_sidebar.effective_url_field.text()
         assert "SHA-256" in hub.right_sidebar.sha256_field.text()
+        assert hub.right_sidebar.used_by_apps_field.text() == "字幕工坊"
 
         # 2. Switch to "Hugging Face 搜索" view -> search via preset chip -> right file tree inspector populates!
-        hub.left_sidebar.category_button("hf_search").click()
+        hub.left_sidebar.hf_search_button.click()
         qapp.processEvents()
         assert hub.main_panel.view_mode == "hf_search"
         assert hub.right_sidebar.inspector_mode == "hf_search"
@@ -2087,18 +2385,21 @@ def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path)
             time.sleep(0.02)
         qapp.processEvents()
 
-        hub.left_sidebar.category_button("asr_model").click()
+        hub.left_sidebar.app_button("subtitle_studio").click()
+        qapp.processEvents()
+        hub.main_panel.kind_filter_button("asr_model").click()
         qapp.processEvents()
         custom_card = hub.main_panel.card_for(custom_id)
         assert custom_card is not None
         assert "已就绪" in custom_card.status_pill.text()
+        assert "适用：字幕工坊" in custom_card.usage_label.text()
         custom_card.set_default_button.click()
         qapp.processEvents()
         assert load_config(config_path_for(paths)).asr.default_model_id == custom_id
         assert load_config(config_path_for(paths)).asr.default_engine == "qwen3_asr"
 
         # 4. Toggle Privacy Lock ON in HF Search view -> search & download disabled
-        hub.left_sidebar.category_button("hf_search").click()
+        hub.left_sidebar.hf_search_button.click()
         qapp.processEvents()
         win.status_bar.privacy_button.click()
         qapp.processEvents()
@@ -2257,6 +2558,220 @@ def _gui_case_component_env_live_progress_bar_and_readout(tmp_path: Path) -> Non
     card.deleteLater()
     cpu_card.close()
     cpu_card.deleteLater()
+
+
+def _gui_case_dynamic_app_bundles_preset_switch_loopback_install_and_extensibility(tmp_path: Path) -> None:
+    from PySide6.QtWidgets import QAbstractButton
+
+    from wield.tools.model_hub import ModelHubController, ModelHubModule
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench import MainDockWindow
+
+    qapp = _create_offscreen_qapp()
+    paths = _make_paths(tmp_path)
+
+    vad_bytes = b"BUNDLE-VAD-GUI-" * 256
+    cpu_asr_bytes = b"BUNDLE-CPU-ASR-" * 256
+    gpu_asr_bytes = b"BUNDLE-GPU-ASR-" * 256
+    ocr_det_bytes = b"FUTURE-OCR-DET-" * 256
+
+    with _serve_loopback(
+        {
+            "/vad.onnx": vad_bytes,
+            "/cpu-asr.onnx": cpu_asr_bytes,
+            "/gpu-asr.onnx": gpu_asr_bytes,
+            "/ocr-det.onnx": ocr_det_bytes,
+        },
+        chunk_step=2048,
+    ) as srv:
+        catalog = (
+            ManagedAssetSpec(
+                asset_id="shared-vad",
+                kind=AssetKind.VAD_MODEL,
+                display_name="Shared VAD",
+                engine="silero-vad",
+                version="v5",
+                license_spdx="MIT",
+                size_bytes=len(vad_bytes),
+                official_url=f"{srv.base_url}/vad.onnx",
+                sha256=_sha256(vad_bytes),
+                relative_target="models/vad/shared_vad.onnx",
+                used_by_apps=("subtitle_studio", "voice_dictation"),
+                scene_tags=("cpu", "vad"),
+            ),
+            ManagedAssetSpec(
+                asset_id="asr-cpu-lite",
+                kind=AssetKind.ASR_MODEL,
+                display_name="ASR CPU Lite",
+                engine="sensevoice",
+                version="1.0",
+                license_spdx="Apache-2.0",
+                size_bytes=len(cpu_asr_bytes),
+                official_url=f"{srv.base_url}/cpu-asr.onnx",
+                sha256=_sha256(cpu_asr_bytes),
+                relative_target="models/asr/cpu_lite.onnx",
+                used_by_apps=("subtitle_studio",),
+                scene_tags=("zh", "cpu"),
+            ),
+            ManagedAssetSpec(
+                asset_id="asr-gpu-pro",
+                kind=AssetKind.ASR_MODEL,
+                display_name="ASR GPU Pro",
+                engine="qwen3_asr_torch",
+                version="1.0",
+                license_spdx="Apache-2.0",
+                size_bytes=len(gpu_asr_bytes),
+                official_url=f"{srv.base_url}/gpu-asr.onnx",
+                sha256=_sha256(gpu_asr_bytes),
+                relative_target="models/asr/gpu_pro.onnx",
+                used_by_apps=("subtitle_studio",),
+                scene_tags=("zh", "ja", "gpu"),
+            ),
+            ManagedAssetSpec(
+                asset_id="ocr-det-future",
+                kind=AssetKind.VAD_MODEL,
+                display_name="Future OCR Detector",
+                engine="paddle-ocr",
+                version="5.0",
+                license_spdx="Apache-2.0",
+                size_bytes=len(ocr_det_bytes),
+                official_url=f"{srv.base_url}/ocr-det.onnx",
+                sha256=_sha256(ocr_det_bytes),
+                relative_target="models/ocr/det.onnx",
+                used_by_apps=("batch_ocr",),
+                scene_tags=("zh", "cpu"),
+            ),
+        )
+        bundles = (
+            AppBundleSpec(
+                bundle_id="sub-cpu",
+                app_id="subtitle_studio",
+                display_name="轻量 CPU 套件",
+                description="安装共享 VAD 与 CPU 轻量模型。",
+                asset_ids=("shared-vad", "asr-cpu-lite"),
+                default_preset=True,
+            ),
+            AppBundleSpec(
+                bundle_id="sub-gpu",
+                app_id="subtitle_studio",
+                display_name="GPU 高精度套件",
+                description="安装共享 VAD 与 GPU 高精度模型。",
+                asset_ids=("shared-vad", "asr-gpu-pro"),
+                default_preset=False,
+            ),
+            AppBundleSpec(
+                bundle_id="ocr-single",
+                app_id="batch_ocr",
+                display_name="离线 OCR 套件",
+                description="单预设未来应用套件示例。",
+                asset_ids=("ocr-det-future",),
+                default_preset=True,
+            ),
+        )
+        controller = ModelHubController(paths, catalog=catalog, app_bundles=bundles, chunk_size=2048)
+        theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+        theme.apply_to_application(qapp)
+
+        win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+        hub = ModelHubModule(
+            paths=paths,
+            theme=theme,
+            controller=controller,
+            directory_opener=lambda _p: None,
+            delete_confirmer=lambda _t, _b: True,
+        )
+        hub.register_on(win)
+        win.activate_module("model_hub")
+        win.show()
+        qapp.processEvents()
+
+        # Left sidebar dynamically discovers subtitle_studio, batch_ocr, and voice_dictation!
+        assert hub.left_sidebar.app_nav_keys() == ("all", "subtitle_studio", "batch_ocr", "voice_dictation")
+        assert "批量离线 OCR (1)" in hub.left_sidebar.app_button("batch_ocr").text()
+        assert "实时语音听写 (1)" in hub.left_sidebar.app_button("voice_dictation").text()
+
+        # voice_dictation has no registered bundles -> strip hidden, shared asset shown
+        hub.left_sidebar.app_button("voice_dictation").click()
+        qapp.processEvents()
+        assert hub.main_panel.is_bundle_strip_visible() is False
+        assert hub.main_panel.visible_asset_ids() == ["shared-vad"]
+        shared_card = hub.main_panel.card_for("shared-vad")
+        assert shared_card is not None
+        assert "字幕工坊 · 实时语音听写 共用" in shared_card.usage_label.text()
+
+        # subtitle_studio has 2 presets -> switch to GPU preset and install via contextual CTA!
+        hub.left_sidebar.app_button("subtitle_studio").click()
+        qapp.processEvents()
+        assert hub.main_panel.is_bundle_strip_visible() is True
+        assert hub.main_panel.bundle_preset_combo.isVisibleTo(hub.main_panel) is True
+        gpu_idx = hub.main_panel.bundle_preset_combo.findData("sub-gpu")
+        assert gpu_idx >= 0
+        hub.main_panel.bundle_preset_combo.setCurrentIndex(gpu_idx)
+        qapp.processEvents()
+        assert "一键安装缺失项 (2)" in hub.main_panel.bundle_action_button.text()
+
+        hub.main_panel.bundle_action_button.click()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            qapp.processEvents()
+            snap = controller.summary()
+            if snap.bundle_readiness["sub-gpu"].all_ready and not snap.bundle_running:
+                break
+            time.sleep(0.02)
+        qapp.processEvents()
+
+        assert controller.summary().bundle_readiness["sub-gpu"].all_ready is True
+        assert "已全部就绪" in hub.main_panel.bundle_action_button.text()
+        assert hub.main_panel.bundle_action_button.isEnabled() is False
+        assert "2 / 2" in hub.main_panel.bundle_readiness_label.text()
+
+        # Switching back to CPU preset reflects shared-vad is already ready (1 / 2) and only 1 item missing!
+        cpu_idx = hub.main_panel.bundle_preset_combo.findData("sub-cpu")
+        hub.main_panel.bundle_preset_combo.setCurrentIndex(cpu_idx)
+        qapp.processEvents()
+        assert "1 / 2" in hub.main_panel.bundle_readiness_label.text()
+        assert "一键安装缺失项 (1)" in hub.main_panel.bundle_action_button.text()
+        assert hub.main_panel.bundle_action_button.isEnabled() is True
+
+        # Synthetic future app with 1 single preset hides redundant QComboBox and installs cleanly!
+        hub.left_sidebar.app_button("batch_ocr").click()
+        qapp.processEvents()
+        assert hub.main_panel.is_bundle_strip_visible() is True
+        assert hub.main_panel.bundle_preset_combo.isVisibleTo(hub.main_panel) is False
+        assert "一键安装缺失项 (1)" in hub.main_panel.bundle_action_button.text()
+
+        for pane in (hub.left_sidebar, hub.main_panel, hub.right_sidebar):
+            for btn in pane.findChildren(QAbstractButton):
+                if not btn.isVisibleTo(pane):
+                    continue
+                assert btn.accessibleName().strip(), f"Missing accessibleName on {btn.text()!r}"
+                assert btn.toolTip().strip(), f"Missing toolTip on {btn.text()!r}"
+                assert max(btn.width(), btn.minimumWidth()) >= 32, f"Narrow button {btn.text()!r}"
+                assert max(btn.height(), btn.minimumHeight()) >= 32, f"Short button {btn.text()!r}"
+
+        hub.main_panel.bundle_action_button.click()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            qapp.processEvents()
+            snap = controller.summary()
+            if snap.bundle_readiness["ocr-single"].all_ready and not snap.bundle_running:
+                break
+            time.sleep(0.02)
+        qapp.processEvents()
+        assert controller.summary().bundle_readiness["ocr-single"].all_ready is True
+        assert "已全部就绪" in hub.main_panel.bundle_action_button.text()
+
+        hub.shutdown()
+        win.close()
+        win.deleteLater()
+
+
+@pytest.mark.gui
+def test_model_hub_ui_dynamic_app_bundles_preset_switch_and_extensibility(tmp_path: Path) -> None:
+    _exec_gui_case_in_subprocess(
+        "_gui_case_dynamic_app_bundles_preset_switch_loopback_install_and_extensibility",
+        tmp_path,
+    )
 
 
 @pytest.mark.gui

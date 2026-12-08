@@ -1,11 +1,12 @@
-"""Main scrollable flat-tonal card panel & Hugging Face search view for `model_hub`.
+"""Main scrollable flat-tonal card panel, contextual app bundle strip & HF search view for `model_hub`.
 
 Renders:
 - Calm translucent teal Offline Privacy Lock banner (icon + text + accessible name, zero harsh border)
 - `QStackedWidget` seamlessly switching between:
-  1. Curated & custom-HF flat tonal `AssetCardWidget` catalog feed (single quiet status readout,
-     unified inline metadata subtitle, quiet HF repo source tag, concise Chinese capability summary,
-     slim `4px` progress bar, borderless neutral ghost actions, restrained delete/cancel)
+  1. Catalog view: quiet wrapping asset-kind filter pills (`全部类型` / `ASR 语音模型` / `VAD` / `独立工具`
+     / `隔离运行环境`), dynamic contextual App Bundle Readiness Strip (shown only when a specific app
+     with registered `APP_BUNDLES` is active), and flat tonal `AssetCardWidget` cards with subtle shared
+     app usage metadata and concise scene tags
   2. LM Studio-style **Hugging Face 搜索** view: borderless soft-fill search bar, sort selector,
      quick preset filter chips, loading/empty/privacy-blocked states, and flat tonal
      `HfSearchResultCard` rows with compatibility badges and `查看文件` / `下载` / `取消` actions
@@ -13,12 +14,13 @@ Renders:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Literal
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QMouseEvent
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -35,6 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from wield.media.asset_catalog import app_display_name_zh
 from wield.sdk.model_types import (
     AssetDownloadProgress,
     AssetInstallStatus,
@@ -45,15 +48,20 @@ from wield.tools.model_hub.controller import (
     COMPANION_ALIGNER_HINT_ZH,
     HF_PRIVACY_LOCK_NOTICE,
     HF_SEARCH_PRESETS,
+    KIND_FILTER_ENTRIES,
     PRIVACY_LOCK_BANNER_TEXT,
     AssetItemState,
+    AssetKindFilter,
+    BundleReadiness,
     HfSearchState,
     asset_capability_zh,
     asset_display_title,
     engine_display_name,
     format_bytes,
     format_count,
+    format_scene_tags_zh,
     format_speed,
+    format_used_by_apps_zh,
     is_companion_aligner_engine,
     license_pill_text,
     status_pill_text,
@@ -291,6 +299,116 @@ QLabel#ModelHubMetaLine {{
     color: {t.text_secondary};
     background: transparent;
 }}
+QLabel#ModelHubUsageLine {{
+    font-size: 11px;
+    color: {t.text_muted};
+    background: transparent;
+}}
+QLabel#ModelHubUsageLine[shared="true"] {{
+    color: {t.text_secondary};
+    font-weight: 500;
+}}
+QFrame#ModelHubBundleStrip {{
+    background-color: {t.surface_subtle};
+    border: {hc_border};
+    border-radius: 10px;
+}}
+QLabel#ModelHubBundleTitle {{
+    font-size: 13px;
+    font-weight: 600;
+    color: {t.text_primary};
+    background: transparent;
+}}
+QLabel#ModelHubBundleReadiness {{
+    font-family: {MONO_FONT_FAMILY};
+    font-size: 12px;
+    font-weight: 600;
+    color: {t.text_secondary};
+    background: transparent;
+}}
+QLabel#ModelHubBundleReadiness[allReady="true"] {{
+    color: {t.status_ok};
+}}
+QLabel#ModelHubBundleDesc {{
+    font-size: 12px;
+    color: {t.text_muted};
+    background: transparent;
+}}
+QComboBox#ModelHubBundleCombo {{
+    background-color: {t.surface_elevated};
+    color: {t.text_primary};
+    border: {input_rest_border};
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QComboBox#ModelHubBundleCombo:hover {{
+    background-color: {hover_bg};
+}}
+QComboBox#ModelHubBundleCombo:focus {{
+    border: 2px solid {t.accent_primary};
+}}
+QComboBox#ModelHubBundleCombo::drop-down {{
+    border: none;
+    width: 18px;
+}}
+QComboBox#ModelHubBundleCombo QAbstractItemView {{
+    background-color: {t.surface_elevated};
+    color: {t.text_primary};
+    border: 1px solid {t.border_hairline};
+    border-radius: 8px;
+    selection-background-color: {selected_bg};
+    selection-color: {t.text_primary};
+}}
+QPushButton#ModelHubKindChip {{
+    background-color: {t.surface_subtle};
+    color: {t.text_secondary};
+    border: {hc_border};
+    border-radius: 8px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QPushButton#ModelHubKindChip:hover {{
+    background-color: {hover_bg};
+    color: {t.text_primary};
+}}
+QPushButton#ModelHubKindChip:checked {{
+    background-color: {selected_bg};
+    color: {t.text_primary};
+    border: {hc_selected_border};
+    font-weight: 600;
+}}
+QPushButton#ModelHubBundleAction {{
+    background-color: {t.accent_primary};
+    color: {t.accent_text};
+    border: none;
+    border-radius: 8px;
+    padding: 6px 14px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+QPushButton#ModelHubBundleAction:hover {{
+    background-color: {t.accent_hover};
+}}
+QPushButton#ModelHubBundleAction:pressed {{
+    background-color: {t.accent_pressed};
+}}
+QPushButton#ModelHubBundleAction:disabled {{
+    background-color: {selected_bg};
+    color: {t.text_muted};
+    border: none;
+}}
+QPushButton#ModelHubBundleAction[running="true"] {{
+    background-color: {selected_bg};
+    color: {t.text_primary};
+    border: none;
+}}
+QPushButton#ModelHubBundleAction[running="true"]:hover {{
+    background-color: {danger_bg};
+    color: {danger_fg};
+}}
 QLabel#ModelHubCardMessage {{
     font-size: 12px;
     color: {t.text_muted};
@@ -487,7 +605,9 @@ QPushButton#ModelHubActionDanger:disabled {{
 QPushButton#ModelHubActionPrimary:focus,
 QPushButton#ModelHubActionGhost:focus,
 QPushButton#ModelHubActionDanger:focus,
-QPushButton#ModelHubPresetChip:focus {{
+QPushButton#ModelHubPresetChip:focus,
+QPushButton#ModelHubKindChip:focus,
+QPushButton#ModelHubBundleAction:focus {{
     border: 2px solid {t.accent_primary};
     outline: none;
 }}
@@ -575,6 +695,15 @@ class AssetCardWidget(QFrame):
         self._meta_label.setWordWrap(True)
         self._meta_label.setMinimumWidth(0)
         layout.addWidget(self._meta_label)
+
+        # Row 2b: Subtle shared app usage & concise scene tags line (zero bordered pills)
+        self._usage_label = QLabel(self)
+        self._usage_label.setObjectName("ModelHubUsageLine")
+        self._usage_label.setProperty("shared", False)
+        self._usage_label.setWordWrap(True)
+        self._usage_label.setMinimumWidth(0)
+        self._usage_label.setVisible(False)
+        layout.addWidget(self._usage_label)
 
         # Row 3: Quiet monospace Hugging Face source repo tag (visible only for HF-backed assets)
         self._source_tag_label = QLabel(self)
@@ -713,6 +842,10 @@ class AssetCardWidget(QFrame):
         return self._meta_label
 
     @property
+    def usage_label(self) -> QLabel:
+        return self._usage_label
+
+    @property
     def source_tag_label(self) -> QLabel:
         return self._source_tag_label
 
@@ -817,6 +950,25 @@ class AssetCardWidget(QFrame):
             f"SPDX 许可：{spec.license_spdx or '未标注'}"
             + ("（独立子进程臂长隔离，绝不同进程链接）" if is_gpl_isolated else "")
         )
+
+        # Quiet app usage & concise scene tags subtitle
+        apps_text = format_used_by_apps_zh(spec.used_by_apps)
+        unique_apps = {a.strip() for a in spec.used_by_apps if a.strip()}
+        is_shared = len(unique_apps) >= 2
+        tags_text = format_scene_tags_zh(spec.scene_tags)
+        usage_parts: list[str] = []
+        if apps_text:
+            usage_parts.append(apps_text if is_shared else f"适用：{apps_text}")
+        if tags_text:
+            usage_parts.append(tags_text)
+        if usage_parts:
+            self._usage_label.setText("  ·  ".join(usage_parts))
+            self._usage_label.setProperty("shared", is_shared)
+            self._usage_label.setVisible(True)
+            repolish_widget(self._usage_label)
+        else:
+            self._usage_label.setText("")
+            self._usage_label.setVisible(False)
 
         # Quiet HF repo source tag
         hf_repo = spec.hf_repo_id.strip()
@@ -1256,6 +1408,10 @@ class ModelHubMainPanel(QWidget):
     open_dir_requested = Signal(str)
     delete_requested = Signal(str)
     refresh_requested = Signal()
+    kind_filter_changed = Signal(str)
+    bundle_preset_changed = Signal(str)
+    bundle_install_requested = Signal(str)
+    bundle_cancel_requested = Signal()
 
     # Hugging Face Search view signals
     hf_search_requested = Signal(str, str)  # (query, sort)
@@ -1268,6 +1424,14 @@ class ModelHubMainPanel(QWidget):
         super().__init__(parent)
         self._theme = theme
         self._view_mode: MainViewMode = "catalog"
+        self._active_app_id: str = "all"
+        self._active_kind_filter: AssetKindFilter = "all"
+        self._kind_buttons: dict[AssetKindFilter, QPushButton] = {}
+        self._kind_labels: dict[AssetKindFilter, str] = {}
+        self._bundle_entries: tuple[BundleReadiness, ...] = ()
+        self._selected_bundle_id: str | None = None
+        self._bundle_running_for_selected = False
+        self._any_bundle_running = False
         self._cards: dict[str, AssetCardWidget] = {}
         self._selected_asset_id: str | None = None
         self._privacy_lock_active = False
@@ -1371,7 +1535,107 @@ class ModelHubMainPanel(QWidget):
         self._refresh_banner_icon()
 
     def _build_catalog_page(self) -> QWidget:
-        scroll = QScrollArea(self)
+        page = QWidget(self)
+        page.setObjectName("ModelHubCatalogPage")
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        page_layout.setSpacing(0)
+
+        # Top catalog controls: (a) Kind filter pill strip + (b) dynamic contextual App Bundle Strip
+        controls = QWidget(page)
+        controls_layout = QVBoxLayout(controls)
+        controls_layout.setContentsMargins(24, 6, 24, 8)
+        controls_layout.setSpacing(10)
+
+        # (a) Quiet wrapping asset kind filter pills
+        self._kind_group = QButtonGroup(self)
+        self._kind_group.setExclusive(True)
+        kind_wrap = QWidget(controls)
+        kind_layout = _FlowLayout(kind_wrap, h_spacing=6, v_spacing=6)
+        kind_layout.setContentsMargins(0, 0, 0, 0)
+        self._kind_buttons.clear()
+        self._kind_labels.clear()
+        for kind_key, kind_label in KIND_FILTER_ENTRIES:
+            chip = QPushButton(kind_label, kind_wrap)
+            chip.setObjectName("ModelHubKindChip")
+            chip.setCheckable(True)
+            chip.setMinimumSize(32, 32)
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            chip.setAccessibleName(f"按资产类型筛选：{kind_label}")
+            chip.setToolTip(f"仅显示「{kind_label}」")
+            chip.clicked.connect(self._make_kind_handler(kind_key))
+            self._kind_group.addButton(chip)
+            self._kind_buttons[kind_key] = chip
+            self._kind_labels[kind_key] = kind_label
+            kind_layout.addWidget(chip)
+        self._kind_buttons["all"].setChecked(True)
+        controls_layout.addWidget(kind_wrap)
+
+        # (b) Contextual App Bundle Readiness Strip (shown only for specific apps with APP_BUNDLES)
+        self._bundle_strip_wrap = QWidget(controls)
+        bundle_wrap_layout = QVBoxLayout(self._bundle_strip_wrap)
+        bundle_wrap_layout.setContentsMargins(0, 0, 0, 0)
+        bundle_wrap_layout.setSpacing(0)
+
+        self._bundle_strip = QFrame(self._bundle_strip_wrap)
+        self._bundle_strip.setObjectName("ModelHubBundleStrip")
+        self._bundle_strip.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._bundle_strip.setAccessibleName("当前应用推荐套件就绪条")
+        strip_layout = QVBoxLayout(self._bundle_strip)
+        strip_layout.setContentsMargins(16, 12, 16, 12)
+        strip_layout.setSpacing(6)
+
+        strip_top = QHBoxLayout()
+        strip_top.setContentsMargins(0, 0, 0, 0)
+        strip_top.setSpacing(10)
+
+        self._bundle_title_label = QLabel("", self._bundle_strip)
+        self._bundle_title_label.setObjectName("ModelHubBundleTitle")
+        strip_top.addWidget(self._bundle_title_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._bundle_preset_combo = QComboBox(self._bundle_strip)
+        self._bundle_preset_combo.setObjectName("ModelHubBundleCombo")
+        self._bundle_preset_combo.setMinimumSize(170, 32)
+        self._bundle_preset_combo.setAccessibleName("选择应用推荐套件预设")
+        self._bundle_preset_combo.setToolTip("切换当前应用的推荐组件套件预设方案")
+        self._bundle_preset_combo.currentIndexChanged.connect(self._on_bundle_combo_changed)
+        strip_top.addWidget(self._bundle_preset_combo, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        strip_top.addStretch(1)
+
+        self._bundle_readiness_label = QLabel("已就绪 0 / 0", self._bundle_strip)
+        self._bundle_readiness_label.setObjectName("ModelHubBundleReadiness")
+        self._bundle_readiness_label.setProperty("allReady", False)
+        self._bundle_readiness_label.setAccessibleName("应用套件已就绪组件数")
+        strip_top.addWidget(self._bundle_readiness_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._bundle_action_btn = QPushButton("一键安装缺失项", self._bundle_strip)
+        self._bundle_action_btn.setObjectName("ModelHubBundleAction")
+        self._bundle_action_btn.setProperty("running", False)
+        self._bundle_action_btn.setMinimumSize(32, 34)
+        self._bundle_action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._bundle_action_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self._bundle_action_btn.setAccessibleName("一键安装当前应用套件缺失项")
+        self._bundle_action_btn.setToolTip("按序下载并校验当前应用推荐套件中缺失的组件")
+        self._bundle_action_btn.clicked.connect(self._on_bundle_action_clicked)
+        strip_top.addWidget(self._bundle_action_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        strip_layout.addLayout(strip_top)
+
+        self._bundle_desc_label = QLabel("", self._bundle_strip)
+        self._bundle_desc_label.setObjectName("ModelHubBundleDesc")
+        self._bundle_desc_label.setWordWrap(True)
+        strip_layout.addWidget(self._bundle_desc_label)
+
+        bundle_wrap_layout.addWidget(self._bundle_strip)
+        self._bundle_strip_wrap.setVisible(False)
+        controls_layout.addWidget(self._bundle_strip_wrap)
+
+        page_layout.addWidget(controls, 0)
+
+        # Scrollable catalog cards area
+        scroll = QScrollArea(page)
         scroll.setObjectName("ModelHubMainScroll")
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidgetResizable(True)
@@ -1381,12 +1645,44 @@ class ModelHubMainPanel(QWidget):
         self._cards_body.setObjectName("ModelHubMainScrollBody")
         self._cards_body.setMinimumWidth(0)
         self._cards_layout = QVBoxLayout(self._cards_body)
-        self._cards_layout.setContentsMargins(24, 8, 24, 20)
+        self._cards_layout.setContentsMargins(24, 4, 24, 20)
         self._cards_layout.setSpacing(10)
+
+        self._catalog_empty_card = QFrame(self._cards_body)
+        self._catalog_empty_card.setObjectName("ModelHubHfEmptyCard")
+        self._catalog_empty_card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        empty_layout = QVBoxLayout(self._catalog_empty_card)
+        empty_layout.setContentsMargins(20, 18, 20, 18)
+        empty_layout.setSpacing(6)
+
+        empty_title = QLabel("当前筛选下暂无匹配组件", self._catalog_empty_card)
+        empty_title.setObjectName("ModelHubHfEmptyTitle")
+        empty_layout.addWidget(empty_title)
+
+        empty_desc = QLabel(
+            "当前应用与资产类型组合下没有已注册的组件，可切换左侧应用或重置为「全部类型」。",
+            self._catalog_empty_card,
+        )
+        empty_desc.setObjectName("ModelHubHfEmptyDesc")
+        empty_desc.setWordWrap(True)
+        empty_layout.addWidget(empty_desc)
+
+        self._catalog_empty_reset_btn = _make_action_button(
+            "显示全部类型",
+            object_name="ModelHubActionGhost",
+            accessible_name="重置资产类型筛选为全部类型",
+            tooltip="清除资产类型筛选并展示当前应用的全部组件",
+            parent=self._catalog_empty_card,
+        )
+        self._catalog_empty_reset_btn.clicked.connect(lambda _checked=False: self._select_kind_filter("all"))
+        empty_layout.addWidget(self._catalog_empty_reset_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        self._catalog_empty_card.setVisible(False)
+        self._cards_layout.addWidget(self._catalog_empty_card)
         self._cards_layout.addStretch(1)
 
         scroll.setWidget(self._cards_body)
-        return scroll
+        page_layout.addWidget(scroll, 1)
+        return page
 
     def _build_hf_search_page(self) -> QWidget:
         page = QWidget(self)
@@ -1549,7 +1845,186 @@ class ModelHubMainPanel(QWidget):
     def hf_status_label(self) -> QLabel:
         return self._hf_status_label
 
-    def set_view_mode(self, mode: MainViewMode) -> None:
+    @property
+    def active_kind_filter(self) -> AssetKindFilter:
+        return self._active_kind_filter
+
+    def kind_filter_button(self, kind: AssetKindFilter) -> QPushButton:
+        return self._kind_buttons[kind]
+
+    @property
+    def bundle_strip(self) -> QFrame:
+        return self._bundle_strip
+
+    @property
+    def bundle_preset_combo(self) -> QComboBox:
+        return self._bundle_preset_combo
+
+    @property
+    def bundle_readiness_label(self) -> QLabel:
+        return self._bundle_readiness_label
+
+    @property
+    def bundle_description_label(self) -> QLabel:
+        return self._bundle_desc_label
+
+    @property
+    def bundle_action_button(self) -> QPushButton:
+        return self._bundle_action_btn
+
+    @property
+    def selected_bundle_id(self) -> str | None:
+        return self._selected_bundle_id
+
+    def is_bundle_strip_visible(self) -> bool:
+        return self._bundle_strip_wrap.isVisibleTo(self)
+
+    def set_kind_filter(self, kind: AssetKindFilter, *, emit_signal: bool = True) -> None:
+        self._select_kind_filter(kind, emit_signal=emit_signal)
+
+    def _make_kind_handler(self, kind: AssetKindFilter) -> Callable[[bool], None]:
+        def _handle(_checked: bool = False) -> None:
+            self._select_kind_filter(kind)
+
+        return _handle
+
+    def _select_kind_filter(self, kind: AssetKindFilter, *, emit_signal: bool = True) -> None:
+        btn = self._kind_buttons[kind]
+        btn.blockSignals(True)
+        btn.setChecked(True)
+        btn.blockSignals(False)
+        changed = self._active_kind_filter != kind
+        self._active_kind_filter = kind
+        if changed and emit_signal:
+            self.kind_filter_changed.emit(kind)
+
+    def update_kind_counts(self, counts: Mapping[str, int]) -> None:
+        """Update asset kind filter pill labels with counts scoped to the active app filter."""
+        for kind_key, base_label in self._kind_labels.items():
+            count = counts.get(kind_key, 0)
+            self._kind_buttons[kind_key].setText(f"{base_label} ({count})")
+
+    def set_app_bundle_context(
+        self,
+        app_id: str,
+        bundles: Sequence[BundleReadiness],
+        *,
+        selected_bundle_id: str | None = None,
+        any_bundle_running: bool = False,
+    ) -> None:
+        """Show or hide the contextual App Bundle Readiness Strip for the active app."""
+        self._active_app_id = app_id
+        self._bundle_entries = tuple(bundles)
+        self._any_bundle_running = bool(any_bundle_running)
+
+        if app_id == "all" or not self._bundle_entries:
+            self._selected_bundle_id = None
+            self._bundle_running_for_selected = False
+            self._bundle_strip_wrap.setVisible(False)
+            self._bundle_strip.setVisible(False)
+            return
+
+        self._bundle_strip_wrap.setVisible(True)
+        self._bundle_strip.setVisible(True)
+
+        desired_items = [(entry.bundle.bundle_id, entry.bundle.display_name) for entry in self._bundle_entries]
+        existing_items = [
+            (str(self._bundle_preset_combo.itemData(i)), self._bundle_preset_combo.itemText(i))
+            for i in range(self._bundle_preset_combo.count())
+        ]
+        if desired_items != existing_items:
+            self._bundle_preset_combo.blockSignals(True)
+            self._bundle_preset_combo.clear()
+            for bid, bname in desired_items:
+                self._bundle_preset_combo.addItem(bname, bid)
+            self._bundle_preset_combo.blockSignals(False)
+
+        valid_ids = [entry.bundle.bundle_id for entry in self._bundle_entries]
+        chosen_id = selected_bundle_id if selected_bundle_id in valid_ids else valid_ids[0]
+        self._selected_bundle_id = chosen_id
+
+        combo_idx = self._bundle_preset_combo.findData(chosen_id)
+        if combo_idx >= 0 and self._bundle_preset_combo.currentIndex() != combo_idx:
+            self._bundle_preset_combo.blockSignals(True)
+            self._bundle_preset_combo.setCurrentIndex(combo_idx)
+            self._bundle_preset_combo.blockSignals(False)
+
+        active_entry = next(entry for entry in self._bundle_entries if entry.bundle.bundle_id == chosen_id)
+        app_label = app_display_name_zh(app_id)
+        multi_presets = len(self._bundle_entries) > 1
+        self._bundle_preset_combo.setVisible(multi_presets)
+        if multi_presets:
+            self._bundle_title_label.setText(f"{app_label} · 推荐套件")
+        else:
+            self._bundle_title_label.setText(f"{app_label} · {active_entry.bundle.display_name}")
+
+        self._render_bundle_entry(active_entry)
+
+    def _render_bundle_entry(self, entry: BundleReadiness) -> None:
+        self._bundle_running_for_selected = entry.is_running
+        if entry.all_ready:
+            self._bundle_readiness_label.setText(f"● 已就绪 {entry.ready_count} / {entry.total_count}")
+        else:
+            self._bundle_readiness_label.setText(f"已就绪 {entry.ready_count} / {entry.total_count}")
+        self._bundle_readiness_label.setProperty("allReady", entry.all_ready)
+        repolish_widget(self._bundle_readiness_label)
+
+        missing_n = len(entry.missing_asset_ids)
+        desc = entry.bundle.description.strip()
+        if missing_n > 0 and entry.missing_size_bytes > 0:
+            size_hint = f"预计下载 {format_bytes(entry.missing_size_bytes)}"
+            desc = f"{desc} · {size_hint}" if desc else size_hint
+        self._bundle_desc_label.setText(desc)
+        self._bundle_desc_label.setVisible(bool(desc))
+
+        self._bundle_action_btn.setProperty("running", entry.is_running)
+        if entry.is_running:
+            self._bundle_action_btn.setEnabled(True)
+            self._bundle_action_btn.setText("取消安装")
+            self._bundle_action_btn.setAccessibleName(f"取消安装 {entry.bundle.display_name}")
+            self._bundle_action_btn.setToolTip("停止当前及后续排队中的套件下载（已下断点保留）")
+        elif self._any_bundle_running:
+            self._bundle_action_btn.setEnabled(False)
+            self._bundle_action_btn.setText("其他套件安装中...")
+            self._bundle_action_btn.setAccessibleName("其他套件正在安装中")
+            self._bundle_action_btn.setToolTip("请等待当前套件完成或取消后再启动另一个套件")
+        elif entry.all_ready:
+            self._bundle_action_btn.setEnabled(False)
+            self._bundle_action_btn.setText("已全部就绪")
+            self._bundle_action_btn.setAccessibleName(f"{entry.bundle.display_name} 已全部就绪")
+            self._bundle_action_btn.setToolTip("当前预设包含的全部组件均已安装就绪")
+        elif entry.is_blocked_by_privacy_lock:
+            self._bundle_action_btn.setEnabled(False)
+            self._bundle_action_btn.setText(f"一键安装缺失项 ({missing_n})")
+            self._bundle_action_btn.setAccessibleName(f"一键安装 {entry.bundle.display_name} 缺失项（纯离线锁已阻断）")
+            self._bundle_action_btn.setToolTip("纯离线隐私锁已开启，已阻断外部模型与工具下载")
+        else:
+            self._bundle_action_btn.setEnabled(True)
+            self._bundle_action_btn.setText(f"一键安装缺失项 ({missing_n})")
+            self._bundle_action_btn.setAccessibleName(f"一键安装 {entry.bundle.display_name} 缺失的 {missing_n} 项组件")
+            missing_list = ", ".join(entry.missing_asset_ids)
+            self._bundle_action_btn.setToolTip(f"按序安装缺失的 {missing_n} 项组件：{missing_list}")
+        repolish_widget(self._bundle_action_btn)
+
+    def _on_bundle_combo_changed(self, index: int) -> None:
+        if index < 0:
+            return
+        data = self._bundle_preset_combo.itemData(index)
+        if not isinstance(data, str) or not data:
+            return
+        self._selected_bundle_id = data
+        entry = next((item for item in self._bundle_entries if item.bundle.bundle_id == data), None)
+        if entry is not None:
+            self._render_bundle_entry(entry)
+        self.bundle_preset_changed.emit(data)
+
+    def _on_bundle_action_clicked(self) -> None:
+        if self._bundle_running_for_selected:
+            self.bundle_cancel_requested.emit()
+        elif self._selected_bundle_id:
+            self.bundle_install_requested.emit(self._selected_bundle_id)
+
+    def set_view_mode(self, mode: MainViewMode, *, app_id: str = "all") -> None:
         self._view_mode = mode
         is_hf = mode == "hf_search"
         self._view_stack.setCurrentIndex(1 if is_hf else 0)
@@ -1562,7 +2037,11 @@ class ModelHubMainPanel(QWidget):
             )
             self._sync_hf_controls_enabled()
         else:
-            self._header_title.setText("模型与组件下载中心")
+            self._active_app_id = app_id
+            if app_id != "all":
+                self._header_title.setText(f"模型与组件 · {app_display_name_zh(app_id)}")
+            else:
+                self._header_title.setText("模型与组件下载中心")
             self._header_subtitle.setText(
                 "默认直连官方 Hugging Face 与发布源（DEC-019），支持多文件断点续传、SHA-256 强制校验与独立进程隔离"
             )
@@ -1613,9 +2092,10 @@ class ModelHubMainPanel(QWidget):
         desired_ids = [st.spec.asset_id for st in states]
         existing_ids = list(self._cards.keys())
 
-        if desired_ids == existing_ids:
+        if desired_ids == existing_ids and desired_ids:
             for st in states:
                 self._cards[st.spec.asset_id].update_state(st)
+            self._catalog_empty_card.setVisible(False)
         else:
             for card in self._cards.values():
                 self._cards_layout.removeWidget(card)
@@ -1628,29 +2108,35 @@ class ModelHubMainPanel(QWidget):
                 item = self._cards_layout.takeAt(0)
                 if item is not None:
                     w = item.widget()
-                    if w is not None:
+                    if w is not None and w is not self._catalog_empty_card:
                         w.hide()
                         w.setParent(None)
                         w.deleteLater()
 
-            for st in states:
-                card = AssetCardWidget(st, parent=self._cards_body)
-                card.selected.connect(self._on_card_selected)
-                card.download_requested.connect(self.download_requested.emit)
-                card.cancel_requested.connect(self.cancel_requested.emit)
-                card.set_default_requested.connect(self.set_default_requested.emit)
-                card.locate_local_requested.connect(self.locate_local_requested.emit)
-                card.open_dir_requested.connect(self.open_dir_requested.emit)
-                card.delete_requested.connect(self.delete_requested.emit)
-                self._cards[st.spec.asset_id] = card
-                self._cards_layout.addWidget(card)
+            self._cards_layout.addWidget(self._catalog_empty_card)
+
+            if states:
+                self._catalog_empty_card.setVisible(False)
+                for st in states:
+                    card = AssetCardWidget(st, parent=self._cards_body)
+                    card.selected.connect(self._on_card_selected)
+                    card.download_requested.connect(self.download_requested.emit)
+                    card.cancel_requested.connect(self.cancel_requested.emit)
+                    card.set_default_requested.connect(self.set_default_requested.emit)
+                    card.locate_local_requested.connect(self.locate_local_requested.emit)
+                    card.open_dir_requested.connect(self.open_dir_requested.emit)
+                    card.delete_requested.connect(self.delete_requested.emit)
+                    self._cards[st.spec.asset_id] = card
+                    self._cards_layout.addWidget(card)
+            else:
+                self._catalog_empty_card.setVisible(True)
 
             self._cards_layout.addStretch(1)
 
         if selected_asset_id is not None:
             self._selected_asset_id = selected_asset_id
-        if self._selected_asset_id not in self._cards and desired_ids:
-            self._selected_asset_id = desired_ids[0]
+        if self._selected_asset_id not in self._cards:
+            self._selected_asset_id = desired_ids[0] if desired_ids else None
         self.set_selected_asset(self._selected_asset_id)
 
     def update_single_asset(self, state: AssetItemState) -> None:
