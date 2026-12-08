@@ -26,6 +26,7 @@ import uuid
 import httpx
 
 from wield.core.config import ConfigManager, WieldConfig
+from wield.core.glossary_store import GlossaryStore, resolve_glossary_store_db_path
 from wield.core.media_store import (
     DEFAULT_MEDIA_EXTENSIONS,
     LibraryRoot,
@@ -62,6 +63,14 @@ from wield.sdk.gateway_types import (
     GATEWAY_ASR_JOBS_PATH,
     GATEWAY_EVENTS_PATH,
     GatewayDiscovery,
+)
+from wield.sdk.glossary_types import (
+    DEFAULT_ASR_HOTWORDS_MAX_CHARS,
+    GlossaryBinding,
+    GlossaryScopeKind,
+    GlossarySet,
+    build_asr_hotwords_prompt,
+    normalize_glossary_term_key,
 )
 from wield.sdk.media_types import (
     AsrEngineKind,
@@ -157,6 +166,37 @@ def normalize_session_asr_prompt(raw: str | None) -> str:
     if len(cleaned) > MAX_ASR_PROMPT_CHARS:
         cleaned = cleaned[:MAX_ASR_PROMPT_CHARS].strip()
     return cleaned
+
+
+def merge_asr_hotwords_prompts(
+    bound_prompt: str,
+    manual_prompt: str,
+    *,
+    max_chars: int = MAX_ASR_PROMPT_CHARS,
+) -> str:
+    """Merge bound glossary hotwords and manual session hotwords cleanly without duplicates."""
+    bound = normalize_session_asr_prompt(bound_prompt)
+    manual = normalize_session_asr_prompt(manual_prompt)
+    if not bound:
+        return manual
+    if not manual:
+        return bound
+
+    seen: set[str] = set()
+    tokens: list[str] = []
+    for raw_block in (bound, manual):
+        for chunk in raw_block.replace("\n", "、").replace(",", "、").replace("，", "、").split("、"):
+            tok = chunk.strip().lstrip("- ")
+            key = normalize_glossary_term_key(tok)
+            if tok and key and key not in seen:
+                seen.add(key)
+                tokens.append(tok)
+
+    merged = "、".join(tokens).lstrip("- ").strip()
+    limit = max(0, int(max_chars))
+    if len(merged) > limit:
+        merged = merged[:limit].rstrip("、 ").lstrip("- ").strip()
+    return merged
 
 
 def asr_engine_display_name(engine: AsrEngineKind | str) -> str:
@@ -880,6 +920,7 @@ class SubtitleStudioController:
         self,
         *,
         media_store: MediaStore,
+        glossary_store: GlossaryStore | None = None,
         config: WieldConfig | None = None,
         config_manager: ConfigManager | None = None,
         paths: WieldPaths | None = None,
@@ -889,8 +930,12 @@ class SubtitleStudioController:
         owns_player: bool | None = None,
     ) -> None:
         self._media_store = media_store
+        self._glossary_store = glossary_store
         self._store_owner_thread_id: int = threading.get_ident()
         self._store_db_path: Path | None = resolve_media_store_db_path(media_store)
+        self._glossary_db_path: Path | None = (
+            resolve_glossary_store_db_path(glossary_store) if glossary_store is not None else None
+        )
         self._config_manager = config_manager
         self._config = config if config is not None else (config_manager.load() if config_manager else WieldConfig())
         self._paths = paths
@@ -949,6 +994,7 @@ class SubtitleStudioController:
         self._segment_appended_listeners: list[Callable[[str, TranscriptSegment, float, int, int], None]] = []
         self._asr_state_listeners: list[Callable[[AsrStateSnapshot], None]] = []
         self._asr_options_listeners: list[Callable[[str, str], None]] = []
+        self._glossary_bindings_listeners: list[Callable[[], None]] = []
         self._error_listeners: list[Callable[[str], None]] = []
 
         self._unsubscribe_player = self._player.add_listener(self._on_player_snapshot)
@@ -960,6 +1006,10 @@ class SubtitleStudioController:
     @property
     def media_store(self) -> MediaStore:
         return self._media_store
+
+    @property
+    def glossary_store(self) -> GlossaryStore | None:
+        return self._glossary_store
 
     @property
     def config(self) -> WieldConfig:
@@ -1039,9 +1089,19 @@ class SubtitleStudioController:
 
     @property
     def asr_prompt(self) -> str:
-        """Per-session ASR hotwords / glossary context prompt forwarded to prompt-capable engines."""
+        """Per-session manual ASR hotwords / glossary context prompt."""
         with self._lock:
             return self._asr_prompt
+
+    @property
+    def bound_glossary_prompt(self) -> str:
+        """Hotwords prompt derived from glossaries bound to the active media or its library root."""
+        return self.bound_glossary_prompt_for(self.current_media_key)
+
+    @property
+    def effective_asr_prompt(self) -> str:
+        """Combined bound-glossary + manual ASR hotwords prompt forwarded to prompt-capable engines."""
+        return self.effective_asr_prompt_for(self.current_media_key)
 
     @property
     def last_error(self) -> str:
@@ -1066,6 +1126,21 @@ class SubtitleStudioController:
             yield self._media_store
             return
         worker_store = MediaStore(self._store_db_path)
+        try:
+            yield worker_store
+        finally:
+            worker_store.close(checkpoint=False)
+
+    @contextlib.contextmanager
+    def _borrow_glossary_store(self) -> Iterator[GlossaryStore | None]:
+        """Yield a thread-safe `GlossaryStore` handle (or `None` when glossary binding is unwired)."""
+        if self._glossary_store is None:
+            yield None
+            return
+        if threading.get_ident() == self._store_owner_thread_id or self._glossary_db_path is None:
+            yield self._glossary_store
+            return
+        worker_store = GlossaryStore(self._glossary_db_path)
         try:
             yield worker_store
         finally:
@@ -1102,6 +1177,10 @@ class SubtitleStudioController:
         """Subscribe to `(effective_language, prompt)` updates triggered by UI or glossary hub."""
         self._asr_options_listeners.append(cb)
 
+    def add_glossary_bindings_listener(self, cb: Callable[[], None]) -> None:
+        """Subscribe to glossary binding updates for UI synchronization."""
+        self._glossary_bindings_listeners.append(cb)
+
     def add_error_listener(self, cb: Callable[[str], None]) -> None:
         self._error_listeners.append(cb)
 
@@ -1134,6 +1213,10 @@ class SubtitleStudioController:
         for cb in list(self._asr_options_listeners):
             cb(lang, prompt)
 
+    def _emit_glossary_bindings_changed(self) -> None:
+        for cb in list(self._glossary_bindings_listeners):
+            cb()
+
     def set_asr_language(self, lang: str | None) -> str:
         """Set per-session source language override (`None`/empty resets to global setting)."""
         cleaned = "" if lang is None else str(lang).strip().lower()
@@ -1150,6 +1233,129 @@ class SubtitleStudioController:
             self._asr_prompt = cleaned
         self._emit_asr_options()
         return cleaned
+
+    # ------------------------------------------------------------------
+    # Shared Glossary Hub Binding Helpers (via `wield.core.glossary_store`)
+    # ------------------------------------------------------------------
+
+    def list_available_glossaries(self) -> list[GlossarySet]:
+        """List all persisted glossaries from shared `workspace.db`."""
+        with self._borrow_glossary_store() as gstore:
+            if gstore is None:
+                return []
+            return gstore.list_glossaries()
+
+    def media_root_id_for(self, media_key: str | None = None) -> str | None:
+        """Resolve the library `root_id` owning `media_key` (or the active media)."""
+        target_key = media_key if media_key is not None else self.current_media_key
+        if not target_key:
+            return None
+        with self._borrow_media_store() as mstore:
+            return mstore.get_media_root_id(target_key)
+
+    def list_effective_glossaries(
+        self,
+        media_key: str | None = None,
+        *,
+        root_id: str | None = None,
+    ) -> list[GlossarySet]:
+        """Return effective glossaries bound to `media_key` (and its library `root_id`)."""
+        with self._borrow_glossary_store() as gstore:
+            if gstore is None:
+                return []
+            target_key = media_key if media_key is not None else (self.current_media_key or "")
+            eff_root = root_id if root_id is not None else (self.media_root_id_for(target_key) if target_key else None)
+            if not target_key and not eff_root:
+                return []
+            return gstore.list_effective_glossaries_for_media(target_key, root_id=eff_root)
+
+    def list_bound_glossary_ids(self, scope_kind: GlossaryScopeKind, scope_key: str) -> list[str]:
+        """Return ordered glossary IDs explicitly bound to `(scope_kind, scope_key)`."""
+        if not scope_key.strip():
+            return []
+        with self._borrow_glossary_store() as gstore:
+            if gstore is None:
+                return []
+            return [b.glossary_id for b in gstore.list_bindings(scope_kind=scope_kind, scope_key=scope_key)]
+
+    def bind_glossary(
+        self,
+        scope_kind: GlossaryScopeKind,
+        scope_key: str,
+        glossary_id: str,
+        *,
+        priority: int = 0,
+    ) -> GlossaryBinding | None:
+        """Bind `glossary_id` to a media file or library root and notify UI listeners."""
+        with self._borrow_glossary_store() as gstore:
+            if gstore is None:
+                return None
+            binding = gstore.bind_glossary(scope_kind, scope_key, glossary_id, priority=priority)
+        self._emit_glossary_bindings_changed()
+        self._emit_asr_options()
+        return binding
+
+    def unbind_glossary(self, scope_kind: GlossaryScopeKind, scope_key: str, glossary_id: str) -> bool:
+        """Remove a specific glossary binding and notify UI listeners."""
+        with self._borrow_glossary_store() as gstore:
+            if gstore is None:
+                return False
+            removed = gstore.unbind_glossary(scope_kind, scope_key, glossary_id)
+        if removed:
+            self._emit_glossary_bindings_changed()
+            self._emit_asr_options()
+        return removed
+
+    def set_single_bound_glossary(
+        self,
+        scope_kind: GlossaryScopeKind,
+        scope_key: str,
+        glossary_id: str | None,
+    ) -> GlossaryBinding | None:
+        """Set or clear the single glossary bound to `(scope_kind, scope_key)`."""
+        cleaned_key = scope_key.strip()
+        if not cleaned_key:
+            return None
+        with self._borrow_glossary_store() as gstore:
+            if gstore is None:
+                return None
+            gstore.clear_bindings(scope_kind, cleaned_key)
+            binding: GlossaryBinding | None = None
+            if glossary_id and glossary_id.strip():
+                binding = gstore.bind_glossary(scope_kind, cleaned_key, glossary_id.strip(), priority=0)
+        self._emit_glossary_bindings_changed()
+        self._emit_asr_options()
+        return binding
+
+    def bound_glossary_prompt_for(
+        self,
+        media_key: str | None = None,
+        *,
+        root_id: str | None = None,
+        max_chars: int = DEFAULT_ASR_HOTWORDS_MAX_CHARS,
+    ) -> str:
+        """Build deduplicated ASR hotwords prompt from effective glossaries bound to `media_key`/`root_id`."""
+        with self._borrow_glossary_store() as gstore:
+            if gstore is None:
+                return ""
+            target_key = media_key if media_key is not None else (self.current_media_key or "")
+            eff_root = root_id if root_id is not None else (self.media_root_id_for(target_key) if target_key else None)
+            if not target_key and not eff_root:
+                return ""
+            entries = gstore.get_effective_entries_for_media(target_key, root_id=eff_root, only_enabled=True)
+            if not entries:
+                return ""
+            return build_asr_hotwords_prompt(entries, max_chars=max_chars, only_enabled=True)
+
+    def effective_asr_prompt_for(
+        self,
+        media_key: str | None = None,
+        *,
+        root_id: str | None = None,
+    ) -> str:
+        """Merge bound-glossary ASR hotwords with manual session hotwords for `media_key`."""
+        bound = self.bound_glossary_prompt_for(media_key, root_id=root_id)
+        return merge_asr_hotwords_prompts(bound, self.asr_prompt, max_chars=MAX_ASR_PROMPT_CHARS)
 
     # ------------------------------------------------------------------
     # Dependency Readiness & Config Helpers
@@ -1846,7 +2052,9 @@ class SubtitleStudioController:
         eff_language = (
             language.strip().lower() if language is not None and language.strip() else self.effective_asr_language
         )
-        eff_prompt = normalize_session_asr_prompt(prompt) if prompt is not None else self.asr_prompt
+        eff_prompt = (
+            normalize_session_asr_prompt(prompt) if prompt is not None else self.effective_asr_prompt_for(target_key)
+        )
         req = AsrJobRequest(
             job_id=job_id,
             media_path=str(media_path),
@@ -2206,6 +2414,7 @@ __all__ = [
     "format_missing_asr_dependency_zh",
     "format_time_hms",
     "inspect_studio_dependencies",
+    "merge_asr_hotwords_prompts",
     "normalize_session_asr_prompt",
     "parse_sse_lines",
     "resolve_media_store_db_path",

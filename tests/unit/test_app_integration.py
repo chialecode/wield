@@ -482,7 +482,7 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
     gw_pid: int | None = None
     try:
         dock = shell.main_dock
-        assert dock.registered_module_ids() == ("subtitle_studio", "model_hub", "settings_center")
+        assert dock.registered_module_ids() == ("subtitle_studio", "glossary_hub", "model_hub", "settings_center")
         assert dock.active_module_id == "subtitle_studio"
         assert dock.windowTitle().startswith("WIELD Dev Test")
 
@@ -504,11 +504,28 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
         gw_pid = disc.pid
         assert f"● 网关 :{disc.port}" == dock.status_bar.gateway_label.text()
 
-        # Module switching: subtitle_studio -> model_hub -> settings_center -> subtitle_studio.
+        # Module switching: subtitle_studio -> glossary_hub -> model_hub -> settings_center -> subtitle_studio.
+        dock.activate_module("glossary_hub")
+        assert dock.active_module_id == "glossary_hub"
         dock.activate_module("model_hub")
         assert dock.active_module_id == "model_hub"
         dock.activate_module("settings_center")
         assert dock.active_module_id == "settings_center"
+
+        # Issue #54: Glossary Hub & Subtitle Studio share GlossaryStore + cross-module signal sync (zero cross-imports).
+        gset = shell.glossary_hub.controller.create_glossary("声优电台联动词表")
+        shell.glossary_hub.controller.add_entry(
+            gset.glossary_id,
+            source_term="羊宮妃那",
+            target_term="羊宫妃那",
+        )
+        QCoreApplication.processEvents()
+        assert [g.glossary_id for g in shell.subtitle_studio.controller.list_available_glossaries()] == [
+            gset.glossary_id
+        ]
+        shell.subtitle_studio.open_module_requested.emit("glossary_hub")
+        QCoreApplication.processEvents()
+        assert dock.active_module_id == "glossary_hub"
 
         # Settings legal documents loaded from `$INSTDIR` and non-empty.
         assert "MIT License" in shell.settings_center.panel.license_viewer.toPlainText()
@@ -561,11 +578,12 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
         assert isinstance(player, MpvSubprocessPlayer)
         assert player._mpv_path is not None and player._mpv_path.resolve() == mpv_bin.resolve()
 
-        # Fail-closed Privacy Lock toggle propagates to config.toml, ModelHub, AND live L1 Gateway!
+        # Fail-closed Privacy Lock toggle propagates to config.toml, ModelHub, GlossaryHub, AND live L1 Gateway!
         dock.set_privacy_lock(True, emit_signal=True)
         QCoreApplication.processEvents()
         assert load_config(config_path_for(paths)).privacy_lock is True
         assert shell.model_hub.controller.privacy_lock is True
+        assert shell.glossary_hub.controller.privacy_lock is True
 
         gw_deadline = time.monotonic() + 4.0
         gw_locked = False
@@ -710,6 +728,7 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
     try:
         assert shell2.main_dock.is_privacy_lock_enabled() is True
         assert shell2.model_hub.controller.privacy_lock is True
+        assert shell2.glossary_hub.controller.privacy_lock is True
         assert shell2.main_dock.is_left_sidebar_visible() is False
         assert shell2.main_dock.is_bottom_bar_visible("subtitle_studio") is False
     finally:

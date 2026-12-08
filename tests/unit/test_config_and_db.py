@@ -303,10 +303,15 @@ def test_sqlite_wal_pragmas_migrations_cascade_and_graceful_checkpoint(tmp_path:
         assert ("table", "media_files") in objects
         assert ("table", "transcript_segments") in objects
         assert ("table", "transcript_segments_fts") in objects
+        assert ("table", "glossaries") in objects
+        assert ("table", "glossary_entries") in objects
+        assert ("table", "media_glossary_bindings") in objects
         assert ("index", "idx_media_files_root_rel") in objects
         assert ("index", "idx_media_files_status") in objects
         assert ("index", "idx_media_files_display_name") in objects
         assert ("index", "idx_transcript_segments_media_start") in objects
+        assert ("index", "idx_glossary_entries_glossary_sort") in objects
+        assert ("index", "idx_media_glossary_bindings_scope") in objects
 
         # Foreign keys must reject orphan transcript_segments and roll back cleanly.
         with pytest.raises(sqlite3.IntegrityError):
@@ -321,22 +326,24 @@ def test_sqlite_wal_pragmas_migrations_cascade_and_graceful_checkpoint(tmp_path:
         assert not conn.in_transaction
 
         # Failed forward migration must roll back DDL and PRAGMA user_version atomically.
+        next_ver = LATEST_SCHEMA_VERSION + 1
         broken_migrations = (
             SchemaMigration(version=1, description="v1", statements=()),
+            SchemaMigration(version=2, description="v2", statements=()),
             SchemaMigration(
-                version=2,
-                description="failing v2",
+                version=next_ver,
+                description="failing next version",
                 statements=(
-                    "CREATE TABLE temp_v2_probe (id INTEGER PRIMARY KEY)",
+                    "CREATE TABLE temp_next_probe (id INTEGER PRIMARY KEY)",
                     "THIS IS INVALID SQL SYNTAX",
                 ),
             ),
         )
         with pytest.raises(sqlite3.OperationalError):
             migrate_workspace_db(conn, migrations=broken_migrations)
-        assert get_schema_version(conn) == 1
+        assert get_schema_version(conn) == LATEST_SCHEMA_VERSION
         assert (
-            conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='temp_v2_probe'").fetchone() is None
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='temp_next_probe'").fetchone() is None
         )
 
         # Nested write_transaction savepoint rollback preserves outer transaction work.
@@ -367,7 +374,7 @@ def test_sqlite_wal_pragmas_migrations_cascade_and_graceful_checkpoint(tmp_path:
         with pytest.raises(SchemaMigrationError, match="refusing to downgrade"):
             migrate_workspace_db(conn)
         with write_transaction(conn) as cur:
-            cur.execute("PRAGMA user_version = 1;")
+            cur.execute(f"PRAGMA user_version = {LATEST_SCHEMA_VERSION};")
     finally:
         checkpoint = close_workspace_connection(conn, checkpoint=True)
         assert checkpoint is not None

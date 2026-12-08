@@ -869,6 +869,96 @@ def test_dependency_readiness_supports_all_9_asr_engines_and_custom_hf_models(tm
         store_w.close()
 
 
+def test_subtitle_studio_glossary_binding_merges_hotwords_prompt(tmp_path: Path) -> None:
+    """Issue #54: bound media/root glossaries merge cleanly with manual hotwords into Qwen3-ASR requests."""
+    from wield.core.glossary_store import GlossaryStore
+    from wield.sdk.glossary_types import GlossaryCategory
+
+    db_path = tmp_path / "workspace.db"
+    lib_dir = tmp_path / "anime_radio"
+    lib_dir.mkdir()
+    ep1 = lib_dir / "mygo_radio_01.mp4"
+    ep1.write_bytes(b"synthetic-radio")
+
+    mstore = MediaStore(db_path)
+    gstore = GlossaryStore(db_path)
+    fake_gw = _FakeAsrGatewayClient()
+    try:
+        scan = mstore.scan_directory(lib_dir, label="MyGO电台")
+        ep1_key = compute_media_key(ep1)
+
+        g_root = gstore.create_glossary("通用电台词库")
+        gstore.add_entry(
+            g_root.glossary_id,
+            source_term="迷子集会",
+            category=GlossaryCategory.CUSTOM,
+        )
+        g_media = gstore.create_glossary("MyGO 专有名词")
+        gstore.add_entry(
+            g_media.glossary_id,
+            source_term="高松燈",
+            aliases=("ともりん",),
+            category=GlossaryCategory.CHARACTER,
+        )
+        gstore.add_entry(
+            g_media.glossary_id,
+            source_term="羊宮妃那",
+            aliases=("羊ちゃん",),
+            category=GlossaryCategory.SEIYUU,
+        )
+        gstore.add_entry(
+            g_media.glossary_id,
+            source_term="停用词条",
+            enabled=False,
+            category=GlossaryCategory.CUSTOM,
+        )
+
+        cfg = WieldConfig(
+            asr=AsrConfig(default_engine="qwen3_asr_torch", default_model_id="qwen3-asr-1.7b-hf", language="ja")
+        )
+        ctrl = SubtitleStudioController(
+            media_store=mstore,
+            glossary_store=gstore,
+            config=cfg,
+            player=MockMediaPlayerBackend(),
+            gateway_client=fake_gw,
+        )
+        try:
+            ctrl.open_media(ep1_key, autoplay=False)
+            assert ctrl.media_root_id_for(ep1_key) == scan.root_id
+
+            # Bind root glossary + media glossary + manual extra hotwords
+            ctrl.set_single_bound_glossary("root", scan.root_id, g_root.glossary_id)
+            ctrl.set_single_bound_glossary("media", ep1_key, g_media.glossary_id)
+            ctrl.set_asr_prompt("羊宮妃那、千早愛音")  # duplicate 羊宮妃那 must dedup cleanly!
+
+            eff = ctrl.effective_asr_prompt
+            assert "高松燈" in eff
+            assert "ともりん" in eff
+            assert "羊宮妃那" in eff
+            assert "羊ちゃん" in eff
+            assert "迷子集会" in eff
+            assert "千早愛音" in eff
+            assert "停用词条" not in eff
+            assert eff.split("、").count("羊宮妃那") == 1
+            assert not eff.startswith("-")
+
+            assert ctrl.start_transcription(ep1_key, start_sse=False) is not None
+            submitted_req = fake_gw.submitted[-1][0]
+            assert submitted_req.engine is AsrEngineKind.QWEN3_ASR_TORCH
+            assert submitted_req.prompt == eff
+
+            # Unbinding media glossary leaves root glossary + manual hotwords
+            ctrl.set_single_bound_glossary("media", ep1_key, None)
+            assert "高松燈" not in ctrl.bound_glossary_prompt
+            assert "迷子集会" in ctrl.bound_glossary_prompt
+        finally:
+            ctrl.close()
+    finally:
+        gstore.close(checkpoint=True)
+        mstore.close(checkpoint=True)
+
+
 def test_multithreaded_sse_streaming_and_background_player_snapshot_on_disk_db(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1954,6 +2044,95 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         module.controller._config.asr.default_engine = "qwen3_asr_torch"
         module.controller._config.asr.default_model_id = "qwen3-asr-1.7b-hf"
         module.refresh_readiness()
+        qapp.processEvents()
+        # Issue #54: AsrHotwordsDialog multi-scope binding preservation, live summary, standalone file
+        # isolation (root_id=None must NOT inherit roots[0]), and "管理术语库..." routing!
+        from wield.core.glossary_store import GlossaryStore
+        from wield.sdk.glossary_types import GlossaryCategory
+
+        gstore_gui = GlossaryStore(store.connection, owns_connection=False)
+        g_gui = gstore_gui.create_glossary("电台绑定测试集")
+        gstore_gui.add_entry(
+            g_gui.glossary_id,
+            source_term="高松燈",
+            aliases=("ともりん",),
+            category=GlossaryCategory.CHARACTER,
+        )
+        g_root_only = gstore_gui.create_glossary("目录术语集")
+        gstore_gui.add_entry(
+            g_root_only.glossary_id,
+            source_term="迷子集会",
+            category=GlossaryCategory.CUSTOM,
+        )
+        module.controller._glossary_store = gstore_gui
+        module.open_media(radio_key, autoplay=False)
+        qapp.processEvents()
+
+        # Verify standalone file (root_id=None) does NOT inherit RootA's bound glossary in UI or ASR!
+        standalone_clip = tmp_path / "standalone_outside_roots.mp4"
+        standalone_clip.write_bytes(b"mp4")
+        standalone_entry = store.register_media_file(standalone_clip)
+        root_dir_a = tmp_path / "bound_root_a"
+        root_dir_a.mkdir()
+        (root_dir_a / "root_ep.mp4").write_bytes(b"mp4")
+        scan_a = store.scan_directory(root_dir_a, label="RootA")
+        module._on_roots_changed(store.list_library_roots())
+        module.controller.set_single_bound_glossary("root", scan_a.root_id, g_root_only.glossary_id)
+        module.controller.set_asr_prompt("")
+        assert module.open_media(standalone_entry.media_key, autoplay=False) is not None
+        qapp.processEvents()
+        # standalone_entry has root_id=None, so RootA binding MUST NOT leak into UI or ASR!
+        assert module.controller.media_root_id_for(standalone_entry.media_key) is None
+        assert module.controller.bound_glossary_prompt == ""
+        assert module.bottom_bar.hotwords_button.text() == "热词"
+
+        # Now open media inside RootA so both media & root scopes are active in AsrHotwordsDialog!
+        root_ep_key = compute_media_key((root_dir_a / "root_ep.mp4").resolve())
+        assert module.open_media(root_ep_key, autoplay=False) is not None
+        qapp.processEvents()
+        assert module.bottom_bar.hotwords_button.text() == "热词•"
+
+        bind_dlg = module.bottom_bar.build_hotwords_dialog()
+        assert bind_dlg.scope_combo.count() == 2  # media + root
+        assert bind_dlg.glossary_combo.count() == 3  # none + g_gui + g_root_only
+        assert "SubtitleHotwordsCombo:focus" in bind_dlg.styleSheet()
+        # Select g_gui on "media" scope -> live summary updates immediately!
+        media_g_idx = bind_dlg.glossary_combo.findData(g_gui.glossary_id)
+        assert media_g_idx >= 1
+        bind_dlg.glossary_combo.setCurrentIndex(media_g_idx)
+        assert "电台绑定测试集" in bind_dlg.bound_summary_label.text()
+        assert bind_dlg.modified_bindings() == {"media": g_gui.glossary_id}
+        # Switch to "root" scope without changing it -> "media" modification must NOT be dropped and
+        # unchanged "root" must NOT appear in modified_bindings()!
+        root_scope_idx = bind_dlg.scope_combo.findData("root")
+        assert root_scope_idx >= 0
+        bind_dlg.scope_combo.setCurrentIndex(root_scope_idx)
+        assert bind_dlg.selected_glossary_id() == g_root_only.glossary_id
+        assert bind_dlg.modified_bindings() == {"media": g_gui.glossary_id}
+        # Switch back to "media" -> pending selection is still preserved!
+        media_scope_idx = bind_dlg.scope_combo.findData("media")
+        bind_dlg.scope_combo.setCurrentIndex(media_scope_idx)
+        assert bind_dlg.selected_glossary_id() == g_gui.glossary_id
+        # Clicking "管理术语库..." sets open_glossary_hub_requested
+        bind_dlg.open_glossary_hub_button.click()
+        assert bind_dlg.open_glossary_hub_requested is True
+        bind_dlg.close()
+
+        # Applying binding updates bottom bar "热词•" even with empty manual prompt
+        module.open_media(radio_key, autoplay=False)
+        qapp.processEvents()
+        module.controller.set_asr_prompt("")
+        module.controller.set_single_bound_glossary("media", radio_key, g_gui.glossary_id)
+        qapp.processEvents()
+        assert module.bottom_bar.hotwords_button.text() == "热词•"
+        assert "电台绑定测试集" in module.bottom_bar.hotwords_button.toolTip()
+        module.controller.set_single_bound_glossary("media", radio_key, None)
+        module.controller.set_single_bound_glossary("root", scan_a.root_id, None)
+        module.controller._glossary_store = None
+        module.refresh_glossaries()
+        qapp.processEvents()
+
+        module.controller.set_asr_prompt("千早爱音、高松灯、羊宫妃那")
         qapp.processEvents()
         assert module.bottom_bar.hotwords_button.property("promptSkipped") is False
         qwen_dlg = module.bottom_bar.build_hotwords_dialog()

@@ -832,6 +832,16 @@ class MediaStore:
         ).fetchone()
         return Path(str(row["abs_path"])) if row is not None else None
 
+    def get_media_root_id(self, media_key: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT root_id FROM media_files WHERE media_key = ?",
+            (media_key,),
+        ).fetchone()
+        if row is None or row["root_id"] is None:
+            return None
+        val = str(row["root_id"]).strip()
+        return val or None
+
     def delete_media_file(self, media_key: str) -> bool:
         with write_transaction(self._conn) as cur:
             cur.execute("DELETE FROM media_files WHERE media_key = ?", (media_key,))
