@@ -2381,6 +2381,56 @@ def test_long_subtitle_timeline_click_and_seek_zero_upward_jump(qapp, tmp_path: 
         module.main_widget.notice_logs_button.click()
         qapp.processEvents()
         assert routed_targets == ["settings_center:logs"]
+
+        # Unified comfort-zone scroll UX: autoScroll is disabled, clicking & follow-play inside
+        # [14%, 72%] never jerks the viewport, while clicking near the bottom (>72%) glides smoothly
+        # into upper-middle (~38%) revealing upcoming cues below.
+        assert view.hasAutoScroll() is False
+        idx_200 = model.index(200, 0)
+        view.scrollTo(idx_200, QAbstractItemView.ScrollHint.PositionAtCenter)
+        qapp.processEvents()
+        vbar = view.verticalScrollBar()
+        assert vbar is not None
+        scroll_before_mid_click = vbar.value()
+        rect_200 = view.visualRect(idx_200)
+        QTest.mouseClick(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, rect_200.center())
+        qapp.processEvents()
+        assert abs(vbar.value() - scroll_before_mid_click) <= 2
+
+        # Simulate mpv landing 30ms early on a frame boundary right before #200's start_ms:
+        # highlight must stay pinned on #200 (zero `-1 -> 200` flicker or spurious jump)!
+        player.simulate_position_ms(200 * 6_000 - 30)
+        qapp.processEvents()
+        assert model.active_raw_index == 200
+        assert abs(vbar.value() - scroll_before_mid_click) <= 2
+
+        # Confirm arrival inside #200 (releases pin & guard), then advance to #201 inside comfort zone -> zero yank!
+        player.simulate_position_ms(200 * 6_000 + 200)
+        qapp.processEvents()
+        player.simulate_position_ms(201 * 6_000 + 500)
+        qapp.processEvents()
+        assert model.active_raw_index == 201
+        assert abs(vbar.value() - scroll_before_mid_click) <= 2
+
+        # Find a visible row in the lower edge (>72% of viewport height) and click it -> MUST scroll down
+        # consistently into the upper-middle comfort zone (~38% from top) so upcoming rows appear below.
+        vp_h = vp.height()
+        bottom_row: int | None = None
+        for r in range(202, 230):
+            r_rect = view.visualRect(model.index(r, 0))
+            if not r_rect.isEmpty() and r_rect.bottom() > int(vp_h * 0.75) and r_rect.center().y() < vp_h - 4:
+                bottom_row = r
+                break
+        assert bottom_row is not None
+        scroll_before_bottom_click = vbar.value()
+        bottom_rect = view.visualRect(model.index(bottom_row, 0))
+        QTest.mouseClick(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, bottom_rect.center())
+        qapp.processEvents()
+        assert vbar.value() > scroll_before_bottom_click, "Clicking a lower-edge cue must glide list downward"
+        settled_rect = view.visualRect(model.index(bottom_row, 0))
+        assert settled_rect.top() >= int(vp_h * 0.14) and settled_rect.bottom() <= int(vp_h * 0.72), (
+            f"Clicked lower-edge cue should settle inside comfort zone: {settled_rect} in vp_h={vp_h}"
+        )
     finally:
         module.close()
         win.close()

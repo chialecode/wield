@@ -602,6 +602,11 @@ class ModelHubController:
 
         self._progress_by_id: dict[str, AssetDownloadProgress] = {}
         self._target_path_cache: dict[tuple[Path, Path, Path, str, str], Path] = {}
+        self._cached_models_bin_usage: tuple[int, int] | None = None
+        self._cached_envs_bytes: int | None = None
+        self._disk_scan_gen: int = 0
+        self._disk_scan_thread: threading.Thread | None = None
+        self._disk_scan_rerun: bool = False
         self._cancel_events: dict[str, threading.Event] = {}
         self._worker_threads: dict[str, threading.Thread] = {}
         self._active_downloads: set[str] = set()
@@ -810,6 +815,8 @@ class ModelHubController:
         paths_changed = new_paths.models != self._effective_paths.models
         self._effective_paths = new_paths
         self._target_path_cache.clear()
+        if paths_changed:
+            self._invalidate_disk_usage_cache_locked()
 
         if not self._injected_downloader or rebuild_for_paths or paths_changed:
             self._downloader = self._build_owned_downloader(self._effective_paths, cfg)
@@ -974,6 +981,8 @@ class ModelHubController:
                 else:
                     self._progress_by_id[spec.asset_id] = inspected
             states = {spec.asset_id: self._build_item_state_locked(spec) for spec in self._catalog}
+            self._invalidate_disk_usage_cache_locked()
+            self._refresh_models_bin_usage_locked()
         self._notify_state_changed()
         return states
 
@@ -1086,6 +1095,113 @@ class ModelHubController:
                 result.append(self._build_item_state_locked(spec))
             return result
 
+    def _invalidate_disk_usage_cache_locked(self) -> None:
+        """Invalidate cached disk totals; `models/`+`bin/` stay cheap while `envs/` scans asynchronously."""
+        self._cached_models_bin_usage = None
+        self._cached_envs_bytes = None
+        self._disk_scan_gen += 1
+
+    def _refresh_models_bin_usage_locked(self) -> tuple[int, int]:
+        """Measure `models/` and `bin/` quickly via `os.scandir` (~1 ms; never walks `envs/`)."""
+        models_path = self._effective_paths.models.resolve()
+        bin_path = self._effective_paths.bin.resolve()
+        models_bytes = _directory_disk_bytes(models_path)
+        bin_bytes = 0 if bin_path == models_path else _directory_disk_bytes(bin_path)
+        self._cached_models_bin_usage = (models_bytes, bin_bytes)
+        return models_bytes, bin_bytes
+
+    def _estimate_envs_bytes_locked(self, states: Sequence[AssetItemState]) -> int:
+        """Fast O(1) estimate for `envs/` from inspected `COMPONENT_ENV` assets (zero venv walk)."""
+        envs_bytes = 0
+        for st in states:
+            if st.spec.kind != AssetKind.COMPONENT_ENV or st.progress.status != AssetInstallStatus.INSTALLED:
+                continue
+            envs_bytes += max(0, int(st.progress.downloaded_bytes or st.progress.total_bytes or 0))
+        return envs_bytes
+
+    def refresh_disk_usage(self, *, sync: bool = False) -> tuple[int, int, int]:
+        """Compute exact `(models_bytes, bin_bytes, envs_bytes)` on disk (sync or async daemon worker)."""
+        if sync:
+            with self._lock:
+                gen = self._disk_scan_gen
+                models_path = self._effective_paths.models.resolve()
+                bin_path = self._effective_paths.bin.resolve()
+                envs_path = self._effective_paths.envs.resolve()
+            models_bytes = _directory_disk_bytes(models_path)
+            bin_bytes = 0 if bin_path == models_path else _directory_disk_bytes(bin_path)
+            envs_bytes = 0 if envs_path in {models_path, bin_path} else _directory_disk_bytes(envs_path)
+            changed = False
+            with self._lock:
+                if self._disk_scan_gen == gen:
+                    changed = (
+                        self._cached_models_bin_usage != (models_bytes, bin_bytes)
+                        or self._cached_envs_bytes != envs_bytes
+                    )
+                    self._cached_models_bin_usage = (models_bytes, bin_bytes)
+                    self._cached_envs_bytes = envs_bytes
+            if changed:
+                self._notify_state_changed()
+            return models_bytes, bin_bytes, envs_bytes
+
+        self.schedule_disk_usage_refresh()
+        with self._lock:
+            models_bytes, bin_bytes = (
+                self._cached_models_bin_usage
+                if self._cached_models_bin_usage is not None
+                else self._refresh_models_bin_usage_locked()
+            )
+            if self._cached_envs_bytes is not None:
+                envs_bytes = self._cached_envs_bytes
+            else:
+                states = [self._build_item_state_locked(spec) for spec in self._catalog]
+                envs_bytes = self._estimate_envs_bytes_locked(states)
+            return models_bytes, bin_bytes, envs_bytes
+
+    def schedule_disk_usage_refresh(self) -> None:
+        """Schedule a debounced non-blocking background `os.scandir` measurement (including `envs/`)."""
+        with self._lock:
+            if self._disk_scan_thread is not None and self._disk_scan_thread.is_alive():
+                self._disk_scan_rerun = True
+                return
+
+            def _scan_worker() -> None:
+                while True:
+                    with self._lock:
+                        self._disk_scan_rerun = False
+                        gen = self._disk_scan_gen
+                        models_path = self._effective_paths.models.resolve()
+                        bin_path = self._effective_paths.bin.resolve()
+                        envs_path = self._effective_paths.envs.resolve()
+                    models_bytes = _directory_disk_bytes(models_path)
+                    bin_bytes = 0 if bin_path == models_path else _directory_disk_bytes(bin_path)
+                    envs_bytes = 0 if envs_path in {models_path, bin_path} else _directory_disk_bytes(envs_path)
+                    changed = False
+                    should_continue = False
+                    with self._lock:
+                        if self._disk_scan_gen == gen:
+                            changed = (
+                                self._cached_models_bin_usage != (models_bytes, bin_bytes)
+                                or self._cached_envs_bytes != envs_bytes
+                            )
+                            self._cached_models_bin_usage = (models_bytes, bin_bytes)
+                            self._cached_envs_bytes = envs_bytes
+                        if self._disk_scan_rerun:
+                            should_continue = True
+                        else:
+                            self._disk_scan_thread = None
+                    if changed:
+                        self._notify_state_changed()
+                    if not should_continue:
+                        return
+
+            thread = threading.Thread(
+                target=_scan_worker,
+                name="wield-model-hub-disk-scan",
+                daemon=True,
+            )
+            self._disk_scan_thread = thread
+            thread.start()
+
     def summary(self) -> HubSummary:
         with self._lock:
             states = [self._build_item_state_locked(spec) for spec in self._catalog]
@@ -1128,12 +1244,17 @@ class ModelHubController:
             for aid in discovered_apps:
                 app_counts[aid] = sum(1 for st in states if aid in st.spec.used_by_apps)
 
-            models_path = self._effective_paths.models.resolve()
-            bin_path = self._effective_paths.bin.resolve()
-            envs_path = self._effective_paths.envs.resolve()
-            models_bytes = _directory_disk_bytes(models_path)
-            bin_bytes = 0 if bin_path == models_path else _directory_disk_bytes(bin_path)
-            envs_bytes = 0 if envs_path in {models_path, bin_path} else _directory_disk_bytes(envs_path)
+            # Never synchronously walk 30,000+ `envs/` files inside `summary()`; use cached
+            # `models/`+`bin/` counts and cached/O(1)-estimated `envs/` totals.
+            if self._cached_models_bin_usage is not None:
+                models_bytes, bin_bytes = self._cached_models_bin_usage
+            else:
+                models_bytes, bin_bytes = self._refresh_models_bin_usage_locked()
+            envs_bytes = (
+                self._cached_envs_bytes
+                if self._cached_envs_bytes is not None
+                else self._estimate_envs_bytes_locked(states)
+            )
             privacy_lock = bool(self._config.privacy_lock)
 
         return HubSummary(
@@ -2151,8 +2272,10 @@ class ModelHubController:
 
         with self._lock:
             self._progress_by_id[asset_id] = final_progress
+            self._invalidate_disk_usage_cache_locked()
         self._notify_asset_changed(asset_id)
         self._notify_state_changed()
+        self.schedule_disk_usage_refresh()
         return final_progress
 
     def download_asset_sync(
@@ -2443,6 +2566,8 @@ class ModelHubController:
                 threads.append(self._hf_search_thread)
             if self._hf_inspect_thread is not None:
                 threads.append(self._hf_inspect_thread)
+            if self._disk_scan_thread is not None:
+                threads.append(self._disk_scan_thread)
         for thread in threads:
             if thread.is_alive():
                 thread.join(timeout=timeout)
@@ -2653,12 +2778,14 @@ class ModelHubController:
                 removed = True
             else:
                 self._progress_by_id[asset_id] = self._downloader.inspect_asset(spec)
+            self._invalidate_disk_usage_cache_locked()
 
         if updated_cfg is not None:
             self._notify_config_changed(updated_cfg)
         if removed:
             self._notify_asset_changed(asset_id)
         self._notify_state_changed()
+        self.schedule_disk_usage_refresh()
         return removed
 
     def reload_config(self) -> WieldConfig:
@@ -2702,9 +2829,11 @@ class ModelHubController:
                 )
                 with self._lock:
                     self._progress_by_id[payload.asset_id] = done
+                    self._invalidate_disk_usage_cache_locked()
                 self._notify_progress(done)
                 self._notify_asset_changed(payload.asset_id)
                 self._notify_state_changed()
+                self.schedule_disk_usage_refresh()
             return
 
         if isinstance(payload, AssetDownloadFailedEvent):

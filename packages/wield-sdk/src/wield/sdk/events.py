@@ -70,6 +70,7 @@ class VramTelemetryEvent:
     dedicated_total_mb: int
     shared_used_mb: int = 0
     active_slots: tuple[str, ...] = ()
+    gpu_util_percent: int | None = None
     event_type: str = GatewayEventKind.VRAM_UPDATED
 
     def to_dict(self) -> dict[str, object]:
@@ -79,6 +80,7 @@ class VramTelemetryEvent:
             "dedicated_total_mb": self.dedicated_total_mb,
             "shared_used_mb": self.shared_used_mb,
             "active_slots": list(self.active_slots),
+            "gpu_util_percent": self.gpu_util_percent,
             "event_type": str(self.event_type),
         }
 
@@ -90,6 +92,13 @@ class VramTelemetryEvent:
             slots = tuple(str(slot) for slot in raw_slots)
         else:
             slots = ()
+        raw_util = payload.get("gpu_util_percent")
+        gpu_util: int | None = None
+        if raw_util is not None and not isinstance(raw_util, bool):
+            try:
+                gpu_util = max(0, min(100, _coerce_int(raw_util, 0)))
+            except (TypeError, ValueError):
+                gpu_util = None
         raw_event_type = payload.get("event_type")
         event_type = str(raw_event_type) if raw_event_type is not None else GatewayEventKind.VRAM_UPDATED
         return cls(
@@ -98,6 +107,7 @@ class VramTelemetryEvent:
             dedicated_total_mb=_coerce_int(payload.get("dedicated_total_mb"), 0),
             shared_used_mb=_coerce_int(payload.get("shared_used_mb"), 0),
             active_slots=slots,
+            gpu_util_percent=gpu_util,
             event_type=event_type,
         )
 

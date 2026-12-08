@@ -919,6 +919,8 @@ class SubtitleStudioController:
         self._playback_snapshot: PlaybackSnapshot = self._player.snapshot
         self._pending_seek_target_ms: int | None = None
         self._pending_seek_deadline: float = 0.0
+        self._post_seek_pin_idx: int = -1
+        self._post_seek_pin_deadline: float = 0.0
         self._in_seek_dispatch: int = 0
         self._seek_dispatch_notified: bool = False
 
@@ -1310,13 +1312,22 @@ class SubtitleStudioController:
             return False
         return True
 
-    def _arm_seek_guard_locked(self, target_ms: int) -> None:
+    def _arm_seek_guard_locked(self, target_ms: int, *, pin_segment_idx: int = -1) -> None:
         self._pending_seek_target_ms = max(0, int(target_ms))
         self._pending_seek_deadline = time.monotonic() + SEEK_GUARD_WINDOW_SEC
+        if pin_segment_idx >= 0:
+            self._post_seek_pin_idx = int(pin_segment_idx)
+            self._post_seek_pin_deadline = time.monotonic() + max(SEEK_GUARD_WINDOW_SEC, 0.8)
+        else:
+            self._post_seek_pin_idx = -1
+            self._post_seek_pin_deadline = 0.0
 
-    def _clear_seek_guard_locked(self) -> None:
+    def _clear_seek_guard_locked(self, *, clear_pin: bool = True) -> None:
         self._pending_seek_target_ms = None
         self._pending_seek_deadline = 0.0
+        if clear_pin:
+            self._post_seek_pin_idx = -1
+            self._post_seek_pin_deadline = 0.0
 
     def _find_segment_index_for_segment_locked(self, segment: TranscriptSegment, target_ms: int) -> int:
         if 0 <= segment.index < len(self._current_segments):
@@ -1421,7 +1432,7 @@ class SubtitleStudioController:
                         or time.monotonic() >= self._pending_seek_deadline
                     )
                 ):
-                    self._clear_seek_guard_locked()
+                    self._clear_seek_guard_locked(clear_pin=False)
                 elif abs(snapshot.position_ms - target_ms) > SEEK_GUARD_TOLERANCE_MS:
                     # Stale in-flight pre-seek `time-pos` from async backend: preserve target position
                     # while accepting non-position updates (state/duration/volume/speed/muted).
@@ -1437,6 +1448,24 @@ class SubtitleStudioController:
                 pinned = self._current_segments[self._active_segment_index]
                 if pinned.start_ms <= effective_snapshot.position_ms <= pinned.end_ms:
                     active_idx = self._active_segment_index
+            if self._post_seek_pin_idx >= 0:
+                if (
+                    snapshot.state in {PlaybackState.IDLE, PlaybackState.ENDED, PlaybackState.ERROR}
+                    or time.monotonic() >= self._post_seek_pin_deadline
+                    or self._post_seek_pin_idx >= len(self._current_segments)
+                ):
+                    self._post_seek_pin_idx = -1
+                    self._post_seek_pin_deadline = 0.0
+                else:
+                    pinned = self._current_segments[self._post_seek_pin_idx]
+                    pos_ms = effective_snapshot.position_ms
+                    if pinned.start_ms - 350 <= pos_ms < pinned.start_ms:
+                        # Exact `mpv` seeks can land 10-40ms before a cue's `start_ms` on an audio/video
+                        # frame boundary; hold the clicked highlight steady instead of flickering `-1 -> K`.
+                        active_idx = self._post_seek_pin_idx
+                    elif pos_ms >= pinned.start_ms:
+                        self._post_seek_pin_idx = -1
+                        self._post_seek_pin_deadline = 0.0
             self._active_segment_index = active_idx
             active_seg = self._current_segments[active_idx] if 0 <= active_idx < len(self._current_segments) else None
             media_key = self._current_media_key
@@ -1470,7 +1499,7 @@ class SubtitleStudioController:
             if self._playback_snapshot.duration_ms > 0:
                 target_ms = min(target_ms, self._playback_snapshot.duration_ms)
             idx = self._find_segment_index_for_segment_locked(segment, target_ms)
-            self._arm_seek_guard_locked(target_ms)
+            self._arm_seek_guard_locked(target_ms, pin_segment_idx=idx)
             next_state = (
                 PlaybackState.PLAYING
                 if autoplay and self._playback_snapshot.media_path
@@ -1534,7 +1563,7 @@ class SubtitleStudioController:
             if self._playback_snapshot.duration_ms > 0:
                 target_ms = min(target_ms, self._playback_snapshot.duration_ms)
             idx = self._find_segment_index_for_hit(hit)
-            self._arm_seek_guard_locked(target_ms)
+            self._arm_seek_guard_locked(target_ms, pin_segment_idx=idx)
             next_state = (
                 PlaybackState.PLAYING
                 if autoplay and self._playback_snapshot.media_path
