@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import os
 from pathlib import Path
+import sqlite3
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from wield.core.media_store import CachedTranscriptEntry, SubtitleCacheSummary
+from wield.sdk.media_types import TranscriptStatus
 from wield.tools.subtitle_studio.controller import (
     SubtitleStudioController,
     default_export_dir,
@@ -41,6 +43,8 @@ from wield.ui_kit.theme import WieldTheme
 _KEY_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 _EXISTS_ROLE = int(Qt.ItemDataRole.UserRole) + 2
 _NAME_ROLE = int(Qt.ItemDataRole.UserRole) + 3
+_SEG_COUNT_ROLE = int(Qt.ItemDataRole.UserRole) + 4
+_RUNNING_ROLE = int(Qt.ItemDataRole.UserRole) + 5
 
 
 def _build_cache_dialog_qss(theme: WieldTheme) -> str:
@@ -368,7 +372,7 @@ class SubtitleCacheManagerDialog(QDialog):
         self.refresh_data()
 
     def refresh_data(self) -> None:
-        summary = self._controller.summarize_subtitle_cache()
+        summary, all_entries = self._controller.inspect_subtitle_cache()
         self._summary = summary
         if summary.db_path is not None:
             self._db_path_label.setText(f"数据库位置：{summary.db_path}  （{format_file_size(summary.db_bytes)}）")
@@ -398,10 +402,12 @@ class SubtitleCacheManagerDialog(QDialog):
         self._all_chip.setText(f"全部已缓存字幕 ({summary.cached_transcript_count})")
         self._purge_missing_btn.setEnabled(summary.missing_source_count > 0)
 
-        self._entries = self._controller.list_cached_transcripts(
-            only_missing_source=self._only_missing,
-            include_empty_missing=self._only_missing,
-        )
+        if self._only_missing:
+            self._entries = [e for e in all_entries if not e.source_exists]
+        else:
+            self._entries = [
+                e for e in all_entries if e.segment_count > 0 or e.transcript_status != TranscriptStatus.UNTRANSCRIBED
+            ]
         self._populate_list()
 
     def _populate_list(self) -> None:
@@ -410,7 +416,16 @@ class SubtitleCacheManagerDialog(QDialog):
         for entry in self._entries:
             if needle and needle not in entry.display_name.lower() and needle not in entry.abs_path.lower():
                 continue
-            status_tag = "源文件已缺失" if not entry.source_exists else "源文件存在"
+            is_running = (
+                entry.transcript_status == TranscriptStatus.RUNNING
+                or self._controller.is_media_actively_transcribing(entry.media_key)
+            )
+            if is_running:
+                status_tag = "正在转写中"
+            elif not entry.source_exists:
+                status_tag = "源文件已缺失"
+            else:
+                status_tag = "源文件存在"
             size_note = format_file_size(entry.text_bytes) if entry.text_bytes > 0 else "0 B"
             model_note = f" · {entry.model_id}" if entry.model_id else ""
             text = (
@@ -421,23 +436,28 @@ class SubtitleCacheManagerDialog(QDialog):
             item.setData(_KEY_ROLE, entry.media_key)
             item.setData(_EXISTS_ROLE, entry.source_exists)
             item.setData(_NAME_ROLE, entry.display_name)
+            item.setData(_SEG_COUNT_ROLE, entry.segment_count)
+            item.setData(_RUNNING_ROLE, is_running)
             item.setToolTip(entry.abs_path)
         self._sync_buttons()
 
-    def _selected_rows_meta(self) -> list[tuple[str, bool, str]]:
-        out: list[tuple[str, bool, str]] = []
+    def _selected_rows_meta(self) -> list[tuple[str, bool, str, int, bool]]:
+        out: list[tuple[str, bool, str, int, bool]] = []
         for item in self._list_widget.selectedItems():
             key = item.data(_KEY_ROLE)
             exists = bool(item.data(_EXISTS_ROLE))
             name = str(item.data(_NAME_ROLE) or "")
+            seg_count = int(item.data(_SEG_COUNT_ROLE) or 0)
+            is_running = bool(item.data(_RUNNING_ROLE))
             if isinstance(key, str) and key:
-                out.append((key, exists, name))
+                out.append((key, exists, name, seg_count, is_running))
         return out
 
     def _sync_buttons(self) -> None:
         selected = self._selected_rows_meta()
-        self._delete_selected_btn.setEnabled(len(selected) > 0)
-        self._export_btn.setEnabled(len(selected) == 1)
+        deletable = [row for row in selected if not row[4]]
+        self._delete_selected_btn.setEnabled(len(deletable) > 0)
+        self._export_btn.setEnabled(len(selected) == 1 and selected[0][3] > 0)
 
     def _confirm(self, title: str, text: str) -> bool:
         if self._confirm_handler is not None:
@@ -466,7 +486,12 @@ class SubtitleCacheManagerDialog(QDialog):
             self._open_folder_handler(folder)
 
     def _on_compact_db(self) -> None:
-        before, after = self._controller.compact_subtitle_database()
+        try:
+            before, after = self._controller.compact_subtitle_database()
+        except sqlite3.Error as exc:
+            self._feedback_label.setText(f"数据库当前正忙（可能有扫描或识别任务运行中），请稍后再试：{exc}")
+            self.refresh_data()
+            return
         saved = max(0, before - after)
         self._feedback_label.setText(
             f"数据库压缩完成：{format_file_size(before)} -> {format_file_size(after)}（释放 {format_file_size(saved)}）"
@@ -480,9 +505,9 @@ class SubtitleCacheManagerDialog(QDialog):
 
     def _on_export_selected(self) -> None:
         selected = self._selected_rows_meta()
-        if len(selected) != 1:
+        if len(selected) != 1 or selected[0][3] <= 0:
             return
-        media_key, _exists, name = selected[0]
+        media_key, _exists, name, _segs, _running = selected[0]
         quiet = (
             os.environ.get("WIELD_QUIET", "").strip() == "1"
             or os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
@@ -500,29 +525,38 @@ class SubtitleCacheManagerDialog(QDialog):
             if not chosen:
                 return
             target_path = Path(chosen)
-        exported = self._controller.export_media_subtitles(media_key, output_path=target_path, fmt="srt")
+        try:
+            exported = self._controller.export_media_subtitles(media_key, output_path=target_path, fmt="srt")
+        except (OSError, ValueError) as exc:
+            self._feedback_label.setText(f"导出字幕失败：{exc}")
+            return
         self._feedback_label.setText(f"已导出字幕：{exported.name}")
 
     def _on_delete_selected(self) -> None:
-        selected = self._selected_rows_meta()
+        selected = [row for row in self._selected_rows_meta() if not row[4]]
         if not selected:
+            self._feedback_label.setText("正在转写中的录播不可清除缓存，请先取消识别任务。")
             return
-        missing_keys = [k for k, exists, _ in selected if not exists]
-        existing_keys = [k for k, exists, _ in selected if exists]
+        missing_keys = [k for k, exists, _, _, _ in selected if not exists]
+        existing_keys = [k for k, exists, _, _, _ in selected if exists]
         if not self._confirm(
             "删除选中字幕缓存",
             f"确认处理选中的 {len(selected)} 项？（缺失源记录 {len(missing_keys)} 项将从库中彻底移除；"
             f"源文件仍存在的 {len(existing_keys)} 项将仅清空其字幕缓存、保留原视频文件。）",
         ):
             return
-        removed_rows = self._controller.delete_media_entries(missing_keys) if missing_keys else 0
-        cleared_segs = 0
-        for key in existing_keys:
-            cleared_segs += self._controller.clear_media_transcript(key)
-        self._feedback_label.setText(
-            f"已移除 {removed_rows} 条缺失源记录，并清空 {len(existing_keys)} 个录播的 {cleared_segs} 条字幕缓存。"
-        )
-        self.refresh_data()
+        try:
+            removed_rows = self._controller.delete_media_entries(missing_keys) if missing_keys else 0
+            cleared_segs = 0
+            for key in existing_keys:
+                cleared_segs += self._controller.clear_media_transcript(key)
+            self._feedback_label.setText(
+                f"已移除 {removed_rows} 条缺失源记录，并清空 {len(existing_keys)} 个录播的 {cleared_segs} 条字幕缓存。"
+            )
+        except sqlite3.Error as exc:
+            self._feedback_label.setText(f"清理字幕缓存失败（数据库忙）：{exc}")
+        finally:
+            self.refresh_data()
 
     def _on_purge_all_missing(self) -> None:
         count = self._summary.missing_source_count if self._summary is not None else 0
@@ -533,6 +567,18 @@ class SubtitleCacheManagerDialog(QDialog):
             f"确认彻底删除全部 {count} 条源视频已不存在的记录及其孤立字幕缓存，并压缩数据库释放空间？",
         ):
             return
-        deleted = self._controller.purge_missing_source_media(vacuum=True)
-        self._feedback_label.setText(f"已清理 {deleted} 条缺失源记录并完成数据库压缩。")
-        self.refresh_data()
+        deleted = 0
+        try:
+            deleted = self._controller.purge_missing_source_media(vacuum=False)
+            if deleted > 0:
+                self._controller.compact_subtitle_database()
+            self._feedback_label.setText(f"已清理 {deleted} 条缺失源记录并完成数据库压缩。")
+        except sqlite3.Error as exc:
+            if deleted > 0:
+                self._feedback_label.setText(
+                    f"已清理 {deleted} 条缺失源记录；但数据库正忙暂未完成压缩，稍后可手动点击压缩：{exc}"
+                )
+            else:
+                self._feedback_label.setText(f"清理缺失源记录失败（数据库忙）：{exc}")
+        finally:
+            self.refresh_data()

@@ -211,8 +211,16 @@ class TaskQueueListModel(QAbstractListModel):
         self._items: list[TaskQueueItem] = []
 
     def set_items(self, items: Sequence[TaskQueueItem]) -> None:
+        incoming = list(items)
+        if len(incoming) == len(self._items) and all(
+            old.task_id == new.task_id for old, new in zip(self._items, incoming, strict=True)
+        ):
+            self._items = incoming
+            if incoming:
+                self.dataChanged.emit(self.index(0, 0), self.index(len(incoming) - 1, 0))
+            return
         self.beginResetModel()
-        self._items = list(items)
+        self._items = incoming
         self.endResetModel()
 
     def item_at(self, row: int) -> TaskQueueItem | None:
@@ -412,7 +420,10 @@ class TaskQueueSidebar(QWidget):
         self._nav_buttons: dict[TaskQueueFilter, QPushButton] = {}
         self._build_ui()
         self._apply_theme()
-        self._theme.theme_changed.connect(lambda _mode: self._apply_theme())
+        self._theme.theme_changed.connect(self._on_theme_changed)
+
+    def _on_theme_changed(self, _mode: str) -> None:
+        self._apply_theme()
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -549,8 +560,11 @@ class TaskQueuePanel(QWidget):
         self._build_ui()
         self._wire_signals()
         self._apply_theme()
-        self._theme.theme_changed.connect(lambda _mode: self._apply_theme())
+        self._theme.theme_changed.connect(self._on_theme_changed)
         self.apply_snapshot(self._controller.snapshot)
+
+    def _on_theme_changed(self, _mode: str) -> None:
+        self._apply_theme()
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -742,6 +756,8 @@ class TaskQueuePanel(QWidget):
 
     def _rebuild_visible_rows(self) -> None:
         selected_ids = {item.task_id for item in self.selected_items()}
+        vbar = self._list_view.verticalScrollBar()
+        saved_scroll = int(vbar.value()) if vbar is not None else 0
         rows = self._controller.filtered_items(
             state_filter=self._state_filter,
             query=self._search_input.text(),
@@ -750,6 +766,9 @@ class TaskQueuePanel(QWidget):
         has_rows = len(rows) > 0
         self._list_view.setVisible(has_rows)
         self._empty_label.setVisible(not has_rows)
+
+        if vbar is not None and has_rows:
+            vbar.setValue(max(vbar.minimum(), min(vbar.maximum(), saved_scroll)))
 
         if selected_ids and has_rows:
             sel = self._list_view.selectionModel()

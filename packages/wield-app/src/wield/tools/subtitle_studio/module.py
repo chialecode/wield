@@ -849,6 +849,10 @@ class SubtitleStudioModule(QObject):
         cur = self._controller.current_media
         if cur is not None:
             self._player_panel.set_media_entry(cur)
+        else:
+            self._left_sidebar.set_active_media_key(None)
+            self._right_sidebar.set_segments([])
+            self._player_panel.set_active_caption(None)
 
     def _on_media_loaded(self, entry_obj: object, _path_obj: object, segments_obj: object) -> None:
         if not isinstance(entry_obj, MediaFileEntry):
@@ -994,17 +998,21 @@ class SubtitleStudioModule(QObject):
         if not target_key:
             self._controller.start_transcription(None)
             return False
-        asr_state = self._controller.asr_state
-        if asr_state.active and asr_state.media_key == target_key:
+        if self._controller.is_media_actively_transcribing(target_key):
             self._player_panel.set_notice("该录播正在识别中，可在「任务队列」查看进度。")
             return False
         entry = self._controller.media_store.get_media_file(target_key)
+        if self._controller.is_media_queued(target_key):
+            name = entry.display_name if entry is not None else target_key
+            self._player_panel.set_notice(f"「{name}」已在任务队列中等待，可在「任务队列」调整顺序。")
+            return False
         if entry is not None and (entry.segment_count > 0 or entry.transcript_status == TranscriptStatus.COMPLETED):
             if not self._confirm_overwrite_existing_subtitles(entry):
                 self._player_panel.set_notice("已取消重新识别，保留原有字幕。")
                 return False
         self._player_panel.clear_notice()
-        if asr_state.active:
+        # Re-read live ASR active state AFTER the modal confirmation dialog closes.
+        if self._controller.asr_state.active:
             added = self._controller.enqueue_batch_transcription([target_key])
             if added > 0 and entry is not None:
                 self._player_panel.set_notice(f"当前已有识别任务运行中，已将「{entry.display_name}」加入任务队列。")
@@ -1027,7 +1035,9 @@ class SubtitleStudioModule(QObject):
         completed_keys = [
             k
             for k in keys
-            if (entry := entries_map.get(k)) is not None
+            if not self._controller.is_media_actively_transcribing(k)
+            and (entry := entries_map.get(k)) is not None
+            and entry.transcript_status != TranscriptStatus.RUNNING
             and (entry.segment_count > 0 or entry.transcript_status == TranscriptStatus.COMPLETED)
         ]
         skip_completed = False
@@ -1045,6 +1055,9 @@ class SubtitleStudioModule(QObject):
             self._player_panel.set_notice("所选录播均已完成识别，未重复入队。")
 
     def _on_clear_transcript_requested(self, media_key: str) -> None:
+        if self._controller.is_media_actively_transcribing(media_key):
+            self._player_panel.set_notice("该录播正在转写中，请先取消识别后再清除字幕缓存。")
+            return
         entry = self._controller.media_store.get_media_file(media_key)
         if entry is None:
             return
@@ -1057,6 +1070,9 @@ class SubtitleStudioModule(QObject):
         self._player_panel.set_notice(f"已清除「{entry.display_name}」的 {deleted} 条字幕缓存。")
 
     def _on_remove_media_entry_requested(self, media_key: str) -> None:
+        if self._controller.is_media_actively_transcribing(media_key):
+            self._player_panel.set_notice("该录播正在转写中，请先取消识别后再移除记录。")
+            return
         entry = self._controller.media_store.get_media_file(media_key)
         if entry is None:
             return
@@ -1067,9 +1083,6 @@ class SubtitleStudioModule(QObject):
         ):
             return
         self._controller.delete_media_entries([media_key])
-        if self._controller.current_media_key is None:
-            self._right_sidebar.set_segments([])
-            self._player_panel.set_active_caption(None)
         self._player_panel.set_notice(f"已从字幕库移除「{entry.display_name}」。")
 
     def open_cache_manager(self) -> SubtitleCacheManagerDialog:

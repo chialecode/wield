@@ -179,6 +179,8 @@ class WieldDesktopShell(QObject):
 
         # Fail-closed Privacy Lock initialization before registering modules.
         self._main_dock.set_privacy_lock(bool(self._config.privacy_lock), emit_signal=False)
+        # Single-owner unified `后台: N` badge (prevents gateway SSE from clobbering queued + download totals).
+        self._main_dock.status_bar.set_jobs_badge_managed(True)
 
         # Instantiate all 3 MVP-1 modules (zero cross-tool imports).
         self._subtitle_studio = SubtitleStudioModule(
@@ -445,7 +447,7 @@ class WieldDesktopShell(QObject):
         elif module_id == "subtitle_studio" and sep and sub_target.lower() == "cache":
             self._subtitle_studio.open_cache_manager()
         elif module_id == "task_queue":
-            self._refresh_task_queue_and_badge()
+            self._refresh_task_queue_and_badge(force_panel_refresh=True)
 
     # ------------------------------------------------------------------
     # Unified Background Task Queue Aggregation (Zero Cross-Tool Imports)
@@ -492,12 +494,48 @@ class WieldDesktopShell(QObject):
                 )
             )
 
-        # 2. Active Model Hub asset / HF downloads
+        # 2. Active & queued Model Hub curated + custom Hugging Face downloads
         hub_ctrl = self._model_hub.controller
         for st in hub_ctrl.list_states():
-            if not st.is_active_download:
-                continue
-            prog = st.progress
+            if st.is_active_download:
+                prog = st.progress
+                ratio = (prog.downloaded_bytes / prog.total_bytes) if prog.total_bytes > 0 else 0.0
+                size_part = (
+                    f"{format_bytes(prog.downloaded_bytes)} / {format_bytes(prog.total_bytes)}"
+                    if prog.total_bytes > 0
+                    else format_bytes(prog.downloaded_bytes)
+                )
+                speed_part = format_speed(prog.speed_bps) if prog.speed_bps > 0 else ""
+                detail = " · ".join(p for p in (prog.message, size_part, speed_part) if p)
+                items.append(
+                    TaskQueueItem(
+                        task_id=f"download:{st.spec.asset_id}",
+                        category="download",
+                        state="running",
+                        title=asset_display_title(st.spec),
+                        subtitle=st.spec.asset_id,
+                        detail=detail,
+                        progress_ratio=max(0.0, min(1.0, ratio)),
+                        asset_id=st.spec.asset_id,
+                        can_cancel=True,
+                        can_open=True,
+                    )
+                )
+            elif st.is_queued:
+                items.append(
+                    TaskQueueItem(
+                        task_id=f"download:queue:{st.spec.asset_id}",
+                        category="download",
+                        state="queued",
+                        title=asset_display_title(st.spec),
+                        subtitle=st.spec.asset_id,
+                        detail="等待套件顺序下载",
+                        asset_id=st.spec.asset_id,
+                        can_cancel=True,
+                        can_open=True,
+                    )
+                )
+        for repo_id, prog in hub_ctrl.running_hf_downloads():
             ratio = (prog.downloaded_bytes / prog.total_bytes) if prog.total_bytes > 0 else 0.0
             size_part = (
                 f"{format_bytes(prog.downloaded_bytes)} / {format_bytes(prog.total_bytes)}"
@@ -508,14 +546,14 @@ class WieldDesktopShell(QObject):
             detail = " · ".join(p for p in (prog.message, size_part, speed_part) if p)
             items.append(
                 TaskQueueItem(
-                    task_id=f"download:{st.spec.asset_id}",
+                    task_id=f"hf:{repo_id}",
                     category="download",
                     state="running",
-                    title=asset_display_title(st.spec),
-                    subtitle=st.spec.asset_id,
+                    title=repo_id,
+                    subtitle="Hugging Face 仓库下载",
                     detail=detail,
                     progress_ratio=max(0.0, min(1.0, ratio)),
-                    asset_id=st.spec.asset_id,
+                    asset_id=f"hf:{repo_id}",
                     can_cancel=True,
                     can_open=True,
                 )
@@ -545,7 +583,7 @@ class WieldDesktopShell(QObject):
         for hist in studio_ctrl.list_asr_history():
             items.append(
                 TaskQueueItem(
-                    task_id=f"asr:history:{hist.job_id}:{hist.finished_at}",
+                    task_id=f"asr:history:{hist.history_seq}:{hist.job_id}",
                     category="asr",
                     state=hist.status,
                     title=hist.display_name,
@@ -565,6 +603,8 @@ class WieldDesktopShell(QObject):
         if item.category == "asr":
             return self._subtitle_studio.controller.cancel_active_transcription(clear_queue=False)
         if item.category == "download" and item.asset_id:
+            if item.asset_id.startswith("hf:"):
+                return self._model_hub.controller.cancel_hf_repo_download(item.asset_id[3:])
             self._model_hub.controller.cancel_download(item.asset_id)
             return True
         return False
@@ -608,15 +648,32 @@ class WieldDesktopShell(QObject):
         if not self._task_queue_refresh_timer.isActive():
             self._task_queue_refresh_timer.start()
 
-    def _refresh_task_queue_and_badge(self) -> None:
+    def _sync_status_bar_jobs_badge(self) -> None:
+        """O(1) status-bar `后台: N` update with zero SQLite queries (single owner when hosted in shell)."""
         if self._closed or not shiboken6.isValid(self._main_dock):
             return
-        snap = self._task_queue.refresh()
+        asr_state = self._subtitle_studio.controller.asr_state
+        asr_running = 1 if asr_state.active else 0
+        gw_asr_running = self._main_dock.status_bar.gateway_active_job_count
+        effective_asr_running = max(asr_running, gw_asr_running)
+        asr_queued = max(0, int(asr_state.queue_length))
+        dl_active, dl_queued = self._model_hub.controller.active_and_queued_download_counts()
+
+        total_running = effective_asr_running + dl_active
+        total_queued = asr_queued + dl_queued
+        total_badge = total_running + total_queued
         tooltip = (
-            f"运行中 {snap.running_count} · 等待队列 {snap.queued_count} · 模型下载 {snap.download_active_count}"
+            f"运行中 {total_running} · 等待队列 {total_queued} · 模型下载 {dl_active + dl_queued}"
             "（点击打开任务队列管理页）"
         )
-        self._main_dock.status_bar.set_active_jobs(snap.total_active_badge_count, tooltip=tooltip)
+        self._main_dock.status_bar.set_active_jobs(total_badge, tooltip=tooltip)
+
+    def _refresh_task_queue_and_badge(self, *, force_panel_refresh: bool = False) -> None:
+        if self._closed or not shiboken6.isValid(self._main_dock):
+            return
+        self._sync_status_bar_jobs_badge()
+        if force_panel_refresh or self._main_dock.active_module_id == "task_queue":
+            self._task_queue.refresh()
 
     def _on_model_hub_asset_changed(self, _asset_id: str) -> None:
         if self._closed:
@@ -687,7 +744,7 @@ class WieldDesktopShell(QObject):
         if module_id == "model_hub":
             self._model_hub.controller.schedule_disk_usage_refresh()
         elif module_id == "task_queue":
-            self._refresh_task_queue_and_badge()
+            self._refresh_task_queue_and_badge(force_panel_refresh=True)
 
     def _prime_system_metrics(self) -> None:
         """Prime psutil CPU delta baseline and populate initial RAM reading in <1 ms."""
@@ -1139,6 +1196,7 @@ class WieldDesktopShell(QObject):
                     if event_obj.sequence > 0:
                         self._last_forwarded_asr_seq = event_obj.sequence
                     ctrl.handle_gateway_event(event_obj)
+            self._sync_status_bar_jobs_badge()
 
     # ------------------------------------------------------------------
     # Clean Teardown

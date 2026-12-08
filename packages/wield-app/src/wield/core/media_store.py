@@ -24,6 +24,7 @@ import unicodedata
 from wield.core.db import (
     DEFAULT_BUSY_TIMEOUT_MS,
     build_fts5_match_query,
+    checkpoint_wal,
     close_workspace_connection,
     extract_contiguous_mixed_terms,
     get_schema_version,
@@ -1250,13 +1251,16 @@ class MediaStore:
                 out[entry.media_key] = entry
         return out
 
-    def list_cached_transcripts(
+    def inspect_subtitle_cache(
         self,
         *,
-        only_missing_source: bool = False,
-        include_empty_missing: bool = False,
-    ) -> list[CachedTranscriptEntry]:
-        """List indexed recordings that have cached subtitles or missing source files on disk."""
+        cache_dir: Path | None = None,
+    ) -> tuple[SubtitleCacheSummary, list[CachedTranscriptEntry]]:
+        """Single-pass cache telemetry + entry inventory (one SQL join and one `stat()` per media row)."""
+        db_path = self.db_file_path()
+        db_bytes = _sqlite_storage_bytes(db_path)
+        cache_bytes = _safe_dir_bytes(cache_dir) if cache_dir is not None else 0
+
         rows = self._conn.execute(
             """
             SELECT
@@ -1285,7 +1289,14 @@ class MediaStore:
             """
         ).fetchall()
 
-        results: list[CachedTranscriptEntry] = []
+        total_media = len(rows)
+        cached_count = 0
+        total_segments = 0
+        missing_count = 0
+        missing_cached_count = 0
+        missing_bytes = 0
+        entries: list[CachedTranscriptEntry] = []
+
         for row in rows:
             abs_path = str(row["abs_path"])
             try:
@@ -1293,87 +1304,36 @@ class MediaStore:
             except OSError:
                 source_exists = False
             seg_count = max(int(row["segment_count"]), int(row["actual_seg_count"]))
-            status = TranscriptStatus(str(row["transcript_status"]))
-            has_cache = seg_count > 0 or status != TranscriptStatus.UNTRANSCRIBED
-
-            if only_missing_source:
-                if source_exists:
-                    continue
-                if not include_empty_missing and not has_cache:
-                    continue
-            elif not has_cache and (source_exists or not include_empty_missing):
-                continue
-
-            results.append(
-                CachedTranscriptEntry(
-                    media_key=str(row["media_key"]),
-                    display_name=str(row["display_name"]),
-                    abs_path=abs_path,
-                    rel_path=str(row["rel_path"]),
-                    root_id=str(row["root_id"]) if row["root_id"] is not None else None,
-                    transcript_status=status,
-                    segment_count=seg_count,
-                    text_bytes=int(row["text_bytes"]),
-                    engine=str(row["engine"]),
-                    model_id=str(row["model_id"]),
-                    updated_at=str(row["updated_at"]),
-                    source_exists=source_exists,
-                )
-            )
-        return results
-
-    def summarize_subtitle_cache(self, *, cache_dir: Path | None = None) -> SubtitleCacheSummary:
-        """Compute storage size and missing-source orphan statistics for `workspace.db` and `cache/`."""
-        db_path = self.db_file_path()
-        db_bytes = _sqlite_storage_bytes(db_path)
-        cache_bytes = _safe_dir_bytes(cache_dir) if cache_dir is not None else 0
-
-        rows = self._conn.execute(
-            """
-            SELECT
-                m.media_key,
-                m.abs_path,
-                m.transcript_status,
-                m.segment_count,
-                COALESCE(seg.seg_count, 0) AS actual_seg_count,
-                COALESCE(seg.text_bytes, 0) AS text_bytes
-            FROM media_files AS m
-            LEFT JOIN (
-                SELECT
-                    media_key,
-                    COUNT(*) AS seg_count,
-                    SUM(LENGTH(CAST(text AS BLOB)) + LENGTH(CAST(tokens_json AS BLOB))) AS text_bytes
-                FROM transcript_segments
-                GROUP BY media_key
-            ) AS seg ON seg.media_key = m.media_key
-            """
-        ).fetchall()
-
-        total_media = len(rows)
-        cached_count = 0
-        total_segments = 0
-        missing_count = 0
-        missing_cached_count = 0
-        missing_bytes = 0
-
-        for row in rows:
-            seg_count = max(int(row["segment_count"]), int(row["actual_seg_count"]))
+            text_bytes = int(row["text_bytes"])
             status = TranscriptStatus(str(row["transcript_status"]))
             has_cache = seg_count > 0 or status != TranscriptStatus.UNTRANSCRIBED
             if has_cache:
                 cached_count += 1
             total_segments += seg_count
-            try:
-                exists = Path(str(row["abs_path"])).is_file()
-            except OSError:
-                exists = False
-            if not exists:
+            if not source_exists:
                 missing_count += 1
                 if has_cache:
                     missing_cached_count += 1
-                    missing_bytes += int(row["text_bytes"])
+                    missing_bytes += text_bytes
+            if has_cache or not source_exists:
+                entries.append(
+                    CachedTranscriptEntry(
+                        media_key=str(row["media_key"]),
+                        display_name=str(row["display_name"]),
+                        abs_path=abs_path,
+                        rel_path=str(row["rel_path"]),
+                        root_id=str(row["root_id"]) if row["root_id"] is not None else None,
+                        transcript_status=status,
+                        segment_count=seg_count,
+                        text_bytes=text_bytes,
+                        engine=str(row["engine"]),
+                        model_id=str(row["model_id"]),
+                        updated_at=str(row["updated_at"]),
+                        source_exists=source_exists,
+                    )
+                )
 
-        return SubtitleCacheSummary(
+        summary = SubtitleCacheSummary(
             db_path=db_path,
             db_bytes=db_bytes,
             cache_dir=cache_dir,
@@ -1385,6 +1345,33 @@ class MediaStore:
             missing_source_transcript_count=missing_cached_count,
             missing_source_text_bytes=missing_bytes,
         )
+        return summary, entries
+
+    def list_cached_transcripts(
+        self,
+        *,
+        only_missing_source: bool = False,
+        include_empty_missing: bool = False,
+    ) -> list[CachedTranscriptEntry]:
+        """List indexed recordings that have cached subtitles or missing source files on disk."""
+        _, entries = self.inspect_subtitle_cache()
+        results: list[CachedTranscriptEntry] = []
+        for entry in entries:
+            has_cache = entry.segment_count > 0 or entry.transcript_status != TranscriptStatus.UNTRANSCRIBED
+            if only_missing_source:
+                if entry.source_exists:
+                    continue
+                if not include_empty_missing and not has_cache:
+                    continue
+            elif not has_cache and (entry.source_exists or not include_empty_missing):
+                continue
+            results.append(entry)
+        return results
+
+    def summarize_subtitle_cache(self, *, cache_dir: Path | None = None) -> SubtitleCacheSummary:
+        """Compute storage size and missing-source orphan statistics for `workspace.db` and `cache/`."""
+        summary, _ = self.inspect_subtitle_cache(cache_dir=cache_dir)
+        return summary
 
     def clear_transcript(self, media_key: str) -> int:
         """Delete cached transcript segments & FTS5 entries for `media_key`, keeping its `media_files` row."""
@@ -1443,9 +1430,9 @@ class MediaStore:
         if self._conn.in_transaction:
             return before_bytes, before_bytes
         if db_path is not None and db_path.exists():
-            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            checkpoint_wal(self._conn, mode="TRUNCATE")
             self._conn.execute("VACUUM;")
-            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            checkpoint_wal(self._conn, mode="TRUNCATE")
         after_bytes = _sqlite_storage_bytes(db_path)
         return before_bytes, after_bytes
 

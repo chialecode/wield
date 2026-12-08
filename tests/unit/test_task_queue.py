@@ -330,6 +330,45 @@ def test_subtitle_controller_queue_management_and_active_job_guard(tmp_path: Pat
         # Cancel active + clear queue cleanly
         assert ctrl.cancel_active_transcription(clear_queue=True) is True
         assert any(h.media_key == k_c and h.status == "cancelled" for h in ctrl.list_asr_history())
+
+        # Single-task cancel (`clear_queue=False`) advances queue to next item & deduplicates late SSE cancel!
+        ctrl.clear_asr_history()
+        assert ctrl.enqueue_batch_transcription([k_a, k_b], start_sse=False) == 2
+        active_job_a = gw.submitted[-1][0].job_id
+        assert ctrl.asr_state.media_key == k_a
+        assert ctrl.clear_media_transcript(k_a) == 0  # Active ASR cannot be cleared while running
+        assert ctrl.delete_media_entries([k_a]) == 0  # Active ASR cannot be deleted while running
+
+        assert ctrl.cancel_active_transcription(clear_queue=False) is True
+        # Queue immediately advanced to k_b!
+        assert ctrl.asr_state.active is True
+        assert ctrl.asr_state.media_key == k_b
+        assert len([h for h in ctrl.list_asr_history() if h.job_id == active_job_a]) == 1
+
+        # Late gateway `ASR_JOB_FAILED(cancelled=True)` for old job_a MUST NOT duplicate history or clobber k_b!
+        ctrl.handle_gateway_event(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_JOB_FAILED,
+                timestamp_utc="2026-12-08T00:00:05Z",
+                sequence=5,
+                payload=AsrJobFailedEvent(
+                    timestamp_utc="2026-12-08T00:00:05Z",
+                    job_id=active_job_a,
+                    error_message="cancelled",
+                    cancelled=True,
+                ),
+            )
+        )
+        assert ctrl.asr_state.active is True
+        assert ctrl.asr_state.media_key == k_b
+        assert len([h for h in ctrl.list_asr_history() if h.job_id == active_job_a]) == 1
+
+        # Unsubscribe returned by add_asr_state_listener works cleanly
+        seen_states: list[bool] = []
+        unsub = ctrl.add_asr_state_listener(lambda st: seen_states.append(st.active))
+        unsub()
+        ctrl.cancel_active_transcription(clear_queue=True)
+        assert seen_states == []
     finally:
         ctrl.close()
         store.close()
@@ -617,7 +656,37 @@ def _gui_case_task_queue_overwrite_guard_cache_dialog_and_compact_sidebar(tmp_pa
     assert studio.controller.list_asr_queue_entries() == []
     assert tq.panel.list_model.rowCount() == 1
 
-    # (f) SubtitleCacheManagerDialog lists missing-source video and purges it cleanly
+    # (e2) In-place dataChanged on progress update (no modelReset!) & safe widget teardown before theme switch
+    reset_events: list[int] = []
+    tq.panel.list_model.modelReset.connect(lambda: reset_events.append(1))
+    tq.refresh()
+    QCoreApplication.processEvents()
+    assert reset_events == [], "Same task_id order update must emit dataChanged without resetting scroll/model"
+
+    # (e3) Managed status_bar badge is NOT clobbered by gateway SSE AsrJobStartedEvent
+    from wield.sdk.events import AsrJobStartedEvent
+
+    dock.status_bar.set_jobs_badge_managed(True)
+    dock.status_bar.set_active_jobs(7, tooltip="运行中 1 · 等待队列 6")
+    dock.status_bar.apply_gateway_event(
+        GatewayEvent(
+            event_type=GatewayEventKind.ASR_JOB_STARTED,
+            timestamp_utc="2026-12-08T00:00:00Z",
+            sequence=99,
+            payload=AsrJobStartedEvent(
+                timestamp_utc="2026-12-08T00:00:00Z",
+                job_id="gw-job-1",
+                media_path="x.mp4",
+            ),
+        )
+    )
+    assert dock.status_bar.active_job_count == 7
+    assert "等待队列 6" in dock.status_bar.jobs_button.toolTip()
+
+    # (f) SubtitleCacheManagerDialog lists missing-source video and purges it cleanly; deleting open media clears UI
+    studio.open_media(k_gone, autoplay=False)
+    QCoreApplication.processEvents()
+    assert studio.right_sidebar.subtitle_model.rowCount() == 1
     dlg = studio.open_cache_manager()
     try:
         assert "workspace.db" in dlg.db_path_label.text()
@@ -627,6 +696,7 @@ def _gui_case_task_queue_overwrite_guard_cache_dialog_and_compact_sidebar(tmp_pa
         QCoreApplication.processEvents()
         assert dlg.entry_list.count() == 0
         assert store.get_media_file(k_gone) is None
+        assert studio.right_sidebar.subtitle_model.rowCount() == 0
     finally:
         dlg.close()
         dlg.deleteLater()
@@ -643,6 +713,12 @@ def _gui_case_task_queue_overwrite_guard_cache_dialog_and_compact_sidebar(tmp_pa
     settings_panel.close()
     settings_panel.deleteLater()
     tq.close()
+    tq.panel.deleteLater()
+    tq.sidebar.deleteLater()
+    QCoreApplication.processEvents()
+    # Theme switch after TaskQueue widgets destroyed MUST NOT raise RuntimeError!
+    theme.set_mode("dark")
+    QCoreApplication.processEvents()
     studio.close()
     dock.force_close()
     dock.deleteLater()

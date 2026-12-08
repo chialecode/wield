@@ -201,7 +201,7 @@ class SubtitleLeftSidebar(QWidget):
             accessible_name="添加录播目录",
             tooltip="添加本地录播文件夹并后台扫描索引",
             icon_size=15,
-            min_hit_size=28,
+            min_hit_size=32,
             parent=self._header,
         )
         self._filter_btn = WieldIconButton(
@@ -211,7 +211,7 @@ class SubtitleLeftSidebar(QWidget):
             tooltip="按转写状态筛选，或打开字幕缓存管理 / 移除当前录播目录",
             checkable=True,
             icon_size=15,
-            min_hit_size=28,
+            min_hit_size=32,
             parent=self._header,
         )
         self._rescan_btn = WieldIconButton(
@@ -220,7 +220,7 @@ class SubtitleLeftSidebar(QWidget):
             accessible_name="重新扫描当前录播目录",
             tooltip="重新扫描当前录播目录",
             icon_size=15,
-            min_hit_size=28,
+            min_hit_size=32,
             parent=self._header,
         )
         self._header.add_action_widget(self._add_root_btn)
@@ -596,12 +596,19 @@ class SubtitleLeftSidebar(QWidget):
         )
         act_queue = QAction("加入转写队列", menu)
         act_queue.triggered.connect(lambda _checked=False, k=entry.media_key: self.enqueue_selected_requested.emit([k]))
+        is_active_asr = (
+            entry.transcript_status == TranscriptStatus.RUNNING
+            or self._controller.is_media_actively_transcribing(entry.media_key)
+        )
         act_clear_cache = QAction("清除此录播字幕缓存", menu)
-        act_clear_cache.setEnabled(entry.segment_count > 0 or entry.transcript_status != TranscriptStatus.UNTRANSCRIBED)
+        act_clear_cache.setEnabled(
+            not is_active_asr and (entry.segment_count > 0 or entry.transcript_status != TranscriptStatus.UNTRANSCRIBED)
+        )
         act_clear_cache.triggered.connect(
             lambda _checked=False, k=entry.media_key: self.clear_transcript_requested.emit(k)
         )
         act_remove_entry = QAction("从字幕库中移除此记录", menu)
+        act_remove_entry.setEnabled(not is_active_asr)
         act_remove_entry.triggered.connect(
             lambda _checked=False, k=entry.media_key: self.remove_media_entry_requested.emit(k)
         )
