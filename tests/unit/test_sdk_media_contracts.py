@@ -558,3 +558,29 @@ def test_wield_sdk_has_strictly_zero_third_party_imports() -> None:
                     non_stdlib_imports.append((py_file.name, node.lineno, mod))
 
     assert non_stdlib_imports == [], f"wield-sdk must remain stdlib-only, found: {non_stdlib_imports}"
+
+
+def test_vram_telemetry_gpu_util_percent_roundtrip_and_compat() -> None:
+    event = VramTelemetryEvent(
+        timestamp_utc="2026-12-08T00:00:00Z",
+        dedicated_used_mb=2048,
+        dedicated_total_mb=8192,
+        shared_used_mb=64,
+        active_slots=("asr-1",),
+        gpu_util_percent=37,
+    )
+    payload = _json_roundtrip(event.to_dict())
+    assert payload["gpu_util_percent"] == 37
+    restored = VramTelemetryEvent.from_dict(payload)
+    assert restored == event
+
+    # Backward compatibility: legacy payloads omitting `gpu_util_percent` or passing non-scalars decode cleanly as None
+    legacy_payload = dict(payload)
+    legacy_payload.pop("gpu_util_percent")
+    legacy_restored = VramTelemetryEvent.from_dict(legacy_payload)
+    assert legacy_restored.gpu_util_percent is None
+
+    for bad_val in ([1, 2], {"gpu": 10}, "not-a-number", True):
+        bad_payload = dict(payload)
+        bad_payload["gpu_util_percent"] = bad_val
+        assert VramTelemetryEvent.from_dict(bad_payload).gpu_util_percent is None

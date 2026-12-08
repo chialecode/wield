@@ -97,7 +97,7 @@ class ProcessGpuMemory:
 
 @dataclass(frozen=True, slots=True)
 class GlobalVramReading:
-    """Global GPU memory snapshot (NVML, adapter PDH, or CPU-only fallback)."""
+    """Global GPU memory & utilization snapshot (NVML, adapter PDH, or CPU-only fallback)."""
 
     total_mib: float
     used_mib: float
@@ -106,6 +106,7 @@ class GlobalVramReading:
     driver_version: str = ""
     available: bool = True
     backend: str = "nvml"
+    gpu_util_percent: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +179,7 @@ class HardwareTelemetrySnapshot:
     remediation_hint: str = ""
     process_memory: tuple[ProcessGpuMemory, ...] = ()
     overflow_alerts: tuple[SysmemOverflowAlert, ...] = ()
+    gpu_util_percent: int | None = None
 
     def to_vram_event(self, *, active_slots: Collection[str] = ()) -> VramTelemetryEvent:
         return VramTelemetryEvent(
@@ -186,6 +188,7 @@ class HardwareTelemetrySnapshot:
             dedicated_total_mb=self.dedicated_total_mb,
             shared_used_mb=self.shared_used_mb,
             active_slots=tuple(active_slots),
+            gpu_util_percent=self.gpu_util_percent,
             event_type=GatewayEventKind.VRAM_UPDATED,
         )
 
@@ -196,6 +199,7 @@ class HardwareTelemetrySnapshot:
             "backend": self.backend,
             "gpu_name": self.gpu_name,
             "driver_version": self.driver_version,
+            "gpu_util_percent": self.gpu_util_percent,
             "dedicated_total_mb": self.dedicated_total_mb,
             "dedicated_used_mb": self.dedicated_used_mb,
             "dedicated_free_mb": self.dedicated_free_mb,
@@ -575,6 +579,12 @@ class NvmlGlobalVramReader:
             gpu_name = raw_name.decode("utf-8", errors="replace") if isinstance(raw_name, bytes) else str(raw_name)
             raw_driver = mod.nvmlSystemGetDriverVersion()
             driver = raw_driver.decode("utf-8", errors="replace") if isinstance(raw_driver, bytes) else str(raw_driver)
+            gpu_util: int | None = None
+            try:
+                util = mod.nvmlDeviceGetUtilizationRates(handle)
+                gpu_util = max(0, min(100, int(util.gpu)))
+            except Exception:
+                gpu_util = None
             return GlobalVramReading(
                 total_mib=bytes_to_mib(mem.total),
                 used_mib=bytes_to_mib(mem.used),
@@ -583,6 +593,7 @@ class NvmlGlobalVramReader:
                 driver_version=driver,
                 available=True,
                 backend="nvml",
+                gpu_util_percent=gpu_util,
             )
         except Exception:
             return GlobalVramReading(
@@ -781,6 +792,7 @@ class HardwareTelemetryProvider:
             remediation_hint=remediation_hint,
             process_memory=tuple(pdh_map.values()),
             overflow_alerts=alerts,
+            gpu_util_percent=global_reading.gpu_util_percent,
         )
 
     def close(self) -> None:

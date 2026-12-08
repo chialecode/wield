@@ -470,9 +470,6 @@ class MainDockWindow(WieldFramelessChrome):
 
         self._status_bar.privacy_lock_toggled.connect(self._on_status_bar_privacy_toggled)
         self._status_bar.panic_free_vram_requested.connect(self.panic_free_vram_requested.emit)
-        self._status_bar.left_pane_toggle_requested.connect(self.toggle_left_sidebar)
-        self._status_bar.bottom_pane_toggle_requested.connect(self.toggle_bottom_bar)
-        self._status_bar.right_pane_toggle_requested.connect(self.toggle_right_sidebar)
 
         self._splitter.splitterMoved.connect(self._on_splitter_moved)
         self.window_maximized_changed.connect(self._on_window_maximized_changed)
@@ -781,15 +778,6 @@ class MainDockWindow(WieldFramelessChrome):
             btn.setEnabled(enabled)
             btn.setChecked(visible)
             btn.blockSignals(False)
-
-        self._status_bar.sync_pane_toggle_states(
-            left_visible=show_left,
-            left_enabled=has_left,
-            bottom_visible=show_bottom,
-            bottom_enabled=has_bottom,
-            right_visible=show_right,
-            right_enabled=has_right,
-        )
 
     def is_left_sidebar_visible(self) -> bool:
         return self._left_sidebar_frame.isVisibleTo(self)

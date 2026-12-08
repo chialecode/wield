@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 import contextlib
 from enum import IntEnum
+import os
 
 from PySide6.QtCore import (
     QAbstractListModel,
+    QEasingCurve,
     QEvent,
     QModelIndex,
     QObject,
@@ -18,6 +20,7 @@ from PySide6.QtCore import (
     QSize,
     Qt,
     QTimer,
+    QVariantAnimation,
     Signal,
 )
 from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QGuiApplication, QKeyEvent, QPainter
@@ -521,6 +524,7 @@ class SubtitleRightSidebar(QWidget):
         self._follow_detached = False
         self._force_next_scroll = False
         self._programmatic_scroll = False
+        self._scroll_anim: QVariantAnimation | None = None
 
         self._cross_search_timer = QTimer(self)
         self._cross_search_timer.setSingleShot(True)
@@ -644,6 +648,7 @@ class SubtitleRightSidebar(QWidget):
         self._subtitle_view.setLayoutMode(QListView.LayoutMode.SinglePass)
         self._subtitle_view.setResizeMode(QListView.ResizeMode.Adjust)
         self._subtitle_view.setWordWrap(True)
+        self._subtitle_view.setAutoScroll(False)
         self._subtitle_view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self._subtitle_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._subtitle_view.setMouseTracking(True)
@@ -740,6 +745,7 @@ class SubtitleRightSidebar(QWidget):
     # ------------------------------------------------------------------
 
     def set_segments(self, segments: Sequence[TranscriptSegment]) -> None:
+        self._stop_scroll_animation()
         self._follow_detached = False
         self._force_next_scroll = False
         self._back_to_current_btn.setVisible(False)
@@ -753,7 +759,7 @@ class SubtitleRightSidebar(QWidget):
         self._update_segment_count_label()
 
     def set_active_segment_index(self, raw_index: int, *, force_scroll: bool = False) -> None:
-        """Highlight the active segment and smoothly follow-scroll unless detached by user."""
+        """Highlight the active segment and glide smoothly only when leaving the viewport comfort zone."""
         prev_active = self._subtitle_model.active_raw_index
         vis_row = self._subtitle_model.set_active_raw_index(raw_index)
         if vis_row < 0:
@@ -764,7 +770,68 @@ class SubtitleRightSidebar(QWidget):
             self._scroll_to_visible_row(vis_row, hint=QAbstractItemView.ScrollHint.PositionAtCenter)
             return
         if self._auto_follow_enabled and not self._follow_detached and raw_index != prev_active:
-            self._scroll_to_visible_row(vis_row, hint=QAbstractItemView.ScrollHint.PositionAtCenter)
+            self._ensure_row_in_comfort_zone(vis_row, animate=True)
+
+    def _animations_enabled(self) -> bool:
+        if os.environ.get("WIELD_QUIET", "").strip() == "1":
+            return False
+        if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
+            return False
+        return True
+
+    def shutdown(self) -> None:
+        """Stop pending timers and scroll animations cleanly before widget teardown."""
+        self._cross_search_timer.stop()
+        self._stop_scroll_animation()
+
+    def _stop_scroll_animation(self) -> None:
+        anim = self._scroll_anim
+        self._scroll_anim = None
+        if anim is not None:
+            with contextlib.suppress(RuntimeError):
+                anim.stop()
+                anim.deleteLater()
+
+    def _set_vbar_value_programmatic(self, value: int) -> None:
+        with contextlib.suppress(RuntimeError):
+            vbar = self._subtitle_view.verticalScrollBar()
+            if vbar is None:
+                return
+            clamped = max(vbar.minimum(), min(vbar.maximum(), int(value)))
+            self._programmatic_scroll = True
+            try:
+                vbar.setValue(clamped)
+            finally:
+                self._programmatic_scroll = False
+
+    def _animate_vbar_to(self, target_value: int, *, animate: bool = True, duration_ms: int = 160) -> None:
+        vbar = self._subtitle_view.verticalScrollBar()
+        if vbar is None:
+            return
+        clamped = max(vbar.minimum(), min(vbar.maximum(), int(target_value)))
+        start_val = int(vbar.value())
+        self._stop_scroll_animation()
+        if clamped == start_val:
+            return
+        if not animate or not self._animations_enabled() or duration_ms <= 0:
+            self._set_vbar_value_programmatic(clamped)
+            return
+        anim = QVariantAnimation(self)
+        anim.setDuration(duration_ms)
+        anim.setStartValue(start_val)
+        anim.setEndValue(clamped)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.valueChanged.connect(lambda val: self._set_vbar_value_programmatic(int(val)))
+        anim.finished.connect(self._on_scroll_anim_finished)
+        self._scroll_anim = anim
+        anim.start()
+
+    def _on_scroll_anim_finished(self) -> None:
+        anim = self._scroll_anim
+        self._scroll_anim = None
+        if anim is not None:
+            with contextlib.suppress(RuntimeError):
+                anim.deleteLater()
 
     def _scroll_to_visible_row(
         self,
@@ -775,25 +842,62 @@ class SubtitleRightSidebar(QWidget):
         idx = self._subtitle_model.index(vis_row, 0)
         if not idx.isValid():
             return
+        self._stop_scroll_animation()
         self._programmatic_scroll = True
         try:
             self._subtitle_view.scrollTo(idx, hint)
         finally:
             self._programmatic_scroll = False
 
-    def _ensure_row_anchored_without_jump(self, vis_row: int) -> None:
-        """Keep a clicked row stable in place when already fully visible; otherwise nudge it into view."""
+    def _ensure_row_in_comfort_zone(
+        self,
+        vis_row: int,
+        *,
+        animate: bool = True,
+        top_ratio: float = 0.14,
+        bottom_ratio: float = 0.72,
+        anchor_ratio: float = 0.38,
+    ) -> None:
+        """Keep `vis_row` rock-steady inside the viewport comfort zone; smoothly glide into upper-middle if outside.
+
+        Unified rule for BOTH row clicks and follow-play transitions:
+        - Row fully inside `[14%, 72%]` of viewport height -> stay still (no cursor jitter, no jump on short cues).
+        - Row near the bottom (`> 72%`), near the top (`< 14%`), or offscreen -> smoothly glide so the row settles
+          around `38%` from the top, keeping preceding context above and ~6-8 upcoming lines visible below.
+        """
         idx = self._subtitle_model.index(vis_row, 0)
         if not idx.isValid():
             return
         vp = self._subtitle_view.viewport()
-        if vp is None:
+        vbar = self._subtitle_view.verticalScrollBar()
+        if vp is None or vbar is None:
             return
-        vp_rect = vp.rect()
+        vp_h = vp.height()
+        if vp_h <= 0:
+            self._scroll_to_visible_row(vis_row, hint=QAbstractItemView.ScrollHint.PositionAtCenter)
+            return
+
         row_rect = self._subtitle_view.visualRect(idx)
-        if not row_rect.isEmpty() and vp_rect.contains(row_rect):
+        if row_rect.isEmpty():
+            self._scroll_to_visible_row(vis_row, hint=QAbstractItemView.ScrollHint.PositionAtCenter)
             return
-        self._scroll_to_visible_row(vis_row, hint=QAbstractItemView.ScrollHint.EnsureVisible)
+
+        top_bound = int(vp_h * top_ratio)
+        bottom_bound = int(vp_h * bottom_ratio)
+        if row_rect.top() >= top_bound and row_rect.bottom() <= bottom_bound:
+            return
+        # If the row itself is taller than the comfort zone, keep still once fully visible.
+        if row_rect.height() >= (bottom_bound - top_bound) and vp.rect().contains(row_rect):
+            return
+
+        desired_top = max(8, int(vp_h * anchor_ratio) - row_rect.height() // 2)
+        delta = row_rect.top() - desired_top
+        target_scroll = int(vbar.value()) + delta
+        self._animate_vbar_to(target_scroll, animate=animate)
+
+    def _ensure_row_anchored_without_jump(self, vis_row: int) -> None:
+        """Apply unified comfort-zone smooth scroll on row click."""
+        self._ensure_row_in_comfort_zone(vis_row, animate=True)
 
     def scroll_to_timestamp_ms(self, position_ms: int) -> None:
         """Center the visible subtitle cue nearest to `position_ms` (handles seeks into silent gaps)."""
@@ -820,6 +924,7 @@ class SubtitleRightSidebar(QWidget):
         """Pause automatic follow-scroll when the user manually inspects earlier/later subtitles."""
         if self._programmatic_scroll:
             return
+        self._stop_scroll_animation()
         if self._subtitle_model.total_segment_count == 0:
             return
         self._force_next_scroll = False
