@@ -115,6 +115,7 @@ HF_SEARCH_PRESETS: tuple[tuple[str, str], ...] = (
     ("SenseVoice", "sherpa-onnx sense-voice"),
     ("Whisper", "sherpa-onnx whisper"),
     ("Qwen3-ASR-1.7B HF", "Qwen/Qwen3-ASR"),
+    ("动漫日语 Whisper", "anime-whisper"),
 )
 
 COMPANION_ALIGNER_ENGINE = "qwen3_forced_aligner"
@@ -139,6 +140,7 @@ _ASR_ENGINE_MAP: dict[str, AsrEngineName] = {
     "qwen3_asr": "qwen3_asr",
     "qwen3_asr_torch": "qwen3_asr_torch",
     "whisper": "whisper",
+    "whisper_torch": "whisper_torch",
     "transducer": "transducer",
     "cohere_transcribe": "cohere_transcribe",
 }
@@ -158,6 +160,7 @@ _ENGINE_DISPLAY_NAMES: dict[str, str] = {
     "qwen3_asr_torch": "Qwen3-ASR (PyTorch CUDA)",
     "qwen3_forced_aligner": "Qwen3-ForcedAligner",
     "whisper": "Whisper",
+    "whisper_torch": "Whisper (PyTorch CUDA)",
     "transducer": "Transducer (Zipformer)",
     "cohere_transcribe": "Cohere Transcribe",
 }
@@ -165,6 +168,7 @@ _ENGINE_DISPLAY_NAMES: dict[str, str] = {
 _CURATED_DISPLAY_TITLE_ZH: dict[str, str] = {
     "qwen3-asr-1.7b-hf": "Qwen3-ASR-1.7B · PyTorch CUDA 旗舰",
     "qwen3-forced-aligner-0.6b-hf": "Qwen3-ForcedAligner-0.6B · 可选精准字对齐",
+    "anime-whisper-hf": "Anime-Whisper · 日文动漫/声优 GPU",
     "asr-env-torch-cuda": "隔离 ASR PyTorch CUDA 环境 · envs/asr-torch-cuda",
 }
 
@@ -178,6 +182,7 @@ _CURATED_CAPABILITY_ZH: dict[str, str] = {
     "qwen3-forced-aligner-0.6b-hf": (
         "配套对齐模型 · 自动协同 Qwen3-ASR-1.7B 提供字/词级毫秒精准时间戳（BF16 约 2.0–2.3 GB 显存）"
     ),
+    "anime-whisper-hf": "专精日文动漫/声优高表现力语音，MIT 许可，复用 CUDA 环境",
     "asr-env-cpu": "独立 uv Python 3.12 隔离运行环境（sherpa-onnx 2.0.3 + numpy，零主进程 CUDA 冲突）。",
     "asr-env-torch-cuda": (
         "独立 uv Python 3.12 PyTorch CUDA 隔离运行环境（torch + transformers>=5.13.0 + "
@@ -333,7 +338,7 @@ def asset_capability_zh(spec: ManagedAssetSpec, *, is_custom_hf: bool = False) -
         return curated
     if is_custom_hf and spec.hf_repo_id:
         eng = engine_display_name(spec.engine)
-        if spec.engine.strip().lower() == "qwen3_asr_torch":
+        if spec.engine.strip().lower() in {"qwen3_asr_torch", "whisper_torch"}:
             return f"用户从 Hugging Face 安装的 {eng} 离线语音模型（{spec.hf_repo_id} · 需安装隔离 CUDA 环境）。"
         return f"用户从 Hugging Face 安装的 {eng} 离线语音模型（{spec.hf_repo_id}）。"
     return spec.description

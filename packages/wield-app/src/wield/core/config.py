@@ -42,6 +42,7 @@ AsrEngineName = Literal[
     "qwen3_asr",
     "qwen3_asr_torch",
     "whisper",
+    "whisper_torch",
     "transducer",
     "cohere_transcribe",
 ]

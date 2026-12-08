@@ -67,14 +67,17 @@ from wield.tools.model_hub.controller import (
     DEFAULT_SUBTITLE_BUNDLE_ID,
     ESSENTIAL_SUBTITLE_BUNDLE_IDS,
     HF_PRIVACY_LOCK_NOTICE,
+    HF_SEARCH_PRESETS,
     KIND_FILTER_ENTRIES,
     PRIVACY_LOCK_BANNER_TEXT,
     HfRepoInspectState,
     HfSearchState,
     ModelHubController,
     ModelHubListener,
+    asset_capability_zh,
     asset_display_title,
     custom_hf_asset_id,
+    engine_display_name,
     format_bytes,
     format_scene_tags_zh,
     format_speed,
@@ -579,9 +582,13 @@ def test_catalog_app_filter_cross_filtering_dynamic_bundles_and_synthetic_extens
     assert custom_spec.used_by_apps == ("subtitle_studio",)
 
     # 2. Declarative APP_BUNDLES registry & localization helpers.
-    assert len(APP_BUNDLES) == 2
+    assert len(APP_BUNDLES) == 3
     sub_bundles = get_app_bundles("subtitle_studio")
-    assert [b.bundle_id for b in sub_bundles] == ["subtitle-studio-cpu", "subtitle-studio-gpu"]
+    assert [b.bundle_id for b in sub_bundles] == [
+        "subtitle-studio-cpu",
+        "subtitle-studio-gpu",
+        "subtitle-studio-ja-anime",
+    ]
     assert sub_bundles[0].default_preset is True
     assert sub_bundles[0].asset_ids == ESSENTIAL_SUBTITLE_BUNDLE_IDS
     assert sub_bundles[1].asset_ids == (
@@ -589,6 +596,15 @@ def test_catalog_app_filter_cross_filtering_dynamic_bundles_and_synthetic_extens
         "mpv-win64",
         "silero-vad-v5",
         "qwen3-asr-1.7b-hf",
+        "asr-env-torch-cuda",
+    )
+    assert sub_bundles[2].default_preset is False
+    assert sub_bundles[2].display_name == "日文动漫/声优套件（Anime-Whisper）"
+    assert sub_bundles[2].asset_ids == (
+        "ffmpeg-essentials",
+        "mpv-win64",
+        "silero-vad-v5",
+        "anime-whisper-hf",
         "asr-env-torch-cuda",
     )
     assert get_app_bundles("media_forge") == ()
@@ -610,11 +626,17 @@ def test_catalog_app_filter_cross_filtering_dynamic_bundles_and_synthetic_extens
     assert snap.discovered_apps == ("subtitle_studio", "media_forge")
     assert snap.app_counts == {"all": len(MANAGED_ASSETS), "subtitle_studio": len(MANAGED_ASSETS), "media_forge": 1}
     assert snap.active_bundle_id is None
-    assert set(snap.bundle_readiness.keys()) == {"subtitle-studio-cpu", "subtitle-studio-gpu"}
+    assert set(snap.bundle_readiness.keys()) == {
+        "subtitle-studio-cpu",
+        "subtitle-studio-gpu",
+        "subtitle-studio-ja-anime",
+    }
     assert snap.bundle_readiness["subtitle-studio-cpu"].ready_count == 0
     assert snap.bundle_readiness["subtitle-studio-cpu"].total_count == 5
     assert snap.bundle_readiness["subtitle-studio-gpu"].ready_count == 0
     assert snap.bundle_readiness["subtitle-studio-gpu"].total_count == 5
+    assert snap.bundle_readiness["subtitle-studio-ja-anime"].ready_count == 0
+    assert snap.bundle_readiness["subtitle-studio-ja-anime"].total_count == 5
 
     # Cross-filtering: media_forge only owns ffmpeg-essentials (binary_tool)
     assert [st.spec.asset_id for st in controller.list_states(app_id="media_forge")] == ["ffmpeg-essentials"]
@@ -644,6 +666,8 @@ def test_catalog_app_filter_cross_filtering_dynamic_bundles_and_synthetic_extens
     assert "ffmpeg-essentials" in snap_after.bundle_readiness["subtitle-studio-cpu"].ready_asset_ids
     assert snap_after.bundle_readiness["subtitle-studio-gpu"].ready_count == 1
     assert "ffmpeg-essentials" in snap_after.bundle_readiness["subtitle-studio-gpu"].ready_asset_ids
+    assert snap_after.bundle_readiness["subtitle-studio-ja-anime"].ready_count == 1
+    assert "ffmpeg-essentials" in snap_after.bundle_readiness["subtitle-studio-ja-anime"].ready_asset_ids
 
     # Privacy Lock marks bundle readiness blocked and refuses install_bundle on external URLs.
     controller.set_privacy_lock(True)
@@ -1149,7 +1173,7 @@ def test_controller_all_9_asr_engines_and_custom_hf_models_lifecycle(tmp_path: P
     assert trans_state.progress.status == AssetInstallStatus.INSTALLED
     assert controller.resolved_open_directory(transducer_id) == trans_dir.resolve()
 
-    # set_default_asr_model works atomically across ALL 10 AsrEngineKind engines!
+    # set_default_asr_model works atomically across ALL 11 AsrEngineKind engines!
     engine_asset_pairs: list[tuple[str, str]] = [
         ("sensevoice-small-int8", AsrEngineKind.SENSEVOICE.value),
         (paraformer_id, AsrEngineKind.PARAFORMER.value),
@@ -1159,6 +1183,7 @@ def test_controller_all_9_asr_engines_and_custom_hf_models_lifecycle(tmp_path: P
         (qwen3_onnx_id, AsrEngineKind.QWEN3_ASR.value),
         ("qwen3-asr-1.7b-hf", AsrEngineKind.QWEN3_ASR_TORCH.value),
         (whisper_id, AsrEngineKind.WHISPER.value),
+        ("anime-whisper-hf", AsrEngineKind.WHISPER_TORCH.value),
         (transducer_id, AsrEngineKind.TRANSDUCER.value),
         (cohere_id, AsrEngineKind.COHERE_TRANSCRIBE.value),
     ]
@@ -1188,6 +1213,11 @@ def test_controller_all_9_asr_engines_and_custom_hf_models_lifecycle(tmp_path: P
         asset_display_title(controller.get_state("asr-env-torch-cuda").spec)
         == "隔离 ASR PyTorch CUDA 环境 · envs/asr-torch-cuda"
     )
+    anime_spec = controller.get_state("anime-whisper-hf").spec
+    assert asset_display_title(anime_spec) == "Anime-Whisper · 日文动漫/声优 GPU"
+    assert asset_capability_zh(anime_spec) == "专精日文动漫/声优高表现力语音，MIT 许可，复用 CUDA 环境"
+    assert engine_display_name("whisper_torch") == "Whisper (PyTorch CUDA)"
+    assert ("动漫日语 Whisper", "anime-whisper") in HF_SEARCH_PRESETS
     assert "asr-env-torch-cuda" in [st.spec.asset_id for st in controller.list_states("component_env")]
 
     # Deleting active default custom HF model removes disk dir, removes config entry, and resets default!
@@ -1709,18 +1739,25 @@ def _gui_case_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: P
     qapp.processEvents()
     assert hub.left_sidebar.active_nav == "media_forge"
 
-    # Selecting subtitle_studio reveals dynamic contextual App Bundle Readiness Strip with 2 presets!
+    # Selecting subtitle_studio reveals dynamic contextual App Bundle Readiness Strip with 3 presets!
     hub.left_sidebar.app_button("subtitle_studio").click()
     qapp.processEvents()
     assert hub.main_panel.is_bundle_strip_visible() is True
     assert hub.main_panel.bundle_preset_combo.isVisibleTo(hub.main_panel) is True
-    assert hub.main_panel.bundle_preset_combo.count() == 2
+    assert hub.main_panel.bundle_preset_combo.count() == 3
     assert hub.main_panel.selected_bundle_id == "subtitle-studio-cpu"
     assert "0 / 5" in hub.main_panel.bundle_readiness_label.text()
     assert "一键安装缺失项 (5)" in hub.main_panel.bundle_action_button.text()
     assert hub.main_panel.bundle_action_button.isEnabled() is True
 
-    # Switching preset dropdown to GPU preset updates strip cleanly
+    # Switching preset dropdown to GPU & Anime-Whisper presets updates strip cleanly
+    ja_idx = hub.main_panel.bundle_preset_combo.findData("subtitle-studio-ja-anime")
+    assert ja_idx >= 0
+    hub.main_panel.bundle_preset_combo.setCurrentIndex(ja_idx)
+    qapp.processEvents()
+    assert hub.main_panel.selected_bundle_id == "subtitle-studio-ja-anime"
+    assert "Anime-Whisper" in hub.main_panel.bundle_description_label.text()
+
     gpu_idx = hub.main_panel.bundle_preset_combo.findData("subtitle-studio-gpu")
     assert gpu_idx >= 0
     hub.main_panel.bundle_preset_combo.setCurrentIndex(gpu_idx)
@@ -2318,6 +2355,7 @@ def _gui_case_hf_search_tree_inspector_download_and_privacy_lock(tmp_path: Path)
             "firered-asr2-ctc-int8",
             "qwen3-asr-1.7b-hf",
             "qwen3-forced-aligner-0.6b-hf",
+            "anime-whisper-hf",
         ]
 
         hub.main_panel.asset_selected.emit("qwen3-asr-1.7b-hf")

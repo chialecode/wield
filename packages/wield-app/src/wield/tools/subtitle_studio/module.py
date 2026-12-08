@@ -86,7 +86,7 @@ QComboBox#SubtitleFlatComboBox {{
     color: {t.text_secondary};
     border: none;
     border-radius: 7px;
-    padding: 4px 8px;
+    padding: 4px 6px;
     font-size: 12px;
 }}
 
@@ -272,7 +272,8 @@ QFrame#SubtitleControlBar {{
 }}
 
 QPushButton#SubtitleTransportButton,
-QToolButton#SubtitleExportButton {{
+QToolButton#SubtitleExportButton,
+QPushButton#SubtitleHotwordsButton {{
     background: transparent;
     color: {t.text_secondary};
     border: none;
@@ -288,9 +289,22 @@ QToolButton#SubtitleExportButton::menu-indicator {{
 }}
 
 QPushButton#SubtitleTransportButton:hover,
-QToolButton#SubtitleExportButton:hover {{
+QToolButton#SubtitleExportButton:hover,
+QPushButton#SubtitleHotwordsButton:hover {{
     background-color: {t.surface_hover};
     color: {t.text_primary};
+}}
+
+QPushButton#SubtitleHotwordsButton[active="true"] {{
+    background-color: {t.accent_subtle};
+    color: {t.accent_primary};
+    font-weight: 600;
+}}
+
+QPushButton#SubtitleHotwordsButton[active="true"][promptSkipped="true"] {{
+    background-color: {t.surface_selected};
+    color: {t.text_secondary};
+    font-weight: 500;
 }}
 
 QPushButton#SubtitleTransportButton:checked {{
@@ -301,6 +315,7 @@ QPushButton#SubtitleTransportButton:checked {{
 
 QPushButton#SubtitleTransportButton:focus,
 QToolButton#SubtitleExportButton:focus,
+QPushButton#SubtitleHotwordsButton:focus,
 QPushButton#SubtitleWarnButton:focus,
 QPushButton#SubtitleFollowButton:focus,
 QPushButton#SubtitleGhostButton:focus {{
@@ -313,7 +328,7 @@ QPushButton#SubtitleWarnButton {{
     color: {t.status_warn};
     border: none;
     border-radius: 7px;
-    padding: 4px 10px;
+    padding: 4px 6px;
     font-size: 12px;
     font-weight: 600;
 }}
@@ -334,7 +349,7 @@ QPushButton#SubtitlePrimaryCta {{
     color: {t.accent_text};
     border: none;
     border-radius: 7px;
-    padding: 5px 10px;
+    padding: 4px 6px;
     font-size: 12px;
     font-weight: 600;
 }}
@@ -474,6 +489,7 @@ class _ControllerSignalBridge(QObject):
     playback_updated = Signal(object, int, object)  # (PlaybackSnapshot, active_idx, TranscriptSegment | None)
     segment_appended = Signal(str, object, float, int, int)
     asr_state_changed = Signal(object)  # AsrStateSnapshot
+    asr_options_changed = Signal(str, str)  # (effective_language, prompt)
     error_occurred = Signal(str)
 
 
@@ -582,6 +598,7 @@ class SubtitleStudioModule(QObject):
         self._controller.add_playback_listener(self._bridge.playback_updated.emit)
         self._controller.add_segment_appended_listener(self._bridge.segment_appended.emit)
         self._controller.add_asr_state_listener(self._bridge.asr_state_changed.emit)
+        self._controller.add_asr_options_listener(self._bridge.asr_options_changed.emit)
         self._controller.add_error_listener(self._bridge.error_occurred.emit)
 
         self._bridge.roots_changed.connect(self._on_roots_changed)
@@ -590,6 +607,7 @@ class SubtitleStudioModule(QObject):
         self._bridge.playback_updated.connect(self._on_playback_updated)
         self._bridge.segment_appended.connect(self._on_segment_appended)
         self._bridge.asr_state_changed.connect(self._on_asr_state_changed)
+        self._bridge.asr_options_changed.connect(self._on_asr_options_changed)
         self._bridge.error_occurred.connect(self._on_error_occurred)
 
     def _wire_ui_actions(self) -> None:
@@ -620,6 +638,8 @@ class SubtitleStudioModule(QObject):
         self._control_bar.mute_toggled.connect(self._controller.set_muted)
         self._control_bar.transcribe_clicked.connect(self._on_start_current_transcription)
         self._control_bar.cancel_transcribe_clicked.connect(self._controller.cancel_active_transcription)
+        self._control_bar.asr_language_changed.connect(self._controller.set_asr_language)
+        self._control_bar.asr_prompt_changed.connect(self._controller.set_asr_prompt)
         self._control_bar.export_srt_requested.connect(lambda: self._handle_export_action("srt", False))
         self._control_bar.export_txt_requested.connect(lambda ts: self._handle_export_action("txt", ts))
         self._control_bar.open_module_requested.connect(self.open_module_requested.emit)
@@ -669,7 +689,10 @@ class SubtitleStudioModule(QObject):
             active_model_label=display_name,
             active_engine_label=engine_label,
             active_model_id=model_id,
+            active_engine_key=self._controller.config.asr.default_engine,
         )
+        self._control_bar.set_asr_language(self._controller.effective_asr_language)
+        self._control_bar.set_asr_prompt(self._controller.asr_prompt)
         return readiness
 
     def open_media(
@@ -827,6 +850,10 @@ class SubtitleStudioModule(QObject):
         if isinstance(state_obj, AsrStateSnapshot):
             self._control_bar.update_asr_state(state_obj)
             self._right_sidebar.update_asr_state(state_obj)
+
+    def _on_asr_options_changed(self, language: str, prompt: str) -> None:
+        self._control_bar.set_asr_language(language)
+        self._control_bar.set_asr_prompt(prompt)
 
     def _on_error_occurred(self, message: str) -> None:
         lower_msg = message.lower()

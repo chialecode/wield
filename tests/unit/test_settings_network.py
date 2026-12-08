@@ -212,13 +212,14 @@ def test_pure_python_network_proxy_validation_and_dynamic_asr_options(tmp_path: 
     assert resolve_connectivity_probe_url("") == "https://huggingface.co"
     assert resolve_connectivity_probe_url("http://127.0.0.1:8080/") == "http://127.0.0.1:8080"
 
-    # Dynamic ASR options list all 3 selectable curated models (pruned 4-tier catalog minus companion aligner)
+    # Dynamic ASR options list all 4 selectable curated models (curated 5-model catalog minus companion aligner)
     curated_asr_ids = [spec.asset_id for spec in MANAGED_ASSETS if spec.kind == AssetKind.ASR_MODEL]
     assert curated_asr_ids == [
         "sensevoice-small-int8",
         "firered-asr2-ctc-int8",
         "qwen3-asr-1.7b-hf",
         "qwen3-forced-aligner-0.6b-hf",
+        "anime-whisper-hf",
     ]
     base_options = list_asr_model_options(WieldConfig())
     base_ids = [opt.model_id for opt in base_options]
@@ -226,8 +227,12 @@ def test_pure_python_network_proxy_validation_and_dynamic_asr_options(tmp_path: 
         "sensevoice-small-int8",
         "firered-asr2-ctc-int8",
         "qwen3-asr-1.7b-hf",
+        "anime-whisper-hf",
     ]
     assert "qwen3-forced-aligner-0.6b-hf" not in base_ids
+    anime_opt = next(opt for opt in base_options if opt.model_id == "anime-whisper-hf")
+    assert anime_opt.engine == "whisper_torch"
+    assert "Anime-Whisper" in anime_opt.label
     qwen3_17b_opt = next(opt for opt in base_options if opt.model_id == "qwen3-asr-1.7b-hf")
     assert qwen3_17b_opt.engine == "qwen3_asr_torch"
     assert qwen3_17b_opt.label == "Qwen3-ASR-1.7B (PyTorch CUDA 旗舰) · 推荐"
@@ -323,11 +328,13 @@ def test_pure_python_network_proxy_validation_and_dynamic_asr_options(tmp_path: 
 
     assert resolve_engine_for_model_id("firered-asr2-ctc-int8") == "firered_asr2_ctc"
     assert resolve_engine_for_model_id("qwen3-asr-1.7b-hf") == "qwen3_asr_torch"
+    assert resolve_engine_for_model_id("anime-whisper-hf") == "whisper_torch"
     assert resolve_engine_for_model_id("qwen3-forced-aligner-0.6b-hf") is None
     assert resolve_engine_for_model_id("hf-rumble-2-flash", custom_models=[custom_entry]) == "qwen3_asr"
     assert engine_matches_model_id("qwen3_asr", "hf-rumble-2-flash", custom_models=[custom_entry]) is True
     assert default_model_id_for_engine("firered_asr2_ctc") == "firered-asr2-ctc-int8"
     assert default_model_id_for_engine("qwen3_asr_torch") == "qwen3-asr-1.7b-hf"
+    assert default_model_id_for_engine("whisper_torch") == "anime-whisper-hf"
 
     # Atomic config persistence for network & custom ASR model (preserves comments, rejects creds)
     cfg_path = config_path_for(paths)
@@ -843,6 +850,45 @@ def _gui_case_dynamic_asr_selector_curated_and_custom_hf_models(tmp_path: Path) 
     qapp.processEvents()
     assert settings.panel.asr_forced_aligner_checkbox.isChecked() is True
 
+    # 3b. anime-whisper-hf is hidden until all 10 runtime files exist on disk, then selectable with "ja" language!
+    assert settings.panel.select_asr_model("anime-whisper-hf") is False
+    anime_dir = paths.models / "asr" / "anime-whisper-hf"
+    anime_dir.mkdir(parents=True, exist_ok=True)
+    for fname, payload in (
+        ("added_tokens.json", b"{}"),
+        ("config.json", b'{"model_type":"whisper"}'),
+        ("generation_config.json", b"{}"),
+        ("merges.txt", b"#version: 0.2\n"),
+        ("model.safetensors", b"aw"),
+        ("normalizer.json", b"{}"),
+        ("preprocessor_config.json", b"{}"),
+        ("special_tokens_map.json", b"{}"),
+        ("tokenizer_config.json", b"{}"),
+        ("vocab.json", b'{"a":0}'),
+    ):
+        (anime_dir / fname).write_bytes(payload)
+
+    settings.reload_config(reloaded_true)
+    qapp.processEvents()
+    assert "anime-whisper-hf" in [opt.model_id for opt in settings.panel.asr_model_options()]
+    assert settings.panel.select_asr_model("anime-whisper-hf") is True
+    qapp.processEvents()
+    assert "whisper_torch" in settings.panel.asr_selected_meta_label.text()
+    assert "隔离 PyTorch CUDA 环境" in settings.panel.asr_selected_meta_label.text()
+    ja_lang_idx = settings.panel.asr_language_combo.findText("ja")
+    assert ja_lang_idx >= 0
+    settings.panel.asr_language_combo.setCurrentIndex(ja_lang_idx)
+    assert settings.panel.save_settings() is True
+
+    saved_anime = load_config(cfg_path)
+    assert saved_anime.asr.default_model_id == "anime-whisper-hf"
+    assert saved_anime.asr.default_engine == "whisper_torch"
+    assert saved_anime.asr.language == "ja"
+
+    # Restore Qwen3 selection so subsequent assertions in this test remain clean
+    assert settings.panel.select_asr_model("qwen3-asr-1.7b-hf") is True
+    assert settings.panel.save_settings() is True
+
     # 4. Simulate Model Hub installing custom HF models -> ONLY downloaded ones appear; uninstalled stays hidden!
     custom_qwen = CustomAsrModelEntry(
         asset_id="hf-rumble-2-flash",
@@ -878,6 +924,7 @@ def _gui_case_dynamic_asr_selector_curated_and_custom_hf_models(tmp_path: Path) 
     assert [opt.model_id for opt in settings.panel.asr_model_options()] == [
         "sensevoice-small-int8",
         "qwen3-asr-1.7b-hf",
+        "anime-whisper-hf",
         "hf-rumble-2-flash",
     ]
     assert settings.panel.select_asr_model("hf-rumble-2-flash") is True
@@ -891,6 +938,15 @@ def _gui_case_dynamic_asr_selector_curated_and_custom_hf_models(tmp_path: Path) 
 
     # Deleting custom model files on disk + reload_config immediately removes it from Settings dropdown!
     shutil.rmtree(rumble_dir)
+    settings.reload_config()
+    qapp.processEvents()
+    assert [opt.model_id for opt in settings.panel.asr_model_options()] == [
+        "sensevoice-small-int8",
+        "qwen3-asr-1.7b-hf",
+        "anime-whisper-hf",
+    ]
+    # Deleting anime-whisper-hf removes it from downloaded-only selector as well!
+    shutil.rmtree(anime_dir)
     settings.reload_config()
     qapp.processEvents()
     assert [opt.model_id for opt in settings.panel.asr_model_options()] == [

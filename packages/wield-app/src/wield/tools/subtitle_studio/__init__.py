@@ -13,6 +13,9 @@ from typing import TYPE_CHECKING, Any
 from wield.tools.subtitle_studio.controller import (
     DEFAULT_MODEL_ID_BY_ENGINE,
     DEFAULT_STEP_MS,
+    MAX_ASR_PROMPT_CHARS,
+    PROMPT_CAPABLE_ASR_ENGINES,
+    QUICK_ASR_LANGUAGE_OPTIONS,
     SPEED_PRESETS,
     AsrGatewayClient,
     AsrStateSnapshot,
@@ -29,6 +32,7 @@ from wield.tools.subtitle_studio.controller import (
     format_missing_asr_dependency_zh,
     format_time_hms,
     inspect_studio_dependencies,
+    normalize_session_asr_prompt,
     parse_sse_lines,
     resolve_media_store_db_path,
     reveal_path_in_file_manager,
@@ -41,6 +45,7 @@ from wield.tools.subtitle_studio.controller import (
 if TYPE_CHECKING:
     from wield.tools.subtitle_studio.control_bar import (
         CONTROL_BAR_HEIGHT,
+        AsrHotwordsDialog,
         SubtitleControlBar,
         compact_asr_model_label,
     )
@@ -85,6 +90,7 @@ if TYPE_CHECKING:
     )
 
 _LAZY_EXPORTS: dict[str, str] = {
+    "AsrHotwordsDialog": "wield.tools.subtitle_studio.control_bar",
     "CONTROL_BAR_HEIGHT": "wield.tools.subtitle_studio.control_bar",
     "SubtitleControlBar": "wield.tools.subtitle_studio.control_bar",
     "compact_asr_model_label": "wield.tools.subtitle_studio.control_bar",
@@ -132,6 +138,7 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "AsrGatewayClient",
+    "AsrHotwordsDialog",
     "AsrStateSnapshot",
     "CONTROL_BAR_HEIGHT",
     "CROSS_SEARCH_DEBOUNCE_MS",
@@ -141,6 +148,7 @@ __all__ = [
     "DependencyReadiness",
     "ExportFormat",
     "HttpAsrGatewayClient",
+    "MAX_ASR_PROMPT_CHARS",
     "MAX_CACHED_PAGES",
     "MEDIA_ROW_HEIGHT",
     "MODULE_ICON",
@@ -149,6 +157,8 @@ __all__ = [
     "MediaFileItemDelegate",
     "MediaFileListModel",
     "MediaFileRoles",
+    "PROMPT_CAPABLE_ASR_ENGINES",
+    "QUICK_ASR_LANGUAGE_OPTIONS",
     "SEARCH_DEBOUNCE_MS",
     "SEARCH_HIT_ROW_HEIGHT",
     "SPEED_PRESETS",
@@ -180,6 +190,7 @@ __all__ = [
     "format_time_hms",
     "inspect_studio_dependencies",
     "is_text_input_widget",
+    "normalize_session_asr_prompt",
     "parse_sse_lines",
     "resolve_media_store_db_path",
     "reveal_path_in_file_manager",

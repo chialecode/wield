@@ -797,9 +797,76 @@ def test_dependency_readiness_supports_all_9_asr_engines_and_custom_hf_models(tm
         assert ctrl_true.start_transcription(vid_key, start_sse=False) is not None
         req_false = fake_gw.submitted[-1][0]
         assert req_false.use_forced_aligner is False
+
+        # Session language override + hotword prompt passthrough (also feeds Issue #54 Bangumi glossaries!)
+        assert ctrl_true.asr_language_override is None
+        assert ctrl_true.asr_prompt == ""
+        option_events: list[tuple[str, str]] = []
+        ctrl_true.add_asr_options_listener(lambda lang, prompt: option_events.append((lang, prompt)))
+
+        assert ctrl_true.set_asr_language("ja") == "ja"
+        assert ctrl_true.asr_language_override == "ja"
+        assert ctrl_true.effective_asr_language == "ja"
+        assert ctrl_true.set_asr_prompt("  千早爱音、高松灯、羊宫妃那  ") == "千早爱音、高松灯、羊宫妃那"
+        assert ctrl_true.asr_prompt == "千早爱音、高松灯、羊宫妃那"
+        assert option_events[-1] == ("ja", "千早爱音、高松灯、羊宫妃那")
+
+        assert ctrl_true.start_transcription(vid_key, start_sse=False) is not None
+        req_ja = fake_gw.submitted[-1][0]
+        assert req_ja.language == "ja"
+        assert req_ja.prompt == "千早爱音、高松灯、羊宫妃那"
+
+        # Resetting override restores global config language; oversized prompt bounds cleanly <= 4096 chars
+        assert ctrl_true.set_asr_language("") == "zh"
+        assert ctrl_true.asr_language_override is None
+        bounded_prompt = ctrl_true.set_asr_prompt("あ" * 5000)
+        assert len(bounded_prompt) == 4096
     finally:
         ctrl_true.close()
         store.close()
+
+    # 11th engine: whisper_torch (anime-whisper-hf) requires safetensors + config.json + vocab.json & asr-torch-cuda!
+    whisper_torch_cfg = WieldConfig(
+        asr=AsrConfig(default_engine="whisper_torch", default_model_id="anime-whisper-hf", language="ja")
+    )
+    anime_dir = paths.models / "asr" / "anime-whisper-hf"
+    assert validate_asr_model_dir(anime_dir, "whisper_torch") is False
+    assert inspect_studio_dependencies(paths, whisper_torch_cfg).is_asr_ready is False
+    assert "anime-whisper-hf" in inspect_studio_dependencies(paths, whisper_torch_cfg).missing_for_asr
+
+    anime_dir.mkdir(parents=True, exist_ok=True)
+    (anime_dir / "config.json").write_text('{"model_type": "whisper"}', encoding="utf-8")
+    (anime_dir / "model.safetensors").write_bytes(b"ANIME-WHISPER-WEIGHTS")
+    (anime_dir / "vocab.json").write_text('{"a": 0}', encoding="utf-8")
+    assert validate_asr_model_dir(anime_dir, "whisper_torch") is True
+
+    # Without envs/asr-torch-cuda -> not ready even when envs/asr-cpu exists!
+    (torch_env_dir / "pyvenv.cfg").unlink()
+    missing_whisper_env = inspect_studio_dependencies(paths, whisper_torch_cfg)
+    assert missing_whisper_env.is_asr_ready is False
+    assert "asr-env-torch-cuda" in missing_whisper_env.missing_for_asr
+    assert "asr-env-cpu" not in missing_whisper_env.missing_for_asr
+
+    # Restoring envs/asr-torch-cuda makes whisper_torch fully ready via check_asr_dependencies()!
+    (torch_env_dir / "pyvenv.cfg").write_text("home = .\n", encoding="utf-8")
+    whisper_ready = inspect_studio_dependencies(paths, whisper_torch_cfg)
+    assert whisper_ready.is_asr_ready is True
+    assert whisper_ready.asr_model_dir == anime_dir.resolve()
+    assert whisper_ready.asr_env_python == torch_py_bin
+    assert whisper_ready.active_asr_display_name == "Anime-Whisper (PyTorch CUDA)"
+    assert whisper_ready.active_asr_engine == "Whisper (PyTorch CUDA)"
+    store_w = MediaStore(":memory:")
+    ctrl_w = SubtitleStudioController(
+        media_store=store_w,
+        config=whisper_torch_cfg,
+        paths=paths,
+        player=MockMediaPlayerBackend(),
+    )
+    try:
+        assert ctrl_w.check_asr_dependencies().is_asr_ready is True
+    finally:
+        ctrl_w.close()
+        store_w.close()
 
 
 def test_multithreaded_sse_streaming_and_background_player_snapshot_on_disk_db(
@@ -1703,8 +1770,11 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
     media_root.mkdir()
     clip = media_root / "快捷键测试.mp4"
     clip.write_bytes(b"clip")
+    radio_clip = media_root / "声优电台测试.mp4"
+    radio_clip.write_bytes(b"radio")
     store.scan_directory(media_root)
     key = compute_media_key(clip)
+    radio_key = compute_media_key(radio_clip)
     store.begin_transcription(key, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
     store.append_segments(
         key,
@@ -1718,12 +1788,13 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
     theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
     win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
     player = MockMediaPlayerBackend(default_duration_ms=60_000)
+    gateway = _FakeAsrGatewayClient()
     module = SubtitleStudioModule(
         media_store=store,
         theme=theme,
         paths=paths,
         player=player,
-        gateway_client=_FakeAsrGatewayClient(),
+        gateway_client=gateway,
     )
     module.register_on(win)
     win.register_module("model_hub", "模型与组件中心", "model_hub", main_widget=QLabel("模型中心"))
@@ -1824,6 +1895,116 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         assert module.bottom_bar.missing_deps_button.isVisibleTo(module.bottom_bar) is True
         assert "隔离 ASR PyTorch CUDA 环境 (envs/asr-torch-cuda)" in module.bottom_bar.missing_deps_button.toolTip()
         _assert_zero_row2_overlap("1280x800-qwen3-1.7b-missing-deps")
+
+        # Issue #55: Anime-Whisper compact label, quick language switcher, hotwords dialog + auto-skip note,
+        # and strict non-overlap / non-clipping audit across 1280x800, 1100x720, and 960x640!
+        module.controller._config.asr.default_engine = "whisper_torch"
+        module.controller._config.asr.default_model_id = "anime-whisper-hf"
+        module.refresh_readiness()
+        qapp.processEvents()
+        qapp.processEvents()
+        assert module.bottom_bar.asr_model_label.full_text() == "Anime-Whisper"
+        assert "Anime-Whisper" in module.bottom_bar.asr_model_label.toolTip()
+
+        # Quick language selector (>=32px height, 自动/中文/日语/英语) updates override & forwards to gateway
+        lang_combo = module.bottom_bar.language_combo
+        assert lang_combo.minimumHeight() >= 32
+        assert [lang_combo.itemText(i) for i in range(lang_combo.count())] == ["自动", "中文", "日语", "英语"]
+        ja_idx = lang_combo.findData("ja")
+        assert ja_idx >= 0
+        lang_combo.setCurrentIndex(ja_idx)
+        qapp.processEvents()
+        assert module.controller.asr_language_override == "ja"
+        assert module.controller.effective_asr_language == "ja"
+
+        # Hotwords modal shows clear anti-hallucination auto-skip note, safe button defaults, and :focus rings!
+        anime_dlg = module.bottom_bar.build_hotwords_dialog()
+        assert "Anime-Whisper" in anime_dlg.engine_note_label.text()
+        assert "跳过" in anime_dlg.engine_note_label.text()
+        assert anime_dlg.clear_button.isDefault() is False
+        assert anime_dlg.clear_button.autoDefault() is False
+        assert anime_dlg.cancel_button.isDefault() is False
+        assert anime_dlg.cancel_button.autoDefault() is False
+        assert anime_dlg.apply_button.isDefault() is True
+        dlg_qss = anime_dlg.styleSheet()
+        assert "SubtitleHotwordsGhostBtn:focus" in dlg_qss
+        assert "SubtitleHotwordsPrimaryBtn:focus" in dlg_qss
+        assert "2px solid" in dlg_qss
+        anime_dlg.editor.setPlainText("千早爱音、高松灯、羊宫妃那")
+        assert anime_dlg.prompt_text() == "千早爱音、高松灯、羊宫妃那"
+        anime_dlg.close()
+
+        # Programmatic controller.set_asr_prompt(...) (used by Issue #54 glossary hub) syncs hotwords active indicator!
+        module.controller.set_asr_prompt("千早爱音、高松灯、羊宫妃那")
+        qapp.processEvents()
+        assert module.bottom_bar.hotwords_button.text() == "热词•"
+        assert module.bottom_bar.hotwords_button.property("active") is True
+        assert module.bottom_bar.hotwords_button.property("promptSkipped") is True
+        assert "Anime-Whisper" in module.bottom_bar.hotwords_button.toolTip()
+
+        # Non-prompt CPU engine (SenseVoice) also sets promptSkipped=True with clear tooltip notice!
+        module.controller._config.asr.default_engine = "sensevoice"
+        module.controller._config.asr.default_model_id = "sensevoice-small-int8"
+        module.refresh_readiness()
+        qapp.processEvents()
+        assert module.bottom_bar.hotwords_button.property("promptSkipped") is True
+        assert "暂不支持热词提示" in module.bottom_bar.hotwords_button.toolTip()
+
+        # Switching to Qwen3-ASR-1.7B updates hotwords dialog note to prompt-supported and submits ja + prompt!
+        module.controller._config.asr.default_engine = "qwen3_asr_torch"
+        module.controller._config.asr.default_model_id = "qwen3-asr-1.7b-hf"
+        module.refresh_readiness()
+        qapp.processEvents()
+        assert module.bottom_bar.hotwords_button.property("promptSkipped") is False
+        qwen_dlg = module.bottom_bar.build_hotwords_dialog()
+        assert "支持上下文热词注入" in qwen_dlg.engine_note_label.text()
+        qwen_dlg.close()
+
+        module.open_media(radio_key, autoplay=False)
+        qapp.processEvents()
+        assert module.controller.start_transcription(radio_key, start_sse=False) is not None
+        assert gateway.submitted[-1][0].language == "ja"
+        assert gateway.submitted[-1][0].prompt == "千早爱音、高松灯、羊宫妃那"
+        module.controller.cancel_active_transcription()
+        qapp.processEvents()
+
+        # Responsive layout & non-overlap audit across 1280x800, 1100x720, and 960x640 (worst case: Anime-Whisper +
+        # active hotwords indicator + missing-deps warning button ALL visible with both sidebars open)!
+        module.bottom_bar.set_readiness(
+            DependencyReadiness(
+                missing_for_asr=("anime-whisper-hf", "asr-env-torch-cuda"),
+                active_asr_display_name="Anime-Whisper (PyTorch CUDA)",
+                active_asr_engine="Whisper (PyTorch CUDA)",
+                active_asr_model_id="anime-whisper-hf",
+            ),
+            allow_injected_gateway=False,
+            active_engine_key="whisper_torch",
+        )
+        for win_w, win_h in ((1280, 800), (1100, 720), (960, 640)):
+            win.resize(win_w, win_h)
+            for _ in range(3):
+                qapp.processEvents()
+            _assert_zero_row2_overlap(f"{win_w}x{win_h}-anime-whisper-hotwords-missing-deps")
+            bar_rect = module.bottom_bar.rect()
+            for fixed_w in (
+                module.bottom_bar.language_combo,
+                module.bottom_bar.hotwords_button,
+                module.bottom_bar.missing_deps_button,
+                module.bottom_bar.transcribe_button,
+                module.bottom_bar.export_button,
+            ):
+                assert fixed_w.isVisibleTo(module.bottom_bar) is True
+                assert bar_rect.contains(fixed_w.geometry()), (
+                    f"{win_w}x{win_h}: {fixed_w.objectName()} clipped outside {bar_rect}: {fixed_w.geometry()}"
+                )
+                assert fixed_w.height() >= 32, f"{win_w}x{win_h}: {fixed_w.objectName()} height < 32"
+                assert fixed_w.width() >= fixed_w.sizeHint().width(), (
+                    f"{win_w}x{win_h}: {fixed_w.objectName()} width "
+                    f"{fixed_w.width()} < sizeHint {fixed_w.sizeHint().width()}"
+                )
+        win.resize(1280, 800)
+        module.controller.set_asr_prompt("")
+        module.controller.set_asr_language("")
         module.refresh_readiness()
         qapp.processEvents()
 
