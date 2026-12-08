@@ -19,7 +19,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`Qwen/Qwen3-ASR-1.7B-hf`（已落地）** | Hugging Face 官方仓库（Apache-2.0） | 强抗电台 BGM/音乐干扰；原生支持日语与 `prompt` 专有名词热词注入 | **Apache-2.0**（绿灯） | 复用既有 `envs/asr-torch-cuda`（`transformers >= 5.13.0` + `use_kernels=False` + `local_files_only=True`） | 磁盘 `~3.81 GiB`，预留 `5120 MiB` VRAM | **✅ 主力引擎之一**：适合 BGM 较重、需热词注入的声优电台 |
 | **`litagin/anime-whisper`（新增选定）** | Hugging Face 官方仓库（基于 `kotoba-whisper-v2.0` 于 5,300h 动漫/游戏语音微调，2026-12-08 核验） | 专精日语动漫/声优高表现力语调、笑声、停顿与低幻觉转写 | **MIT**（绿灯，零 GPL/LGPL） | 100% 复用既有 `envs/asr-torch-cuda`（标准 `WhisperForConditionalGeneration` + `AutoProcessor`，直接接收 `ffmpeg` 16 kHz `float32` PCM 零 `librosa`；**严禁传 `initial_prompt`**） | 磁盘 `~2.82 GiB`（10 个运行时文件），FP16/BF16 预留 `3072 MiB` VRAM | **✅ 选定互补引擎**：零新环境成本，与 `Qwen3-ASR-1.7B` 形成最佳日文双引擎 |
-| **`kotoba-tech/kotoba-whisper-v2.2`（备选）** | Hugging Face 官方仓库（ReazonSpeech 蒸馏） | 常规日语电视/新闻广播速度极快 | **Apache-2.0 / MIT**（绿灯） | 同属 `transformers` Whisper 生态，未来可通过通用 `whisper_torch` 或 HF 搜索按需挂载 | 磁盘 `~1.5–3.0 GiB` | **暂不列入默认精选**：用户按需 via HF 搜索可扩展 |
+| **`kotoba-tech/kotoba-whisper-v2.2`（备选）** | Hugging Face 官方仓库（ReazonSpeech 蒸馏） | 常规日语电视/新闻广播速度极快 | **Apache-2.0**（绿灯） | 同属 `transformers` Whisper 生态，未来可通过通用 `whisper_torch` 或 HF 搜索按需挂载 | 磁盘 `~1.5–3.0 GiB` | **暂不列入默认精选**：用户按需 via HF 搜索可扩展 |
 
 ### 2.1 `litagin/anime-whisper` 反幻觉硬约束
 
@@ -29,7 +29,7 @@
 
 ### 2.2 `litagin/anime-whisper` 逐文件精确字节与 64 位 SHA-256（2026-12-08 核验）
 
-仓库：`https://huggingface.co/litagin/anime-whisper`（许可：`MIT`，运行时共 10 个文件，合计 `3,027,594,472` 字节 / `~2.82 GiB`）：
+仓库：`https://huggingface.co/litagin/anime-whisper`（修订 `22e2008a8182`，`gated: false`，许可：`MIT`，运行时共 10 个文件，合计 `3,027,594,672` 字节 / `~2.82 GiB`）：
 
 | 文件路径 | 精确字节数 | 64 位 SHA-256 |
 | :--- | ---: | :--- |
