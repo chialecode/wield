@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QWidget
 from wield.platform import (
     HTCLIENT,
     HTMAXBUTTON,
+    WIN11_BACKDROP_MIN_BUILD,
     WM_NCCALCSIZE,
     WM_NCHITTEST,
     WM_NCLBUTTONDOWN,
@@ -33,6 +34,18 @@ from wield.platform import (
 from wield.ui_kit.theme import WieldTheme
 
 DEFAULT_RESIZE_BORDER_LOGICAL = 8
+
+
+def predict_system_backdrop(chrome_backend: WindowChromeBackend, backdrop: BackdropKind) -> bool:
+    """Predict whether native Win11 Mica/Acrylic backdrop will succeed before building child widgets."""
+    if backdrop == "none" or not chrome_backend.is_supported or not chrome_backend.is_windows_11:
+        return False
+    if chrome_backend.is_high_contrast():
+        return False
+    build = getattr(chrome_backend, "windows_build", None)
+    if isinstance(build, int) and build < WIN11_BACKDROP_MIN_BUILD:
+        return False
+    return True
 
 
 def _repolish_widget(widget: QWidget) -> None:
@@ -76,6 +89,7 @@ class WieldFramelessChrome(QWidget):
         resize_border: int = DEFAULT_RESIZE_BORDER_LOGICAL,
         rounded_corners: bool = True,
         hide_on_close: bool = False,
+        inherit_app_stylesheet: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         # Defensive guard: ensure child WA_NativeWindow widgets (e.g. mpv surface) never promote
@@ -93,6 +107,7 @@ class WieldFramelessChrome(QWidget):
         self._resize_border: int = max(4, int(resize_border))
         self._rounded_corners: bool = rounded_corners
         self._hide_on_close: bool = hide_on_close
+        self._inherit_app_stylesheet: bool = bool(inherit_app_stylesheet)
         self._force_closing: bool = False
 
         self._chrome_applied: bool = False
@@ -106,13 +121,19 @@ class WieldFramelessChrome(QWidget):
         self._nc_max_hovered: bool = False
         self._edge_cursor_active: bool = False
 
+        initial_backdrop = bool(
+            self._theme.backdrop_enabled and self._backdrop != "none" and not self._theme.high_contrast
+        )
         self.setObjectName("WieldRootSurface")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        if initial_backdrop:
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setMouseTracking(True)
-        self.setProperty("backdropActive", False)
+        self.setProperty("backdropActive", initial_backdrop)
         self.setProperty("windowActive", True)
         self.setProperty("privacyLock", False)
-        self.setStyleSheet(self._theme.compile_qss())
+        if not self._inherit_app_stylesheet:
+            self.setStyleSheet(self._theme.compile_qss())
 
         self._theme.theme_changed.connect(self._on_theme_changed)
 
@@ -215,7 +236,18 @@ class WieldFramelessChrome(QWidget):
         return result
 
     def _update_backdrop_surface(self, active: bool) -> None:
+        already_aligned = (
+            self.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) == active
+            and self.testAttribute(Qt.WidgetAttribute.WA_NoSystemBackground) == active
+            and bool(self.property("backdropActive")) == active
+            and self._theme.backdrop_enabled == active
+        )
+        if already_aligned:
+            return
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, active)
+        # Qt 6 implicitly sets WA_NoSystemBackground=True when WA_TranslucentBackground is enabled,
+        # but clearing WA_TranslucentBackground does NOT clear it; sync explicitly to avoid transparent fallback.
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, active)
         self.setProperty("backdropActive", active)
         self._theme.set_backdrop_enabled(active)
         _repolish_widget(self)
@@ -225,7 +257,8 @@ class WieldFramelessChrome(QWidget):
             hwnd = int(self.winId())
             if self._chrome_backend.is_valid_window(hwnd):
                 self._chrome_backend.set_dark_mode(hwnd, self._theme.is_dark)
-        self.setStyleSheet(self._theme.compile_qss())
+        if not self._inherit_app_stylesheet:
+            self.setStyleSheet(self._theme.compile_qss())
         _repolish_widget(self)
 
     def _child_physical_rect(
