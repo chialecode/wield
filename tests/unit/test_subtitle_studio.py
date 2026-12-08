@@ -9,7 +9,7 @@ missing `libEGL.so.1`, matching `tests/unit/test_ui_shell.py`).
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 import json
 import os
@@ -2435,4 +2435,166 @@ def test_long_subtitle_timeline_click_and_seek_zero_upward_jump(qapp, tmp_path: 
         module.close()
         win.close()
         win.deleteLater()
+        store.close()
+
+
+def test_post_seek_pin_survives_sync_optimistic_echo_and_early_mpv_frame_boundary(tmp_path: Path) -> None:
+    """Real `MpvSubprocessPlayer` emits a sync optimistic seek echo with `has_active_seek_guard=True`
+    before `mpv.exe` lands on an audio/video frame boundary 10-40ms before `segment.start_ms`.
+    The post-seek pin MUST NOT clear on the optimistic echo and MUST hold the clicked row steady.
+    """
+
+    class _SyncEchoMpvLikePlayer:
+        def __init__(self) -> None:
+            self._snapshot = PlaybackSnapshot(
+                state=PlaybackState.PAUSED,
+                position_ms=0,
+                duration_ms=120_000,
+                media_path="fake.mp4",
+            )
+            self._listeners: list[Callable[[PlaybackSnapshot], None]] = []
+            self.has_active_seek_guard = False
+
+        @property
+        def is_running(self) -> bool:
+            return True
+
+        @property
+        def snapshot(self) -> PlaybackSnapshot:
+            return self._snapshot
+
+        def add_listener(self, cb: Callable[[PlaybackSnapshot], None]) -> Callable[[], None]:
+            self._listeners.append(cb)
+
+            def _unsub() -> None:
+                if cb in self._listeners:
+                    self._listeners.remove(cb)
+
+            return _unsub
+
+        def _emit(self, snap: PlaybackSnapshot) -> None:
+            self._snapshot = snap
+            for cb in list(self._listeners):
+                cb(snap)
+
+        def start(self, wid: int | None = None) -> None:
+            del wid
+
+        def load_file(self, path: Path | str, *, autoplay: bool = True) -> None:
+            self._emit(
+                PlaybackSnapshot(
+                    state=PlaybackState.PLAYING if autoplay else PlaybackState.PAUSED,
+                    position_ms=0,
+                    duration_ms=120_000,
+                    media_path=str(path),
+                )
+            )
+
+        def seek_ms(self, position_ms: int, *, exact: bool = True) -> None:
+            del exact
+            # Mirrors real `MpvSubprocessPlayer.seek_ms`: arms guard and synchronously echoes target_ms.
+            self.has_active_seek_guard = True
+            self._emit(
+                PlaybackSnapshot(
+                    state=self._snapshot.state,
+                    position_ms=position_ms,
+                    duration_ms=self._snapshot.duration_ms,
+                    media_path=self._snapshot.media_path,
+                )
+            )
+
+        def play(self) -> None:
+            self._emit(
+                PlaybackSnapshot(
+                    state=PlaybackState.PLAYING,
+                    position_ms=self._snapshot.position_ms,
+                    duration_ms=self._snapshot.duration_ms,
+                    media_path=self._snapshot.media_path,
+                )
+            )
+
+        def pause(self) -> None:
+            pass
+
+        def toggle_pause(self) -> None:
+            pass
+
+        def step_ms(self, delta_ms: int) -> None:
+            del delta_ms
+
+        def set_speed(self, speed: float) -> None:
+            del speed
+
+        def set_volume(self, volume: int) -> None:
+            del volume
+
+        def set_muted(self, muted: bool) -> None:
+            del muted
+
+        def close(self) -> None:
+            pass
+
+        def simulate_mpv_time_pos(self, pos_ms: int, *, guard_active: bool = False) -> None:
+            self.has_active_seek_guard = guard_active
+            self._emit(
+                PlaybackSnapshot(
+                    state=PlaybackState.PLAYING,
+                    position_ms=pos_ms,
+                    duration_ms=self._snapshot.duration_ms,
+                    media_path=self._snapshot.media_path,
+                )
+            )
+
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    store = MediaStore(paths.workspace / "workspace.db")
+    media_root = tmp_path / "recs"
+    media_root.mkdir()
+    rec = media_root / "clip.mp4"
+    rec.write_bytes(b"mp4")
+    store.scan_directory(media_root)
+    key = compute_media_key(rec)
+    segs = [
+        TranscriptSegment(index=0, start_ms=10_000, end_ms=14_000, text="第一句"),
+        TranscriptSegment(index=1, start_ms=20_000, end_ms=24_000, text="第二句"),
+        TranscriptSegment(index=2, start_ms=30_000, end_ms=34_000, text="第三句"),
+    ]
+    store.begin_transcription(key, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
+    store.append_segments(key, segs)
+    store.finish_transcription(key, TranscriptStatus.COMPLETED)
+
+    player = _SyncEchoMpvLikePlayer()
+    ctrl = SubtitleStudioController(
+        media_store=store,
+        paths=paths,
+        player=player,  # type: ignore[arg-type]
+        gateway_client=_FakeAsrGatewayClient(),
+    )
+    observed_indices: list[int] = []
+    ctrl.add_playback_listener(lambda _snap, idx, _seg: observed_indices.append(idx))
+    try:
+        ctrl.open_media(key, autoplay=False)
+        observed_indices.clear()
+
+        # Click segment #1 (start_ms=20_000): sync optimistic echo fires while has_active_seek_guard=True.
+        ctrl.jump_to_segment(segs[1], autoplay=True)
+        assert ctrl.active_segment_index == 1
+
+        # Stale pre-seek time-pos arrives while guard is active -> still pinned on #1.
+        player.simulate_mpv_time_pos(11_000, guard_active=True)
+        assert ctrl.active_segment_index == 1
+
+        # Real mpv seek finishes 30ms BEFORE start_ms (19_970ms, inside silent gap before #1):
+        # highlight MUST remain pinned at #1 with ZERO `-1 -> 1` flicker!
+        player.simulate_mpv_time_pos(19_970, guard_active=False)
+        assert ctrl.active_segment_index == 1
+        assert -1 not in observed_indices
+
+        # Playback enters #1 cleanly (20_050ms) -> releases pin; advancing to #2 follows normally.
+        player.simulate_mpv_time_pos(20_050, guard_active=False)
+        assert ctrl.active_segment_index == 1
+        player.simulate_mpv_time_pos(30_100, guard_active=False)
+        assert ctrl.active_segment_index == 2
+    finally:
+        ctrl.close()
         store.close()

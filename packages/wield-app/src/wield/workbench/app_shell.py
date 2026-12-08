@@ -109,7 +109,6 @@ class WieldDesktopShell(QObject):
     gateway_boot_failed = Signal(str)
     gateway_event_received = Signal(object)  # GatewayEvent
     vram_status_received = Signal(object)  # dict[str, object]
-    system_metrics_received = Signal(object)  # tuple[float | None, float, float, float]
 
     def __init__(
         self,
@@ -354,13 +353,13 @@ class WieldDesktopShell(QObject):
         self._main_dock.right_sidebar_toggled.connect(self._on_right_sidebar_toggled)
         self._main_dock.bottom_bar_toggled.connect(self._on_bottom_bar_toggled)
         self._main_dock.window_visibility_changed.connect(self._on_window_visibility_changed)
+        self._main_dock.window_minimized_changed.connect(self._on_window_minimized_changed)
         self._main_dock.active_module_changed.connect(self._on_active_module_changed)
 
         self.gateway_connected.connect(self._on_gateway_connected)
         self.gateway_boot_failed.connect(self._on_gateway_boot_failed)
         self.gateway_event_received.connect(self.apply_gateway_event)
         self.vram_status_received.connect(self._apply_vram_status_snapshot)
-        self.system_metrics_received.connect(self._apply_system_metrics)
 
     def _check_studio_readiness(self) -> DependencyReadiness:
         return inspect_studio_dependencies(self._effective_paths, self._config)
@@ -502,29 +501,26 @@ class WieldDesktopShell(QObject):
         except Exception:
             pass
 
-    def _apply_system_metrics(self, payload_obj: object) -> None:
-        if self._closed or not shiboken6.isValid(self._main_dock):
-            return
-        if not isinstance(payload_obj, tuple) or len(payload_obj) != 4:
-            return
-        cpu_pct, used_gb, total_gb, mem_pct = payload_obj
-        self._main_dock.status_bar.set_system_metrics(
-            cpu_pct,
-            float(used_gb),
-            float(total_gb),
-            mem_percent=float(mem_pct),
-        )
-
     def _start_resource_telemetry(self) -> None:
         if self._closed or not shiboken6.isValid(self._main_dock):
             return
+        if self._telemetry_timer.isActive():
+            return
         self._sample_system_metrics_once()
-        if not self._telemetry_timer.isActive():
-            self._telemetry_timer.start()
+        self._poll_vram_status_async()
+        self._telemetry_timer.start()
 
     def _stop_resource_telemetry(self) -> None:
         if shiboken6.isValid(self._telemetry_timer) and self._telemetry_timer.isActive():
             self._telemetry_timer.stop()
+
+    def _on_window_minimized_changed(self, minimized: bool) -> None:
+        if self._closed or not shiboken6.isValid(self._main_dock):
+            return
+        if minimized:
+            self._stop_resource_telemetry()
+        elif self._main_dock.isVisible():
+            self._start_resource_telemetry()
 
     def _on_telemetry_tick(self) -> None:
         if self._closed or not shiboken6.isValid(self._main_dock):

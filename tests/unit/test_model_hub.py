@@ -2958,9 +2958,14 @@ def test_model_hub_summary_never_blocks_on_sync_envs_directory_walk(
     real_dir_bytes = hub_ctrl_mod._directory_disk_bytes
     walked_paths: list[Path] = []
 
-    def _spy_dir_bytes(root: Path, *, max_entries: int = 50_000) -> int:
+    def _spy_dir_bytes(
+        root: Path,
+        *,
+        max_entries: int = 50_000,
+        cancel_event: threading.Event | None = None,
+    ) -> int:
         walked_paths.append(root.resolve())
-        return real_dir_bytes(root, max_entries=max_entries)
+        return real_dir_bytes(root, max_entries=max_entries, cancel_event=cancel_event)
 
     monkeypatch.setattr(hub_ctrl_mod, "_directory_disk_bytes", _spy_dir_bytes)
 
@@ -2976,3 +2981,10 @@ def test_model_hub_summary_never_blocks_on_sync_envs_directory_walk(
     assert envs_resolved in walked_paths
     snap_after = controller.summary()
     assert snap_after.envs_bytes > 4096
+
+    # cancel_all() sets scan cancellation cleanly and wait_for_idle() returns immediately.
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    assert real_dir_bytes(env_dir, cancel_event=cancel_ev) == 0
+    controller.cancel_all()
+    assert controller.wait_for_idle(timeout=2.0) is True

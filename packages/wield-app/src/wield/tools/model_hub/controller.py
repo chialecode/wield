@@ -380,7 +380,12 @@ def license_pill_text(spec: ManagedAssetSpec) -> str:
     return spdx
 
 
-def _directory_disk_bytes(root: Path, *, max_entries: int = 50_000) -> int:
+def _directory_disk_bytes(
+    root: Path,
+    *,
+    max_entries: int = 50_000,
+    cancel_event: threading.Event | None = None,
+) -> int:
     """Compute disk usage under `root` safely without following symlinks."""
     if not root.exists():
         return 0
@@ -396,6 +401,8 @@ def _directory_disk_bytes(root: Path, *, max_entries: int = 50_000) -> int:
     seen = 0
     stack: list[Path] = [root]
     while stack and seen < max_entries:
+        if cancel_event is not None and cancel_event.is_set():
+            return total
         current = stack.pop()
         try:
             with os.scandir(current) as entries:
@@ -403,6 +410,8 @@ def _directory_disk_bytes(root: Path, *, max_entries: int = 50_000) -> int:
                     seen += 1
                     if seen > max_entries:
                         break
+                    if cancel_event is not None and (seen & 255) == 0 and cancel_event.is_set():
+                        return total
                     try:
                         if entry.is_symlink():
                             continue
@@ -607,6 +616,7 @@ class ModelHubController:
         self._disk_scan_gen: int = 0
         self._disk_scan_thread: threading.Thread | None = None
         self._disk_scan_rerun: bool = False
+        self._disk_scan_cancel: threading.Event = threading.Event()
         self._cancel_events: dict[str, threading.Event] = {}
         self._worker_threads: dict[str, threading.Thread] = {}
         self._active_downloads: set[str] = set()
@@ -1160,21 +1170,50 @@ class ModelHubController:
     def schedule_disk_usage_refresh(self) -> None:
         """Schedule a debounced non-blocking background `os.scandir` measurement (including `envs/`)."""
         with self._lock:
+            self._disk_scan_cancel.clear()
             if self._disk_scan_thread is not None and self._disk_scan_thread.is_alive():
                 self._disk_scan_rerun = True
                 return
 
+            cancel_ev = self._disk_scan_cancel
+
             def _scan_worker() -> None:
                 while True:
+                    if cancel_ev.is_set():
+                        with self._lock:
+                            self._disk_scan_rerun = False
+                            self._disk_scan_thread = None
+                        return
                     with self._lock:
                         self._disk_scan_rerun = False
                         gen = self._disk_scan_gen
                         models_path = self._effective_paths.models.resolve()
                         bin_path = self._effective_paths.bin.resolve()
                         envs_path = self._effective_paths.envs.resolve()
-                    models_bytes = _directory_disk_bytes(models_path)
-                    bin_bytes = 0 if bin_path == models_path else _directory_disk_bytes(bin_path)
-                    envs_bytes = 0 if envs_path in {models_path, bin_path} else _directory_disk_bytes(envs_path)
+                    models_bytes = _directory_disk_bytes(models_path, cancel_event=cancel_ev)
+                    if cancel_ev.is_set():
+                        with self._lock:
+                            self._disk_scan_rerun = False
+                            self._disk_scan_thread = None
+                        return
+                    bin_bytes = (
+                        0 if bin_path == models_path else _directory_disk_bytes(bin_path, cancel_event=cancel_ev)
+                    )
+                    if cancel_ev.is_set():
+                        with self._lock:
+                            self._disk_scan_rerun = False
+                            self._disk_scan_thread = None
+                        return
+                    envs_bytes = (
+                        0
+                        if envs_path in {models_path, bin_path}
+                        else _directory_disk_bytes(envs_path, cancel_event=cancel_ev)
+                    )
+                    if cancel_ev.is_set():
+                        with self._lock:
+                            self._disk_scan_rerun = False
+                            self._disk_scan_thread = None
+                        return
                     changed = False
                     should_continue = False
                     with self._lock:
@@ -1185,7 +1224,7 @@ class ModelHubController:
                             )
                             self._cached_models_bin_usage = (models_bytes, bin_bytes)
                             self._cached_envs_bytes = envs_bytes
-                        if self._disk_scan_rerun:
+                        if self._disk_scan_rerun and not cancel_ev.is_set():
                             should_continue = True
                         else:
                             self._disk_scan_thread = None
@@ -1977,10 +2016,13 @@ class ModelHubController:
                 self._sync_downloader_with_config(updated_cfg)
                 self._progress_by_id[asset_id] = completed
                 self._hf_download_progress[validated_repo] = completed
+                self._invalidate_disk_usage_cache_locked()
         else:
             with self._lock:
                 self._hf_download_progress[validated_repo] = completed
+                self._invalidate_disk_usage_cache_locked()
 
+        self.schedule_disk_usage_refresh()
         if updated_cfg is not None:
             self._notify_config_changed(updated_cfg)
             self._notify_asset_changed(asset_id)
@@ -2544,8 +2586,10 @@ class ModelHubController:
         self._notify_state_changed()
 
     def cancel_all(self) -> None:
-        """Cancel all active single downloads, HF repo downloads, and any running bundle queue."""
+        """Cancel all active single downloads, HF repo downloads, background disk scans, and bundle queues."""
         with self._lock:
+            self._disk_scan_cancel.set()
+            self._disk_scan_rerun = False
             if self._bundle_cancel is not None:
                 self._bundle_cancel.set()
             for ev in self._cancel_events.values():

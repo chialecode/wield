@@ -574,8 +574,13 @@ def test_vram_telemetry_gpu_util_percent_roundtrip_and_compat() -> None:
     restored = VramTelemetryEvent.from_dict(payload)
     assert restored == event
 
-    # Backward compatibility: legacy payloads omitting `gpu_util_percent` decode cleanly as None
+    # Backward compatibility: legacy payloads omitting `gpu_util_percent` or passing non-scalars decode cleanly as None
     legacy_payload = dict(payload)
     legacy_payload.pop("gpu_util_percent")
     legacy_restored = VramTelemetryEvent.from_dict(legacy_payload)
     assert legacy_restored.gpu_util_percent is None
+
+    for bad_val in ([1, 2], {"gpu": 10}, "not-a-number", True):
+        bad_payload = dict(payload)
+        bad_payload["gpu_util_percent"] = bad_val
+        assert VramTelemetryEvent.from_dict(bad_payload).gpu_util_percent is None

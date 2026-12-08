@@ -1416,12 +1416,12 @@ class SubtitleStudioController:
             if self._in_seek_dispatch > 0:
                 self._seek_dispatch_notified = True
             effective_snapshot = snapshot
+            is_sync_optimistic_echo = self._in_seek_dispatch > 0 and not isinstance(
+                self._player, MockMediaPlayerBackend
+            )
+            player_still_guarding = bool(getattr(self._player, "has_active_seek_guard", False))
             if self._pending_seek_target_ms is not None:
                 target_ms = self._pending_seek_target_ms
-                is_sync_optimistic_echo = self._in_seek_dispatch > 0 and not isinstance(
-                    self._player, MockMediaPlayerBackend
-                )
-                player_still_guarding = bool(getattr(self._player, "has_active_seek_guard", False))
                 if snapshot.state in {PlaybackState.IDLE, PlaybackState.ENDED, PlaybackState.ERROR}:
                     self._clear_seek_guard_locked()
                 elif (
@@ -1459,11 +1459,20 @@ class SubtitleStudioController:
                 else:
                     pinned = self._current_segments[self._post_seek_pin_idx]
                     pos_ms = effective_snapshot.position_ms
+                    guard_released = (
+                        self._pending_seek_target_ms is None
+                        and not is_sync_optimistic_echo
+                        and not player_still_guarding
+                    )
                     if pinned.start_ms - 350 <= pos_ms < pinned.start_ms:
                         # Exact `mpv` seeks can land 10-40ms before a cue's `start_ms` on an audio/video
                         # frame boundary; hold the clicked highlight steady instead of flickering `-1 -> K`.
                         active_idx = self._post_seek_pin_idx
-                    elif pos_ms >= pinned.start_ms:
+                    elif not guard_released and pinned.start_ms <= pos_ms <= pinned.end_ms:
+                        # Sync optimistic seek echo / active backend guard must NOT prematurely release
+                        # the pin before real post-seek `time-pos` from `mpv.exe` arrives.
+                        active_idx = self._post_seek_pin_idx
+                    elif guard_released and pos_ms >= pinned.start_ms:
                         self._post_seek_pin_idx = -1
                         self._post_seek_pin_deadline = 0.0
             self._active_segment_index = active_idx
