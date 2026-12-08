@@ -348,3 +348,53 @@ finally:
     if res.returncode != 0 and sys.platform.startswith("linux") and "libEGL.so.1" in res.stderr:
         pytest.skip("headless Linux runner lacks libEGL.so.1 required by PySide6.QtWidgets")
     assert res.returncode == 0, f"offscreen QtWidgets window test failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+
+
+def test_format_and_report_startup_error_logs_traceback_and_respects_quiet_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from wield.core.db import SchemaMigrationError
+    from wield.core.logging_setup import APP_LOG_FILENAME, close_app_logging, configure_app_logging
+
+    paths = resolve_paths(channel="wield-dev-test", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    configure_app_logging(paths.logs, force_in_quiet=True)
+    try:
+        schema_exc: BaseException | None = None
+        try:
+            raise SchemaMigrationError(
+                "Database schema version 2 is newer than supported version 1; refusing to downgrade."
+            )
+        except SchemaMigrationError as exc:
+            schema_exc = exc
+        assert schema_exc is not None
+
+        shown: list[tuple[str, str]] = []
+        title, message = lifecycle.report_startup_error(
+            schema_exc,
+            paths=paths,
+            show_dialog=lambda t, m: shown.append((t, m)),
+        )
+        assert title == "WIELD Dev Test 启动失败"
+        assert "工作区数据库版本高于当前程序支持的版本" in message
+        assert "SchemaMigrationError" in message
+        assert str(paths.logs / APP_LOG_FILENAME) in message
+        assert shown == [(title, message)]
+
+        log_text = (paths.logs / APP_LOG_FILENAME).read_text(encoding="utf-8")
+        assert "Failed to initialize or present WieldDesktopShell" in log_text
+        assert "SchemaMigrationError" in log_text
+        assert "refusing to downgrade" in log_text
+
+        # In quiet test mode with no injected dialog handler, report_startup_error must never block on QMessageBox.
+        monkeypatch.setenv("WIELD_QUIET", "1")
+        generic_title, generic_message = lifecycle.report_startup_error(
+            RuntimeError("unexpected init failure"),
+            paths=paths,
+        )
+        assert generic_title == "WIELD Dev Test 启动失败"
+        assert "打开主工作台时发生异常" in generic_message
+        assert "unexpected init failure" in generic_message
+    finally:
+        close_app_logging()

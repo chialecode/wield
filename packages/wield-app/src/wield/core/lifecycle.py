@@ -22,19 +22,23 @@ from datetime import UTC, datetime
 import getpass
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import sys
 import time
 from typing import Any
 
-from wield.core.logging_setup import close_app_logging, configure_app_logging
+from wield.core.logging_setup import APP_LOG_FILENAME, close_app_logging, configure_app_logging
 from wield.core.paths import Channel, WieldPaths, atomic_write_text, resolve_paths
 from wield.version import __version__
 
 EXIT_OK = 0
+EXIT_ERROR = 1
 EXIT_BUSY = 3
 EXIT_PIPE_UNREACHABLE = 5
+
+_logger = logging.getLogger("wield.core.lifecycle")
 
 MAX_CONTROL_FRAME_BYTES = 65_536
 _ERROR_ALREADY_EXISTS = 183
@@ -981,6 +985,61 @@ def configure_qt_application_attributes() -> None:
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
 
 
+def format_startup_error(
+    exc: BaseException,
+    *,
+    display_name: str,
+    log_path: Path,
+) -> tuple[str, str]:
+    """Build a user-facing `(title, message)` for shell initialization failures."""
+    title = f"{display_name} 启动失败"
+    if type(exc).__name__ == "SchemaMigrationError":
+        guidance = (
+            "工作区数据库版本高于当前程序支持的版本，已为保护现有数据拒绝自动降级。\n"
+            "请升级至包含新数据库结构的版本后再启动（不会丢失已有字幕与术语库）。"
+        )
+    else:
+        guidance = "打开主工作台时发生异常，详情已写入应用日志。"
+    message = f"{guidance}\n\n错误类型：{type(exc).__name__}\n错误详情：{exc}\n日志文件：{log_path}"
+    return title, message
+
+
+def report_startup_error(
+    exc: BaseException,
+    *,
+    paths: WieldPaths,
+    display_name: str | None = None,
+    show_dialog: Callable[[str, str], None] | None = None,
+) -> tuple[str, str]:
+    """Write full traceback to `app.log`, flush handlers, and show a native error dialog interactively."""
+    resolved_name = display_name if display_name is not None else channel_display_name(paths.channel)
+    _logger.error(
+        "Failed to initialize or present WieldDesktopShell (channel=%s)",
+        paths.channel,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    for handler in list(logging.getLogger("wield").handlers):
+        try:
+            handler.flush()
+        except Exception:
+            pass
+    title, message = format_startup_error(
+        exc,
+        display_name=resolved_name,
+        log_path=paths.logs / APP_LOG_FILENAME,
+    )
+    if show_dialog is not None:
+        show_dialog(title, message)
+    elif not is_quiet_test_mode():
+        try:
+            from PySide6.QtWidgets import QMessageBox
+
+            QMessageBox.critical(None, title, message)
+        except Exception:
+            _logger.exception("Failed to display startup error dialog")
+    return title, message
+
+
 def run_gui_app(
     *,
     paths: WieldPaths,
@@ -1030,6 +1089,7 @@ def run_gui_app(
     app.setWindowIcon(icon)
 
     quitting = False
+    error_dialog_open = False
     shell_holder: dict[str, Any] = {}
     tray_holder: dict[str, Any] = {}
     server_holder: dict[str, ControlPipeServer] = {}
@@ -1063,9 +1123,31 @@ def run_gui_app(
         shell_holder["shell"] = shell
         return shell
 
-    def _present_window() -> None:
-        shell = _ensure_shell()
-        shell.present()
+    def _present_window() -> bool:
+        nonlocal error_dialog_open
+        try:
+            shell = _ensure_shell()
+            shell.present()
+            return True
+        except Exception as exc:
+            _record_window_open(False)
+            if error_dialog_open:
+                _logger.error(
+                    "Repeated failure while initializing WieldDesktopShell (channel=%s)",
+                    paths.channel,
+                    exc_info=(type(exc), exc, exc.__traceback__),
+                )
+                return False
+            error_dialog_open = True
+            try:
+                report_startup_error(
+                    exc,
+                    paths=paths,
+                    display_name=channel_display_name(paths.channel),
+                )
+            finally:
+                error_dialog_open = False
+            return False
 
     def _graceful_quit(*, for_update: bool = False) -> None:
         nonlocal quitting
@@ -1157,25 +1239,26 @@ def run_gui_app(
         version=effective_version,
         exec_path=exec_path,
     )
-    _record_window_open(not background)
-
-    if not background:
-        _present_window()
-    else:
-        # Gently pre-import `app_shell` after tray icon appears so first tray click pops open fast.
-        from PySide6.QtCore import QTimer
-
-        def _prewarm_shell_imports() -> None:
-            if quitting or "shell" in shell_holder:
-                return
-            try:
-                import wield.workbench.app_shell  # noqa: F401
-            except Exception:
-                pass
-
-        QTimer.singleShot(600, _prewarm_shell_imports)
+    _record_window_open(False)
 
     try:
+        if not background:
+            if not _present_window() and "tray" not in tray_holder:
+                return EXIT_ERROR
+        else:
+            # Gently pre-import `app_shell` after tray icon appears so first tray click pops open fast.
+            from PySide6.QtCore import QTimer
+
+            def _prewarm_shell_imports() -> None:
+                if quitting or "shell" in shell_holder:
+                    return
+                try:
+                    import wield.workbench.app_shell  # noqa: F401
+                except Exception:
+                    _logger.debug("Background app_shell import prewarm skipped", exc_info=True)
+
+            QTimer.singleShot(600, _prewarm_shell_imports)
+
         return int(app.exec())
     finally:
         if not quitting:
