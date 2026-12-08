@@ -702,6 +702,7 @@ QLabel#WieldStatusGateway[gatewayState="error"] {{
 }}
 
 QLabel#WieldStatusModel,
+QLabel#WieldStatusMetricLabel,
 QLabel#WieldStatusVramLabel {{
     font-family: {MONO_FONT_FAMILY};
     font-size: 12px;
@@ -709,11 +710,13 @@ QLabel#WieldStatusVramLabel {{
     background: transparent;
 }}
 
+QLabel#WieldStatusMetricLabel[metricLevel="warn"],
 QLabel#WieldStatusVramLabel[vramLevel="warn"] {{
     color: {t.status_warn};
     font-weight: 600;
 }}
 
+QLabel#WieldStatusMetricLabel[metricLevel="err"],
 QLabel#WieldStatusVramLabel[vramLevel="err"] {{
     color: {t.status_err};
     font-weight: 600;
@@ -786,21 +789,6 @@ QPushButton#WieldStatusJobsButton[hasActiveJobs="true"] {{
     color: {t.text_primary};
     border: none;
     font-weight: 600;
-}}
-
-QToolButton#WieldStatusPaneButton {{
-    background: transparent;
-    border: none;
-    border-radius: 5px;
-    padding: 1px;
-}}
-
-QToolButton#WieldStatusPaneButton:hover {{
-    background-color: {t.surface_hover};
-}}
-
-QToolButton#WieldStatusPaneButton:checked {{
-    background-color: {t.surface_selected};
 }}
 
 /* ---- Scrollbars, Menus & Tooltips ---- */

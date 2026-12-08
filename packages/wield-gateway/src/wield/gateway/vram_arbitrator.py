@@ -1291,6 +1291,7 @@ class VramArbitrator:
                 dedicated_used_mb=int(round(global_reading.used_mib)),
                 dedicated_free_mb=int(round(global_reading.free_mib)),
                 shared_used_mb=shared_mb,
+                gpu_util_percent=global_reading.gpu_util_percent,
                 wddm_safety_margin_mb=int(round(budget.wddm_safety_margin_mib)),
                 net_available_mb=int(round(budget.net_available_mib)),
                 process_memory=tuple(proc_map.values()),

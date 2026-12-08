@@ -16,6 +16,7 @@ from pathlib import Path
 import queue
 import socket
 import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -1232,3 +1233,39 @@ def test_component_env_streams_live_uv_progress_bytes_speed_and_prefers_torch(
     assert cpu_cmds and cpu_cmds[0][:6] == ["uv", "pip", "install", "--color", "never", "-v"]
     assert "--index-url" in cpu_cmds[0]
     assert any("正在下载 sherpa-onnx==2.0.3..." in ev.message for ev in cpu_events)
+
+
+def test_component_env_inspect_is_o1_without_recursive_venv_walk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`inspect_asset()` on an installed component env must NEVER walk thousands of venv files."""
+    paths = _make_paths(tmp_path)
+    dl = AssetDownloader(paths, privacy_lock=False)
+    torch_spec = dl.get_spec("asr-env-torch-cuda")
+    env_dir = dl.target_path_for(torch_spec)
+    env_dir.mkdir(parents=True, exist_ok=True)
+    (env_dir / "pyvenv.cfg").write_text("home = /fake\n", encoding="utf-8")
+    py_exe = env_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    py_exe.parent.mkdir(parents=True, exist_ok=True)
+    py_exe.write_bytes(b"PY")
+    (env_dir / ASSET_MARKER_FILENAME).write_text(
+        json.dumps({"asset_id": "asr-env-torch-cuda", "disk_bytes": 3_456_789_012}),
+        encoding="utf-8",
+    )
+
+    def _forbid_rglob(self: Path, pattern: str) -> object:
+        raise AssertionError(f"rglob({pattern!r}) must never be called during component_env inspect on {self}")
+
+    monkeypatch.setattr(Path, "rglob", _forbid_rglob)
+
+    inspected = dl.inspect_asset("asr-env-torch-cuda")
+    assert inspected.status == AssetInstallStatus.INSTALLED
+    assert inspected.downloaded_bytes == 3_456_789_012
+    assert inspected.total_bytes == 3_456_789_012
+
+    # Fallback cleanly to `spec.size_bytes` when legacy marker has no `disk_bytes`.
+    (env_dir / ASSET_MARKER_FILENAME).write_text(json.dumps({"asset_id": "asr-env-torch-cuda"}), encoding="utf-8")
+    inspected_legacy = dl.inspect_asset("asr-env-torch-cuda")
+    assert inspected_legacy.status == AssetInstallStatus.INSTALLED
+    assert inspected_legacy.downloaded_bytes == torch_spec.size_bytes

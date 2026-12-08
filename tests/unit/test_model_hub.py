@@ -38,6 +38,7 @@ from wield.media.asset_catalog import (
     sanitize_hf_repo_slug,
 )
 from wield.media.downloader import (
+    ASSET_MARKER_FILENAME,
     AssetDownloader,
     AssetDownloadError,
     OfflinePrivacyBlockedError,
@@ -2932,3 +2933,58 @@ def test_settings_center_ui_live_theme_switch_paths_asr_and_license_viewer(tmp_p
         "_gui_case_settings_center_live_theme_switch_paths_asr_and_license_viewer",
         tmp_path,
     )
+
+
+def test_model_hub_summary_never_blocks_on_sync_envs_directory_walk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`ModelHubController.summary()` must skip synchronous `envs/` walks and compute them asynchronously."""
+    import wield.tools.model_hub.controller as hub_ctrl_mod
+
+    paths = _make_paths(tmp_path)
+    env_dir = paths.envs / "asr-torch-cuda"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    (env_dir / "pyvenv.cfg").write_text("home = /fake\n", encoding="utf-8")
+    py_exe = env_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    py_exe.parent.mkdir(parents=True, exist_ok=True)
+    py_exe.write_bytes(b"PY" * 100)
+    (env_dir / ASSET_MARKER_FILENAME).write_text(
+        json.dumps({"asset_id": "asr-env-torch-cuda", "disk_bytes": 123_456}),
+        encoding="utf-8",
+    )
+    (env_dir / "extra_wheel.bin").write_bytes(b"X" * 4096)
+
+    real_dir_bytes = hub_ctrl_mod._directory_disk_bytes
+    walked_paths: list[Path] = []
+
+    def _spy_dir_bytes(
+        root: Path,
+        *,
+        max_entries: int = 50_000,
+        cancel_event: threading.Event | None = None,
+    ) -> int:
+        walked_paths.append(root.resolve())
+        return real_dir_bytes(root, max_entries=max_entries, cancel_event=cancel_event)
+
+    monkeypatch.setattr(hub_ctrl_mod, "_directory_disk_bytes", _spy_dir_bytes)
+
+    controller = ModelHubController(paths)
+    snap = controller.summary()
+    envs_resolved = paths.envs.resolve()
+    assert envs_resolved not in walked_paths, "Startup & summary() must never synchronously walk envs/"
+    assert snap.envs_bytes == 123_456
+
+    # Trigger async background refresh -> updates exact on-disk envs_bytes cleanly.
+    controller.schedule_disk_usage_refresh()
+    assert controller.wait_for_idle(timeout=5.0) is True
+    assert envs_resolved in walked_paths
+    snap_after = controller.summary()
+    assert snap_after.envs_bytes > 4096
+
+    # cancel_all() sets scan cancellation cleanly and wait_for_idle() returns immediately.
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    assert real_dir_bytes(env_dir, cancel_event=cancel_ev) == 0
+    controller.cancel_all()
+    assert controller.wait_for_idle(timeout=2.0) is True

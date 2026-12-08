@@ -417,7 +417,25 @@ def test_status_bar_privacy_lock_vram_guardrail_and_sse_events(qapp) -> None:
     assert win.is_privacy_lock_enabled() is False
     assert win._privacy_badge.isVisibleTo(win) is False
 
-    # VRAM green -> yellow (Sysmem overflow) -> red -> CPU fallback
+    # Bottom-right redundant pane layout buttons are removed (titlebar owns layout toggles).
+    from PySide6.QtWidgets import QToolButton
+
+    status_pane_btns = win.status_bar.findChildren(QToolButton, "WieldStatusPaneButton")
+    assert status_pane_btns == []
+
+    # Live CPU & RAM metrics replace fixed compute-mode labels (never display "CPU 模式").
+    assert "CPU 模式" not in win.status_bar.vram_label.text()
+    win.status_bar.set_system_metrics(24.6, 18.4, 64.0, mem_percent=28.8)
+    assert win.status_bar.cpu_label.text() == "CPU 25%"
+    assert win.status_bar.cpu_label.property("metricLevel") == "ok"
+    assert win.status_bar.mem_label.text() == "内存 18.4/64.0G"
+    assert win.status_bar.mem_label.property("metricLevel") == "ok"
+
+    win.status_bar.set_system_metrics(95.0, 59.2, 64.0, mem_percent=92.5)
+    assert win.status_bar.cpu_label.property("metricLevel") == "err"
+    assert win.status_bar.mem_label.property("metricLevel") == "err"
+
+    # GPU utilization + VRAM green -> yellow (Sysmem overflow) -> red -> discrete GPU absent fallback
     win.apply_gateway_event(
         GatewayEvent(
             event_type=GatewayEventKind.VRAM_UPDATED,
@@ -429,14 +447,17 @@ def test_status_bar_privacy_lock_vram_guardrail_and_sse_events(qapp) -> None:
                 dedicated_total_mb=12288,
                 shared_used_mb=64,
                 active_slots=("SenseVoiceSmall",),
+                gpu_util_percent=41,
             ),
         )
     )
     assert win.status_bar.vram_bar.property("vramLevel") == "ok"
-    assert "[正常]" in win.status_bar.vram_label.text()
+    assert win.status_bar.vram_bar.isVisibleTo(win) is True
+    assert "GPU 41% · 2.0/12.0G" in win.status_bar.vram_label.text()
+    assert "CPU 模式" not in win.status_bar.vram_label.text()
     assert "SenseVoiceSmall" in win.status_bar.model_label.text()
 
-    win.status_bar.set_vram_usage(4096, 12288, shared_used_mb=1024)
+    win.status_bar.set_vram_usage(4096, 12288, shared_used_mb=1024, gpu_util_percent=65)
     assert win.status_bar.vram_bar.property("vramLevel") == "warn"
     assert "[偏高]" in win.status_bar.vram_label.text()
     assert "Sysmem" in win.status_bar.vram_label.text()
@@ -445,8 +466,10 @@ def test_status_bar_privacy_lock_vram_guardrail_and_sse_events(qapp) -> None:
     assert win.status_bar.vram_bar.property("vramLevel") == "err"
     assert "[紧张]" in win.status_bar.vram_label.text()
 
-    win.status_bar.set_vram_usage(0, 0)
-    assert "CPU" in win.status_bar.vram_label.text()
+    win.status_bar.set_vram_usage(0, 0, gpu_available=False)
+    assert "GPU 无独显" in win.status_bar.vram_label.text()
+    assert "CPU 模式" not in win.status_bar.vram_label.text()
+    assert win.status_bar.vram_bar.isVisibleTo(win) is False
 
     # Slot & ASR job count sync
     win.apply_gateway_event(
