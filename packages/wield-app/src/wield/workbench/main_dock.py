@@ -129,6 +129,7 @@ class MainDockWindow(WieldFramelessChrome):
         backdrop: BackdropKind = "mica_alt",
         hide_on_close: bool = False,
         show_standalone_actions: bool = False,
+        inherit_app_stylesheet: bool = False,
         window_title_prefix: str = "WIELD",
         parent: QWidget | None = None,
     ) -> None:
@@ -138,6 +139,7 @@ class MainDockWindow(WieldFramelessChrome):
             backdrop=backdrop,
             titlebar_height=TITLEBAR_HEIGHT,
             hide_on_close=hide_on_close,
+            inherit_app_stylesheet=inherit_app_stylesheet,
             parent=parent,
         )
         self._show_standalone_actions = bool(show_standalone_actions)

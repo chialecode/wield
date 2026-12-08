@@ -246,6 +246,10 @@ class WindowsChromeBackend:
     def is_windows_11(self) -> bool:
         return self._bindings is not None and self._build_number >= WIN11_MIN_BUILD
 
+    @property
+    def windows_build(self) -> int:
+        return self._build_number
+
     def is_valid_window(self, hwnd: int) -> bool:
         if self._bindings is None or hwnd <= 0:
             return False

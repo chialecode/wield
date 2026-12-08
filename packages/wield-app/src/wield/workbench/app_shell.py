@@ -45,7 +45,7 @@ from wield.core.logging_setup import configure_app_logging
 from wield.core.media_store import MediaStore
 from wield.core.paths import WieldPaths
 from wield.media.mpv_backend import MpvSubprocessPlayer
-from wield.platform import BackdropKind, WindowChromeBackend
+from wield.platform import BackdropKind, WindowChromeBackend, create_window_chrome_backend
 from wield.sdk.events import (
     GatewayEvent,
     GatewayEventKind,
@@ -81,6 +81,7 @@ from wield.tools.subtitle_studio.controller import (
 from wield.tools.subtitle_studio.module import SubtitleStudioModule
 from wield.tools.task_queue.controller import TaskQueueActions, TaskQueueItem
 from wield.tools.task_queue.module import TaskQueueModule
+from wield.ui_kit.frameless import predict_system_backdrop
 from wield.ui_kit.theme import WieldTheme
 from wield.workbench.main_dock import MainDockWindow
 
@@ -161,22 +162,27 @@ class WieldDesktopShell(QObject):
         self._media_store = MediaStore(self._base_paths.workspace / "workspace.db")
         self._glossary_store = GlossaryStore(self._base_paths.workspace / "workspace.db")
 
+        effective_chrome_backend = chrome_backend if chrome_backend is not None else create_window_chrome_backend()
+        expected_backdrop = predict_system_backdrop(effective_chrome_backend, backdrop)
         self._theme = WieldTheme(
             mode=self._config.theme,
             use_system_accent=bool(self._config.follow_system_accent),
-            chrome_backend=chrome_backend,
+            backdrop_enabled=expected_backdrop,
+            chrome_backend=effective_chrome_backend,
             parent=self,
         )
         app_inst = QApplication.instance()
+        has_app_stylesheet = isinstance(app_inst, QApplication)
         if isinstance(app_inst, QApplication):
             self._theme.apply_to_application(app_inst)
 
         display_name = channel_display_name(self._base_paths.channel)
         self._main_dock = MainDockWindow(
             theme=self._theme,
-            chrome_backend=chrome_backend,
+            chrome_backend=effective_chrome_backend,
             backdrop=backdrop,
             hide_on_close=hide_on_close,
+            inherit_app_stylesheet=has_app_stylesheet,
             window_title_prefix=display_name,
         )
         if icon is not None:
