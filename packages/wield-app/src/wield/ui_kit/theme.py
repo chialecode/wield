@@ -11,7 +11,7 @@ from collections.abc import Mapping
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPalette
-from PySide6.QtWidgets import QApplication, QStyleFactory
+from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle, QStyleFactory
 
 from wield.platform import WindowChromeBackend, create_window_chrome_backend
 from wield.ui_kit.icons import clear_icon_cache
@@ -49,6 +49,34 @@ __all__ = [
     "relative_luminance",
     "temper_system_accent",
 ]
+
+
+_APP_APPLIED_STYLE_PROP = "_wield_applied_qt_style"
+
+
+def _effective_style_name(style: QStyle | None) -> str:
+    """Resolve underlying Qt style name even when wrapped in `QProxyStyle` or `QStyleSheetStyle`."""
+    seen: set[int] = set()
+    cur: QStyle | None = style
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        name = cur.objectName().strip().lower()
+        if name:
+            return name
+        if isinstance(cur, QProxyStyle):
+            base = cur.baseStyle()
+            if base is not None and id(base) not in seen:
+                cur = base
+                continue
+        child_style = next(
+            (child for child in cur.children() if isinstance(child, QStyle) and id(child) not in seen),
+            None,
+        )
+        if child_style is not None:
+            cur = child_style
+            continue
+        break
+    return ""
 
 
 def _build_qt_palette(tokens: WieldColorTokens) -> QPalette:
@@ -247,12 +275,25 @@ class WieldTheme(QObject):
     def apply_to_application(self, app: QApplication) -> str:
         """Configure Qt style (`windows11` on Win11, `Fusion` fallback), color scheme, palette, and QSS."""
         available = {k.lower(): k for k in QStyleFactory.keys()}
+        desired_style: str | None = None
         if self._chrome_backend.is_windows_11 and "windows11" in available:
-            app.setStyle(available["windows11"])
+            desired_style = available["windows11"]
         elif "fusion" in available:
-            app.setStyle(available["fusion"])
+            desired_style = available["fusion"]
+        if desired_style is not None:
+            desired_lower = desired_style.lower()
+            current_name = _effective_style_name(app.style())
+            recorded_name = str(app.property(_APP_APPLIED_STYLE_PROP) or "").lower()
+            already_applied = current_name == desired_lower or (current_name == "" and recorded_name == desired_lower)
+            if not already_applied:
+                app.setStyle(desired_style)
+            if recorded_name != desired_lower:
+                app.setProperty(_APP_APPLIED_STYLE_PROP, desired_lower)
 
         self._sync_qt_color_scheme(self._mode)
-        app.setPalette(_build_qt_palette(self._tokens))
-        app.setStyleSheet(self._compiled_qss)
+        palette = _build_qt_palette(self._tokens)
+        if app.palette() != palette:
+            app.setPalette(palette)
+        if app.styleSheet() != self._compiled_qss:
+            app.setStyleSheet(self._compiled_qss)
         return self._compiled_qss
