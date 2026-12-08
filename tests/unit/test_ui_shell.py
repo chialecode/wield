@@ -915,3 +915,120 @@ def test_accessibility_names_hit_targets_and_theme_hot_switch(qapp) -> None:
 
     win.close()
     win.deleteLater()
+
+
+@pytest.mark.gui
+def test_win11_predicted_backdrop_avoids_show_event_theme_rebuild_and_falls_back_cleanly(qapp) -> None:
+    from PySide6.QtCore import Qt
+
+    from wield.platform import ChromeApplyResult
+    from wield.ui_kit.frameless import predict_system_backdrop
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench import MainDockWindow
+
+    class _FakeWin11Backend(NullWindowChromeBackend):
+        def __init__(self, *, build: int = 26100, high_contrast: bool = False, fail_backdrop: bool = False) -> None:
+            self._build = build
+            self._hc = high_contrast
+            self._fail_backdrop = fail_backdrop
+
+        @property
+        def is_supported(self) -> bool:
+            return True
+
+        @property
+        def is_windows_11(self) -> bool:
+            return self._build >= 22000
+
+        @property
+        def windows_build(self) -> int:
+            return self._build
+
+        def is_high_contrast(self) -> bool:
+            return self._hc
+
+        def is_valid_window(self, hwnd: int) -> bool:
+            return hwnd > 0
+
+        def apply_window_chrome(
+            self,
+            hwnd: int,
+            *,
+            dark: bool,
+            backdrop: str = "mica_alt",
+            rounded_corners: bool = True,
+        ) -> ChromeApplyResult:
+            applied_kind = "none" if self._fail_backdrop or self._build < 22621 else backdrop
+            return ChromeApplyResult(
+                applied=True,
+                backdrop_applied=applied_kind,  # type: ignore[arg-type]
+                rounded_corners=rounded_corners,
+                dark_mode=dark,
+                frame_extended=True,
+                windows_build=self._build,
+            )
+
+    # Pure prediction checks across OS builds and accessibility modes
+    assert predict_system_backdrop(_FakeWin11Backend(build=26100), "mica_alt") is True
+    assert predict_system_backdrop(_FakeWin11Backend(build=22621), "mica") is True
+    assert predict_system_backdrop(_FakeWin11Backend(build=22000), "mica_alt") is False
+    assert predict_system_backdrop(_FakeWin11Backend(build=19045), "mica_alt") is False
+    assert predict_system_backdrop(_FakeWin11Backend(build=26100, high_contrast=True), "mica_alt") is False
+    assert predict_system_backdrop(_FakeWin11Backend(build=26100), "none") is False
+    assert predict_system_backdrop(NullWindowChromeBackend(), "mica_alt") is False
+
+    # Happy path: Win11 22H2+ Mica Alt matches predicted backdrop -> ZERO theme_changed rebuild inside showEvent!
+    win11_ok = _FakeWin11Backend(build=26100)
+    theme_ok = WieldTheme(
+        mode="dark",
+        use_system_accent=False,
+        backdrop_enabled=predict_system_backdrop(win11_ok, "mica_alt"),
+        chrome_backend=win11_ok,
+    )
+    theme_ok.apply_to_application(qapp)
+    theme_changes: list[str] = []
+    theme_ok.theme_changed.connect(theme_changes.append)
+
+    win_ok = MainDockWindow(
+        theme=theme_ok,
+        chrome_backend=win11_ok,
+        backdrop="mica_alt",
+        inherit_app_stylesheet=True,
+    )
+    assert win_ok.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is True
+    assert win_ok.property("backdropActive") is True
+    assert win_ok.styleSheet() == ""
+    win_ok.show()
+    qapp.processEvents()
+    assert theme_changes == [], "Win11 showEvent must not trigger full theme/style rebuild when backdrop matches"
+    assert win_ok.chrome_result.backdrop_applied == "mica_alt"
+    assert win_ok.property("backdropActive") is True
+    win_ok.close()
+    win_ok.deleteLater()
+
+    # Fallback path: if DWM unexpectedly refuses backdrop at runtime, window cleanly reverts to opaque solid surface.
+    win11_fail = _FakeWin11Backend(build=26100, fail_backdrop=True)
+    theme_fail = WieldTheme(
+        mode="dark",
+        use_system_accent=False,
+        backdrop_enabled=predict_system_backdrop(win11_fail, "mica_alt"),
+        chrome_backend=win11_fail,
+    )
+    theme_fail.apply_to_application(qapp)
+    fail_changes: list[str] = []
+    theme_fail.theme_changed.connect(fail_changes.append)
+
+    win_fail = MainDockWindow(
+        theme=theme_fail,
+        chrome_backend=win11_fail,
+        backdrop="mica_alt",
+        inherit_app_stylesheet=True,
+    )
+    win_fail.show()
+    qapp.processEvents()
+    assert win_fail.property("backdropActive") is False
+    assert win_fail.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is False
+    assert theme_fail.backdrop_enabled is False
+    assert len(fail_changes) == 1
+    win_fail.close()
+    win_fail.deleteLater()

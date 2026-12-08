@@ -51,6 +51,9 @@ __all__ = [
 ]
 
 
+_APP_APPLIED_STYLE_PROP = "_wield_applied_qt_style"
+
+
 def _build_qt_palette(tokens: WieldColorTokens) -> QPalette:
     palette = QPalette()
     bg = QColor(tokens.surface_solid_backdrop)
@@ -247,12 +250,26 @@ class WieldTheme(QObject):
     def apply_to_application(self, app: QApplication) -> str:
         """Configure Qt style (`windows11` on Win11, `Fusion` fallback), color scheme, palette, and QSS."""
         available = {k.lower(): k for k in QStyleFactory.keys()}
+        desired_style: str | None = None
         if self._chrome_backend.is_windows_11 and "windows11" in available:
-            app.setStyle(available["windows11"])
+            desired_style = available["windows11"]
         elif "fusion" in available:
-            app.setStyle(available["fusion"])
+            desired_style = available["fusion"]
+        if desired_style is not None:
+            desired_lower = desired_style.lower()
+            current_style = app.style()
+            current_name = current_style.objectName().lower() if current_style is not None else ""
+            recorded_name = str(app.property(_APP_APPLIED_STYLE_PROP) or "").lower()
+            already_applied = current_name == desired_lower or (current_name == "" and recorded_name == desired_lower)
+            if not already_applied:
+                app.setStyle(desired_style)
+            if recorded_name != desired_lower:
+                app.setProperty(_APP_APPLIED_STYLE_PROP, desired_lower)
 
         self._sync_qt_color_scheme(self._mode)
-        app.setPalette(_build_qt_palette(self._tokens))
-        app.setStyleSheet(self._compiled_qss)
+        palette = _build_qt_palette(self._tokens)
+        if app.palette() != palette:
+            app.setPalette(palette)
+        if app.styleSheet() != self._compiled_qss:
+            app.setStyleSheet(self._compiled_qss)
         return self._compiled_qss

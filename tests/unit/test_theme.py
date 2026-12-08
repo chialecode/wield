@@ -461,3 +461,53 @@ def test_tinted_svg_icon_engine_renders_all_required_icons_and_caches_by_dpr(qap
     pm = icon.pixmap(QSize(16, 16), QIcon.Mode.Normal, QIcon.State.Off)
     assert not pm.isNull()
     assert pm.width() == 32
+
+
+@pytest.mark.gui
+def test_apply_to_application_skips_redundant_set_style_and_qss_reapply(qapp, monkeypatch: pytest.MonkeyPatch) -> None:
+    from PySide6.QtWidgets import QApplication, QStyleFactory
+
+    from wield.ui_kit.theme import WieldTheme
+
+    backend = _StubChromeBackend(accent_hex="#0078D4", win11=True)
+    theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=backend)
+    theme.apply_to_application(qapp)
+
+    set_style_calls: list[object] = []
+    set_qss_calls: list[str] = []
+    orig_set_style = QApplication.setStyle
+    orig_set_qss = qapp.setStyleSheet
+
+    def _spy_set_style(style_arg: object) -> object:
+        set_style_calls.append(style_arg)
+        return orig_set_style(style_arg)  # type: ignore[arg-type]
+
+    def _spy_set_qss(qss: str) -> None:
+        set_qss_calls.append(qss)
+        orig_set_qss(qss)
+
+    monkeypatch.setattr(QApplication, "setStyle", staticmethod(_spy_set_style))
+    monkeypatch.setattr(qapp, "setStyleSheet", _spy_set_qss)
+
+    # Identical re-application must skip both app.setStyle() and app.setStyleSheet()
+    # even though Qt's QStyleSheetStyle proxy clears app.style().objectName().
+    theme.apply_to_application(qapp)
+    assert set_style_calls == []
+    assert set_qss_calls == []
+
+    # Switching Light <-> Dark updates QSS once per mode change without re-running app.setStyle()!
+    theme.set_mode("light", app=qapp)
+    assert set_style_calls == []
+    assert len(set_qss_calls) == 1
+
+    theme.set_mode("dark", app=qapp)
+    assert set_style_calls == []
+    assert len(set_qss_calls) == 2
+
+    # Switching to a backend requesting a genuinely different available style still applies it cleanly.
+    available = {k.lower() for k in QStyleFactory.keys()}
+    if "windows11" in available and "fusion" in available:
+        win10_theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=_StubChromeBackend(win11=False))
+        win10_theme.apply_to_application(qapp)
+        assert len(set_style_calls) == 1
+        assert str(set_style_calls[0]).lower() == "fusion"

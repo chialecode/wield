@@ -1045,7 +1045,7 @@ def run_gui_app(
         except OSError:
             pass
 
-    def _ensure_shell() -> Any:
+    def _ensure_shell(*, auto_start_gateway: bool = False) -> Any:
         existing = shell_holder.get("shell")
         if existing is not None:
             return existing
@@ -1058,14 +1058,15 @@ def run_gui_app(
             icon=icon,
             hide_on_close=True,
             on_window_state_change=_record_window_open,
-            auto_start_gateway=True,
+            auto_start_gateway=auto_start_gateway,
         )
         shell_holder["shell"] = shell
         return shell
 
     def _present_window() -> None:
-        shell = _ensure_shell()
+        shell = _ensure_shell(auto_start_gateway=False)
         shell.present()
+        shell.start_gateway_bootstrap()
 
     def _graceful_quit(*, for_update: bool = False) -> None:
         nonlocal quitting
@@ -1162,8 +1163,17 @@ def run_gui_app(
     if not background:
         _present_window()
     else:
-        # Gently pre-import `app_shell` after tray icon appears so first tray click pops open fast.
+        # Gently pre-import `app_shell` and pre-build the hidden shell (without starting L1 Gateway)
+        # after tray icon appears so first tray click pops open in ~1 frame (~45ms).
         from PySide6.QtCore import QTimer
+
+        def _prewarm_shell_hidden() -> None:
+            if quitting or "shell" in shell_holder:
+                return
+            try:
+                _ensure_shell(auto_start_gateway=False)
+            except Exception:
+                pass
 
         def _prewarm_shell_imports() -> None:
             if quitting or "shell" in shell_holder:
@@ -1171,7 +1181,9 @@ def run_gui_app(
             try:
                 import wield.workbench.app_shell  # noqa: F401
             except Exception:
-                pass
+                return
+            if not quitting and "shell" not in shell_holder:
+                QTimer.singleShot(600, _prewarm_shell_hidden)
 
         QTimer.singleShot(600, _prewarm_shell_imports)
 
