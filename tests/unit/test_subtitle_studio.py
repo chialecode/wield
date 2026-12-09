@@ -171,7 +171,7 @@ def test_subtitle_studio_architecture_zero_hex_zero_webview_and_pep420_namespace
     assert not tools_init.exists(), "wield/tools/__init__.py must not exist (PEP 420 namespace isolation)"
 
     py_files = sorted(STUDIO_PKG_DIR.glob("*.py"))
-    assert len(py_files) == 8
+    assert len(py_files) == 9
 
     forbidden_mods = {
         "ctypes",
@@ -793,6 +793,7 @@ def test_dependency_readiness_supports_all_9_asr_engines_and_custom_hf_models(tm
         assert req_true.model_id == "qwen3-asr-1.7b-hf"
         assert req_true.use_forced_aligner is True
 
+        ctrl_true.cancel_active_transcription()
         ctrl_true._config.asr.use_forced_aligner = False
         assert ctrl_true.start_transcription(vid_key, start_sse=False) is not None
         req_false = fake_gw.submitted[-1][0]
@@ -811,6 +812,7 @@ def test_dependency_readiness_supports_all_9_asr_engines_and_custom_hf_models(tm
         assert ctrl_true.asr_prompt == "千早爱音、高松灯、羊宫妃那"
         assert option_events[-1] == ("ja", "千早爱音、高松灯、羊宫妃那")
 
+        ctrl_true.cancel_active_transcription()
         assert ctrl_true.start_transcription(vid_key, start_sse=False) is not None
         req_ja = fake_gw.submitted[-1][0]
         assert req_ja.language == "ja"

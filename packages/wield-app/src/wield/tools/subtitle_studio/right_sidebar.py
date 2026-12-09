@@ -504,6 +504,7 @@ class SubtitleRightSidebar(QWidget):
     segment_clicked = Signal(object)  # TranscriptSegment
     search_query_requested = Signal(str)
     search_hit_clicked = Signal(object)  # SubtitleSearchHit
+    manage_queue_requested = Signal()
 
     def __init__(
         self,
@@ -624,9 +625,21 @@ class SubtitleRightSidebar(QWidget):
         prog_layout.setContentsMargins(8, 6, 8, 6)
         prog_layout.setSpacing(4)
 
+        prog_header = QHBoxLayout()
+        prog_header.setContentsMargins(0, 0, 0, 0)
+        prog_header.setSpacing(6)
         self._progress_label = QLabel("正在进行本地 AI 字幕识别...", self._progress_box)
         self._progress_label.setObjectName("WieldMonoText")
-        prog_layout.addWidget(self._progress_label)
+        prog_header.addWidget(self._progress_label, 1)
+
+        self._manage_queue_btn = QPushButton("管理队列", self._progress_box)
+        self._manage_queue_btn.setObjectName("SubtitleQueueLinkButton")
+        self._manage_queue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._manage_queue_btn.setAccessibleName("打开任务队列管理页")
+        self._manage_queue_btn.setToolTip("前往任务队列页查看、调整顺序或取消排队任务")
+        self._manage_queue_btn.clicked.connect(self.manage_queue_requested.emit)
+        prog_header.addWidget(self._manage_queue_btn, 0)
+        prog_layout.addLayout(prog_header)
 
         self._progress_bar = QProgressBar(self._progress_box)
         self._progress_bar.setObjectName("SubtitleAsrProgressBar")
@@ -951,12 +964,13 @@ class SubtitleRightSidebar(QWidget):
             self.detach_follow_play()
 
     def update_asr_state(self, state: AsrStateSnapshot) -> None:
-        self._progress_box.setVisible(state.active)
-        if state.active:
-            pct = max(0, min(100, int(round(state.progress_ratio * 100))))
+        show_box = bool(state.active or state.queue_length > 0)
+        self._progress_box.setVisible(show_box)
+        if show_box:
+            pct = max(0, min(100, int(round(state.progress_ratio * 100)))) if state.active else 0
             self._progress_bar.setValue(pct)
             queue_note = f" · 队列剩余 {state.queue_length}" if state.queue_length > 0 else ""
-            text = state.status_text or f"正在识别... {pct}%"
+            text = state.status_text or (f"正在识别... {pct}%" if state.active else "等待任务排队中")
             self._progress_label.setText(f"{text}{queue_note}")
 
     def _on_timeline_filter_changed(self, text: str) -> None:

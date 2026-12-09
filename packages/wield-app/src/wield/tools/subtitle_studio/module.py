@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable
 import os
 from pathlib import Path
+from typing import Literal
 
 from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication
-from PySide6.QtWidgets import QFileDialog, QWidget
+from PySide6.QtWidgets import QFileDialog, QMessageBox, QWidget
 
 from wield.core.config import ConfigManager, WieldConfig
 from wield.core.glossary_store import GlossaryStore
@@ -20,7 +21,9 @@ from wield.sdk.media_types import (
     PlaybackSnapshot,
     SubtitleSearchHit,
     TranscriptSegment,
+    TranscriptStatus,
 )
+from wield.tools.subtitle_studio.cache_dialog import SubtitleCacheManagerDialog
 from wield.tools.subtitle_studio.control_bar import SubtitleControlBar
 from wield.tools.subtitle_studio.controller import (
     AsrGatewayClient,
@@ -462,6 +465,34 @@ QPushButton#SubtitleFollowButton:hover {{
     background-color: {t.surface_hover};
 }}
 
+QPushButton#SubtitleActiveFilterPill {{
+    background-color: {t.surface_selected};
+    color: {t.accent_primary};
+    border: none;
+    border-radius: 10px;
+    padding: 1px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+QPushButton#SubtitleActiveFilterPill:hover {{
+    background-color: {t.surface_hover};
+}}
+
+QPushButton#SubtitleQueueLinkButton {{
+    background-color: transparent;
+    color: {t.accent_primary};
+    border: none;
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+QPushButton#SubtitleQueueLinkButton:hover {{
+    background-color: {t.surface_hover};
+}}
+
 QFrame#SubtitleProgressBox {{
     background-color: {t.surface_subtle};
     border: none;
@@ -479,6 +510,9 @@ QProgressBar#SubtitleAsrProgressBar::chunk {{
     border-radius: 3px;
 }}
 """
+
+
+BatchOverwriteChoice = Literal["skip", "overwrite", "cancel"]
 
 
 class _ControllerSignalBridge(QObject):
@@ -518,6 +552,9 @@ class SubtitleStudioModule(QObject):
         reveal_file_handler: Callable[[Path], bool] | None = None,
         open_folder_handler: Callable[[Path], bool] | None = None,
         copy_path_handler: Callable[[str], None] | None = None,
+        confirm_overwrite_handler: Callable[[MediaFileEntry], bool] | None = None,
+        confirm_batch_overwrite_handler: Callable[[int, int], BatchOverwriteChoice] | None = None,
+        confirm_cache_action_handler: Callable[[str, str], bool] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -525,6 +562,9 @@ class SubtitleStudioModule(QObject):
         self._reveal_file_handler = reveal_file_handler
         self._open_folder_handler = open_folder_handler
         self._copy_path_handler = copy_path_handler
+        self._confirm_overwrite_handler = confirm_overwrite_handler
+        self._confirm_batch_overwrite_handler = confirm_batch_overwrite_handler
+        self._confirm_cache_action_handler = confirm_cache_action_handler
         self._controller = (
             controller
             if controller is not None
@@ -625,6 +665,9 @@ class SubtitleStudioModule(QObject):
         self._left_sidebar.transcribe_single_requested.connect(self._on_transcribe_single)
         self._left_sidebar.batch_transcribe_requested.connect(self._on_enqueue_batch)
         self._left_sidebar.enqueue_selected_requested.connect(self._on_enqueue_batch)
+        self._left_sidebar.clear_transcript_requested.connect(self._on_clear_transcript_requested)
+        self._left_sidebar.remove_media_entry_requested.connect(self._on_remove_media_entry_requested)
+        self._left_sidebar.manage_cache_requested.connect(self.open_cache_manager)
 
         # Player panel shortcuts & missing mpv CTA
         self._player_panel.open_module_requested.connect(self.open_module_requested.emit)
@@ -655,6 +698,7 @@ class SubtitleStudioModule(QObject):
         self._right_sidebar.segment_clicked.connect(self._on_subtitle_segment_clicked)
         self._right_sidebar.search_query_requested.connect(self._on_cross_search_requested)
         self._right_sidebar.search_hit_clicked.connect(self._on_search_hit_clicked)
+        self._right_sidebar.manage_queue_requested.connect(lambda: self.open_module_requested.emit("task_queue"))
 
     # ------------------------------------------------------------------
     # Public Facade Operations & Host Registration
@@ -872,6 +916,11 @@ class SubtitleStudioModule(QObject):
         cur = self._controller.current_media
         if cur is not None:
             self._player_panel.set_media_entry(cur)
+        else:
+            self._left_sidebar.set_active_media_key(None)
+            self._right_sidebar.set_segments([])
+            self._player_panel.set_active_caption(None)
+            self.refresh_glossaries()
 
     def _on_media_loaded(self, entry_obj: object, _path_obj: object, segments_obj: object) -> None:
         if not isinstance(entry_obj, MediaFileEntry):
@@ -934,20 +983,197 @@ class SubtitleStudioModule(QObject):
         )
         self._player_panel.set_notice(message, show_model_hub_button=needs_hub, show_logs_button=True)
 
-    def _on_start_current_transcription(self) -> None:
+    def _confirm_overwrite_existing_subtitles(self, entry: MediaFileEntry) -> bool:
+        """Ask before wiping existing subtitles on a single recording (default = Cancel)."""
+        if self._confirm_overwrite_handler is not None:
+            return bool(self._confirm_overwrite_handler(entry))
+        if (
+            os.environ.get("WIELD_QUIET", "").strip() == "1"
+            or os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+        ):
+            return False
+        box = QMessageBox(self._player_panel)
+        box.setWindowTitle("重新识别字幕确认")
+        count_text = f"已有 {entry.segment_count} 条字幕" if entry.segment_count > 0 else "已有识别记录"
+        box.setText(f"「{entry.display_name}」{count_text}。\n重新识别将清空并覆盖原有字幕内容，是否继续？")
+        box.setIcon(QMessageBox.Icon.Question)
+        confirm_btn = box.addButton("覆盖并重新识别", QMessageBox.ButtonRole.AcceptRole)
+        cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_btn)
+        box.setEscapeButton(cancel_btn)
+        box.exec()
+        return box.clickedButton() is confirm_btn
+
+    def _confirm_batch_overwrite(self, total_count: int, completed_count: int) -> BatchOverwriteChoice:
+        """Ask how to handle already-transcribed recordings in a batch enqueue request."""
+        if self._confirm_batch_overwrite_handler is not None:
+            return self._confirm_batch_overwrite_handler(total_count, completed_count)
+        if (
+            os.environ.get("WIELD_QUIET", "").strip() == "1"
+            or os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+        ):
+            return "skip" if completed_count < total_count else "cancel"
+        box = QMessageBox(self._player_panel)
+        box.setWindowTitle("批量识别覆盖确认")
+        box.setIcon(QMessageBox.Icon.Question)
+        uncompleted = max(0, total_count - completed_count)
+        if uncompleted > 0:
+            box.setText(
+                f"本次选择了 {total_count} 个录播，其中 {completed_count} 个已有字幕。\n"
+                "重新识别会覆盖原有字幕，请选择处理方式："
+            )
+            skip_btn = box.addButton(f"仅识别未完成项（跳过 {completed_count} 个）", QMessageBox.ButtonRole.AcceptRole)
+            overwrite_btn = box.addButton("全部覆盖重新识别", QMessageBox.ButtonRole.DestructiveRole)
+            cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(skip_btn)
+            box.setEscapeButton(cancel_btn)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is skip_btn:
+                return "skip"
+            if clicked is overwrite_btn:
+                return "overwrite"
+            return "cancel"
+
+        box.setText(f"选中的 {completed_count} 个录播均已有字幕。\n重新识别将覆盖原有字幕内容，是否全部加入队列？")
+        overwrite_btn = box.addButton("全部覆盖重新识别", QMessageBox.ButtonRole.AcceptRole)
+        cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_btn)
+        box.setEscapeButton(cancel_btn)
+        box.exec()
+        return "overwrite" if box.clickedButton() is overwrite_btn else "cancel"
+
+    def _confirm_cache_action(self, title: str, message: str) -> bool:
+        if self._confirm_cache_action_handler is not None:
+            return bool(self._confirm_cache_action_handler(title, message))
+        if (
+            os.environ.get("WIELD_QUIET", "").strip() == "1"
+            or os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+        ):
+            return True
+        box = QMessageBox(self._player_panel)
+        box.setWindowTitle(title)
+        box.setText(message)
+        box.setIcon(QMessageBox.Icon.Warning)
+        confirm_btn = box.addButton("确认清理", QMessageBox.ButtonRole.AcceptRole)
+        cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_btn)
+        box.setEscapeButton(cancel_btn)
+        box.exec()
+        return box.clickedButton() is confirm_btn
+
+    def _start_or_enqueue_single_guarded(self, media_key: str | None) -> bool:
+        target_key = media_key if media_key is not None else self._controller.current_media_key
+        if not target_key:
+            self._controller.start_transcription(None)
+            return False
+        if self._controller.is_media_actively_transcribing(target_key):
+            self._player_panel.set_notice("该录播正在识别中，可在「任务队列」查看进度。")
+            return False
+        entry = self._controller.media_store.get_media_file(target_key)
+        if self._controller.is_media_queued(target_key):
+            name = entry.display_name if entry is not None else target_key
+            self._player_panel.set_notice(f"「{name}」已在任务队列中等待，可在「任务队列」调整顺序。")
+            return False
+        if entry is not None and (entry.segment_count > 0 or entry.transcript_status == TranscriptStatus.COMPLETED):
+            if not self._confirm_overwrite_existing_subtitles(entry):
+                self._player_panel.set_notice("已取消重新识别，保留原有字幕。")
+                return False
         self._player_panel.clear_notice()
-        self._controller.start_transcription()
+        # Re-read live ASR active state AFTER the modal confirmation dialog closes.
+        if self._controller.asr_state.active:
+            added = self._controller.enqueue_batch_transcription([target_key])
+            if added > 0 and entry is not None:
+                self._player_panel.set_notice(f"当前已有识别任务运行中，已将「{entry.display_name}」加入任务队列。")
+            return added > 0
+        return self._controller.start_transcription(target_key) is not None
+
+    def _on_start_current_transcription(self) -> None:
+        self._start_or_enqueue_single_guarded(None)
 
     def _on_transcribe_single(self, media_key: str) -> None:
-        self._player_panel.clear_notice()
-        self._controller.start_transcription(media_key)
+        self._start_or_enqueue_single_guarded(media_key)
 
     def _on_enqueue_batch(self, keys_obj: object) -> None:
-        if isinstance(keys_obj, list):
-            keys = [str(k) for k in keys_obj if isinstance(k, str) and k]
-            if keys:
-                self._player_panel.clear_notice()
-                self._controller.enqueue_batch_transcription(keys)
+        if not isinstance(keys_obj, list):
+            return
+        keys = [str(k) for k in keys_obj if isinstance(k, str) and k]
+        if not keys:
+            return
+        entries_map = self._controller.media_store.get_media_files_by_keys(keys)
+        completed_keys = [
+            k
+            for k in keys
+            if not self._controller.is_media_actively_transcribing(k)
+            and (entry := entries_map.get(k)) is not None
+            and entry.transcript_status != TranscriptStatus.RUNNING
+            and (entry.segment_count > 0 or entry.transcript_status == TranscriptStatus.COMPLETED)
+        ]
+        skip_completed = False
+        if completed_keys:
+            choice = self._confirm_batch_overwrite(len(keys), len(completed_keys))
+            if choice == "cancel":
+                self._player_panel.set_notice("已取消批量入队，原有字幕保持不变。")
+                return
+            skip_completed = choice == "skip"
+        self._player_panel.clear_notice()
+        added = self._controller.enqueue_batch_transcription(keys, skip_completed=skip_completed)
+        if added > 0:
+            self._player_panel.set_notice(f"已将 {added} 个录播加入任务队列。")
+        elif skip_completed:
+            self._player_panel.set_notice("所选录播均已完成识别，未重复入队。")
+
+    def _on_clear_transcript_requested(self, media_key: str) -> None:
+        if self._controller.is_media_actively_transcribing(media_key):
+            self._player_panel.set_notice("该录播正在转写中，请先取消识别后再清除字幕缓存。")
+            return
+        entry = self._controller.media_store.get_media_file(media_key)
+        if entry is None:
+            return
+        if not self._confirm_cache_action(
+            "清除字幕缓存",
+            f"确认清除「{entry.display_name}」的 {entry.segment_count} 条已识别字幕缓存？（不会删除原视频文件）",
+        ):
+            return
+        deleted = self._controller.clear_media_transcript(media_key)
+        self._player_panel.set_notice(f"已清除「{entry.display_name}」的 {deleted} 条字幕缓存。")
+
+    def _on_remove_media_entry_requested(self, media_key: str) -> None:
+        if self._controller.is_media_actively_transcribing(media_key):
+            self._player_panel.set_notice("该录播正在转写中，请先取消识别后再移除记录。")
+            return
+        entry = self._controller.media_store.get_media_file(media_key)
+        if entry is None:
+            return
+        extra = f"及其 {entry.segment_count} 条缓存字幕" if entry.segment_count > 0 else ""
+        if not self._confirm_cache_action(
+            "从字幕库移除记录",
+            f"确认从字幕库中移除「{entry.display_name}」{extra}？（不会删除磁盘上的原视频文件）",
+        ):
+            return
+        self._controller.delete_media_entries([media_key])
+        self._player_panel.set_notice(f"已从字幕库移除「{entry.display_name}」。")
+
+    def open_cache_manager(self) -> SubtitleCacheManagerDialog:
+        """Open the Subtitle Cache & Orphaned Missing-Source Transcript Manager dialog."""
+        handler = self._open_folder_handler if self._open_folder_handler is not None else _default_open_directory
+        dialog = SubtitleCacheManagerDialog(
+            controller=self._controller,
+            theme=self._theme,
+            open_folder_handler=handler,
+            confirm_handler=self._confirm_cache_action_handler,
+            parent=self._player_panel,
+        )
+        quiet = (
+            os.environ.get("WIELD_QUIET", "").strip() == "1"
+            or os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+        )
+        if not quiet:
+            try:
+                dialog.exec()
+            finally:
+                dialog.deleteLater()
+        return dialog
 
     def _on_control_bar_seek_requested(self, ms: int) -> None:
         self._right_sidebar.reattach_follow_play(scroll=False)
