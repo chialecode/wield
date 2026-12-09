@@ -2779,3 +2779,39 @@ def test_post_seek_pin_survives_sync_optimistic_echo_and_early_mpv_frame_boundar
     finally:
         ctrl.close()
         store.close()
+
+
+@pytest.mark.gui
+def test_right_sidebar_progress_bar_indeterminate_determinate_and_hidden_reset(qapp) -> None:
+    del qapp
+    from wield.tools.subtitle_studio.controller import AsrStateSnapshot
+    from wield.tools.subtitle_studio.right_sidebar import SubtitleRightSidebar
+    from wield.ui_kit.theme import WieldTheme
+
+    theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    sidebar = SubtitleRightSidebar(theme=theme)
+    try:
+        # 1. Model loading (0/0) -> indeterminate pulsing range (0, 0).
+        sidebar.update_asr_state(AsrStateSnapshot(active=True, progress_ratio=0.0, processed_ms=0, total_ms=0))
+        assert sidebar.progress_bar.minimum() == 0 and sidebar.progress_bar.maximum() == 0
+
+        # 2. Unknown total duration (processed_ms > 0, total_ms == 0) -> stays indeterminate (0, 0)!
+        sidebar.update_asr_state(AsrStateSnapshot(active=True, progress_ratio=0.0, processed_ms=15_000, total_ms=0))
+        assert sidebar.progress_bar.maximum() == 0
+
+        # 3. Known progress (50%) -> determinate (0, 100) with value 50.
+        sidebar.update_asr_state(
+            AsrStateSnapshot(active=True, progress_ratio=0.5, processed_ms=60_000, total_ms=120_000)
+        )
+        assert sidebar.progress_bar.maximum() == 100
+        assert sidebar.progress_bar.value() == 50
+
+        # 4. Hidden after indeterminate -> resets range back to (0, 100) so idle timer stops cleanly!
+        sidebar.update_asr_state(AsrStateSnapshot(active=True, progress_ratio=0.0, processed_ms=0, total_ms=0))
+        assert sidebar.progress_bar.maximum() == 0
+        sidebar.update_asr_state(AsrStateSnapshot(active=False, queue_length=0))
+        assert sidebar.progress_bar.maximum() == 100
+        assert sidebar.progress_bar.value() == 0
+    finally:
+        sidebar.shutdown()
+        sidebar.deleteLater()

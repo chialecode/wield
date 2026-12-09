@@ -60,6 +60,7 @@ from wield.gateway.workers import asr_worker
 from wield.sdk.events import (
     AsrJobCompletedEvent,
     AsrJobFailedEvent,
+    AsrJobProgressEvent,
     AsrJobStartedEvent,
     AsrSegmentReadyEvent,
     GatewayEvent,
@@ -897,48 +898,53 @@ async def test_gateway_asr_job_cancellation_and_privacy_403_handler() -> None:
         await app.state.guarded_client.get("http://example.invalid/blocked")
         return {"ok": True}
 
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://127.0.0.1",
-        trust_env=False,
-    ) as client:
-        blocked = await client.get("/internal/_test_outbound")
-        assert blocked.status_code == 403
-        assert blocked.json()["error"] == OFFLINE_PRIVACY_ERROR_CODE
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1",
+            trust_env=False,
+        ) as client:
+            blocked = await client.get("/internal/_test_outbound")
+            assert blocked.status_code == 403
+            assert blocked.json()["error"] == OFFLINE_PRIVACY_ERROR_CODE
 
-        # Submit two jobs to serial queue: first runs & holds, second stays queued.
-        r1 = await client.post(GATEWAY_ASR_JOBS_PATH, json={"job_id": "cancel-run", "media_path": "a.mp4"})
-        r2 = await client.post(GATEWAY_ASR_JOBS_PATH, json={"job_id": "cancel-queue", "media_path": "b.mp4"})
-        assert r1.status_code == 202 and r2.status_code == 202
+            # Submit two jobs to serial queue: first runs & holds, second stays queued.
+            r1 = await client.post(GATEWAY_ASR_JOBS_PATH, json={"job_id": "cancel-run", "media_path": "a.mp4"})
+            r2 = await client.post(GATEWAY_ASR_JOBS_PATH, json={"job_id": "cancel-queue", "media_path": "b.mp4"})
+            assert r1.status_code == 202 and r2.status_code == 202
 
-        await asyncio.wait_for(runner.started_event.wait(), timeout=2.0)
+            await asyncio.wait_for(runner.started_event.wait(), timeout=2.0)
 
-        # Cancel queued job first, then running job.
-        del_q = await client.delete(f"{GATEWAY_ASR_JOBS_PATH}/cancel-queue")
-        assert del_q.status_code == 200
-        assert del_q.json()["status"] == TranscriptStatus.CANCELLED.value
+            # Cancel queued job first, then running job.
+            del_q = await client.delete(f"{GATEWAY_ASR_JOBS_PATH}/cancel-queue")
+            assert del_q.status_code == 200
+            assert del_q.json()["status"] == TranscriptStatus.CANCELLED.value
 
-        del_r = await client.delete(f"{GATEWAY_ASR_JOBS_PATH}/cancel-run")
-        assert del_r.status_code == 200
-        assert del_r.json()["status"] == TranscriptStatus.CANCELLED.value
+            del_r = await client.delete(f"{GATEWAY_ASR_JOBS_PATH}/cancel-run")
+            assert del_r.status_code == 200
+            assert del_r.json()["status"] == TranscriptStatus.CANCELLED.value
 
-        # Verify SSE emitted asr.job.failed with cancelled=True for both.
-        sse_text: list[str] = []
-        async with client.stream(
-            "GET",
-            GATEWAY_EVENTS_PATH,
-            headers={"Last-Event-ID": "0"},
-            params={"max_events": 3},
-        ) as resp:
-            async for chunk in resp.aiter_text():
-                sse_text.append(chunk)
-        evs = _parse_sse_frames("".join(sse_text))
-        failed = [ev.payload for ev in evs if isinstance(ev.payload, AsrJobFailedEvent)]
-        assert len(failed) == 2
-        assert all(item.cancelled is True for item in failed)
-        assert {item.job_id for item in failed} == {"cancel-queue", "cancel-run"}
-
-    await app.state.asr_service.shutdown()
+            # Verify SSE emitted started, progress (500/10000ms), and asr.job.failed with cancelled=True for both.
+            sse_text: list[str] = []
+            async with client.stream(
+                "GET",
+                GATEWAY_EVENTS_PATH,
+                headers={"Last-Event-ID": "0"},
+                params={"max_events": 4},
+            ) as resp:
+                async for chunk in resp.aiter_text():
+                    sse_text.append(chunk)
+            evs = _parse_sse_frames("".join(sse_text))
+            progress_evs = [ev.payload for ev in evs if isinstance(ev.payload, AsrJobProgressEvent)]
+            assert len(progress_evs) == 1
+            assert progress_evs[0].processed_ms == 500
+            assert progress_evs[0].total_ms == 10000
+            failed = [ev.payload for ev in evs if isinstance(ev.payload, AsrJobFailedEvent)]
+            assert len(failed) == 2
+            assert all(item.cancelled is True for item in failed)
+            assert {item.job_id for item in failed} == {"cancel-queue", "cancel-run"}
+    finally:
+        await app.state.asr_service.shutdown()
 
 
 async def test_subprocess_asr_worker_runner_real_ndjson_over_per_slot_job(tmp_path: Path) -> None:
@@ -994,43 +1000,44 @@ async def test_subprocess_asr_worker_runner_real_ndjson_over_per_slot_job(tmp_pa
         event_bus=bus,
     )
 
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://127.0.0.1",
-        trust_env=False,
-    ) as client:
-        resp = await client.post(
-            GATEWAY_ASR_JOBS_PATH,
-            json={"job_id": "subproc-01", "media_path": "demo.flv"},
-        )
-        assert resp.status_code == 202
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1",
+            trust_env=False,
+        ) as client:
+            resp = await client.post(
+                GATEWAY_ASR_JOBS_PATH,
+                json={"job_id": "subproc-01", "media_path": "demo.flv"},
+            )
+            assert resp.status_code == 202
 
-        sse_parts: list[str] = []
-        async with client.stream(
-            "GET",
-            GATEWAY_EVENTS_PATH,
-            headers={"Last-Event-ID": "0"},
-            params={"max_events": 3},
-        ) as stream_resp:
-            async for chunk in stream_resp.aiter_text():
-                sse_parts.append(chunk)
+            sse_parts: list[str] = []
+            async with client.stream(
+                "GET",
+                GATEWAY_EVENTS_PATH,
+                headers={"Last-Event-ID": "0"},
+                params={"max_events": 3},
+            ) as stream_resp:
+                async for chunk in stream_resp.aiter_text():
+                    sse_parts.append(chunk)
 
-        events = _parse_sse_frames("".join(sse_parts))
-        assert [ev.event_type for ev in events] == [
-            GatewayEventKind.ASR_JOB_STARTED,
-            GatewayEventKind.ASR_SEGMENT_READY,
-            GatewayEventKind.ASR_JOB_COMPLETED,
-        ]
-        assert isinstance(events[1].payload, AsrSegmentReadyEvent)
-        assert events[1].payload.segment.text == "子进程流式字幕测试。"
+            events = _parse_sse_frames("".join(sse_parts))
+            assert [ev.event_type for ev in events] == [
+                GatewayEventKind.ASR_JOB_STARTED,
+                GatewayEventKind.ASR_SEGMENT_READY,
+                GatewayEventKind.ASR_JOB_COMPLETED,
+            ]
+            assert isinstance(events[1].payload, AsrSegmentReadyEvent)
+            assert events[1].payload.segment.text == "子进程流式字幕测试。"
 
-        final_state = (await client.get(f"{GATEWAY_ASR_JOBS_PATH}/subproc-01")).json()
-        assert final_state["status"] == TranscriptStatus.COMPLETED.value
-        assert len(final_state["segments"]) == 1
-        assert final_state["segments"][0]["text"] == "子进程流式字幕测试。"
-        assert arb.status_snapshot().active_slot_ids == ()
-
-    await app.state.asr_service.shutdown()
+            final_state = (await client.get(f"{GATEWAY_ASR_JOBS_PATH}/subproc-01")).json()
+            assert final_state["status"] == TranscriptStatus.COMPLETED.value
+            assert len(final_state["segments"]) == 1
+            assert final_state["segments"][0]["text"] == "子进程流式字幕测试。"
+            assert arb.status_snapshot().active_slot_ids == ()
+    finally:
+        await app.state.asr_service.shutdown()
 
 
 def test_per_slot_job_process_drains_large_stderr_without_deadlock(tmp_path: Path) -> None:

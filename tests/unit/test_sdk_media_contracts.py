@@ -24,6 +24,7 @@ from wield.sdk import (
     AsrJobCompletedEvent,
     AsrJobFailedEvent,
     AsrJobProgress,
+    AsrJobProgressEvent,
     AsrJobRequest,
     AsrJobStartedEvent,
     AsrSegmentReadyEvent,
@@ -111,6 +112,7 @@ def test_enums_match_expected_wire_values() -> None:
     ]
     assert {kind.value for kind in SSE_EVENT_KINDS} == {
         "asr.job.started",
+        "asr.job.progress",
         "asr.segment.ready",
         "asr.job.completed",
         "asr.job.failed",
@@ -401,6 +403,14 @@ def test_sse_events_and_gateway_event_envelope_roundtrip() -> None:
             model_id="sensevoice-small-int8",
             total_ms=60_000,
         ),
+        AsrJobProgressEvent(
+            timestamp_utc="2026-12-06T12:00:01Z",
+            job_id="job-10",
+            progress_ratio=0.15,
+            processed_ms=9_000,
+            total_ms=60_000,
+            status="running",
+        ),
         AsrSegmentReadyEvent(
             timestamp_utc="2026-12-06T12:00:01Z",
             job_id="job-10",
@@ -517,6 +527,7 @@ def test_media_and_event_contracts_are_strictly_frozen() -> None:
         AsrJobProgress("j", TranscriptStatus.QUEUED),
         PlaybackSnapshot(),
         AsrJobStartedEvent("2026-12-06T00:00:00Z", "j", "p"),
+        AsrJobProgressEvent("2026-12-06T00:00:00Z", "j", 0.25, 1000, 4000, "running"),
         AsrSegmentReadyEvent("2026-12-06T00:00:00Z", "j", TranscriptSegment(0, 0, 10, "a")),
         AsrJobCompletedEvent("2026-12-06T00:00:00Z", "j"),
         AsrJobFailedEvent("2026-12-06T00:00:00Z", "j", "err"),
