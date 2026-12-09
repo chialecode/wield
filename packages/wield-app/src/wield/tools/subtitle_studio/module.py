@@ -1,4 +1,4 @@
-"""`SubtitleStudioModule` facade wiring controller, 4 native panes, QSS tokens, and `MainDockWindow`."""
+"""`SubtitleStudioModule` facade wiring controller, pure player, right-sidebar ASR controls, and `MainDockWindow`."""
 
 from __future__ import annotations
 
@@ -209,12 +209,6 @@ QLabel#SubtitleStatusPill[transcriptStatus="failed"] {{
     background-color: {t.status_err_hover_bg};
 }}
 
-QFrame#SubtitleNoticeBar {{
-    background-color: {t.surface_subtle};
-    border: none;
-    border-radius: 8px;
-}}
-
 QFrame#SubtitleViewportFrame {{
     background-color: {t.surface_video_stage};
     border: none;
@@ -239,40 +233,6 @@ QLabel#SubtitleViewportOverlayMeta {{
     font-size: 12px;
     color: {VIDEO_OVERLAY_META_RGBA};
     background: transparent;
-}}
-
-QFrame#SubtitleCaptionStrip {{
-    background-color: {t.surface_subtle};
-    border: none;
-    border-radius: 10px;
-}}
-
-QLabel#SubtitleCaptionTime {{
-    font-family: {MONO_FONT_FAMILY};
-    font-size: 12px;
-    font-weight: 600;
-    color: {t.text_secondary};
-    background-color: {t.surface_selected};
-    border: none;
-    border-radius: 6px;
-    padding: 3px 8px;
-}}
-
-QLabel#SubtitleCaptionText {{
-    font-size: 15px;
-    font-weight: 600;
-    color: {t.text_primary};
-    background: transparent;
-}}
-
-QLabel#SubtitleCaptionText[empty="true"] {{
-    font-size: 13px;
-    font-weight: 400;
-    color: {t.text_muted};
-}}
-
-QFrame#SubtitleControlBar {{
-    background-color: {t.surface_canvas};
 }}
 
 QPushButton#SubtitleTransportButton,
@@ -493,6 +453,12 @@ QPushButton#SubtitleQueueLinkButton:hover {{
     background-color: {t.surface_hover};
 }}
 
+QPushButton#SubtitleQueueLinkButton:focus,
+QPushButton#SubtitleNoticeCloseButton:focus {{
+    border: 2px solid {t.accent_primary};
+    outline: none;
+}}
+
 QFrame#SubtitleAsrControlCard {{
     background: transparent;
     border-bottom: 1px solid {t.border_hairline};
@@ -571,7 +537,7 @@ class _ControllerSignalBridge(QObject):
 
 
 class SubtitleStudioModule(QObject):
-    """End-to-end Subtitle Studio module registering 4 native panes into `MainDockWindow`."""
+    """End-to-end Subtitle Studio module registering pure player & sidebars into `MainDockWindow`."""
 
     open_module_requested = Signal(str)
     media_changed = Signal(str)
@@ -802,7 +768,7 @@ class SubtitleStudioModule(QObject):
         return readiness
 
     def refresh_glossaries(self) -> None:
-        """Synchronize available & bound glossaries from shared `GlossaryStore` onto the control bar."""
+        """Synchronize available & bound glossaries from shared `GlossaryStore` onto the right sidebar."""
         available = self._controller.list_available_glossaries()
         media_key = self._controller.current_media_key
         media_entry = self._controller.current_media

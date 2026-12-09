@@ -241,7 +241,8 @@ def test_gb_broadcast_subtitle_wrapping_kinsoku_ass_escape_and_safe_area_lift() 
     assert len(tech_lines) == 2
     assert "Qwen3-1.7B" in tech_lines[0] or "Qwen3-1.7B" in tech_lines[1]
 
-    # 5. Extreme run-on utterance caps strictly to <= 2 lines with graceful ellipsis.
+    # 5. Extreme run-on utterance caps strictly to <= 2 lines with graceful ellipsis, preserving
+    # kinsoku (no orphan opening bracket at line 1 end) and Latin/version token integrity!
     extreme = (
         "这是一段非常非常长的连续口播字幕内容，用于验证广播电视国标规范"
         "在超过两行容量上限时能够自动保持最多两行并且不会遮挡视频中心画面。"
@@ -250,17 +251,39 @@ def test_gb_broadcast_subtitle_wrapping_kinsoku_ass_escape_and_safe_area_lift() 
     assert len(extreme_lines) == 2
     assert extreme_lines[1].endswith("…")
 
-    # 6. ASS injection escaping neutralizes braces and `\N` control sequences.
-    escaped = escape_ass_text(r"{\b0}测试\N换行")
+    extreme_paren = "一二三四五六七八九十一二三四五六七八九（括号里面是很长很长很长很长的一段补充说明内容用于测试边界）"
+    paren_lines = format_gb_subtitle_lines(extreme_paren)
+    assert len(paren_lines) == 2
+    assert not paren_lines[0].endswith(("（", "(", "【", "《", "「"))
+
+    extreme_ver = (
+        "这是一段超过两行容量上限的中文技术说明测试 Qwen3-1.7B "
+        "模型在极端超长句重切时绝不能把版本号截断成两半并且需要保持排版美观。"
+    )
+    ver_lines = format_gb_subtitle_lines(extreme_ver)
+    assert len(ver_lines) == 2
+    assert "Qwen3-1.7B" in ver_lines[0] or "Qwen3-1.7B" in ver_lines[1]
+
+    extreme_en = (
+        "This is a deliberately very long English broadcast subtitle sentence where "
+        "the quick brown fox jumps over the lazy dog without splitting mid-word anywhere."
+    )
+    en_lines = format_gb_subtitle_lines(extreme_en)
+    assert len(en_lines) == 2
+    assert not en_lines[0].endswith(("the laz", "jum", "qui"))
+
+    # 6. ASS injection escaping neutralizes braces, `\N` control sequences, and embedded CR/LF newlines.
+    escaped = escape_ass_text("{\\b0}测试\\N换行\n第二行\r\n第三行")
     assert r"\{" in escaped and r"\}" in escaped
     assert r"\N" not in escaped
+    assert "\n" not in escaped and "\r" not in escaped
 
-    # 7. Native mpv ASS overlay uses GY/T Heiti white+black stroke and lifts smoothly when controls are visible.
+    # 7. Native mpv ASS overlay uses libass-valid 6-digit BGR + explicit alpha tags and lifts when controls visible.
     ass_hidden = build_mpv_gb_ass_overlay("国标规范实时字幕测试", controls_visible=False)
     ass_shown = build_mpv_gb_ass_overlay("国标规范实时字幕测试", controls_visible=True)
     assert r"\an2" in ass_hidden
     assert r"\fnMicrosoft YaHei\b1" in ass_hidden
-    assert r"\1c&H00FFFFFF&\3c&H000000&" in ass_hidden
+    assert r"\1c&HFFFFFF&\3c&H000000&\4c&H000000&\1a&H00&\3a&H00&\4a&H66&" in ass_hidden
     assert r"\bord2.4" in ass_hidden
     y_hidden = int(round(1080 * (1.0 - GB_BOTTOM_MARGIN_RATIO_HIDDEN)))
     y_shown = int(round(1080 * (1.0 - GB_BOTTOM_MARGIN_RATIO_CONTROLS)))
@@ -2226,6 +2249,29 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
             allow_injected_gateway=False,
             active_engine_key="whisper_torch",
         )
+
+        def _assert_immersive_bar_clean(bar_widget: object, host_w: int, case_name: str) -> None:
+            from wield.tools.subtitle_studio.immersive_bar import BilibiliImmersiveBar
+
+            assert isinstance(bar_widget, BilibiliImmersiveBar)
+            assert bar_widget.width() == host_w, (
+                f"{case_name}: bar width {bar_widget.width()} != host_surface width {host_w}"
+            )
+            bar_rect = bar_widget.rect()
+            vis = [w for w in bar_widget.controls_row_widgets if w.isVisibleTo(bar_widget)]
+            assert bar_widget.play_pause_button in vis
+            assert bar_widget.subtitle_toggle_button in vis
+            assert bar_widget.speed_combo in vis
+            assert bar_widget.mute_button in vis
+            for idx_a, wa in enumerate(vis):
+                ra = wa.geometry()
+                assert bar_rect.contains(ra), f"{case_name}: {wa.objectName()} clipped ({ra} vs {bar_rect})"
+                for wb in vis[idx_a + 1 :]:
+                    rb = wb.geometry()
+                    assert not ra.intersects(rb), (
+                        f"{case_name}: overlap between {wa.objectName()} ({ra}) and {wb.objectName()} ({rb})"
+                    )
+
         for win_w, win_h in ((1280, 800), (1100, 720), (960, 640)):
             win.resize(win_w, win_h)
             for _ in range(3):
@@ -2244,11 +2290,39 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
                     f"{win_w}x{win_h}: {fixed_w.objectName()} clipped outside {card_rect}: {fixed_w.geometry()}"
                 )
                 assert fixed_w.height() >= 32, f"{win_w}x{win_h}: {fixed_w.objectName()} height < 32"
+                assert fixed_w.width() >= fixed_w.sizeHint().width(), (
+                    f"{win_w}x{win_h}: {fixed_w.objectName()} width "
+                    f"{fixed_w.width()} < sizeHint {fixed_w.sizeHint().width()}"
+                )
+            _assert_immersive_bar_clean(
+                module.immersive_bar,
+                module.main_widget.video_surface.width(),
+                f"{win_w}x{win_h}-embedded-immersive",
+            )
+
+        # Audit Right Sidebar at its narrowest MainDockWindow splitter width (240px) with missing_deps visible!
+        win.splitter.setSizes([240, 800, 240])
+        for _ in range(3):
+            qapp.processEvents()
+        _assert_zero_asr_card_overlap("240px-narrow-right-sidebar")
+        assert rs.transcribe_button.width() >= rs.transcribe_button.sizeHint().width()
+        rs_qss = rs.styleSheet()
+        assert "SubtitleQueueLinkButton:focus" in rs_qss
+        assert "SubtitleNoticeCloseButton:focus" in rs_qss
+
         win.resize(1280, 800)
+        win.splitter.setSizes([248, 644, 336])
         module.controller.set_asr_prompt("")
         module.controller.set_asr_language("")
         module.refresh_readiness()
         qapp.processEvents()
+
+        # Verify Play/Pause SVG icon renders real visible pixels (guards against CSS3 rgba(...) SVG drop!)
+        def _count_visible_icon_pixels(btn: QAbstractButton) -> int:
+            img = btn.icon().pixmap(16, 16).toImage()
+            return sum(1 for y in range(img.height()) for x in range(img.width()) if img.pixelColor(x, y).alpha() > 0)
+
+        assert _count_visible_icon_pixels(module.immersive_bar.play_pause_button) > 20
 
         # Immersive bar & right-sidebar ASR controls accessibility & >=32x32 hit targets
         for btn in module.immersive_bar.findChildren(QAbstractButton):
@@ -2262,6 +2336,31 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
             assert btn.minimumHeight() >= 32
 
         module.open_media(key, autoplay=False)
+        qapp.processEvents()
+
+        # Single click & press-drag-release on _ImmersiveSeekBar emit seek_ms_requested EXACTLY once each!
+        from PySide6.QtCore import QPoint
+
+        seek_emissions: list[int] = []
+        module.immersive_bar.seek_ms_requested.connect(seek_emissions.append)
+        slider = module.immersive_bar.timeline_slider
+        mid_pt = QPoint(slider.width() // 2, slider.height() - 8)
+        QTest.mouseClick(slider, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, mid_pt)
+        qapp.processEvents()
+        assert len(seek_emissions) == 1
+
+        seek_emissions.clear()
+        p_start = QPoint(max(16, int(slider.width() * 0.2)), slider.height() - 8)
+        p_end = QPoint(max(24, int(slider.width() * 0.8)), slider.height() - 8)
+        QTest.mousePress(slider, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p_start)
+        QTest.mouseMove(slider, p_end)
+        qapp.processEvents()
+        assert seek_emissions == [], "Drag start/move must preview time only without firing early seek"
+        QTest.mouseRelease(slider, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p_end)
+        qapp.processEvents()
+        assert len(seek_emissions) == 1 and seek_emissions[0] > 35_000
+        module.immersive_bar.seek_ms_requested.disconnect(seek_emissions.append)
+        player.simulate_position_ms(0)
         qapp.processEvents()
 
         # Immersive bar subtitle toggle & auto-hide lift for GY/T broadcast video subtitles
@@ -2918,3 +3017,137 @@ def test_right_sidebar_progress_bar_indeterminate_determinate_and_hidden_reset(q
     finally:
         sidebar.shutdown()
         sidebar.deleteLater()
+
+
+@pytest.mark.gui
+def test_immersive_bar_floating_width_shutdown_guard_and_cold_start_mpv_osd(qapp, tmp_path: Path) -> None:
+    """Regression coverage for PR #70 P1-2 (floating width), P1-3 (cold-start mpv OSD), and P2-2 (shutdown guard)."""
+    from wield.media.mpv_backend import InMemoryIpcTransport, MpvSubprocessPlayer
+    from wield.tools.subtitle_studio.immersive_bar import BilibiliImmersiveBar
+    from wield.tools.subtitle_studio.module import SubtitleStudioModule
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench import MainDockWindow
+
+    class _StubProc:
+        def __init__(self) -> None:
+            self.running = True
+
+        @property
+        def pid(self) -> int:
+            return 99999
+
+        @property
+        def is_running(self) -> bool:
+            return self.running
+
+        def terminate(self, *, timeout_sec: float = 1.5) -> None:
+            del timeout_sec
+            self.running = False
+
+        def close(self) -> None:
+            self.running = False
+
+    class _StubLauncher:
+        def spawn(self, argv: list[str]) -> _StubProc:
+            del argv
+            return _StubProc()
+
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    store = MediaStore(paths.workspace / "workspace.db")
+    media_root = tmp_path / "cold"
+    media_root.mkdir()
+    clip = media_root / "cold_start.mp4"
+    clip.write_bytes(b"mp4")
+    store.scan_directory(media_root)
+    key = compute_media_key(clip)
+    store.begin_transcription(key, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
+    store.append_segments(
+        key,
+        [TranscriptSegment(index=0, start_ms=500, end_ms=5_000, text="冷启动首句国标字幕")],
+    )
+    store.finish_transcription(key, TranscriptStatus.COMPLETED)
+
+    transport = InMemoryIpcTransport()
+    mpv_player = MpvSubprocessPlayer(
+        mpv_path=tmp_path / "mpv.exe",
+        process_launcher=_StubLauncher(),  # type: ignore[arg-type]
+        ipc_transport=transport,
+    )
+    theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+    module = SubtitleStudioModule(
+        media_store=store,
+        theme=theme,
+        paths=paths,
+        player=mpv_player,
+        gateway_client=_FakeAsrGatewayClient(),
+    )
+    module.register_on(win)
+    win.resize(1280, 800)
+    win.show()
+    qapp.processEvents()
+
+    floating_bar = BilibiliImmersiveBar(
+        theme=theme,
+        host_surface=module.main_widget.video_surface,
+        floating_overlay=True,
+    )
+    try:
+        # 1. Cold-start open_media(seek_ms=1000) when mpv was NOT running MUST still push osd-overlay after start!
+        assert mpv_player.is_running is False
+        module.open_media(key, autoplay=False, seek_ms=1_000)
+        qapp.processEvents()
+        assert mpv_player.is_running is True
+        osd_cmds = [
+            cmd
+            for c in transport.sent_commands
+            if isinstance((cmd := c.get("command")), dict) and cmd.get("name") == "osd-overlay"
+        ]
+        assert any(
+            cmd.get("format") == "ass-events" and "冷启动首句国标字幕" in str(cmd.get("data", "")) for cmd in osd_cmds
+        ), f"Expected initial osd-overlay on cold-start open_media, got {osd_cmds}"
+
+        # 2. Floating Qt.Tool bar width matches video_surface EXACTLY across 1280x800, 1100x720, and 960x640,
+        #    even with long >=1h HH:MM:SS timestamps!
+        floating_bar.update_playback(
+            PlaybackSnapshot(
+                state=PlaybackState.PAUSED,
+                media_path=str(clip),
+                position_ms=3_661_000,
+                duration_ms=7_200_000,
+            )
+        )
+        for win_w, win_h in ((1280, 800), (1100, 720), (960, 640)):
+            win.resize(win_w, win_h)
+            for _ in range(3):
+                qapp.processEvents()
+            floating_bar.sync_geometry()
+            qapp.processEvents()
+            surf_w = module.main_widget.video_surface.width()
+            assert floating_bar.width() == surf_w, (
+                f"{win_w}x{win_h}: floating Qt.Tool width {floating_bar.width()} overflowed surface {surf_w}"
+            )
+            bar_rect = floating_bar.rect()
+            vis = [w for w in floating_bar.controls_row_widgets if w.isVisibleTo(floating_bar)]
+            for idx_a, wa in enumerate(vis):
+                ra = wa.geometry()
+                assert bar_rect.contains(ra), f"{win_w}x{win_h}: floating {wa.objectName()} clipped"
+                for wb in vis[idx_a + 1 :]:
+                    assert not ra.intersects(wb.geometry()), (
+                        f"{win_w}x{win_h}: floating overlap {wa.objectName()} vs {wb.objectName()}"
+                    )
+
+        # 3. Shutdown race guard: queued _schedule_sync() & late pointer_activity NEVER re-show a closed bar!
+        floating_bar._schedule_sync()
+        floating_bar.shutdown()
+        floating_bar.notify_pointer_activity(hover=True)
+        qapp.processEvents()
+        assert floating_bar.isVisible() is False
+    finally:
+        floating_bar.shutdown()
+        floating_bar.deleteLater()
+        module.close()
+        win.close()
+        win.deleteLater()
+        store.close()

@@ -1,4 +1,4 @@
-"""Right Sidebar for Subtitle Studio: virtualized streaming timeline + cross-file Mandarin FTS5 search."""
+"""Right Sidebar for Subtitle Studio: ASR controls, single-line notice strip, timeline & FTS5 search."""
 
 from __future__ import annotations
 
@@ -688,7 +688,7 @@ class SubtitleRightSidebar(QWidget):
         row_meta.setContentsMargins(0, 0, 0, 0)
         row_meta.setSpacing(6)
 
-        self._asr_model_label = _ElidedLabel("", max_width=180, parent=self._asr_card)
+        self._asr_model_label = _ElidedLabel("", max_width=400, parent=self._asr_card)
         self._asr_model_label.setObjectName("SubtitleAsrModelLabel")
         self._asr_model_label.setMinimumHeight(32)
         self._asr_model_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -726,10 +726,10 @@ class SubtitleRightSidebar(QWidget):
         row_cta.setContentsMargins(0, 0, 0, 0)
         row_cta.setSpacing(6)
 
-        self._transcribe_btn = QPushButton("开始 AI 字幕识别", self._asr_card)
+        self._transcribe_btn = QPushButton("开始 AI 识别", self._asr_card)
         self._transcribe_btn.setObjectName("SubtitlePrimaryCta")
         self._transcribe_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._transcribe_btn.setMinimumSize(96, 32)
+        self._transcribe_btn.setMinimumSize(88, 32)
         self._transcribe_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._transcribe_btn.setProperty("transcribing", False)
         self._transcribe_btn.setAccessibleName("开始 AI 字幕识别")
@@ -1418,7 +1418,7 @@ class SubtitleRightSidebar(QWidget):
 
     def update_asr_state(self, state: AsrStateSnapshot) -> None:
         self._is_transcribing = bool(state.active)
-        self._transcribe_btn.setText("取消识别" if self._is_transcribing else "开始 AI 字幕识别")
+        self._transcribe_btn.setText("取消识别" if self._is_transcribing else "开始 AI 识别")
         self._transcribe_btn.setAccessibleName("取消当前 AI 字幕识别" if self._is_transcribing else "开始 AI 字幕识别")
         self._transcribe_btn.setProperty("transcribing", self._is_transcribing)
         repolish_widget(self._transcribe_btn)

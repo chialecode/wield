@@ -30,6 +30,10 @@
   - **原因**：Windows GUI 子系统（`pythonw`）下在 Qt 槽函数中抛出的未捕获异常会被静默吞掉；当 `workspace.db` 已升至 v2 而覆盖安装 v1 分支时，`SchemaMigrationError` 会静默阻断窗口打开，导致用户只能看到“点击无反应”。
   - **证据**：PR #64 / Issue #63（2026-12-08）
   - **出现次数**：1
+- **规则**：向 `QSvgRenderer` / `make_tinted_icon()` 传入 SVG 描边颜色时只使用 SVG 1.1 合法的 `rgb(r, g, b)` 或标准颜色名（严禁 CSS3 `rgba(...)`），且需要与视频视口精准对齐宽度的顶级浮动 `Qt.Tool` 浮层必须在根布局设置 `QLayout.SizeConstraint.SetNoConstraint` 并基于实时控件宽做渐进收敛。
+  - **原因**：Qt 6.12 `QSvgRenderer` 解析 SVG 1.1 时会静默丢弃 `stroke="rgba(...)"` 导致按钮图标渲染 `0` 像素隐形；顶级 `Qt.Tool` 默认 `SetDefaultConstraint` 会被 `QHBoxLayout` 最小宽度钳住而在窄视口下向右溢出越界。
+  - **证据**：PR #70 / Issue #69（2026-12-10）
+  - **出现次数**：1
 
 ## 网关、显存与多进程
 

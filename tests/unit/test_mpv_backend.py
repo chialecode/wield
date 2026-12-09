@@ -504,7 +504,39 @@ def test_mpv_subprocess_player_osd_subtitle_overlay_dedup_and_mouse_pos_listener
             "data": "",
         }
 
+        # 2b. Switching files via load_file() clears any active on-screen OSD overlay before loadfile.
+        player.set_subtitle_overlay(ass, res_x=1920, res_y=1080)
+        transport.sent_commands.clear()
+        player.load_file(tmp_path / "next_clip.mp4", autoplay=False)
+        osd_cmds = [
+            cmd
+            for c in transport.sent_commands
+            if isinstance((cmd := c.get("command")), dict) and cmd.get("name") == "osd-overlay"
+        ]
+        assert osd_cmds == [{"name": "osd-overlay", "id": 1, "format": "none", "data": ""}]
+
+        # 2c. A transient MediaPlayerError on send does NOT poison the dedup cache; next call succeeds!
+        orig_send = transport.send_line
+        fail_once = [True]
+
+        def _flaky_send(data: bytes) -> None:
+            if fail_once[0]:
+                fail_once[0] = False
+                raise MediaPlayerError("transient pipe hiccup")
+            orig_send(data)
+
+        transport.send_line = _flaky_send
+        transport.sent_commands.clear()
+        player.set_subtitle_overlay(ass, res_x=1920, res_y=1080)
+        assert transport.sent_commands == []
+        player.set_subtitle_overlay(ass, res_x=1920, res_y=1080)
+        assert len(transport.sent_commands) == 1
+        retry_cmd = transport.sent_commands[0]["command"]
+        assert isinstance(retry_cmd, dict) and retry_cmd["format"] == "ass-events"
+        transport.send_line = orig_send
+
         # 3. `mouse-pos` property-change notifies pointer listeners without emitting spurious PlaybackSnapshot!
+        snapshots.clear()
         transport.feed_message(
             {"event": "property-change", "name": "mouse-pos", "data": {"x": 120, "y": 400, "hover": True}}
         )

@@ -1505,6 +1505,10 @@ class MpvSubprocessPlayer:
         self._ensure_started()
         media_str = str(path)
         with self._lock:
+            had_overlay = self._last_overlay_payload is not None and bool(self._last_overlay_payload[0])
+        if had_overlay:
+            self.set_subtitle_overlay("")
+        with self._lock:
             self._pending_seek = None
             self._last_overlay_payload = None
             snap = self._state.on_load_requested(media_str, autoplay=autoplay)
@@ -1613,7 +1617,6 @@ class MpvSubprocessPlayer:
                 return
             if self._last_overlay_payload == key:
                 return
-            self._last_overlay_payload = key
         if normalized:
             cmd: dict[str, object] = {
                 "name": "osd-overlay",
@@ -1630,8 +1633,12 @@ class MpvSubprocessPlayer:
                 "format": "none",
                 "data": "",
             }
-        with contextlib.suppress(MediaPlayerError):
+        try:
             self._send_command(cmd)
+        except MediaPlayerError:
+            return
+        with self._lock:
+            self._last_overlay_payload = key
 
     def stop(self) -> None:
         if not self.is_running:

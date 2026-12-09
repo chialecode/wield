@@ -50,6 +50,7 @@ from wield.tools.subtitle_studio.controller import (
     status_symbol_glyph,
 )
 from wield.tools.subtitle_studio.gb_subtitle import (
+    GB_BOTTOM_MARGIN_RATIO_CONTROLS,
     GB_DEFAULT_FONT_FAMILY,
     GB_DEFAULT_RES_X,
     GB_DEFAULT_RES_Y,
@@ -57,7 +58,7 @@ from wield.tools.subtitle_studio.gb_subtitle import (
     build_mpv_gb_ass_overlay,
     compute_gb_subtitle_layout,
 )
-from wield.tools.subtitle_studio.immersive_bar import BilibiliImmersiveBar
+from wield.tools.subtitle_studio.immersive_bar import IMMERSIVE_BAR_HEIGHT, BilibiliImmersiveBar
 from wield.ui_kit.icons import make_tinted_icon
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.widgets import WieldCard, repolish_widget
@@ -434,6 +435,7 @@ class SubtitlePlayerPanel(QWidget):
         self._active_segment: TranscriptSegment | None = None
         self._subtitles_enabled = True
         self._last_ass_overlay: str = ""
+        self._last_overlay_dispatch_key: tuple[str, bool, str] | None = None
 
         self._build_ui()
         self._theme.theme_changed.connect(self._on_theme_changed)
@@ -660,10 +662,22 @@ class SubtitlePlayerPanel(QWidget):
             }
         )
 
+    def _effective_controls_margin_ratio(self) -> float:
+        surface_h = self._video_surface.height()
+        if surface_h > 0:
+            dynamic_ratio = (IMMERSIVE_BAR_HEIGHT + 12) / float(surface_h)
+            return max(GB_BOTTOM_MARGIN_RATIO_CONTROLS, min(0.45, dynamic_ratio))
+        return GB_BOTTOM_MARGIN_RATIO_CONTROLS
+
     def _refresh_video_subtitle(self) -> None:
         controls_visible = self._immersive_bar.is_controls_visible
+        controls_margin = self._effective_controls_margin_ratio()
         raw_text = self._active_segment.text if (self._subtitles_enabled and self._active_segment is not None) else ""
-        layout = compute_gb_subtitle_layout(raw_text, controls_visible=controls_visible)
+        layout = compute_gb_subtitle_layout(
+            raw_text,
+            controls_visible=controls_visible,
+            controls_margin_ratio=controls_margin,
+        )
         native_mpv = self._is_real_native_mpv_active()
         self._video_surface.set_gb_subtitle_layout(layout, render_in_qt=not native_mpv)
 
@@ -671,14 +685,23 @@ class SubtitlePlayerPanel(QWidget):
             build_mpv_gb_ass_overlay(
                 layout.lines,
                 controls_visible=controls_visible,
+                controls_margin_ratio=controls_margin,
                 res_x=GB_DEFAULT_RES_X,
                 res_y=GB_DEFAULT_RES_Y,
             )
             if layout.lines
             else ""
         )
-        if ass_payload != self._last_ass_overlay:
-            self._last_ass_overlay = ass_payload
+        self._last_ass_overlay = ass_payload
+        playback_active = self._snapshot.state in {
+            PlaybackState.LOADING,
+            PlaybackState.PLAYING,
+            PlaybackState.PAUSED,
+            PlaybackState.ENDED,
+        }
+        dispatch_key = (ass_payload, playback_active, self._snapshot.media_path)
+        if dispatch_key != self._last_overlay_dispatch_key:
+            self._last_overlay_dispatch_key = dispatch_key
             self.subtitle_overlay_changed.emit(ass_payload)
 
     def _refresh_viewport_overlay(self) -> None:

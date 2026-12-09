@@ -3,12 +3,14 @@
 Floats cleanly over the bottom of the video viewport instead of consuming a permanent Region 5
 bottom dock bar:
 - Full-width slim seek bar along the top edge that expands smoothly on hover with live timestamp
-  preview tooltip and direct click/drag scrubbing.
-- Translucent dark vertical gradient scrim with Play/Pause, Prev/Next subtitle, -5s/+5s,
-  monospace timestamp, 1-click GY/T on-video subtitle toggle, playback speed, and mute/volume.
+  preview tooltip and single-emit click/drag scrubbing.
+- Translucent dark vertical gradient scrim with Play/Pause, responsive Prev/Next subtitle and
+  -5s/+5s controls, monospace timestamp, 1-click GY/T on-video subtitle toggle, playback speed,
+  and mute/volume (converging cleanly down to 320px viewports with zero overlap or overflow).
 - Smart auto-hide while playing (~2.4s inactivity) woken by native `mpv` `mouse-pos` pointer
-  tracking, Qt hover/motion, or playback shortcuts; stays visible while paused, hovered, or
-  scrubbing; emits `controls_visibility_changed(bool)` so GY/T video subtitles lift above the bar.
+  tracking, Qt hover/motion, or playback shortcuts; stays visible while paused, hovered,
+  scrubbing, or while the speed popup is open; emits `controls_visibility_changed(bool)` so
+  GY/T video subtitles lift dynamically above the bar.
 - Real desktop mode uses an owned frameless translucent `Qt.Tool` window (`WA_ShowWithoutActivating`)
   so DWM composites it cleanly above `mpv --wid`'s native child `HWND` with zero airspace clipping;
   offscreen/quiet mode embeds as a positioned child widget for deterministic headless GUI tests.
@@ -16,6 +18,7 @@ bottom dock bar:
 
 from __future__ import annotations
 
+import contextlib
 import os
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
@@ -29,12 +32,14 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPainter,
     QPaintEvent,
+    QResizeEvent,
     QShowEvent,
 )
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -44,7 +49,7 @@ from PySide6.QtWidgets import (
 import shiboken6
 
 from wield.sdk.media_types import PlaybackSnapshot, PlaybackState
-from wield.tools.subtitle_studio.controller import SPEED_PRESETS, format_time_hms
+from wield.tools.subtitle_studio.controller import SPEED_PRESETS, format_duration_compact, format_time_hms
 from wield.tools.subtitle_studio.file_model import parse_theme_color
 from wield.ui_kit.icons import make_tinted_icon
 from wield.ui_kit.theme import WieldTheme
@@ -74,10 +79,10 @@ QPushButton#ImmersiveIconButton,
 QPushButton#ImmersiveActionButton,
 QPushButton#ImmersiveSubtitleToggle {{
     background: transparent;
-    color: rgba(255, 255, 255, 0.90);
+    color: rgba(255, 255, 255, 0.92);
     border: none;
     border-radius: 6px;
-    padding: 4px 7px;
+    padding: 4px 5px;
     font-size: 12px;
     font-weight: 500;
 }}
@@ -110,19 +115,19 @@ QPushButton#ImmersiveSubtitleToggle:focus {{
 
 QLabel#ImmersiveTimeLabel {{
     font-family: {MONO_FONT_FAMILY};
-    font-size: 12px;
+    font-size: 11px;
     font-weight: 500;
     color: rgba(255, 255, 255, 0.92);
     background: transparent;
-    padding: 0px 4px;
+    padding: 0px 2px;
 }}
 
 QComboBox#ImmersiveSpeedCombo {{
     background: transparent;
-    color: rgba(255, 255, 255, 0.90);
+    color: rgba(255, 255, 255, 0.92);
     border: none;
     border-radius: 6px;
-    padding: 4px 6px;
+    padding: 4px 5px;
     font-size: 12px;
     font-weight: 500;
 }}
@@ -139,7 +144,7 @@ QComboBox#ImmersiveSpeedCombo:focus {{
 
 QComboBox#ImmersiveSpeedCombo::drop-down {{
     border: none;
-    width: 14px;
+    width: 12px;
 }}
 
 QComboBox#ImmersiveSpeedCombo QAbstractItemView {{
@@ -175,7 +180,7 @@ QSlider#ImmersiveVolumeSlider::handle:horizontal {{
 
 
 class _ImmersiveSeekBar(QSlider):
-    """Bilibili-style slim progress track that expands on hover with timestamp preview and click-seek."""
+    """Bilibili-style slim progress track that expands on hover with live preview and single-emit seek."""
 
     seek_requested = Signal(int)
     hover_state_changed = Signal(bool)
@@ -242,7 +247,7 @@ class _ImmersiveSeekBar(QSlider):
             val = self._ms_for_x(event.position().x())
             self.sliderPressed.emit()
             self.setValue(val)
-            self.seek_requested.emit(val)
+            self.sliderMoved.emit(val)
             self.update()
             event.accept()
             return
@@ -254,6 +259,7 @@ class _ImmersiveSeekBar(QSlider):
             val = self._ms_for_x(event.position().x())
             self.setValue(val)
             self.sliderReleased.emit()
+            self.seek_requested.emit(val)
             self.update()
             event.accept()
             return
@@ -355,18 +361,24 @@ class BilibiliImmersiveBar(QWidget):
         self._host_surface = host_surface
         self._watched_ancestors: list[QWidget] = []
         self._bound_top_window: QWidget | None = None
+        self._speed_popup_watch: QWidget | None = None
         self._is_playing = False
         self._is_muted = False
         self._is_scrubbing = False
         self._subtitles_enabled = True
         self._pointer_over_bar = False
+        self._position_ms = 0
         self._duration_ms = 0
+        self._time_mode = "full"  # "full" | "compact" | "pos_only"
         self._controls_visible = True
         self._suppress_emit = False
         self._sync_scheduled = False
+        self._applying_responsive = False
+        self._is_shutdown = False
 
         self.setObjectName("SubtitleImmersiveBar")
         self.setFixedHeight(IMMERSIVE_BAR_HEIGHT)
+        self.setMinimumWidth(0)
         self.setMouseTracking(True)
 
         if self._use_floating:
@@ -387,11 +399,17 @@ class BilibiliImmersiveBar(QWidget):
         self._refresh_ancestor_watchers()
         self.sync_geometry()
 
+    @staticmethod
+    def _floating_window_flags() -> Qt.WindowType:
+        return Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
+
     def _configure_floating_flags(self) -> None:
-        flags = Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
-        self.setWindowFlags(flags)
+        self.setWindowFlags(self._floating_window_flags())
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(260, IMMERSIVE_BAR_HEIGHT)
 
     @property
     def is_floating_overlay(self) -> bool:
@@ -446,11 +464,27 @@ class BilibiliImmersiveBar(QWidget):
         return self._volume_slider
 
     @property
+    def controls_row_widgets(self) -> tuple[QWidget, ...]:
+        return (
+            self._play_pause_btn,
+            self._prev_seg_btn,
+            self._back_5s_btn,
+            self._fwd_5s_btn,
+            self._next_seg_btn,
+            self._time_label,
+            self._subtitle_toggle_btn,
+            self._speed_combo,
+            self._mute_btn,
+            self._volume_slider,
+        )
+
+    @property
     def subtitles_enabled(self) -> bool:
         return self._subtitles_enabled
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
+        root.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         root.setContentsMargins(0, 14, 0, 6)
         root.setSpacing(2)
 
@@ -460,15 +494,15 @@ class BilibiliImmersiveBar(QWidget):
         self._timeline_slider.setToolTip("拖动或点击精准跳转播放位置")
         root.addWidget(self._timeline_slider, 0)
 
-        # ---- Bottom Controls Row ----
+        # ---- Bottom Controls Row (progressively adapts down to 320px viewport width) ----
         row = QHBoxLayout()
-        row.setContentsMargins(12, 0, 12, 0)
-        row.setSpacing(4)
+        row.setContentsMargins(8, 0, 8, 0)
+        row.setSpacing(2)
 
         self._play_pause_btn = QPushButton(self)
         self._play_pause_btn.setObjectName("ImmersiveIconButton")
         self._play_pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._play_pause_btn.setMinimumSize(36, 32)
+        self._play_pause_btn.setMinimumSize(32, 32)
         self._play_pause_btn.setIconSize(QSize(16, 16))
         self._play_pause_btn.setAccessibleName("播放或暂停")
         self._play_pause_btn.setToolTip("播放 / 暂停 (Space)")
@@ -483,6 +517,7 @@ class BilibiliImmersiveBar(QWidget):
 
         self._time_label = QLabel("00:00:00 / 00:00:00", self)
         self._time_label.setObjectName("ImmersiveTimeLabel")
+        self._time_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._time_label.setAccessibleName("当前播放进度与总时长")
         row.addWidget(self._time_label, 0)
 
@@ -493,14 +528,16 @@ class BilibiliImmersiveBar(QWidget):
         self._subtitle_toggle_btn.setCheckable(True)
         self._subtitle_toggle_btn.setChecked(True)
         self._subtitle_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._subtitle_toggle_btn.setMinimumSize(46, 32)
+        self._subtitle_toggle_btn.setMinimumSize(40, 32)
+        self._subtitle_toggle_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._subtitle_toggle_btn.setAccessibleName("开关画面国标字幕")
         self._subtitle_toggle_btn.setToolTip("开启或关闭视频画面上的国标实时字幕显示")
         row.addWidget(self._subtitle_toggle_btn, 0)
 
         self._speed_combo = QComboBox(self)
         self._speed_combo.setObjectName("ImmersiveSpeedCombo")
-        self._speed_combo.setMinimumSize(58, 32)
+        self._speed_combo.setFixedSize(56, 32)
+        self._speed_combo.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._speed_combo.setAccessibleName("播放倍速")
         self._speed_combo.setToolTip("切换视频播放倍速 ([ / ])")
         for speed in SPEED_PRESETS:
@@ -514,7 +551,8 @@ class BilibiliImmersiveBar(QWidget):
         self._mute_btn.setObjectName("ImmersiveActionButton")
         self._mute_btn.setCheckable(True)
         self._mute_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._mute_btn.setMinimumSize(34, 32)
+        self._mute_btn.setMinimumSize(32, 32)
+        self._mute_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._mute_btn.setAccessibleName("静音开关")
         self._mute_btn.setToolTip("静音 / 取消静音")
         row.addWidget(self._mute_btn, 0)
@@ -523,7 +561,7 @@ class BilibiliImmersiveBar(QWidget):
         self._volume_slider.setObjectName("ImmersiveVolumeSlider")
         self._volume_slider.setRange(0, 100)
         self._volume_slider.setValue(100)
-        self._volume_slider.setFixedWidth(72)
+        self._volume_slider.setFixedWidth(54)
         self._volume_slider.setMinimumHeight(32)
         self._volume_slider.setCursor(Qt.CursorShape.PointingHandCursor)
         self._volume_slider.setAccessibleName("音量调节")
@@ -561,37 +599,137 @@ class BilibiliImmersiveBar(QWidget):
         self._volume_slider.valueChanged.connect(self._on_volume_changed)
         self._theme.theme_changed.connect(self._on_theme_changed)
 
+        popup_view = self._speed_combo.view()
+        if popup_view is not None:
+            popup_target = popup_view.window() or popup_view
+            popup_target.installEventFilter(self)
+            self._speed_popup_watch = popup_target
+
     def _apply_qss(self) -> None:
         self.setStyleSheet(_compile_immersive_bar_qss(self._theme))
 
     def _refresh_icons(self) -> None:
         icon_name = "pause" if self._is_playing else "play"
-        icon = make_tinted_icon(icon_name, "rgba(255, 255, 255, 0.96)")
+        # Use SVG 1.1 valid `rgb(...)` (QSvgRenderer drops CSS3 `rgba(...)` stroke attributes!).
+        icon = make_tinted_icon(icon_name, "rgb(255, 255, 255)")
         self._play_pause_btn.setIcon(icon)
 
     def _on_theme_changed(self, _resolved: str) -> None:
+        if self._is_shutdown:
+            return
         self._apply_qss()
         self._refresh_icons()
         self._timeline_slider.update()
         self.update()
+
+    def _format_time_display(self, pos_ms: int, dur_ms: int, *, mode: str | None = None) -> str:
+        active_mode = self._time_mode if mode is None else mode
+        if active_mode == "pos_only":
+            if max(pos_ms, dur_ms) < 3_600_000:
+                return format_duration_compact(pos_ms)
+            return format_time_hms(pos_ms)
+        if active_mode == "compact":
+            if max(pos_ms, dur_ms) < 3_600_000:
+                return f"{format_duration_compact(pos_ms)}/{format_duration_compact(dur_ms)}"
+            return f"{format_time_hms(pos_ms)}/{format_time_hms(dur_ms)}"
+        return f"{format_time_hms(pos_ms)} / {format_time_hms(dur_ms)}"
+
+    @staticmethod
+    def _widget_req_width(widget: QWidget) -> int:
+        return max(widget.minimumWidth(), widget.sizeHint().width())
+
+    def _measure_time_width(self, mode: str) -> int:
+        pos = int(self._timeline_slider.value()) if self._is_scrubbing else self._position_ms
+        sample = self._format_time_display(pos, self._duration_ms, mode=mode)
+        self._time_label.ensurePolished()
+        fm = QFontMetrics(self._time_label.font())
+        # Add 6px safety margin for label QSS padding (2px left + 2px right + rounding).
+        return fm.horizontalAdvance(sample) + 6
+
+    def _apply_responsive_layout(self, width: int) -> None:
+        """Progressively hide secondary controls using pure widget width math (no transient layout spikes)."""
+        w = max(0, int(width))
+        if w <= 0 or self._applying_responsive:
+            return
+        self._applying_responsive = True
+        try:
+            # Horizontal margins (8+8) + spacing (2px per gap) + small 4px safety buffer.
+            row_margins = 16
+            gap = 2
+
+            play_w = self._widget_req_width(self._play_pause_btn)
+            prev_w = self._widget_req_width(self._prev_seg_btn)
+            back_w = self._widget_req_width(self._back_5s_btn)
+            fwd_w = self._widget_req_width(self._fwd_5s_btn)
+            next_w = self._widget_req_width(self._next_seg_btn)
+            sub_w = self._widget_req_width(self._subtitle_toggle_btn)
+            speed_w = self._widget_req_width(self._speed_combo)
+            mute_w = self._widget_req_width(self._mute_btn)
+            vol_w = self._widget_req_width(self._volume_slider)
+
+            show_steps = True
+            show_vol = True
+            show_prev_next = True
+            time_mode = "full"
+
+            def _needed() -> int:
+                widths = [play_w, self._measure_time_width(time_mode), sub_w, speed_w, mute_w]
+                if show_prev_next:
+                    widths.extend((prev_w, next_w))
+                if show_steps:
+                    widths.extend((back_w, fwd_w))
+                if show_vol:
+                    widths.append(vol_w)
+                # +1 gap accounts for the stretch item between left and right groups.
+                return row_margins + sum(widths) + gap * len(widths) + 4
+
+            if _needed() > w:
+                show_steps = False
+            if _needed() > w:
+                show_vol = False
+            if _needed() > w:
+                show_prev_next = False
+            if _needed() > w:
+                time_mode = "compact"
+            if _needed() > w:
+                time_mode = "pos_only"
+
+            self._back_5s_btn.setVisible(show_steps)
+            self._fwd_5s_btn.setVisible(show_steps)
+            self._volume_slider.setVisible(show_vol)
+            self._prev_seg_btn.setVisible(show_prev_next)
+            self._next_seg_btn.setVisible(show_prev_next)
+            if time_mode != self._time_mode:
+                self._time_mode = time_mode
+                pos = int(self._timeline_slider.value()) if self._is_scrubbing else self._position_ms
+                self._time_label.setText(self._format_time_display(pos, self._duration_ms))
+        finally:
+            self._applying_responsive = False
 
     # ------------------------------------------------------------------
     # Playback & Subtitle Controls Sync
     # ------------------------------------------------------------------
 
     def update_playback(self, snapshot: PlaybackSnapshot) -> None:
+        if self._is_shutdown:
+            return
         prev_playing = self._is_playing
         self._is_playing = snapshot.state == PlaybackState.PLAYING
-        self._refresh_icons()
+        if self._is_playing != prev_playing:
+            self._refresh_icons()
 
         self._duration_ms = max(0, int(snapshot.duration_ms))
-        pos_ms = max(0, int(snapshot.position_ms))
+        self._position_ms = max(0, int(snapshot.position_ms))
         if not self._is_scrubbing:
             self._timeline_slider.blockSignals(True)
             self._timeline_slider.setMaximum(self._duration_ms)
-            self._timeline_slider.setValue(min(pos_ms, self._duration_ms) if self._duration_ms > 0 else 0)
+            self._timeline_slider.setValue(min(self._position_ms, self._duration_ms) if self._duration_ms > 0 else 0)
             self._timeline_slider.blockSignals(False)
-            self._time_label.setText(f"{format_time_hms(pos_ms)} / {format_time_hms(self._duration_ms)}")
+            prev_text = self._time_label.text()
+            next_text = self._format_time_display(self._position_ms, self._duration_ms)
+            self._time_label.setText(next_text)
+            if len(next_text) != len(prev_text) and self.width() > 0:
+                self._apply_responsive_layout(self.width())
 
         # Sync speed dropdown
         best_idx = -1
@@ -639,6 +777,8 @@ class BilibiliImmersiveBar(QWidget):
 
     def notify_pointer_activity(self, *, hover: bool = True) -> None:
         """Wake controls on mouse movement over the video viewport (including native `mpv` HWND)."""
+        if self._is_shutdown:
+            return
         if not self._can_display_over_host():
             self._hide_overlay_widget()
             return
@@ -664,17 +804,21 @@ class BilibiliImmersiveBar(QWidget):
         return False
 
     def _restart_auto_hide_timer(self) -> None:
+        if self._is_shutdown:
+            return
         if not self._is_playing or self._should_stay_visible():
             self._auto_hide_timer.stop()
             return
         self._auto_hide_timer.start(AUTO_HIDE_IDLE_MS)
 
     def _on_auto_hide_timeout(self) -> None:
-        if self._should_stay_visible():
+        if self._is_shutdown or self._should_stay_visible():
             return
         self._set_controls_visible(False)
 
     def _set_controls_visible(self, visible: bool) -> None:
+        if self._is_shutdown:
+            return
         target = bool(visible)
         changed = target != self._controls_visible
         self._controls_visible = target
@@ -700,7 +844,7 @@ class BilibiliImmersiveBar(QWidget):
     # ------------------------------------------------------------------
 
     def _can_display_over_host(self) -> bool:
-        if not shiboken6.isValid(self._host_surface):
+        if self._is_shutdown or not shiboken6.isValid(self._host_surface):
             return False
         if not self._host_surface.isVisible():
             return False
@@ -713,20 +857,21 @@ class BilibiliImmersiveBar(QWidget):
         return True
 
     def _ensure_floating_owner(self) -> None:
-        if not self._use_floating or not shiboken6.isValid(self._host_surface):
+        if self._is_shutdown or not self._use_floating or not shiboken6.isValid(self._host_surface):
             return
         top = self._host_surface.window()
         if top is None or top is self._bound_top_window:
             return
         was_visible = self.isVisible()
         self._bound_top_window = top
-        self.setParent(top)
-        self._configure_floating_flags()
+        self.setParent(top, self._floating_window_flags())
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         if was_visible and self._controls_visible and self._can_display_over_host():
             self.show()
 
     def _refresh_ancestor_watchers(self) -> None:
-        if not shiboken6.isValid(self._host_surface):
+        if self._is_shutdown or not shiboken6.isValid(self._host_surface):
             return
         chain: list[QWidget] = []
         cur = self._host_surface.parentWidget()
@@ -738,6 +883,7 @@ class BilibiliImmersiveBar(QWidget):
         existing = [w for w in self._watched_ancestors if shiboken6.isValid(w)]
         if existing == chain:
             self._watched_ancestors = existing
+            self._ensure_floating_owner()
             return
         for old in existing:
             old.removeEventFilter(self)
@@ -747,19 +893,19 @@ class BilibiliImmersiveBar(QWidget):
         self._ensure_floating_owner()
 
     def _schedule_sync(self) -> None:
-        if self._sync_scheduled:
+        if self._is_shutdown or self._sync_scheduled:
             return
         self._sync_scheduled = True
         QTimer.singleShot(0, self._run_scheduled_sync)
 
     def _run_scheduled_sync(self) -> None:
         self._sync_scheduled = False
-        if shiboken6.isValid(self):
+        if not self._is_shutdown and shiboken6.isValid(self):
             self.sync_geometry()
 
     def sync_geometry(self) -> None:
-        """Align the overlay bar flush to the bottom edge of `host_surface`."""
-        if not shiboken6.isValid(self._host_surface):
+        """Align the overlay bar flush to the bottom edge of `host_surface` with zero width overflow."""
+        if self._is_shutdown or not shiboken6.isValid(self._host_surface):
             return
         self._ensure_floating_owner()
         if not self._can_display_over_host():
@@ -768,6 +914,8 @@ class BilibiliImmersiveBar(QWidget):
         host_w = self._host_surface.width()
         host_h = self._host_surface.height()
         bar_h = min(IMMERSIVE_BAR_HEIGHT, host_h)
+        # Adapt responsive visibility BEFORE sizing so top-level Qt.Tool is never clamped wider than host_w!
+        self._apply_responsive_layout(host_w)
         if self._use_floating:
             origin = self._host_surface.mapToGlobal(QPoint(0, host_h - bar_h))
             target_rect = QRect(origin.x(), origin.y(), host_w, bar_h)
@@ -781,8 +929,20 @@ class BilibiliImmersiveBar(QWidget):
             if not self._use_floating:
                 self.raise_()
 
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if not self._is_shutdown:
+            self._apply_responsive_layout(self.width())
+
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if self._is_shutdown:
+            return False
         ev_type = event.type()
+        if watched is self._speed_popup_watch:
+            if ev_type == QEvent.Type.Hide and self._is_playing and not self._should_stay_visible():
+                self._restart_auto_hide_timer()
+            return super().eventFilter(watched, event)
+
         if watched is self._host_surface:
             if ev_type in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show):
                 self._refresh_ancestor_watchers()
@@ -798,7 +958,10 @@ class BilibiliImmersiveBar(QWidget):
             elif ev_type == QEvent.Type.Leave:
                 self.notify_pointer_activity(hover=False)
         elif watched in self._watched_ancestors:
-            if ev_type in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show):
+            if ev_type == QEvent.Type.ParentChange:
+                self._refresh_ancestor_watchers()
+                self._schedule_sync()
+            elif ev_type in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show):
                 self.sync_geometry()
                 self._schedule_sync()
             elif ev_type in (QEvent.Type.Hide, QEvent.Type.Close):
@@ -858,20 +1021,19 @@ class BilibiliImmersiveBar(QWidget):
 
     def _on_direct_seek(self, ms: int) -> None:
         self.wake_controls()
-        self._time_label.setText(f"{format_time_hms(ms)} / {format_time_hms(self._duration_ms)}")
-        self.seek_ms_requested.emit(int(ms))
+        self._position_ms = int(ms)
+        self._time_label.setText(self._format_time_display(self._position_ms, self._duration_ms))
+        self.seek_ms_requested.emit(self._position_ms)
 
     def _on_scrub_start(self) -> None:
         self._is_scrubbing = True
         self._auto_hide_timer.stop()
 
     def _on_scrub_moved(self, value: int) -> None:
-        self._time_label.setText(f"{format_time_hms(value)} / {format_time_hms(self._duration_ms)}")
+        self._time_label.setText(self._format_time_display(int(value), self._duration_ms))
 
     def _on_scrub_released(self) -> None:
         self._is_scrubbing = False
-        val = int(self._timeline_slider.value())
-        self.seek_ms_requested.emit(val)
         self._restart_auto_hide_timer()
 
     def _on_seek_hover_changed(self, hovered: bool) -> None:
@@ -902,16 +1064,25 @@ class BilibiliImmersiveBar(QWidget):
         self.volume_changed.emit(int(value))
 
     def shutdown(self) -> None:
-        """Detach event filters, stop timers, and hide floating overlay cleanly before teardown."""
+        """Detach event filters, stop timers, disconnect theme signals, and close overlay permanently."""
+        if self._is_shutdown:
+            return
+        self._is_shutdown = True
         self._auto_hide_timer.stop()
+        with contextlib.suppress(RuntimeError, TypeError):
+            self._theme.theme_changed.disconnect(self._on_theme_changed)
         if shiboken6.isValid(self._host_surface):
             self._host_surface.removeEventFilter(self)
         for ancestor in self._watched_ancestors:
             if shiboken6.isValid(ancestor):
                 ancestor.removeEventFilter(self)
         self._watched_ancestors.clear()
+        if self._speed_popup_watch is not None and shiboken6.isValid(self._speed_popup_watch):
+            self._speed_popup_watch.removeEventFilter(self)
+        self._speed_popup_watch = None
         self._suppress_emit = True
         self.hide()
+        self.close()
 
 
 __all__ = [

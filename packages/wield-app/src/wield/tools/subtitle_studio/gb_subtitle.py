@@ -91,14 +91,19 @@ def _truncate_line_to_width(text: str, max_width: float) -> str:
     return f"{trimmed}…" if trimmed else "…"
 
 
-def _find_best_two_line_split(cleaned: str, max_cjk_per_line: float) -> tuple[str, str]:
-    """Find a balanced GY/T two-line breakpoint respecting punctuation and kinsoku rules."""
+def _find_best_two_line_split(
+    cleaned: str,
+    max_cjk_per_line: float,
+    *,
+    target_left_w: float | None = None,
+) -> tuple[str, str]:
+    """Find a balanced GY/T two-line breakpoint respecting punctuation, kinsoku, and Latin/version tokens."""
     n = len(cleaned)
     prefix_w: list[float] = [0.0] * (n + 1)
     for i, ch in enumerate(cleaned):
         prefix_w[i + 1] = prefix_w[i] + char_visual_width(ch)
     total_w = prefix_w[n]
-    target_w = total_w / 2.0
+    target_w = target_left_w if target_left_w is not None else (total_w / 2.0)
 
     best_idx = -1
     best_score = float("inf")
@@ -108,6 +113,8 @@ def _find_best_two_line_split(cleaned: str, max_cjk_per_line: float) -> tuple[st
         right_w = total_w - left_w
         if left_w < 1.5 or right_w < 1.0:
             continue
+        if target_left_w is not None and left_w > max_cjk_per_line * 1.45:
+            continue
 
         prev_ch = cleaned[i - 1]
         next_ch = cleaned[i]
@@ -115,18 +122,18 @@ def _find_best_two_line_split(cleaned: str, max_cjk_per_line: float) -> tuple[st
             prev_ch == "." and i >= 2 and _is_latin_word_char(cleaned[i - 2]) and _is_latin_word_char(next_ch)
         )
 
-        # Score: lower is better. Balance around midpoint + reward punctuation/space + penalize bad breaks.
+        # Score: lower is better. Balance around target + reward punctuation/space + penalize bad breaks.
         score = abs(left_w - target_w) * 1.15
 
         # Penalize overflowing the GY/T line target width (softly so dense utterances still balance cleanly).
         if left_w > max_cjk_per_line:
             score += (left_w - max_cjk_per_line) * 4.0
-        if right_w > max_cjk_per_line:
+        if target_left_w is None and right_w > max_cjk_per_line:
             score += (right_w - max_cjk_per_line) * 3.5
 
         # Strongly prefer breaking right after sentence/clause punctuation or whitespace (never inside 1.7B / v0.42).
         if is_internal_dot:
-            score += 18.0
+            score += 22.0
         elif prev_ch in "。！？.!?":
             score -= 4.5
         elif prev_ch in "，；：、,;:" or prev_ch in _SPACE_CHARS:
@@ -136,13 +143,13 @@ def _find_best_two_line_split(cleaned: str, max_cjk_per_line: float) -> tuple[st
 
         # Kinsoku penalties: never start line 2 with closing/clause punctuation or orphan an opener on line 1.
         if next_ch in _NO_LINE_START:
-            score += 24.0
+            score += 28.0
         if prev_ch in _NO_LINE_END:
-            score += 20.0
+            score += 24.0
 
         # Avoid slicing inside an ASCII word, version token, or multi-digit number.
         if _is_latin_word_char(prev_ch) and _is_latin_word_char(next_ch):
-            score += 14.0
+            score += 20.0
 
         if score < best_score:
             best_score = score
@@ -179,22 +186,13 @@ def format_gb_subtitle_lines(
     if not line1:
         return (line2,)
 
-    # Allow slight natural overflow up to ~1.5x before gracefully eliding ultra-long run-on segments.
+    # Allow slight natural overflow up to ~1.5x before gracefully re-splitting line 1 with kinsoku & word protection
+    # and eliding ultra-long run-on line 2.
     hard_cap = effective_max * 1.5
     if text_visual_width(line1) > hard_cap:
-        # Take up to hard_cap for line1 while avoiding orphan punctuation, put remainder in line2.
-        acc = 0.0
-        cut = 0
-        for idx, ch in enumerate(cleaned):
-            w = char_visual_width(ch)
-            if acc + w > effective_max * 1.25 and cut > 0:
-                break
-            acc += w
-            cut = idx + 1
-        while cut < len(cleaned) and cleaned[cut] in _NO_LINE_START:
-            cut += 1
-        line1 = cleaned[:cut].strip()
-        line2 = cleaned[cut:].strip()
+        line1, line2 = _find_best_two_line_split(cleaned, effective_max, target_left_w=effective_max * 1.15)
+        if text_visual_width(line1) > hard_cap:
+            line1 = _truncate_line_to_width(line1, hard_cap)
 
     if text_visual_width(line2) > hard_cap:
         line2 = _truncate_line_to_width(line2, hard_cap)
@@ -207,10 +205,16 @@ def compute_gb_subtitle_layout(
     *,
     controls_visible: bool = False,
     max_cjk_per_line: float = GB_MAX_CJK_PER_LINE,
+    controls_margin_ratio: float | None = None,
 ) -> GbSubtitleLayout:
     """Compute broadcast-standard lines, base 1080p font size, and bottom safe margin ratio."""
     lines = format_gb_subtitle_lines(text, max_cjk_per_line=max_cjk_per_line, max_lines=GB_MAX_LINES)
-    margin_ratio = GB_BOTTOM_MARGIN_RATIO_CONTROLS if controls_visible else GB_BOTTOM_MARGIN_RATIO_HIDDEN
+    active_controls_margin = (
+        max(GB_BOTTOM_MARGIN_RATIO_CONTROLS, min(0.45, float(controls_margin_ratio)))
+        if controls_margin_ratio is not None
+        else GB_BOTTOM_MARGIN_RATIO_CONTROLS
+    )
+    margin_ratio = active_controls_margin if controls_visible else GB_BOTTOM_MARGIN_RATIO_HIDDEN
     if not lines:
         return GbSubtitleLayout(lines=(), font_px_1080p=52, bottom_margin_ratio=margin_ratio)
 
@@ -225,11 +229,12 @@ def compute_gb_subtitle_layout(
 
 
 def escape_ass_text(text: str) -> str:
-    """Escape raw subtitle text so user/ASR characters can never inject ASS override tags."""
+    """Escape raw subtitle text so user/ASR characters can never inject ASS override tags or event splits."""
     if not text:
         return ""
+    single_line = " ".join(text.replace("\r\n", "\n").replace("\r", "\n").split("\n")).strip()
     # Guard backslashes with U+2060 (WORD JOINER) so literal `\N`, `\n`, `\h` are never parsed as ASS escapes.
-    safe = text.replace("\\", "\\\u2060")
+    safe = single_line.replace("\\", "\\\u2060")
     safe = safe.replace("{", r"\{").replace("}", r"\}")
     return safe
 
@@ -238,19 +243,29 @@ def build_mpv_gb_ass_overlay(
     text_or_lines: str | Sequence[str],
     *,
     controls_visible: bool = False,
+    controls_margin_ratio: float | None = None,
     font_family: str = GB_DEFAULT_FONT_FAMILY,
     res_x: int = GB_DEFAULT_RES_X,
     res_y: int = GB_DEFAULT_RES_Y,
 ) -> str:
     """Build an ASS override event string for `mpv`'s `osd-overlay` (`format="ass-events"`)."""
+    active_controls_margin = (
+        max(GB_BOTTOM_MARGIN_RATIO_CONTROLS, min(0.45, float(controls_margin_ratio)))
+        if controls_margin_ratio is not None
+        else GB_BOTTOM_MARGIN_RATIO_CONTROLS
+    )
     if isinstance(text_or_lines, str):
-        layout = compute_gb_subtitle_layout(text_or_lines, controls_visible=controls_visible)
+        layout = compute_gb_subtitle_layout(
+            text_or_lines,
+            controls_visible=controls_visible,
+            controls_margin_ratio=active_controls_margin,
+        )
         lines = layout.lines
         base_font_1080 = layout.font_px_1080p
         margin_ratio = layout.bottom_margin_ratio
     else:
         lines = tuple(line.strip() for line in text_or_lines if line and line.strip())[:GB_MAX_LINES]
-        margin_ratio = GB_BOTTOM_MARGIN_RATIO_CONTROLS if controls_visible else GB_BOTTOM_MARGIN_RATIO_HIDDEN
+        margin_ratio = active_controls_margin if controls_visible else GB_BOTTOM_MARGIN_RATIO_HIDDEN
         if not lines:
             return ""
         widest = max(text_visual_width(line) for line in lines)
@@ -275,9 +290,10 @@ def build_mpv_gb_ass_overlay(
     safe_font = font_family.replace("{", "").replace("}", "").replace("\\", "").strip() or GB_DEFAULT_FONT_FAMILY
 
     body = r"\N".join(escape_ass_text(line) for line in lines)
+    # ASS spec: `\1c`/`\3c`/`\4c` are 6-digit BGR (`&HBBGGRR&`); alphas use `\1a`/`\3a`/`\4a` (`&HAA&`).
     tags = (
         rf"{{\an2\pos({pos_x},{pos_y})\q2\fn{safe_font}\b1\fs{font_size}"
-        rf"\1c&H00FFFFFF&\3c&H000000&\4c&H66000000&\bord{border_px}\shad{shadow_px}\blur0.6}}"
+        rf"\1c&HFFFFFF&\3c&H000000&\4c&H000000&\1a&H00&\3a&H00&\4a&H66&\bord{border_px}\shad{shadow_px}\blur0.6}}"
     )
     return f"{tags}{body}"
 
