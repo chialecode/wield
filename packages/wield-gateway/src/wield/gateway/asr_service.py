@@ -94,10 +94,10 @@ _ASR_WORKER_OFFLINE_ENV: Mapping[str, str] = {
 }
 
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _TQDM_LINE_RE = re.compile(
     r"(?:^\s*(?:Loading weights|Fetching\s+\d+\s+files?|Downloading|Map|Generating)\b.*\d+%\s*\|"
-    r"|\|\s*\d+/\d+\s*\[.*(?:it/s|s/it|B/s)\])"
+    r"|\|\s*[\d.]+[kMGTPE]?/[\d.]+[kMGTPE]?\s*\[.*(?:it/s|s/it|B/s)\])"
 )
 
 
@@ -105,9 +105,9 @@ def summarize_worker_stderr(raw_stderr: str, *, max_chars: int = 240) -> str:
     """Extract a concise single-line diagnostic from worker stderr, stripping ANSI and tqdm bars."""
     if not raw_stderr:
         return ""
-    cleaned = _ANSI_ESCAPE_RE.sub("", raw_stderr)
+    cleaned = _ANSI_ESCAPE_RE.sub("", raw_stderr).replace("\r\n", "\n")
     meaningful: list[str] = []
-    for raw_line in cleaned.splitlines():
+    for raw_line in cleaned.split("\n"):
         # Carriage-return progress bars overwrite the same line; keep only the final segment.
         parts = [p.strip() for p in raw_line.split("\r") if p.strip()]
         if not parts:
@@ -120,7 +120,7 @@ def summarize_worker_stderr(raw_stderr: str, *, max_chars: int = 240) -> str:
         meaningful.append(candidate)
     if not meaningful:
         return ""
-    summary = meaningful[-1]
+    summary = " ".join(meaningful[-1].split())
     if len(summary) > max_chars:
         summary = summary[: max(1, max_chars - 1)].rstrip() + "…"
     return summary
@@ -263,7 +263,7 @@ class SubprocessAsrWorkerRunner:
         model_dir_override: Path | None = None,
         ffmpeg_override: Path | None = None,
         line_timeout_sec: float = DEFAULT_ASR_LINE_TIMEOUT_SEC,
-        torch_line_timeout_sec: float = TORCH_ASR_LINE_TIMEOUT_SEC,
+        torch_line_timeout_sec: float | None = None,
         qwen3_load_timeout_sec: float = QWEN3_TORCH_LOAD_TIMEOUT_SEC,
         vram_settle_max_wait_sec: float = VRAM_SETTLE_MAX_WAIT_SEC,
         vram_settle_poll_sec: float = VRAM_SETTLE_POLL_SEC,
@@ -279,7 +279,10 @@ class SubprocessAsrWorkerRunner:
         self._ffmpeg_override = ffmpeg_override
         self._line_timeout_sec = float(line_timeout_sec)
         self._custom_line_timeout = float(line_timeout_sec) != DEFAULT_ASR_LINE_TIMEOUT_SEC
-        self._torch_line_timeout_sec = float(torch_line_timeout_sec)
+        self._explicit_torch_line_timeout = torch_line_timeout_sec is not None
+        self._torch_line_timeout_sec = (
+            float(torch_line_timeout_sec) if torch_line_timeout_sec is not None else TORCH_ASR_LINE_TIMEOUT_SEC
+        )
         self._qwen3_load_timeout_sec = float(qwen3_load_timeout_sec)
         self._vram_settle_max_wait_sec = max(0.0, float(vram_settle_max_wait_sec))
         self._vram_settle_poll_sec = max(0.01, float(vram_settle_poll_sec))
@@ -293,9 +296,11 @@ class SubprocessAsrWorkerRunner:
 
     def effective_line_timeout_sec(self, request: AsrJobRequest) -> float:
         """Return streaming inference inactivity timeout (`180s` default for Torch CUDA, `90s` CPU)."""
-        if self._custom_line_timeout:
-            return self._line_timeout_sec
         if request.engine in _TORCH_CUDA_ASR_ENGINES:
+            if self._explicit_torch_line_timeout:
+                return self._torch_line_timeout_sec
+            if self._custom_line_timeout:
+                return self._line_timeout_sec
             return max(self._line_timeout_sec, self._torch_line_timeout_sec)
         return self._line_timeout_sec
 
@@ -547,35 +552,55 @@ class SubprocessAsrWorkerRunner:
         on_segment: Callable[[TranscriptSegment, int, int, float], None],
         on_progress: Callable[[int, int, float], None],
     ) -> AsrWorkerRunResult:
-        plan = self.plan_worker_launch(request)
-        argv = list(plan.argv)
-        env = dict(plan.env)
         model_id = request.model_id or DEFAULT_MODEL_ID_BY_ENGINE.get(request.engine, "sensevoice-small-int8")
-        logger.info(
-            "Launching ASR worker (job_id=%s, engine=%s, model_id=%s, env=%s, "
-            "vram_reservation_mib=%.1f, aligner=%s, startup_timeout_s=%.1f)",
-            request.job_id,
-            request.engine.value,
-            model_id,
-            plan.env_name,
-            plan.estimated_vram_mib,
-            "on" if plan.aligner_dir is not None else "off",
-            plan.startup_timeout_sec,
-        )
         proc_holder: list[ManagedSlotProcess] = []
         loop = asyncio.get_running_loop()
 
-        def _spawn(slot_id: str) -> int:
-            job_backend = self._arbitrator.job_backend
-            if isinstance(job_backend, PerSlotJobManager):
-                proc = job_backend.spawn_process_in_slot(slot_id, argv, env=env)
-            else:
-                proc = spawn_slot_process(argv, env=env)
-            proc_holder.append(proc)
-            return proc.pid
+        def _within_cuda_release_window() -> bool:
+            return (
+                self._last_cuda_release_monotonic > 0.0
+                and (time.monotonic() - self._last_cuda_release_monotonic) <= VRAM_SETTLE_WINDOW_SEC
+            )
+
+        async def _wait_settle_slice(deadline: float) -> None:
+            if cancel_event.is_set():
+                raise AsrJobCancelledError("ASR job cancelled while waiting for VRAM reclamation")
+            sleep_for = min(self._vram_settle_poll_sec, max(0.01, deadline - time.monotonic()))
+            try:
+                await asyncio.wait_for(cancel_event.wait(), timeout=sleep_for)
+            except TimeoutError:
+                return
+            raise AsrJobCancelledError("ASR job cancelled while waiting for VRAM reclamation")
 
         settle_deadline = time.monotonic() + self._vram_settle_max_wait_sec
         while True:
+            if cancel_event.is_set():
+                raise AsrJobCancelledError("ASR job cancelled before launch")
+            plan = self.plan_worker_launch(request)
+            # If a recent CUDA worker exit caused a transient aligner downgrade, let WDDM finish reclaiming VRAM
+            # before locking into a no-aligner launch plan.
+            if (
+                plan.aligner_skipped_reason
+                and plan.estimated_vram_mib > 0.0
+                and _within_cuda_release_window()
+                and time.monotonic() < settle_deadline
+            ):
+                await _wait_settle_slice(settle_deadline)
+                continue
+
+            argv = list(plan.argv)
+            env = dict(plan.env)
+            proc_holder.clear()
+
+            def _spawn(slot_id: str, _argv: list[str] = argv, _env: dict[str, str] = env) -> int:
+                job_backend = self._arbitrator.job_backend
+                if isinstance(job_backend, PerSlotJobManager):
+                    proc = job_backend.spawn_process_in_slot(slot_id, _argv, env=_env)
+                else:
+                    proc = spawn_slot_process(_argv, env=_env)
+                proc_holder.append(proc)
+                return proc.pid
+
             try:
                 acquire = self._arbitrator.acquire_slot(
                     model_id=f"{request.engine.value}:{model_id}",
@@ -588,17 +613,25 @@ class SubprocessAsrWorkerRunner:
                 )
                 break
             except InsufficientVramError:
-                recently_released_cuda = (
-                    plan.estimated_vram_mib > 0.0
-                    and self._last_cuda_release_monotonic > 0.0
-                    and (time.monotonic() - self._last_cuda_release_monotonic) <= VRAM_SETTLE_WINDOW_SEC
-                )
-                if not recently_released_cuda or cancel_event.is_set() or time.monotonic() >= settle_deadline:
-                    raise
-                # Windows WDDM asynchronously reclaims VRAM for ~150-500ms after a CUDA worker exits.
-                await asyncio.sleep(min(self._vram_settle_poll_sec, max(0.01, settle_deadline - time.monotonic())))
                 if cancel_event.is_set():
                     raise AsrJobCancelledError("ASR job cancelled while waiting for VRAM reclamation") from None
+                recently_released_cuda = plan.estimated_vram_mib > 0.0 and _within_cuda_release_window()
+                if not recently_released_cuda or time.monotonic() >= settle_deadline:
+                    raise
+                # Windows WDDM asynchronously reclaims VRAM for ~150-500ms after a CUDA worker exits.
+                await _wait_settle_slice(settle_deadline)
+
+        logger.info(
+            "Launching ASR worker (job_id=%s, engine=%s, model_id=%s, env=%s, "
+            "vram_reservation_mib=%.1f, aligner=%s, startup_timeout_s=%.1f)",
+            request.job_id,
+            request.engine.value,
+            model_id,
+            plan.env_name,
+            plan.estimated_vram_mib,
+            "on" if plan.aligner_dir is not None else "off",
+            plan.startup_timeout_sec,
+        )
 
         slot_id = acquire.slot.slot_id
         proc = proc_holder[0]
@@ -680,6 +713,7 @@ class SubprocessAsrWorkerRunner:
                     duration_ms = max(duration_ms, processed_ms)
                     loop.call_soon_threadsafe(on_progress, processed_ms, total_ms, ratio)
                 elif msg_type == "ready":
+                    seen_first_segment = True
                     ready_total_ms = _coerce_int(msg.get("total_ms"), 0)
                     if ready_total_ms > 0:
                         loop.call_soon_threadsafe(on_progress, 0, ready_total_ms, 0.0)

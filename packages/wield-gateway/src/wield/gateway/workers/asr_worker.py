@@ -22,6 +22,7 @@ from dataclasses import dataclass
 import importlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -328,33 +329,21 @@ def parse_ffmpeg_duration_ms(stderr_text: str) -> int:
         return 0
 
 
-def probe_media_duration_ms(
+def _probe_duration_via_ffmpeg(
     ffmpeg_path: Path | str,
     media_path: Path | str,
     *,
     timeout_sec: float = 5.0,
 ) -> int:
-    """Fast container-header duration probe via sibling `ffprobe` (returns `0` if unavailable)."""
-    ffmpeg_dir = Path(ffmpeg_path).expanduser().resolve().parent
-    ffprobe_exe: Path | None = None
-    for name in ("ffprobe.exe", "ffprobe"):
-        cand = ffmpeg_dir / name
-        if cand.is_file():
-            ffprobe_exe = cand
-            break
-    if ffprobe_exe is None:
-        return 0
+    """Fallback header duration probe via `ffmpeg -hide_banner -nostdin -i <media>` when `ffprobe` is unavailable."""
     creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     try:
         completed = subprocess.run(
             [
-                str(ffprobe_exe),
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
+                str(ffmpeg_path),
+                "-hide_banner",
+                "-nostdin",
+                "-i",
                 str(media_path),
             ],
             capture_output=True,
@@ -368,19 +357,62 @@ def probe_media_duration_ms(
         )
     except (OSError, subprocess.TimeoutExpired):
         return 0
-    if completed.returncode != 0:
-        return 0
-    for line in completed.stdout.splitlines():
-        cleaned = line.strip()
-        if not cleaned or cleaned.upper() == "N/A":
-            continue
+    return parse_ffmpeg_duration_ms(completed.stderr)
+
+
+def probe_media_duration_ms(
+    ffmpeg_path: Path | str,
+    media_path: Path | str,
+    *,
+    timeout_sec: float = 5.0,
+) -> int:
+    """Fast container-header duration probe via sibling `ffprobe`, falling back to `ffmpeg -i` (`0` if unavailable)."""
+    ffmpeg_resolved = Path(ffmpeg_path).expanduser().resolve()
+    ffmpeg_dir = ffmpeg_resolved.parent
+    ffprobe_exe: Path | None = None
+    for name in ("ffprobe.exe", "ffprobe"):
+        cand = ffmpeg_dir / name
+        if cand.is_file():
+            ffprobe_exe = cand
+            break
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    if ffprobe_exe is not None:
         try:
-            sec = float(cleaned)
-            if sec > 0.0:
-                return int(round(sec * 1000.0))
-        except ValueError:
-            continue
-    return 0
+            completed = subprocess.run(
+                [
+                    str(ffprobe_exe),
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    "-i",
+                    str(media_path),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                stdin=subprocess.DEVNULL,
+                creationflags=creationflags,
+                timeout=timeout_sec,
+                check=False,
+            )
+            if completed.returncode == 0:
+                for line in completed.stdout.splitlines():
+                    cleaned = line.strip()
+                    if not cleaned or cleaned.upper() == "N/A":
+                        continue
+                    try:
+                        sec = float(cleaned)
+                        if math.isfinite(sec) and sec > 0.0:
+                            return int(round(sec * 1000.0))
+                    except ValueError:
+                        continue
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return _probe_duration_via_ffmpeg(ffmpeg_path, media_path, timeout_sec=timeout_sec)
 
 
 def iter_ffmpeg_f32le_chunks(
@@ -411,16 +443,18 @@ def iter_ffmpeg_f32le_chunks(
     stderr_buf = bytearray()
     stderr_stream = proc.stderr
     duration_reported = False
+    scanned_bytes = 0
 
     def _drain_stderr() -> None:
-        nonlocal duration_reported
+        nonlocal duration_reported, scanned_bytes
         try:
             while True:
                 err_chunk = stderr_stream.read(4096)
                 if not err_chunk:
                     break
                 _append_bounded_stderr(stderr_buf, err_chunk)
-                if on_duration_ms is not None and not duration_reported:
+                if on_duration_ms is not None and not duration_reported and scanned_bytes < 16_384:
+                    scanned_bytes += len(err_chunk)
                     dur = parse_ffmpeg_duration_ms(stderr_buf.decode("utf-8", errors="replace"))
                     if dur > 0:
                         duration_reported = True

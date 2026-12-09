@@ -1771,11 +1771,59 @@ def test_summarize_worker_stderr_strips_tqdm_and_ansi() -> None:
         "Loading weights:   0%|          | 0/707 [00:00<?, ?it/s]\r"
         "Loading weights:  50%|█████     | 353/707 [00:01<00:01, 200.0it/s]\r"
         "Loading weights: 100%|██████████| 707/707 [00:03<00:00, 191.6it/s]\n"
+        "\x1b[?25lmodel.safetensors: 100%|██████████| 3.42G/3.42G [00:10<00:00, 340MB/s]\x1b[?25h\n"
     )
     assert summarize_worker_stderr(tqdm_only) == ""
 
+    # Carriage-return overwrite on the same line keeps only the final segment (drops earlier text on same line).
+    cr_overwritten = "stale progress line\rLoading weights: 100%|██████████| 707/707 [00:03<00:00, 191.6it/s]\n"
+    assert summarize_worker_stderr(cr_overwritten) == ""
+
     mixed = tqdm_only + "\x1b[31mRuntimeError: CUDA out of memory while decoding chunk\x1b[0m\n"
     assert summarize_worker_stderr(mixed) == "RuntimeError: CUDA out of memory while decoding chunk"
+
+
+def test_probe_media_duration_ms_ffprobe_inf_guard_and_ffmpeg_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess as _subprocess
+
+    fake_dir = tmp_path / "bin"
+    fake_dir.mkdir()
+    fake_ffmpeg = fake_dir / "ffmpeg.exe"
+    fake_ffprobe = fake_dir / "ffprobe.exe"
+    fake_ffmpeg.write_bytes(b"")
+    fake_ffprobe.write_bytes(b"")
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run_ok(cmd: list[str], **_kwargs: object) -> _subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        return _subprocess.CompletedProcess(cmd, 0, stdout="123.456\n", stderr="")
+
+    monkeypatch.setattr(_subprocess, "run", _fake_run_ok)
+    assert asr_worker.probe_media_duration_ms(fake_ffmpeg, "-leading-dash.mp4") == 123_456
+    assert seen_cmds[-1][-2:] == ["-i", "-leading-dash.mp4"]
+
+    # Non-finite `inf` from ffprobe falls back cleanly to `ffmpeg -hide_banner -nostdin -i` Duration header.
+    seen_cmds.clear()
+
+    def _fake_run_inf_then_ffmpeg(cmd: list[str], **_kwargs: object) -> _subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        if "ffprobe" in Path(cmd[0]).name.lower():
+            return _subprocess.CompletedProcess(cmd, 0, stdout="inf\n", stderr="")
+        return _subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout="",
+            stderr="  Duration: 00:04:12.50, start: 0.000000, bitrate: 1200 kb/s\n",
+        )
+
+    monkeypatch.setattr(_subprocess, "run", _fake_run_inf_then_ffmpeg)
+    assert asr_worker.probe_media_duration_ms(fake_ffmpeg, "clip.ts") == 252_500
+    assert len(seen_cmds) == 2
+    assert seen_cmds[1][:4] == [str(fake_ffmpeg), "-hide_banner", "-nostdin", "-i"]
 
 
 def test_parse_ffmpeg_duration_and_stream_progress_with_dynamic_total_and_empty_segments() -> None:
@@ -2044,6 +2092,180 @@ def test_subtitle_studio_controller_updates_progress_from_asr_progress_event_and
         assert ctrl.asr_state.progress_ratio == pytest.approx(0.5)
         assert ctrl.asr_state.total_ms == 120_000
         assert "50%" in ctrl.asr_state.status_text
+
+        # Stale / finalized progress or started events MUST NOT revive a cancelled/completed job!
+        ctrl._mark_job_finalized_locked("job-p1")
+        ctrl._active_asr_job_id = None
+        ctrl._asr_state = ctrl.asr_state.__class__(active=False)
+        ctrl.handle_gateway_event(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_JOB_PROGRESS,
+                timestamp_utc="2026-12-10T00:00:01Z",
+                sequence=2,
+                payload=AsrJobProgressEvent(
+                    timestamp_utc="2026-12-10T00:00:01Z",
+                    job_id="job-p1",
+                    progress_ratio=0.75,
+                    processed_ms=90_000,
+                    total_ms=120_000,
+                    status="running",
+                ),
+            )
+        )
+        assert ctrl.asr_state.active is False
         ctrl.close()
     finally:
         store.close()
+
+
+def test_vram_settle_aligner_recovery_and_cancel_during_retry(tmp_path: Path) -> None:
+    import time as _time
+
+    from wield.gateway.asr_service import AsrJobCancelledError
+
+    models_dir = tmp_path / "models"
+    qwen_dir = models_dir / "asr" / "qwen3-asr-1.7b-hf"
+    qwen_dir.mkdir(parents=True)
+    (qwen_dir / "config.json").write_text("{}", encoding="utf-8")
+    (qwen_dir / "model.safetensors").write_bytes(b"stub")
+    aligner_dir = models_dir / "asr" / "qwen3-forced-aligner-0.6b-hf"
+    aligner_dir.mkdir(parents=True)
+    (aligner_dir / "config.json").write_text("{}", encoding="utf-8")
+    (aligner_dir / "model.safetensors").write_bytes(b"stub")
+    vad_file = models_dir / "vad" / "silero_vad_v5.onnx"
+    vad_file.parent.mkdir(parents=True)
+    vad_file.write_bytes(b"vad")
+    fake_ffmpeg = tmp_path / "ffmpeg.exe"
+    fake_ffmpeg.write_bytes(b"")
+    envs_dir = tmp_path / "envs"
+    envs_dir.mkdir()
+
+    echo_aligner_worker = tmp_path / "echo_aligner_worker.py"
+    echo_aligner_worker.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "has_aligner = '--aligner-dir' in sys.argv",
+                "print(json.dumps({'type': 'ready', 'total_ms': 4000}), flush=True)",
+                "print(json.dumps({'type': 'segment', 'processed_ms': 4000, 'total_ms': 4000,",
+                "                  'progress_ratio': 1.0, 'segment': {'index': 0, 'start_ms': 0,",
+                "                  'end_ms': 4000, 'text': 'aligner=' + str(has_aligner)}}), flush=True)",
+                "print(json.dumps({'type': 'done', 'segment_count': 1, 'duration_ms': 4000}), flush=True)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    class _AlignerRecoveringTelemetry:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def read_global_vram_mib(self) -> GlobalVramReading:
+            self.calls += 1
+            # Call 1 sees 5800 MiB free (would downgrade aligner); Call 2+ sees 10000 MiB free (reclaimed)!
+            used = 5200.0 if self.calls == 1 else 1000.0
+            return GlobalVramReading(
+                total_mib=12288.0,
+                used_mib=used,
+                free_mib=12288.0 - used,
+                gpu_name="Synthetic GPU",
+                available=True,
+                backend="nvml+pdh",
+            )
+
+        def read_process_vram_mib(self, pids: Collection[int]) -> Mapping[int, ProcessGpuMemory]:
+            del pids
+            return {}
+
+    cfg = GatewayConfig(
+        channel="wield-dev-test",
+        data_dir=tmp_path,
+        models_dir=models_dir,
+        envs_dir=envs_dir,
+        ffmpeg_path=fake_ffmpeg,
+    )
+    arb = VramArbitrator(job_backend=PerSlotJobManager(), telemetry=_AlignerRecoveringTelemetry())
+    runner = SubprocessAsrWorkerRunner(
+        config=cfg,
+        vram_arbitrator=arb,
+        env_manager=ComponentEnvManager(envs_dir=envs_dir),
+        worker_script=echo_aligner_worker,
+        python_override=Path(sys.executable),
+        vram_settle_max_wait_sec=1.5,
+        vram_settle_poll_sec=0.02,
+    )
+    runner._last_cuda_release_monotonic = _time.monotonic()
+    seen_texts: list[str] = []
+    asyncio.run(
+        runner.run(
+            AsrJobRequest(
+                job_id="job-aligner-recover",
+                media_path="clip.mp4",
+                engine=AsrEngineKind.QWEN3_ASR_TORCH,
+                model_id="qwen3-asr-1.7b-hf",
+                use_forced_aligner=True,
+            ),
+            cancel_event=asyncio.Event(),
+            on_segment=lambda seg, *_: seen_texts.append(seg.text),
+            on_progress=lambda *_: None,
+        )
+    )
+    assert seen_texts == ["aligner=True"]
+
+    # Cancelling while waiting for VRAM settle raises AsrJobCancelledError immediately (never InsufficientVramError).
+    class _StuckBusyTelemetry:
+        def read_global_vram_mib(self) -> GlobalVramReading:
+            return GlobalVramReading(
+                total_mib=12288.0,
+                used_mib=9000.0,
+                free_mib=3288.0,
+                gpu_name="Synthetic Busy GPU",
+                available=True,
+                backend="nvml+pdh",
+            )
+
+        def read_process_vram_mib(self, pids: Collection[int]) -> Mapping[int, ProcessGpuMemory]:
+            del pids
+            return {}
+
+    runner_cancel = SubprocessAsrWorkerRunner(
+        config=cfg,
+        vram_arbitrator=VramArbitrator(job_backend=PerSlotJobManager(), telemetry=_StuckBusyTelemetry()),
+        env_manager=ComponentEnvManager(envs_dir=envs_dir),
+        worker_script=echo_aligner_worker,
+        python_override=Path(sys.executable),
+        vram_settle_max_wait_sec=3.0,
+        vram_settle_poll_sec=0.5,
+    )
+    runner_cancel._last_cuda_release_monotonic = _time.monotonic()
+
+    async def _run_cancel() -> None:
+        ev = asyncio.Event()
+
+        async def _trigger() -> None:
+            await asyncio.sleep(0.05)
+            ev.set()
+
+        t = asyncio.create_task(_trigger())
+        try:
+            with pytest.raises(AsrJobCancelledError):
+                await runner_cancel.run(
+                    AsrJobRequest(
+                        job_id="job-cancel-settle",
+                        media_path="clip.mp4",
+                        engine=AsrEngineKind.QWEN3_ASR_TORCH,
+                        model_id="qwen3-asr-1.7b-hf",
+                        use_forced_aligner=False,
+                    ),
+                    cancel_event=ev,
+                    on_segment=lambda *_: None,
+                    on_progress=lambda *_: None,
+                )
+        finally:
+            await t
+
+    t0 = _time.monotonic()
+    asyncio.run(_run_cancel())
+    assert _time.monotonic() - t0 < 1.0

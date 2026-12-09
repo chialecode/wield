@@ -2672,10 +2672,13 @@ class SubtitleStudioController:
         processed_ms: int,
         total_ms: int,
         reported_ratio: float,
-        status_hint: str = "",
-    ) -> AsrStateSnapshot:
+    ) -> AsrStateSnapshot | None:
         eff_total = self._resolve_job_total_ms(job_id, media_key, total_ms)
         with self._lock:
+            if job_id in self._finalized_job_ids:
+                return None
+            if self._active_asr_job_id not in (None, job_id):
+                return None
             same_job = self._asr_state.job_id == job_id
             prev_processed = self._asr_state.processed_ms if same_job else 0
             prev_ratio = self._asr_state.progress_ratio if same_job else 0.0
@@ -2691,8 +2694,6 @@ class SubtitleStudioController:
                 )
             elif eff_processed > 0:
                 status_text = f"实时流式识别中 · {format_time_hms(eff_processed)}"
-            elif status_hint == "ready":
-                status_text = "模型已就绪，正在解码音轨..."
             else:
                 status_text = "正在加载模型 / 准备识别..."
             snap = AsrStateSnapshot(
@@ -2717,9 +2718,13 @@ class SubtitleStudioController:
         payload = event.payload
         if event.event_type == GatewayEventKind.ASR_JOB_STARTED and isinstance(payload, AsrJobStartedEvent):
             with self._lock:
+                if payload.job_id in self._finalized_job_ids or self._active_asr_job_id not in (None, payload.job_id):
+                    return
                 media_key = self._job_media_keys.get(payload.job_id, self._active_asr_media_key or "")
             eff_total = self._resolve_job_total_ms(payload.job_id, media_key, payload.total_ms)
             with self._lock:
+                if payload.job_id in self._finalized_job_ids or self._active_asr_job_id not in (None, payload.job_id):
+                    return
                 self._asr_state = AsrStateSnapshot(
                     active=True,
                     job_id=payload.job_id,
@@ -2735,22 +2740,24 @@ class SubtitleStudioController:
 
         if event.event_type == GatewayEventKind.ASR_JOB_PROGRESS and isinstance(payload, AsrJobProgressEvent):
             with self._lock:
-                if payload.job_id in self._finalized_job_ids:
+                if payload.job_id in self._finalized_job_ids or self._active_asr_job_id not in (None, payload.job_id):
                     return
                 media_key = self._job_media_keys.get(payload.job_id, self._active_asr_media_key or "")
-            self._compute_asr_progress_snapshot(
+            snap = self._compute_asr_progress_snapshot(
                 job_id=payload.job_id,
                 media_key=media_key,
                 processed_ms=payload.processed_ms,
                 total_ms=payload.total_ms,
                 reported_ratio=payload.progress_ratio,
-                status_hint=payload.status,
             )
-            self._emit_asr_state()
+            if snap is not None:
+                self._emit_asr_state()
             return
 
         if event.event_type == GatewayEventKind.ASR_SEGMENT_READY and isinstance(payload, AsrSegmentReadyEvent):
             with self._lock:
+                if payload.job_id in self._finalized_job_ids:
+                    return
                 media_key = self._job_media_keys.get(payload.job_id, self._active_asr_media_key or "")
             if not media_key:
                 return
@@ -2773,15 +2780,19 @@ class SubtitleStudioController:
             )
 
             if is_current:
+                ratio_out = snap.progress_ratio if snap is not None else payload.progress_ratio
+                proc_out = snap.processed_ms if snap is not None else max(payload.processed_ms, payload.segment.end_ms)
+                total_out = snap.total_ms if snap is not None else payload.total_ms
                 for cb in list(self._segment_appended_listeners):
                     cb(
                         media_key,
                         payload.segment,
-                        snap.progress_ratio,
-                        snap.processed_ms,
-                        snap.total_ms,
+                        ratio_out,
+                        proc_out,
+                        total_out,
                     )
-            self._emit_asr_state()
+            if snap is not None:
+                self._emit_asr_state()
             return
 
         if event.event_type == GatewayEventKind.ASR_JOB_COMPLETED and isinstance(payload, AsrJobCompletedEvent):

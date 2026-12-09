@@ -510,7 +510,9 @@ class WieldDesktopShell(QObject):
             model_short = model_id or asr_engine_display_name(engine)
             time_note = ""
             if asr_state.total_ms > 0:
-                time_note = f"{format_time_hms(asr_state.processed_ms)} / {format_time_hms(asr_state.total_ms)}"
+                total_hms = format_time_hms(asr_state.total_ms)
+                if total_hms not in asr_state.status_text:
+                    time_note = f"{format_time_hms(asr_state.processed_ms)} / {total_hms}"
             detail = " · ".join(p for p in (asr_state.status_text, time_note) if p)
             items.append(
                 TaskQueueItem(
