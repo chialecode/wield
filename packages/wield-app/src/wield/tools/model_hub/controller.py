@@ -2141,6 +2141,29 @@ class ModelHubController:
         thread.start()
         return True
 
+    def running_hf_downloads(self) -> list[tuple[str, AssetDownloadProgress]]:
+        """Return `(repo_id, progress)` pairs for currently running custom Hugging Face repo downloads."""
+        with self._lock:
+            out: list[tuple[str, AssetDownloadProgress]] = []
+            for repo_id in sorted(self._hf_active_repos):
+                prog = self._hf_download_progress.get(repo_id)
+                if prog is None:
+                    prog = AssetDownloadProgress(
+                        asset_id=self._resolve_custom_asset_id_for_repo_locked(repo_id),
+                        status=AssetInstallStatus.DOWNLOADING,
+                        message=f"正在下载 {repo_id}...",
+                    )
+                out.append((repo_id, prog))
+            return out
+
+    def active_and_queued_download_counts(self) -> tuple[int, int]:
+        """O(1) in-memory count of `(active_downloads, queued_downloads)` with zero disk I/O."""
+        with self._lock:
+            active_curated = len(self._active_downloads)
+            active_hf = len(self._hf_active_repos)
+            queued = sum(1 for aid in self._queued_ids if aid not in self._active_downloads)
+            return active_curated + active_hf, queued
+
     def cancel_hf_repo_download(self, repo_id: str) -> bool:
         """Request cancellation of an active Hugging Face repository download."""
         cleaned = repo_id.strip()

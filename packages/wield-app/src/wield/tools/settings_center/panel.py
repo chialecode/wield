@@ -975,6 +975,41 @@ class SettingsCenterPanel(QWidget):
             self._make_path_display_block("当前生效模型目录", self._resolved_models_field, self._open_models_btn, body)
         )
 
+        # Subtitle workspace DB & cache manager shortcut
+        self._workspace_db_field = self._make_readonly("字幕索引与缓存数据库", body)
+        workspace_db_col = QVBoxLayout()
+        workspace_db_col.setContentsMargins(0, 2, 0, 2)
+        workspace_db_col.setSpacing(6)
+        workspace_db_col.addWidget(self._field_label("字幕索引与缓存数据库（workspace.db）", body))
+        workspace_db_row = QHBoxLayout()
+        workspace_db_row.setContentsMargins(0, 0, 0, 0)
+        workspace_db_row.setSpacing(8)
+        workspace_db_row.addWidget(self._workspace_db_field, 1)
+
+        self._open_workspace_dir_btn = _make_btn(
+            "打开目录",
+            object_name="SettingsGhostBtn",
+            accessible_name="打开字幕数据库目录",
+            tooltip="在系统文件管理器中打开 workspace.db 所在目录",
+            parent=body,
+        )
+        self._open_workspace_dir_btn.clicked.connect(lambda _checked=False: self._open_directory(self._paths.workspace))
+        workspace_db_row.addWidget(self._open_workspace_dir_btn)
+
+        self._manage_subtitle_cache_btn = _make_btn(
+            "管理字幕缓存...",
+            object_name="SettingsTonalBtn",
+            accessible_name="管理字幕缓存与失效记录",
+            tooltip="查看源视频已删除的孤立字幕缓存、清理缓存并压缩数据库",
+            parent=body,
+        )
+        self._manage_subtitle_cache_btn.clicked.connect(
+            lambda _checked=False: self.open_module_requested.emit("subtitle_studio:cache")
+        )
+        workspace_db_row.addWidget(self._manage_subtitle_cache_btn)
+        workspace_db_col.addLayout(workspace_db_row)
+        layout.addLayout(workspace_db_col)
+
         layout.addWidget(self._divider(body))
 
         # Editable custom models_dir (non-system drive support)
@@ -2064,6 +2099,14 @@ class SettingsCenterPanel(QWidget):
         return self._documents_field
 
     @property
+    def workspace_db_field(self) -> QLineEdit:
+        return self._workspace_db_field
+
+    @property
+    def manage_subtitle_cache_button(self) -> QPushButton:
+        return self._manage_subtitle_cache_btn
+
+    @property
     def view_license_button(self) -> QPushButton:
         return self._view_license_btn
 
@@ -2482,6 +2525,8 @@ class SettingsCenterPanel(QWidget):
         self._resolved_models_field.setCursorPosition(0)
         self._documents_field.setText(str(resolve_documents_dir(self._paths)))
         self._documents_field.setCursorPosition(0)
+        self._workspace_db_field.setText(str(self._paths.workspace / "workspace.db"))
+        self._workspace_db_field.setCursorPosition(0)
 
         self._models_dir_input.setText(config.models_dir)
         self._hf_endpoint_input.setText(config.custom_hf_endpoint)

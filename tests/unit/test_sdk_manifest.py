@@ -61,6 +61,7 @@ EXPECTED_DOCK_ONLY_IDS = frozenset(
     {
         "ai_workbench",
         "glossary_hub",
+        "task_queue",
         "model_hub",
         "settings_center",
     }

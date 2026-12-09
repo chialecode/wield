@@ -58,6 +58,7 @@ class GlobalStatusBar(QFrame):
         self._gateway_port = 11480
         self._active_jobs: set[str] = set()
         self._active_job_count = 0
+        self._jobs_badge_managed = False
         self._active_slots: dict[str, str] = {}
         self._cpu_percent: float | None = None
         self._mem_used_gb: float = 0.0
@@ -453,13 +454,24 @@ class GlobalStatusBar(QFrame):
         if active_slots:
             self.set_active_model(", ".join(active_slots))
 
-    def set_active_jobs(self, count: int) -> None:
-        """Update active background job queue counter."""
+    def set_jobs_badge_managed(self, managed: bool) -> None:
+        """When True, `WieldDesktopShell` exclusively owns `后台: N` count & tooltip."""
+        self._jobs_badge_managed = bool(managed)
+
+    @property
+    def gateway_active_job_count(self) -> int:
+        return len(self._active_jobs)
+
+    def set_active_jobs(self, count: int, *, tooltip: str | None = None) -> None:
+        """Update active background job queue counter and optional breakdown tooltip."""
         clamped = max(0, int(count))
         self._active_job_count = clamped
         self._jobs_button.setText(f"后台: {clamped}")
         self._jobs_button.setProperty("hasActiveJobs", clamped > 0)
-        self._jobs_button.setAccessibleName(f"后台活跃任务：{clamped}")
+        self._jobs_button.setAccessibleName(f"后台活跃与排队任务：{clamped}（点击打开任务队列）")
+        self._jobs_button.setToolTip(
+            tooltip if tooltip else f"当前后台活跃与排队任务：{clamped}（点击打开任务队列管理页）"
+        )
         repolish_widget(self._jobs_button)
 
     def apply_gateway_event(self, event: GatewayEvent) -> None:
@@ -486,7 +498,9 @@ class GlobalStatusBar(QFrame):
             self.set_active_model(", ".join(self._active_slots.values()) if self._active_slots else "空闲")
         elif isinstance(payload, AsrJobStartedEvent):
             self._active_jobs.add(payload.job_id)
-            self.set_active_jobs(len(self._active_jobs))
+            if not self._jobs_badge_managed:
+                self.set_active_jobs(len(self._active_jobs))
         elif isinstance(payload, (AsrJobCompletedEvent, AsrJobFailedEvent)):
             self._active_jobs.discard(payload.job_id)
-            self.set_active_jobs(len(self._active_jobs))
+            if not self._jobs_badge_managed:
+                self.set_active_jobs(len(self._active_jobs))

@@ -243,7 +243,7 @@ class ToolManifest:
 | **独立能力 5** | `ai_gateway` | 本地 AI 模型网关 | `headless_daemon` | L1 守护 | `required` | `Wield.Service.Gateway` | `wield gateway`（纯无头 CLI） | MVP-1 守护 / V1 CLI |
 | **独立能力 6** | `batch_ocr` | 批量图片/PDF 离线 OCR | `detached_and_direct` | L2 独立舱 | `lazy` | `Wield.Tool.BatchOCR` | `wield ocr` / `wield://ocr` | V1 |
 | **独立能力 7** | `quick_chat` | AI 快捷伴随浮窗 | `detached_and_direct` | L2 / 拆离 | `required` | `Wield.Tool.QuickChat` | `wield chat` / `wield://chat` | V1 |
-| **仅内嵌模块** | `glossary_hub` / `model_hub` / `ai_workbench` / `settings_center` / `image_forge` / `pdf_kit` | 术语库与专有名词（`glossary_hub`，MVP-1，含 Bangumi API v0 提取与字幕工坊绑定）、模型与组件下载中心（`model_hub`，MVP-1）、大模型完整工作台、设置热键中心、P1/P2 延伸面板 | **`dock_only`** | L0 MainDock | 按模块 | `Wield.App.MainDock` | 仅激活主 Dock 对应页 | MVP-1（`glossary_hub`/`model_hub`/`settings_center`） / MVP-2 / V1 / V2 |
+| **仅内嵌模块** | `glossary_hub` / `task_queue` / `model_hub` / `ai_workbench` / `settings_center` / `image_forge` / `pdf_kit` | 术语库与专有名词（`glossary_hub`，MVP-1，含 Bangumi API v0 提取与字幕工坊绑定）、后台任务队列（`task_queue`，MVP-1，统一管理 ASR 转写与模型下载队列）、模型与组件下载中心（`model_hub`，MVP-1）、大模型完整工作台、设置热键中心、P1/P2 延伸面板 | **`dock_only`** | L0 MainDock | 按模块 | `Wield.App.MainDock` | 仅激活主 Dock 对应页 | MVP-1（`glossary_hub`/`task_queue`/`model_hub`/`settings_center`） / MVP-2 / V1 / V2 |
 
 ### 3.5 单安装多入口：双子系统启动器、任务栏独立分组与防注入
 
@@ -604,7 +604,7 @@ wield/
 │       ├── ui_kit/                 # theme / frameless / markdown(block_sealed, ziamath, virtual_viewport)
 │       ├── workbench/              # tray / main_dock / clipboard_bus / l2_host
 │       └── tools/                  # snap_pin / lingua_ocr / voice_dictation / media_forge / subtitle_studio /
-│                                   # glossary_hub / batch_ocr / quick_chat / ai_workbench / model_hub / settings_center / extensions
+│                                   # glossary_hub / task_queue / batch_ocr / quick_chat / ai_workbench / model_hub / settings_center / extensions
 └── tests/                          # unit/ | integration/ | compliance/(test_licenses.py, test_import_dag.py)
 ```
 

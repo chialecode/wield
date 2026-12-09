@@ -322,7 +322,7 @@ def test_aumid_validation_covers_all_wield_manifests_and_rejects_malformed() -> 
     mod = _load_probe_module()
 
     manifests = list_tool_manifests()
-    assert len(manifests) == 12
+    assert len(manifests) == 13
     for manifest in manifests:
         ok, reason = mod.validate_aumid(manifest.aumid())
         assert ok, f"{manifest.tool_id} AUMID {manifest.aumid()!r} rejected: {reason}"

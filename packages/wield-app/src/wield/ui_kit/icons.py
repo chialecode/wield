@@ -66,6 +66,32 @@ _RAW_ICON_PATHS: dict[str, str] = {
     ),
     "search": '<circle cx="11" cy="11" r="6.8" /><line x1="20.5" y1="20.5" x2="16" y2="16" />',
     "folder": ('<path d="M3 6.5a2 2 0 0 1 2-2h4.2l2 2.4H19a2 2 0 0 1 2 2v8.6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />'),
+    "folder_plus": (
+        '<path d="M3 6.5a2 2 0 0 1 2-2h4.2l2 2.4H19a2 2 0 0 1 2 2v8.6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />'
+        '<line x1="12" y1="10.5" x2="12" y2="16.5" />'
+        '<line x1="9" y1="13.5" x2="15" y2="13.5" />'
+    ),
+    "sliders": (
+        '<line x1="4" y1="7" x2="20" y2="7" />'
+        '<line x1="4" y1="12" x2="20" y2="12" />'
+        '<line x1="4" y1="17" x2="20" y2="17" />'
+        '<circle cx="9" cy="7" r="2" fill="currentColor" stroke="none" />'
+        '<circle cx="15" cy="12" r="2" fill="currentColor" stroke="none" />'
+        '<circle cx="10" cy="17" r="2" fill="currentColor" stroke="none" />'
+    ),
+    "task_queue": (
+        '<rect x="3.5" y="4.5" width="4" height="4" rx="1" />'
+        '<line x1="10" y1="6.5" x2="20.5" y2="6.5" />'
+        '<rect x="3.5" y="10" width="4" height="4" rx="1" />'
+        '<line x1="10" y1="12" x2="20.5" y2="12" />'
+        '<rect x="3.5" y="15.5" width="4" height="4" rx="1" />'
+        '<line x1="10" y1="17.5" x2="20.5" y2="17.5" />'
+    ),
+    "database": (
+        '<ellipse cx="12" cy="6" rx="7.5" ry="2.8" />'
+        '<path d="M4.5 6v6c0 1.55 3.36 2.8 7.5 2.8s7.5-1.25 7.5-2.8V6" />'
+        '<path d="M4.5 12v6c0 1.55 3.36 2.8 7.5 2.8s7.5-1.25 7.5-2.8v-6" />'
+    ),
     "download": (
         '<path d="M12 3.5v11.5" />'
         '<polyline points="7.5 11 12 15.5 16.5 11" />'
