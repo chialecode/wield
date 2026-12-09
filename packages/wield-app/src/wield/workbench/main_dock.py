@@ -241,6 +241,8 @@ class MainDockWindow(WieldFramelessChrome):
             min_hit_size=32,
             parent=self._titlebar,
         )
+        # Temporarily hidden from titlebar while Subtitle Studio uses an immersive player overlay bar.
+        self._bottom_toggle_btn.setVisible(False)
         self._right_toggle_btn = WieldIconButton(
             "sidebar_right",
             theme=self._theme,
@@ -280,7 +282,6 @@ class MainDockWindow(WieldFramelessChrome):
                 self._shortcut_button,
                 self._cli_uri_button,
                 self._left_toggle_btn,
-                self._bottom_toggle_btn,
                 self._right_toggle_btn,
                 self._min_button,
                 self._close_button,

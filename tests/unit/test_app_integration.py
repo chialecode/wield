@@ -699,10 +699,12 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
         QCoreApplication.processEvents()
         assert dock.status_bar.active_job_count == 0
 
-        # Pane visibility persistence.
+        # Pane visibility persistence (Subtitle Studio uses immersive player bar -> bottom_bar is None).
         dock.activate_module("subtitle_studio")
+        assert dock.is_bottom_bar_visible("subtitle_studio") is False
+        assert dock._bottom_toggle_btn.isVisibleTo(dock) is False
         dock.set_left_sidebar_visible(False)
-        dock.set_bottom_bar_visible(False, module_id="subtitle_studio")
+        dock.set_right_sidebar_visible(False)
         QCoreApplication.processEvents()
 
         # Hide-to-tray on close reports windowOpen=False, pauses telemetry polling, and keeps L1 Gateway warm.
@@ -726,7 +728,7 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
     persisted = load_config(config_path_for(paths))
     assert persisted.privacy_lock is True
     assert persisted.subtitle_studio.left_sidebar_visible is False
-    assert persisted.subtitle_studio.bottom_bar_visible is False
+    assert persisted.subtitle_studio.right_sidebar_visible is False
 
     # 2. Fail-closed initial boot when config.toml has privacy_lock=True.
     shell2 = WieldDesktopShell(
@@ -743,6 +745,7 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
         assert shell2.model_hub.controller.privacy_lock is True
         assert shell2.glossary_hub.controller.privacy_lock is True
         assert shell2.main_dock.is_left_sidebar_visible() is False
+        assert shell2.main_dock.is_right_sidebar_visible() is False
         assert shell2.main_dock.is_bottom_bar_visible("subtitle_studio") is False
     finally:
         shell2.close_all(shutdown_gateway=False)

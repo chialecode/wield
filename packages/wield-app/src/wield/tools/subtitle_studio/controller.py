@@ -2901,6 +2901,22 @@ class SubtitleStudioController:
         pos = bisect_right(self._current_segments, segment.start_ms, key=lambda item: item.start_ms)
         self._current_segments.insert(pos, segment)
 
+    def set_video_subtitle_overlay(self, ass_data: str, *, res_x: int = 1920, res_y: int = 1080) -> None:
+        """Forward live GY/T ASS subtitle overlay directly to the underlying player when supported."""
+        fn = getattr(self._player, "set_subtitle_overlay", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                fn(ass_data, res_x=res_x, res_y=res_y)
+
+    def add_player_pointer_listener(self, callback: Callable[[bool], None]) -> Callable[[], None]:
+        """Subscribe to native player viewport pointer activity (used to wake immersive playback controls)."""
+        fn = getattr(self._player, "add_pointer_listener", None)
+        if callable(fn):
+            unsub = fn(callback)
+            if callable(unsub):
+                return unsub  # type: ignore[return-value]
+        return lambda: None
+
     def close(self) -> None:
         if self._closed:
             return

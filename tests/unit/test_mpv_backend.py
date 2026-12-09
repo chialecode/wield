@@ -459,6 +459,69 @@ def test_mpv_subprocess_player_terminates_process_if_ipc_connect_fails(tmp_path:
     assert player.is_running is False
 
 
+def test_mpv_subprocess_player_osd_subtitle_overlay_dedup_and_mouse_pos_listener(tmp_path: Path) -> None:
+    launcher = _StubProcessLauncher()
+    transport = InMemoryIpcTransport()
+    player = MpvSubprocessPlayer(
+        mpv_path=tmp_path / "mpv.exe",
+        process_launcher=launcher,
+        ipc_transport=transport,
+    )
+    pointer_events: list[bool] = []
+    snapshots: list[object] = []
+    unsub_ptr = player.add_pointer_listener(pointer_events.append)
+    unsub_snap = player.add_listener(snapshots.append)
+    try:
+        # Calling set_subtitle_overlay before start() is a safe no-op (never eagerly spawns mpv).
+        player.set_subtitle_overlay(r"{\an2}未启动前忽略")
+        assert player.is_running is False
+
+        player.start()
+        transport.sent_commands.clear()
+        snapshots.clear()
+
+        # 1. Native ASS osd-overlay sends named dict command and deduplicates identical repeats.
+        ass = r"{\an2\pos(960,994)\b1}国标规范测试字幕"
+        player.set_subtitle_overlay(ass, res_x=1920, res_y=1080)
+        player.set_subtitle_overlay(ass, res_x=1920, res_y=1080)
+        assert len(transport.sent_commands) == 1
+        assert transport.sent_commands[0]["command"] == {
+            "name": "osd-overlay",
+            "id": 1,
+            "format": "ass-events",
+            "data": ass,
+            "res_x": 1920,
+            "res_y": 1080,
+        }
+
+        # 2. Clearing overlay sends format="none".
+        player.set_subtitle_overlay("")
+        assert len(transport.sent_commands) == 2
+        assert transport.sent_commands[1]["command"] == {
+            "name": "osd-overlay",
+            "id": 1,
+            "format": "none",
+            "data": "",
+        }
+
+        # 3. `mouse-pos` property-change notifies pointer listeners without emitting spurious PlaybackSnapshot!
+        transport.feed_message(
+            {"event": "property-change", "name": "mouse-pos", "data": {"x": 120, "y": 400, "hover": True}}
+        )
+        transport.feed_message(
+            {"event": "property-change", "name": "mouse-pos", "data": {"x": 120, "y": 400, "hover": True}}
+        )
+        transport.feed_message(
+            {"event": "property-change", "name": "mouse-pos", "data": {"x": 120, "y": 400, "hover": False}}
+        )
+        assert pointer_events == [True, False]
+        assert snapshots == []
+    finally:
+        unsub_ptr()
+        unsub_snap()
+        player.close()
+
+
 # =============================================================================
 # 4. `ffprobe` JSON Parsing & `ffmpeg` PCM Command Helpers
 # =============================================================================

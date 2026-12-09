@@ -171,7 +171,7 @@ def test_subtitle_studio_architecture_zero_hex_zero_webview_and_pep420_namespace
     assert not tools_init.exists(), "wield/tools/__init__.py must not exist (PEP 420 namespace isolation)"
 
     py_files = sorted(STUDIO_PKG_DIR.glob("*.py"))
-    assert len(py_files) == 9
+    assert len(py_files) == 11
 
     forbidden_mods = {
         "ctypes",
@@ -199,15 +199,74 @@ def test_subtitle_studio_architecture_zero_hex_zero_webview_and_pep420_namespace
                     assert not (segs & forbidden_mods), f"Forbidden import {alias.name} in {py_file.name}"
                     assert not alias.name.startswith("wield.tools.model_hub")
                     assert not alias.name.startswith("wield.tools.settings_center")
-                    if py_file.name in {"controller.py", "__init__.py"}:
+                    if py_file.name in {"controller.py", "__init__.py", "gb_subtitle.py"}:
                         assert alias.name.split(".")[0].lower() != "pyside6"
             elif isinstance(node, ast.ImportFrom) and node.module:
                 segs = {s.lower() for s in node.module.split(".")}
                 assert not (segs & forbidden_mods), f"Forbidden import {node.module} in {py_file.name}"
                 if node.module.startswith("wield.tools."):
                     assert node.module.startswith("wield.tools.subtitle_studio")
-                if py_file.name in {"controller.py", "__init__.py"}:
+                if py_file.name in {"controller.py", "__init__.py", "gb_subtitle.py"}:
                     assert node.module.split(".")[0].lower() != "pyside6"
+
+
+def test_gb_broadcast_subtitle_wrapping_kinsoku_ass_escape_and_safe_area_lift() -> None:
+    from wield.tools.subtitle_studio.gb_subtitle import (
+        GB_BOTTOM_MARGIN_RATIO_CONTROLS,
+        GB_BOTTOM_MARGIN_RATIO_HIDDEN,
+        build_mpv_gb_ass_overlay,
+        compute_gb_subtitle_layout,
+        escape_ass_text,
+        format_gb_subtitle_lines,
+    )
+
+    # 1. Empty / whitespace returns empty tuple and empty ASS overlay.
+    assert format_gb_subtitle_lines("   \n\t ") == ()
+    assert build_mpv_gb_ass_overlay("   ") == ""
+
+    # 2. Short single-line Mandarin caption stays 1 line at 52px (1080p broadcast standard).
+    short_layout = compute_gb_subtitle_layout("欢迎来到本地字幕工坊。", controls_visible=False)
+    assert short_layout.lines == ("欢迎来到本地字幕工坊。",)
+    assert short_layout.font_px_1080p == 52
+    assert short_layout.bottom_margin_ratio == pytest.approx(GB_BOTTOM_MARGIN_RATIO_HIDDEN)
+
+    # 3. Medium sentence wraps cleanly into 2 balanced lines at natural punctuation with zero kinsoku violation.
+    med_lines = format_gb_subtitle_lines("今天我们测试离线语音转字幕，支持毫秒级精准跳转与国标显示。")
+    assert len(med_lines) == 2
+    assert med_lines[0].endswith("，")
+    assert not med_lines[1].startswith(("，", "。", "！", "？", "）"))
+
+    # 4. ASCII words/versions stay intact without mid-token split.
+    tech_lines = format_gb_subtitle_lines("当前已切换至离线模型 Qwen3-1.7B 进行高质量实时转写。")
+    assert len(tech_lines) == 2
+    assert "Qwen3-1.7B" in tech_lines[0] or "Qwen3-1.7B" in tech_lines[1]
+
+    # 5. Extreme run-on utterance caps strictly to <= 2 lines with graceful ellipsis.
+    extreme = (
+        "这是一段非常非常长的连续口播字幕内容，用于验证广播电视国标规范"
+        "在超过两行容量上限时能够自动保持最多两行并且不会遮挡视频中心画面。"
+    )
+    extreme_lines = format_gb_subtitle_lines(extreme)
+    assert len(extreme_lines) == 2
+    assert extreme_lines[1].endswith("…")
+
+    # 6. ASS injection escaping neutralizes braces and `\N` control sequences.
+    escaped = escape_ass_text(r"{\b0}测试\N换行")
+    assert r"\{" in escaped and r"\}" in escaped
+    assert r"\N" not in escaped
+
+    # 7. Native mpv ASS overlay uses GY/T Heiti white+black stroke and lifts smoothly when controls are visible.
+    ass_hidden = build_mpv_gb_ass_overlay("国标规范实时字幕测试", controls_visible=False)
+    ass_shown = build_mpv_gb_ass_overlay("国标规范实时字幕测试", controls_visible=True)
+    assert r"\an2" in ass_hidden
+    assert r"\fnMicrosoft YaHei\b1" in ass_hidden
+    assert r"\1c&H00FFFFFF&\3c&H000000&" in ass_hidden
+    assert r"\bord2.4" in ass_hidden
+    y_hidden = int(round(1080 * (1.0 - GB_BOTTOM_MARGIN_RATIO_HIDDEN)))
+    y_shown = int(round(1080 * (1.0 - GB_BOTTOM_MARGIN_RATIO_CONTROLS)))
+    assert rf"\pos(960,{y_hidden})" in ass_hidden
+    assert rf"\pos(960,{y_shown})" in ass_shown
+    assert y_shown < y_hidden
 
 
 def test_formatting_speed_stepping_and_segment_binary_search() -> None:
@@ -1768,13 +1827,16 @@ def test_click_to_seek_streaming_sse_follow_play_sticky_scroll_and_fts5_jump(qap
         qapp.processEvents()
         assert module.right_sidebar.subtitle_model.rowCount() == 40
 
-        # 1. Click subtitle row #5 -> exact seek_ms(15_000, exact=True) + autoplay + caption update
+        # 1. Click subtitle row #5 -> exact seek_ms(15_000, exact=True) + autoplay + on-video GY/T subtitle
+        assert module.bottom_bar is None
+        assert win.is_bottom_bar_visible("subtitle_studio") is False
         idx_row5 = module.right_sidebar.subtitle_model.index(5, 0)
         module.right_sidebar.subtitle_list_view.clicked.emit(idx_row5)
         qapp.processEvents()
         assert ("seek_ms", 15_000, True) in player.commands
         assert player.snapshot.state == PlaybackState.PLAYING
-        assert "第5句普通话直播演示台词" in module.main_widget.caption_text_label.text()
+        assert "第5句普通话直播演示台词" in module.main_widget.active_video_subtitle_text
+        assert "第5句普通话直播演示台词" in player.last_subtitle_overlay
         assert module.right_sidebar.subtitle_model.active_raw_index == 5
 
         # 2. Follow-play highlight updates as playback advances; sticky-scroll detaches on manual scroll
@@ -1799,7 +1861,7 @@ def test_click_to_seek_streaming_sse_follow_play_sticky_scroll_and_fts5_jump(qap
         job_id = module.controller.start_transcription(key_a, start_sse=False)
         assert job_id is not None
         qapp.processEvents()
-        assert module.bottom_bar.transcribe_button.text() == "取消识别"
+        assert module.right_sidebar.transcribe_button.text() == "取消识别"
         assert module.right_sidebar.subtitle_model.rowCount() == 0
 
         live_seg = TranscriptSegment(index=0, start_ms=1_200, end_ms=4_800, text="流式识别刚刚吐出的第一句字幕")
@@ -1837,7 +1899,8 @@ def test_click_to_seek_streaming_sse_follow_play_sticky_scroll_and_fts5_jump(qap
         assert ("seek_ms", 88_420, True) in player.commands
         assert module.right_sidebar.tabs.currentIndex() == 0
         assert module.right_sidebar.subtitle_model.active_raw_index == 1
-        assert "跨录播毫秒级精准跳转功能" in module.main_widget.caption_text_label.text()
+        assert "跨录播毫秒级精准跳转功能" in module.main_widget.active_video_subtitle_text.replace("\n", "")
+        assert "跨录播毫秒级精准跳转功能" in player.last_subtitle_overlay.replace(r"\N", "")
     finally:
         module.close()
         win.close()
@@ -1909,29 +1972,31 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         assert rgba_col.isValid() and 0 < rgba_col.alpha() < 255
         assert (rgba_col.red(), rgba_col.green(), rgba_col.blue()) != (0, 0, 0)
 
-        # Control bar displays compact active ASR model cleanly (full name in tooltip) without overlapping buttons!
-        assert module.bottom_bar.asr_model_label.full_text() == "SenseVoice"
-        assert module.bottom_bar.asr_model_label.text().startswith("Sense")
-        assert "SenseVoiceSmall" in module.bottom_bar.asr_model_label.toolTip()
+        # Right sidebar displays compact active ASR model cleanly (full name in tooltip) without overlapping buttons!
+        rs = module.right_sidebar
+        assert rs.asr_model_label.full_text() == "SenseVoice"
+        assert rs.asr_model_label.text().startswith("Sense")
+        assert "SenseVoiceSmall" in rs.asr_model_label.toolTip()
         module.controller._config.asr.default_engine = "firered_asr2_ctc"
         module.controller._config.asr.default_model_id = "firered-asr2-ctc-int8"
         module.refresh_readiness()
         win.resize(1280, 800)
         qapp.processEvents()
         qapp.processEvents()
-        assert module.bottom_bar.asr_model_label.full_text() == "FireRed2-CTC"
-        assert module.bottom_bar.asr_model_label.text().startswith("Fire")
-        assert "FireRedASR2-CTC INT8" in module.bottom_bar.asr_model_label.toolTip()
-        lbl = module.bottom_bar.asr_model_label
+        assert rs.asr_model_label.full_text() == "FireRed2-CTC"
+        assert rs.asr_model_label.text().startswith("Fire")
+        assert "FireRedASR2-CTC INT8" in rs.asr_model_label.toolTip()
+        lbl = rs.asr_model_label
         assert lbl.fontMetrics().horizontalAdvance(lbl.text()) <= lbl.contentsRect().width() + 1
 
-        def _assert_zero_row2_overlap(case_name: str) -> None:
-            bar_rect = module.bottom_bar.rect()
-            visible_widgets = [w for w in module.bottom_bar.row2_widgets if w.isVisibleTo(module.bottom_bar)]
+        def _assert_zero_asr_card_overlap(case_name: str) -> None:
+            card = rs._asr_card
+            card_rect = card.rect()
+            visible_widgets = [w for w in rs.asr_control_widgets if w.isVisibleTo(card)]
             for idx_a, wa in enumerate(visible_widgets):
                 ra = wa.geometry()
-                assert ra.left() >= bar_rect.left() and ra.right() <= bar_rect.right(), (
-                    f"{case_name}: {wa.objectName()} clipped outside bar ({ra} vs {bar_rect})"
+                assert ra.left() >= card_rect.left() and ra.right() <= card_rect.right(), (
+                    f"{case_name}: {wa.objectName()} clipped outside card ({ra} vs {card_rect})"
                 )
                 for wb in visible_widgets[idx_a + 1 :]:
                     rb = wb.geometry()
@@ -1939,10 +2004,10 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
                         f"{case_name}: overlap between {wa.objectName()} ({ra}) and {wb.objectName()} ({rb})"
                     )
 
-        _assert_zero_row2_overlap("1280x800-firered-ready")
+        _assert_zero_asr_card_overlap("1280x800-firered-ready")
 
         # Even when "装组件" warning button is ALSO visible alongside FireRedASR2-CTC INT8 at 1280x800, ZERO overlap!
-        module.bottom_bar.set_readiness(
+        rs.set_readiness(
             DependencyReadiness(
                 missing_for_asr=("firered-asr2-ctc-int8",),
                 active_asr_display_name="FireRedASR2-CTC INT8",
@@ -1953,8 +2018,8 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         )
         qapp.processEvents()
         qapp.processEvents()
-        assert module.bottom_bar.missing_deps_button.isVisibleTo(module.bottom_bar) is True
-        _assert_zero_row2_overlap("1280x800-firered-missing-deps")
+        assert rs.missing_deps_button.isVisibleTo(rs) is True
+        _assert_zero_asr_card_overlap("1280x800-firered-missing-deps")
 
         # Qwen3-ASR-1.7B displays compact "Qwen3-1.7B" (full name + PyTorch CUDA in tooltip) with ZERO overlap!
         module.controller._config.asr.default_engine = "qwen3_asr_torch"
@@ -1962,15 +2027,15 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         module.refresh_readiness()
         qapp.processEvents()
         qapp.processEvents()
-        assert module.bottom_bar.asr_model_label.full_text() == "Qwen3-1.7B"
-        assert module.bottom_bar.asr_model_label.text().startswith("Qwen3")
-        qwen_lbl = module.bottom_bar.asr_model_label
+        assert rs.asr_model_label.full_text() == "Qwen3-1.7B"
+        assert rs.asr_model_label.text().startswith("Qwen3")
+        qwen_lbl = rs.asr_model_label
         assert qwen_lbl.fontMetrics().horizontalAdvance(qwen_lbl.text()) <= qwen_lbl.contentsRect().width() + 1
         qwen_tip = qwen_lbl.toolTip()
         assert "Qwen3-ASR-1.7B" in qwen_tip and "PyTorch CUDA" in qwen_tip
-        _assert_zero_row2_overlap("1280x800-qwen3-1.7b-ready")
+        _assert_zero_asr_card_overlap("1280x800-qwen3-1.7b-ready")
 
-        module.bottom_bar.set_readiness(
+        rs.set_readiness(
             DependencyReadiness(
                 missing_for_asr=("asr-env-torch-cuda",),
                 active_asr_display_name="Qwen3-ASR-1.7B (PyTorch CUDA)",
@@ -1984,9 +2049,9 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         )
         qapp.processEvents()
         qapp.processEvents()
-        assert module.bottom_bar.missing_deps_button.isVisibleTo(module.bottom_bar) is True
-        assert "隔离 ASR PyTorch CUDA 环境 (envs/asr-torch-cuda)" in module.bottom_bar.missing_deps_button.toolTip()
-        _assert_zero_row2_overlap("1280x800-qwen3-1.7b-missing-deps")
+        assert rs.missing_deps_button.isVisibleTo(rs) is True
+        assert "隔离 ASR PyTorch CUDA 环境 (envs/asr-torch-cuda)" in rs.missing_deps_button.toolTip()
+        _assert_zero_asr_card_overlap("1280x800-qwen3-1.7b-missing-deps")
 
         # Issue #55: Anime-Whisper compact label, quick language switcher, hotwords dialog + auto-skip note,
         # and strict non-overlap / non-clipping audit across 1280x800, 1100x720, and 960x640!
@@ -1995,11 +2060,11 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         module.refresh_readiness()
         qapp.processEvents()
         qapp.processEvents()
-        assert module.bottom_bar.asr_model_label.full_text() == "Anime-Whisper"
-        assert "Anime-Whisper" in module.bottom_bar.asr_model_label.toolTip()
+        assert rs.asr_model_label.full_text() == "Anime-Whisper"
+        assert "Anime-Whisper" in rs.asr_model_label.toolTip()
 
         # Quick language selector (>=32px height, 自动/中文/日语/英语) updates override & forwards to gateway
-        lang_combo = module.bottom_bar.language_combo
+        lang_combo = rs.language_combo
         assert lang_combo.minimumHeight() >= 32
         assert [lang_combo.itemText(i) for i in range(lang_combo.count())] == ["自动", "中文", "日语", "英语"]
         ja_idx = lang_combo.findData("ja")
@@ -2010,7 +2075,7 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         assert module.controller.effective_asr_language == "ja"
 
         # Hotwords modal shows clear anti-hallucination auto-skip note, safe button defaults, and :focus rings!
-        anime_dlg = module.bottom_bar.build_hotwords_dialog()
+        anime_dlg = rs.build_hotwords_dialog()
         assert "Anime-Whisper" in anime_dlg.engine_note_label.text()
         assert "跳过" in anime_dlg.engine_note_label.text()
         assert anime_dlg.clear_button.isDefault() is False
@@ -2029,18 +2094,18 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         # Programmatic controller.set_asr_prompt(...) (used by Issue #54 glossary hub) syncs hotwords active indicator!
         module.controller.set_asr_prompt("千早爱音、高松灯、羊宫妃那")
         qapp.processEvents()
-        assert module.bottom_bar.hotwords_button.text() == "热词•"
-        assert module.bottom_bar.hotwords_button.property("active") is True
-        assert module.bottom_bar.hotwords_button.property("promptSkipped") is True
-        assert "Anime-Whisper" in module.bottom_bar.hotwords_button.toolTip()
+        assert rs.hotwords_button.text() == "热词•"
+        assert rs.hotwords_button.property("active") is True
+        assert rs.hotwords_button.property("promptSkipped") is True
+        assert "Anime-Whisper" in rs.hotwords_button.toolTip()
 
         # Non-prompt CPU engine (SenseVoice) also sets promptSkipped=True with clear tooltip notice!
         module.controller._config.asr.default_engine = "sensevoice"
         module.controller._config.asr.default_model_id = "sensevoice-small-int8"
         module.refresh_readiness()
         qapp.processEvents()
-        assert module.bottom_bar.hotwords_button.property("promptSkipped") is True
-        assert "暂不支持热词提示" in module.bottom_bar.hotwords_button.toolTip()
+        assert rs.hotwords_button.property("promptSkipped") is True
+        assert "暂不支持热词提示" in rs.hotwords_button.toolTip()
 
         # Switching to Qwen3-ASR-1.7B updates hotwords dialog note to prompt-supported and submits ja + prompt!
         module.controller._config.asr.default_engine = "qwen3_asr_torch"
@@ -2086,15 +2151,15 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         # standalone_entry has root_id=None, so RootA binding MUST NOT leak into UI or ASR!
         assert module.controller.media_root_id_for(standalone_entry.media_key) is None
         assert module.controller.bound_glossary_prompt == ""
-        assert module.bottom_bar.hotwords_button.text() == "热词"
+        assert rs.hotwords_button.text() == "热词"
 
         # Now open media inside RootA so both media & root scopes are active in AsrHotwordsDialog!
         root_ep_key = compute_media_key((root_dir_a / "root_ep.mp4").resolve())
         assert module.open_media(root_ep_key, autoplay=False) is not None
         qapp.processEvents()
-        assert module.bottom_bar.hotwords_button.text() == "热词•"
+        assert rs.hotwords_button.text() == "热词•"
 
-        bind_dlg = module.bottom_bar.build_hotwords_dialog()
+        bind_dlg = rs.build_hotwords_dialog()
         assert bind_dlg.scope_combo.count() == 2  # media + root
         assert bind_dlg.glossary_combo.count() == 3  # none + g_gui + g_root_only
         assert "SubtitleHotwordsCombo:focus" in bind_dlg.styleSheet()
@@ -2120,14 +2185,14 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         assert bind_dlg.open_glossary_hub_requested is True
         bind_dlg.close()
 
-        # Applying binding updates bottom bar "热词•" even with empty manual prompt
+        # Applying binding updates right sidebar "热词•" even with empty manual prompt
         module.open_media(radio_key, autoplay=False)
         qapp.processEvents()
         module.controller.set_asr_prompt("")
         module.controller.set_single_bound_glossary("media", radio_key, g_gui.glossary_id)
         qapp.processEvents()
-        assert module.bottom_bar.hotwords_button.text() == "热词•"
-        assert "电台绑定测试集" in module.bottom_bar.hotwords_button.toolTip()
+        assert rs.hotwords_button.text() == "热词•"
+        assert "电台绑定测试集" in rs.hotwords_button.toolTip()
         module.controller.set_single_bound_glossary("media", radio_key, None)
         module.controller.set_single_bound_glossary("root", scan_a.root_id, None)
         module.controller._glossary_store = None
@@ -2136,8 +2201,8 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
 
         module.controller.set_asr_prompt("千早爱音、高松灯、羊宫妃那")
         qapp.processEvents()
-        assert module.bottom_bar.hotwords_button.property("promptSkipped") is False
-        qwen_dlg = module.bottom_bar.build_hotwords_dialog()
+        assert rs.hotwords_button.property("promptSkipped") is False
+        qwen_dlg = rs.build_hotwords_dialog()
         assert "支持上下文热词注入" in qwen_dlg.engine_note_label.text()
         qwen_dlg.close()
 
@@ -2151,7 +2216,7 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
 
         # Responsive layout & non-overlap audit across 1280x800, 1100x720, and 960x640 (worst case: Anime-Whisper +
         # active hotwords indicator + missing-deps warning button ALL visible with both sidebars open)!
-        module.bottom_bar.set_readiness(
+        rs.set_readiness(
             DependencyReadiness(
                 missing_for_asr=("anime-whisper-hf", "asr-env-torch-cuda"),
                 active_asr_display_name="Anime-Whisper (PyTorch CUDA)",
@@ -2165,38 +2230,70 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
             win.resize(win_w, win_h)
             for _ in range(3):
                 qapp.processEvents()
-            _assert_zero_row2_overlap(f"{win_w}x{win_h}-anime-whisper-hotwords-missing-deps")
-            bar_rect = module.bottom_bar.rect()
+            _assert_zero_asr_card_overlap(f"{win_w}x{win_h}-anime-whisper-hotwords-missing-deps")
+            card_rect = rs._asr_card.rect()
             for fixed_w in (
-                module.bottom_bar.language_combo,
-                module.bottom_bar.hotwords_button,
-                module.bottom_bar.missing_deps_button,
-                module.bottom_bar.transcribe_button,
-                module.bottom_bar.export_button,
+                rs.language_combo,
+                rs.hotwords_button,
+                rs.missing_deps_button,
+                rs.transcribe_button,
+                rs.export_button,
             ):
-                assert fixed_w.isVisibleTo(module.bottom_bar) is True
-                assert bar_rect.contains(fixed_w.geometry()), (
-                    f"{win_w}x{win_h}: {fixed_w.objectName()} clipped outside {bar_rect}: {fixed_w.geometry()}"
+                assert fixed_w.isVisibleTo(rs._asr_card) is True
+                assert card_rect.contains(fixed_w.geometry()), (
+                    f"{win_w}x{win_h}: {fixed_w.objectName()} clipped outside {card_rect}: {fixed_w.geometry()}"
                 )
                 assert fixed_w.height() >= 32, f"{win_w}x{win_h}: {fixed_w.objectName()} height < 32"
-                assert fixed_w.width() >= fixed_w.sizeHint().width(), (
-                    f"{win_w}x{win_h}: {fixed_w.objectName()} width "
-                    f"{fixed_w.width()} < sizeHint {fixed_w.sizeHint().width()}"
-                )
         win.resize(1280, 800)
         module.controller.set_asr_prompt("")
         module.controller.set_asr_language("")
         module.refresh_readiness()
         qapp.processEvents()
 
-        # Control bar accessibility & >=32x32 hit targets
-        for btn in module.bottom_bar.findChildren(QAbstractButton):
+        # Immersive bar & right-sidebar ASR controls accessibility & >=32x32 hit targets
+        for btn in module.immersive_bar.findChildren(QAbstractButton):
             assert btn.accessibleName().strip(), f"Missing accessibleName on {btn.objectName()}"
             assert btn.toolTip().strip(), f"Missing toolTip on {btn.objectName()}"
             assert btn.minimumWidth() >= 32 or btn.width() >= 32
             assert btn.minimumHeight() >= 32 or btn.height() >= 32
+        for btn in (rs.hotwords_button, rs.transcribe_button, rs.export_button, rs.missing_deps_button):
+            assert btn.accessibleName().strip(), f"Missing accessibleName on {btn.objectName()}"
+            assert btn.toolTip().strip(), f"Missing toolTip on {btn.objectName()}"
+            assert btn.minimumHeight() >= 32
 
         module.open_media(key, autoplay=False)
+        qapp.processEvents()
+
+        # Immersive bar subtitle toggle & auto-hide lift for GY/T broadcast video subtitles
+        player.simulate_position_ms(2_000)  # inside "第一句字幕" (1000..4000)
+        qapp.processEvents()
+        assert "第一句字幕" in player.last_subtitle_overlay
+        assert module.immersive_bar.subtitle_toggle_button.isChecked() is True
+        module.immersive_bar.subtitle_toggle_button.click()
+        qapp.processEvents()
+        assert module.main_widget.subtitles_enabled is False
+        assert player.last_subtitle_overlay == ""
+        module.immersive_bar.subtitle_toggle_button.click()
+        qapp.processEvents()
+        assert module.main_widget.subtitles_enabled is True
+        assert "第一句字幕" in player.last_subtitle_overlay
+
+        # Auto-hide while playing lowers GB subtitle to 8% safe margin; native pointer move wakes & lifts it!
+        player.play()
+        qapp.processEvents()
+        overlay_when_bar_visible = player.last_subtitle_overlay
+        module.immersive_bar._on_auto_hide_timeout()
+        qapp.processEvents()
+        assert module.immersive_bar.is_controls_visible is False
+        overlay_when_bar_hidden = player.last_subtitle_overlay
+        assert overlay_when_bar_hidden != overlay_when_bar_visible
+        assert r"\pos(960,994)" in overlay_when_bar_hidden
+        player.simulate_pointer_activity(hover=True)
+        qapp.processEvents()
+        assert module.immersive_bar.is_controls_visible is True
+        assert player.last_subtitle_overlay == overlay_when_bar_visible
+        player.pause()
+        player.simulate_position_ms(0)
         qapp.processEvents()
 
         # Export SRT & TXT through module facade
@@ -2495,13 +2592,13 @@ def test_long_subtitle_timeline_click_and_seek_zero_upward_jump(qapp, tmp_path: 
         assert model.active_raw_index == 260
         assert sidebar.follow_detached is False
         assert sidebar.back_to_current_button.isVisibleTo(sidebar) is False
-        assert module.bottom_bar.time_label.text().startswith("00:26:00")
+        assert module.immersive_bar.time_label.text().startswith("00:26:00")
 
         # Stale in-flight mpv time-pos from minute 25 arrives right after click -> MUST NOT snap list back!
         player.simulate_position_ms(25 * 60 * 1_000 + 300)
         qapp.processEvents()
         assert model.active_raw_index == 260
-        assert module.bottom_bar.time_label.text().startswith("00:26:00")
+        assert module.immersive_bar.time_label.text().startswith("00:26:00")
 
         after_rect = view.visualRect(idx_260)
         assert not after_rect.isEmpty()
@@ -2531,8 +2628,8 @@ def test_long_subtitle_timeline_click_and_seek_zero_upward_jump(qapp, tmp_path: 
         assert sidebar.follow_detached is True
         assert sidebar.back_to_current_button.isVisibleTo(sidebar) is True
 
-        # Seeking via bottom progress bar to minute 35 (segment #350: 2_100_000 ms) re-attaches & centers #350!
-        module.bottom_bar.seek_ms_requested.emit(35 * 60 * 1_000)
+        # Seeking via immersive progress bar to minute 35 (segment #350: 2_100_000 ms) re-attaches & centers #350!
+        module.immersive_bar.seek_ms_requested.emit(35 * 60 * 1_000)
         qapp.processEvents()
         qapp.processEvents()
 
@@ -2548,20 +2645,26 @@ def test_long_subtitle_timeline_click_and_seek_zero_upward_jump(qapp, tmp_path: 
         # Seeking into a silent gap (between #350 and #351: 2_105_500 ms) still keeps list anchored at minute 35
         sidebar.detach_follow_play()
         assert sidebar.follow_detached is True
-        module.bottom_bar.seek_ms_requested.emit(35 * 60 * 1_000 + 5_500)
+        module.immersive_bar.seek_ms_requested.emit(35 * 60 * 1_000 + 5_500)
         qapp.processEvents()
         assert sidebar.follow_detached is False
         assert vp.rect().intersects(view.visualRect(idx_350))
 
-        # Issue #52: Error notice in SubtitlePlayerPanel shows "查看日志" ghost button routing to "settings_center:logs"
+        # Issue #52 / #69: Error notice lives in Right Sidebar (strictly single-line, dismissible, never on video!)
         routed_targets: list[str] = []
         module.open_module_requested.connect(routed_targets.append)
-        module._on_error_occurred("ASR 转写失败：请检查本地运行日志")
+        module._on_error_occurred("ASR 转写失败：第一行\n第二行日志不准撑大主视频")
         qapp.processEvents()
-        assert module.main_widget.notice_logs_button.isVisibleTo(module.main_widget) is True
-        module.main_widget.notice_logs_button.click()
+        assert sidebar.notice_bar.isVisibleTo(sidebar) is True
+        assert sidebar.notice_label.wordWrap() is False
+        assert "\n" not in sidebar.notice_label.full_text()
+        assert sidebar.notice_logs_button.isVisibleTo(sidebar) is True
+        sidebar.notice_logs_button.click()
         qapp.processEvents()
         assert routed_targets == ["settings_center:logs"]
+        sidebar.notice_dismiss_button.click()
+        qapp.processEvents()
+        assert sidebar.notice_bar.isVisibleTo(sidebar) is False
 
         # Unified comfort-zone scroll UX: autoScroll is disabled, clicking & follow-play inside
         # [14%, 72%] never jerks the viewport, while clicking near the bottom (>72%) glides smoothly

@@ -42,6 +42,20 @@ from wield.tools.subtitle_studio.controller import (
     status_symbol_glyph,
     step_speed,
 )
+from wield.tools.subtitle_studio.gb_subtitle import (
+    GB_BOTTOM_MARGIN_RATIO_CONTROLS,
+    GB_BOTTOM_MARGIN_RATIO_HIDDEN,
+    GB_DEFAULT_FONT_FAMILY,
+    GB_DEFAULT_RES_X,
+    GB_DEFAULT_RES_Y,
+    GB_MAX_CJK_PER_LINE,
+    GB_MAX_LINES,
+    GbSubtitleLayout,
+    build_mpv_gb_ass_overlay,
+    compute_gb_subtitle_layout,
+    escape_ass_text,
+    format_gb_subtitle_lines,
+)
 
 if TYPE_CHECKING:
     from wield.tools.subtitle_studio.control_bar import (
@@ -58,6 +72,10 @@ if TYPE_CHECKING:
         MediaFileListModel,
         MediaFileRoles,
         format_media_meta_line,
+    )
+    from wield.tools.subtitle_studio.immersive_bar import (
+        IMMERSIVE_BAR_HEIGHT,
+        BilibiliImmersiveBar,
     )
     from wield.tools.subtitle_studio.left_sidebar import (
         SEARCH_DEBOUNCE_MS,
@@ -92,7 +110,9 @@ if TYPE_CHECKING:
 
 _LAZY_EXPORTS: dict[str, str] = {
     "AsrHotwordsDialog": "wield.tools.subtitle_studio.control_bar",
+    "BilibiliImmersiveBar": "wield.tools.subtitle_studio.immersive_bar",
     "CONTROL_BAR_HEIGHT": "wield.tools.subtitle_studio.control_bar",
+    "IMMERSIVE_BAR_HEIGHT": "wield.tools.subtitle_studio.immersive_bar",
     "SubtitleControlBar": "wield.tools.subtitle_studio.control_bar",
     "compact_asr_model_label": "wield.tools.subtitle_studio.control_bar",
     "DEFAULT_PAGE_SIZE": "wield.tools.subtitle_studio.file_model",
@@ -141,6 +161,7 @@ __all__ = [
     "AsrGatewayClient",
     "AsrHotwordsDialog",
     "AsrStateSnapshot",
+    "BilibiliImmersiveBar",
     "CONTROL_BAR_HEIGHT",
     "CROSS_SEARCH_DEBOUNCE_MS",
     "DEFAULT_MODEL_ID_BY_ENGINE",
@@ -148,7 +169,16 @@ __all__ = [
     "DEFAULT_STEP_MS",
     "DependencyReadiness",
     "ExportFormat",
+    "GB_BOTTOM_MARGIN_RATIO_CONTROLS",
+    "GB_BOTTOM_MARGIN_RATIO_HIDDEN",
+    "GB_DEFAULT_FONT_FAMILY",
+    "GB_DEFAULT_RES_X",
+    "GB_DEFAULT_RES_Y",
+    "GB_MAX_CJK_PER_LINE",
+    "GB_MAX_LINES",
+    "GbSubtitleLayout",
     "HttpAsrGatewayClient",
+    "IMMERSIVE_BAR_HEIGHT",
     "MAX_ASR_PROMPT_CHARS",
     "MAX_CACHED_PAGES",
     "MEDIA_ROW_HEIGHT",
@@ -178,14 +208,18 @@ __all__ = [
     "SubtitleShortcutFilter",
     "SubtitleStudioController",
     "SubtitleStudioModule",
+    "build_mpv_gb_ass_overlay",
     "compact_asr_model_label",
     "compile_subtitle_studio_qss",
+    "compute_gb_subtitle_layout",
     "default_export_dir",
     "discover_gateway_base_url",
+    "escape_ass_text",
     "find_active_segment_index",
     "find_adjacent_segment",
     "format_duration_compact",
     "format_file_size",
+    "format_gb_subtitle_lines",
     "format_media_meta_line",
     "format_missing_asr_dependency_zh",
     "format_time_hms",

@@ -24,7 +24,6 @@ from wield.sdk.media_types import (
     TranscriptStatus,
 )
 from wield.tools.subtitle_studio.cache_dialog import SubtitleCacheManagerDialog
-from wield.tools.subtitle_studio.control_bar import SubtitleControlBar
 from wield.tools.subtitle_studio.controller import (
     AsrGatewayClient,
     AsrStateSnapshot,
@@ -34,6 +33,7 @@ from wield.tools.subtitle_studio.controller import (
     default_export_dir,
     reveal_path_in_file_manager,
 )
+from wield.tools.subtitle_studio.immersive_bar import BilibiliImmersiveBar
 from wield.tools.subtitle_studio.left_sidebar import SubtitleLeftSidebar
 from wield.tools.subtitle_studio.player_panel import (
     VIDEO_OVERLAY_META_RGBA,
@@ -493,6 +493,46 @@ QPushButton#SubtitleQueueLinkButton:hover {{
     background-color: {t.surface_hover};
 }}
 
+QFrame#SubtitleAsrControlCard {{
+    background: transparent;
+    border-bottom: 1px solid {t.border_hairline};
+}}
+
+QFrame#SubtitleSidebarNoticeBar {{
+    background-color: {t.surface_subtle};
+    border: none;
+    border-radius: 7px;
+}}
+
+QFrame#SubtitleSidebarNoticeBar[errorTone="true"] {{
+    background-color: {t.status_err_hover_bg};
+}}
+
+QLabel#SubtitleSidebarNoticeText {{
+    font-size: 12px;
+    color: {t.text_secondary};
+    background: transparent;
+}}
+
+QFrame#SubtitleSidebarNoticeBar[errorTone="true"] QLabel#SubtitleSidebarNoticeText {{
+    color: {t.status_err};
+}}
+
+QPushButton#SubtitleNoticeCloseButton {{
+    background: transparent;
+    color: {t.text_muted};
+    border: none;
+    border-radius: 4px;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 0px;
+}}
+
+QPushButton#SubtitleNoticeCloseButton:hover {{
+    background-color: {t.surface_hover};
+    color: {t.text_primary};
+}}
+
 QFrame#SubtitleProgressBox {{
     background-color: {t.surface_subtle};
     border: none;
@@ -526,6 +566,7 @@ class _ControllerSignalBridge(QObject):
     asr_state_changed = Signal(object)  # AsrStateSnapshot
     asr_options_changed = Signal(str, str)  # (effective_language, prompt)
     glossary_bindings_changed = Signal()
+    pointer_activity = Signal(bool)
     error_occurred = Signal(str)
 
 
@@ -587,7 +628,7 @@ class SubtitleStudioModule(QObject):
             uses_injected_player=self._controller.uses_injected_player,
         )
         self._right_sidebar = SubtitleRightSidebar(theme=theme)
-        self._control_bar = SubtitleControlBar(theme=theme)
+        self._unsubscribe_pointer: Callable[[], None] = lambda: None
 
         self._shortcut_filter = SubtitleShortcutFilter(
             self._player_panel,
@@ -618,18 +659,27 @@ class SubtitleStudioModule(QObject):
         return self._right_sidebar
 
     @property
-    def bottom_bar(self) -> SubtitleControlBar:
-        return self._control_bar
+    def immersive_bar(self) -> BilibiliImmersiveBar:
+        return self._player_panel.immersive_bar
+
+    @property
+    def bottom_bar(self) -> None:
+        return None
 
     def _install_shortcut_filters(self) -> None:
-        for pane in (self._left_sidebar, self._player_panel, self._right_sidebar, self._control_bar):
+        for pane in (
+            self._left_sidebar,
+            self._player_panel,
+            self._player_panel.immersive_bar,
+            self._right_sidebar,
+        ):
             pane.installEventFilter(self._shortcut_filter)
             for child in pane.findChildren(QWidget):
                 child.installEventFilter(self._shortcut_filter)
 
     def _apply_module_qss(self) -> None:
         qss = compile_subtitle_studio_qss(self._theme.tokens)
-        for pane in (self._left_sidebar, self._player_panel, self._right_sidebar, self._control_bar):
+        for pane in (self._left_sidebar, self._player_panel, self._right_sidebar):
             pane.setStyleSheet(qss)
 
     def _on_theme_changed(self, _resolved: str) -> None:
@@ -645,6 +695,7 @@ class SubtitleStudioModule(QObject):
         self._controller.add_asr_options_listener(self._bridge.asr_options_changed.emit)
         self._controller.add_glossary_bindings_listener(self._bridge.glossary_bindings_changed.emit)
         self._controller.add_error_listener(self._bridge.error_occurred.emit)
+        self._unsubscribe_pointer = self._controller.add_player_pointer_listener(self._bridge.pointer_activity.emit)
 
         self._bridge.roots_changed.connect(self._on_roots_changed)
         self._bridge.library_changed.connect(self._on_library_changed)
@@ -654,6 +705,7 @@ class SubtitleStudioModule(QObject):
         self._bridge.asr_state_changed.connect(self._on_asr_state_changed)
         self._bridge.asr_options_changed.connect(self._on_asr_options_changed)
         self._bridge.glossary_bindings_changed.connect(self.refresh_glossaries)
+        self._bridge.pointer_activity.connect(self._on_pointer_activity)
         self._bridge.error_occurred.connect(self._on_error_occurred)
 
     def _wire_ui_actions(self) -> None:
@@ -669,32 +721,34 @@ class SubtitleStudioModule(QObject):
         self._left_sidebar.remove_media_entry_requested.connect(self._on_remove_media_entry_requested)
         self._left_sidebar.manage_cache_requested.connect(self.open_cache_manager)
 
-        # Player panel shortcuts & missing mpv CTA
+        # Pure Player panel shortcuts, native GB subtitle overlay & missing mpv CTA
         self._player_panel.open_module_requested.connect(self.open_module_requested.emit)
         self._player_panel.toggle_pause_requested.connect(self._controller.toggle_pause)
         self._player_panel.step_ms_requested.connect(self._controller.step_ms)
         self._player_panel.step_subtitle_requested.connect(self._controller.step_subtitle)
         self._player_panel.step_speed_requested.connect(self._controller.step_speed)
+        self._player_panel.subtitle_overlay_changed.connect(self._controller.set_video_subtitle_overlay)
 
-        # Bottom control bar -> controller
-        self._control_bar.play_pause_clicked.connect(self._controller.toggle_pause)
-        self._control_bar.prev_segment_clicked.connect(lambda: self._controller.step_subtitle(-1))
-        self._control_bar.next_segment_clicked.connect(lambda: self._controller.step_subtitle(1))
-        self._control_bar.step_ms_clicked.connect(self._controller.step_ms)
-        self._control_bar.seek_ms_requested.connect(self._on_control_bar_seek_requested)
-        self._control_bar.speed_changed.connect(self._controller.set_speed)
-        self._control_bar.volume_changed.connect(self._controller.set_volume)
-        self._control_bar.mute_toggled.connect(self._controller.set_muted)
-        self._control_bar.transcribe_clicked.connect(self._on_start_current_transcription)
-        self._control_bar.cancel_transcribe_clicked.connect(self._controller.cancel_active_transcription)
-        self._control_bar.asr_language_changed.connect(self._controller.set_asr_language)
-        self._control_bar.asr_prompt_changed.connect(self._controller.set_asr_prompt)
-        self._control_bar.glossary_binding_changed.connect(self._on_glossary_binding_changed)
-        self._control_bar.export_srt_requested.connect(lambda: self._handle_export_action("srt", False))
-        self._control_bar.export_txt_requested.connect(lambda ts: self._handle_export_action("txt", ts))
-        self._control_bar.open_module_requested.connect(self.open_module_requested.emit)
+        # Bilibili-style immersive overlay player bar -> controller
+        bar = self._player_panel.immersive_bar
+        bar.play_pause_clicked.connect(self._controller.toggle_pause)
+        bar.prev_segment_clicked.connect(lambda: self._controller.step_subtitle(-1))
+        bar.next_segment_clicked.connect(lambda: self._controller.step_subtitle(1))
+        bar.step_ms_clicked.connect(self._controller.step_ms)
+        bar.seek_ms_requested.connect(self._on_control_bar_seek_requested)
+        bar.speed_changed.connect(self._controller.set_speed)
+        bar.volume_changed.connect(self._controller.set_volume)
+        bar.mute_toggled.connect(self._controller.set_muted)
 
-        # Right sidebar -> controller
+        # Right sidebar -> ASR controls, hotwords, export, timeline & cross-file search
+        self._right_sidebar.transcribe_clicked.connect(self._on_start_current_transcription)
+        self._right_sidebar.cancel_transcribe_clicked.connect(self._controller.cancel_active_transcription)
+        self._right_sidebar.asr_language_changed.connect(self._controller.set_asr_language)
+        self._right_sidebar.asr_prompt_changed.connect(self._controller.set_asr_prompt)
+        self._right_sidebar.glossary_binding_changed.connect(self._on_glossary_binding_changed)
+        self._right_sidebar.export_srt_requested.connect(lambda: self._handle_export_action("srt", False))
+        self._right_sidebar.export_txt_requested.connect(lambda ts: self._handle_export_action("txt", ts))
+        self._right_sidebar.open_module_requested.connect(self.open_module_requested.emit)
         self._right_sidebar.segment_clicked.connect(self._on_subtitle_segment_clicked)
         self._right_sidebar.search_query_requested.connect(self._on_cross_search_requested)
         self._right_sidebar.search_hit_clicked.connect(self._on_search_hit_clicked)
@@ -710,7 +764,7 @@ class SubtitleStudioModule(QObject):
         *,
         position: RailPosition = "top",
     ) -> ModuleRegistration:
-        """Register all 4 Subtitle Studio panes onto `MainDockWindow` under `subtitle_studio`."""
+        """Register Subtitle Studio panes onto `MainDockWindow` (immersive player bar replaces bottom_bar)."""
         reg = main_dock.register_module(
             MODULE_ID,
             MODULE_TITLE,
@@ -718,7 +772,7 @@ class SubtitleStudioModule(QObject):
             main_widget=self._player_panel,
             left_sidebar=self._left_sidebar,
             right_sidebar=self._right_sidebar,
-            bottom_bar=self._control_bar,
+            bottom_bar=None,
             position=position,
         )
 
@@ -734,7 +788,7 @@ class SubtitleStudioModule(QObject):
         readiness = self._controller.check_readiness()
         model_id, display_name, engine_label = self._controller.active_asr_summary()
         self._player_panel.set_readiness(readiness)
-        self._control_bar.set_readiness(
+        self._right_sidebar.set_readiness(
             readiness,
             allow_injected_gateway=self._controller.uses_injected_gateway,
             active_model_label=display_name,
@@ -742,8 +796,8 @@ class SubtitleStudioModule(QObject):
             active_model_id=model_id,
             active_engine_key=self._controller.config.asr.default_engine,
         )
-        self._control_bar.set_asr_language(self._controller.effective_asr_language)
-        self._control_bar.set_asr_prompt(self._controller.asr_prompt)
+        self._right_sidebar.set_asr_language(self._controller.effective_asr_language)
+        self._right_sidebar.set_asr_prompt(self._controller.asr_prompt)
         self.refresh_glossaries()
         return readiness
 
@@ -776,7 +830,7 @@ class SubtitleStudioModule(QObject):
             effective = []
             bound_prompt = ""
 
-        self._control_bar.set_glossary_context(
+        self._right_sidebar.set_glossary_context(
             available_glossaries=available,
             media_bound_ids=media_bound,
             root_bound_ids=root_bound,
@@ -808,7 +862,7 @@ class SubtitleStudioModule(QObject):
     def open_media(
         self, media_key: str, *, autoplay: bool = False, seek_ms: int | None = None
     ) -> MediaFileEntry | None:
-        self._player_panel.clear_notice()
+        self._right_sidebar.clear_notice()
         wid: int | None = None
         if not self._controller.uses_injected_player and self._controller.check_readiness().is_playback_ready:
             wid = self._player_panel.native_wid_if_valid()
@@ -821,25 +875,25 @@ class SubtitleStudioModule(QObject):
         """Reveal and select the local media file in Windows Explorer (or open parent folder)."""
         target = self._controller.media_store.get_media_path(media_key)
         if target is None:
-            self._player_panel.set_notice("未找到该录播的本地文件路径。")
+            self._right_sidebar.set_notice("未找到该录播的本地文件路径。")
             return False
         if self._reveal_file_handler is not None:
             return bool(self._reveal_file_handler(target))
         fallback = self._open_folder_handler if self._open_folder_handler is not None else _default_open_directory
         ok = reveal_path_in_file_manager(target, open_dir_fallback=fallback)
         if not ok and not target.exists() and not target.parent.exists():
-            self._player_panel.set_notice(f"文件及所在目录不存在：{target}")
+            self._right_sidebar.set_notice(f"文件及所在目录不存在：{target}")
         return ok
 
     def open_media_folder(self, media_key: str) -> bool:
         """Open the containing directory of `media_key` via OS file manager."""
         target = self._controller.media_store.get_media_path(media_key)
         if target is None:
-            self._player_panel.set_notice("未找到该录播的本地文件夹。")
+            self._right_sidebar.set_notice("未找到该录播的本地文件夹。")
             return False
         folder = target if target.is_dir() else target.parent
         if not folder.exists():
-            self._player_panel.set_notice(f"所在文件夹不存在：{folder}")
+            self._right_sidebar.set_notice(f"所在文件夹不存在：{folder}")
             return False
         handler = self._open_folder_handler if self._open_folder_handler is not None else _default_open_directory
         return bool(handler(folder))
@@ -856,7 +910,7 @@ class SubtitleStudioModule(QObject):
             clipboard = QGuiApplication.clipboard()
             if clipboard is not None:
                 clipboard.setText(normalized)
-        self._player_panel.set_notice(f"已复制路径：{target.name}")
+        self._right_sidebar.set_notice(f"已复制路径：{target.name}")
         return normalized
 
     def export_subtitles(
@@ -876,7 +930,7 @@ class SubtitleStudioModule(QObject):
 
     def _handle_export_action(self, fmt: ExportFormat, include_timestamps: bool) -> None:
         if self._controller.current_media is None:
-            self._player_panel.set_notice("请先选择一条已识别字幕的录播再导出。")
+            self._right_sidebar.set_notice("请先选择一条已识别字幕的录播再导出。")
             return
         quiet = (
             os.environ.get("WIELD_QUIET", "").strip() == "1"
@@ -890,7 +944,7 @@ class SubtitleStudioModule(QObject):
             suffix = ".srt" if fmt == "srt" else ".txt"
             filt = "SubRip 字幕 (*.srt)" if fmt == "srt" else "纯文本字幕 (*.txt)"
             chosen, _ = QFileDialog.getSaveFileName(
-                self._control_bar,
+                self._right_sidebar,
                 "导出字幕文件",
                 str(out_dir / f"{stem}{suffix}"),
                 filt,
@@ -899,7 +953,7 @@ class SubtitleStudioModule(QObject):
                 return
             target_path = Path(chosen)
         exported = self.export_subtitles(fmt=fmt, output_path=target_path, include_timestamps=include_timestamps)
-        self._player_panel.set_notice(f"已导出字幕：{exported.name}")
+        self._right_sidebar.set_notice(f"已导出字幕：{exported.name}")
 
     # ------------------------------------------------------------------
     # Signal Handlers (always on Qt GUI thread)
@@ -947,8 +1001,10 @@ class SubtitleStudioModule(QObject):
             return
         active_seg = seg_obj if isinstance(seg_obj, TranscriptSegment) else None
         self._player_panel.update_playback(snap_obj, active_seg)
-        self._control_bar.update_playback(snap_obj)
         self._right_sidebar.set_active_segment_index(active_idx)
+
+    def _on_pointer_activity(self, hover: bool) -> None:
+        self._player_panel.immersive_bar.notify_pointer_activity(hover=hover)
 
     def _on_segment_appended(
         self,
@@ -965,12 +1021,11 @@ class SubtitleStudioModule(QObject):
 
     def _on_asr_state_changed(self, state_obj: object) -> None:
         if isinstance(state_obj, AsrStateSnapshot):
-            self._control_bar.update_asr_state(state_obj)
             self._right_sidebar.update_asr_state(state_obj)
 
     def _on_asr_options_changed(self, language: str, prompt: str) -> None:
-        self._control_bar.set_asr_language(language)
-        self._control_bar.set_asr_prompt(prompt)
+        self._right_sidebar.set_asr_language(language)
+        self._right_sidebar.set_asr_prompt(prompt)
 
     def _on_error_occurred(self, message: str) -> None:
         lower_msg = message.lower()
@@ -981,7 +1036,7 @@ class SubtitleStudioModule(QObject):
             or "asr-torch-cuda" in lower_msg
             or "asr-env-" in lower_msg
         )
-        self._player_panel.set_notice(message, show_model_hub_button=needs_hub, show_logs_button=True)
+        self._right_sidebar.set_notice(message, show_model_hub_button=needs_hub, show_logs_button=True)
 
     def _confirm_overwrite_existing_subtitles(self, entry: MediaFileEntry) -> bool:
         """Ask before wiping existing subtitles on a single recording (default = Cancel)."""
@@ -1068,23 +1123,23 @@ class SubtitleStudioModule(QObject):
             self._controller.start_transcription(None)
             return False
         if self._controller.is_media_actively_transcribing(target_key):
-            self._player_panel.set_notice("该录播正在识别中，可在「任务队列」查看进度。")
+            self._right_sidebar.set_notice("该录播正在识别中，可在「任务队列」查看进度。")
             return False
         entry = self._controller.media_store.get_media_file(target_key)
         if self._controller.is_media_queued(target_key):
             name = entry.display_name if entry is not None else target_key
-            self._player_panel.set_notice(f"「{name}」已在任务队列中等待，可在「任务队列」调整顺序。")
+            self._right_sidebar.set_notice(f"「{name}」已在任务队列中等待，可在「任务队列」调整顺序。")
             return False
         if entry is not None and (entry.segment_count > 0 or entry.transcript_status == TranscriptStatus.COMPLETED):
             if not self._confirm_overwrite_existing_subtitles(entry):
-                self._player_panel.set_notice("已取消重新识别，保留原有字幕。")
+                self._right_sidebar.set_notice("已取消重新识别，保留原有字幕。")
                 return False
-        self._player_panel.clear_notice()
+        self._right_sidebar.clear_notice()
         # Re-read live ASR active state AFTER the modal confirmation dialog closes.
         if self._controller.asr_state.active:
             added = self._controller.enqueue_batch_transcription([target_key])
             if added > 0 and entry is not None:
-                self._player_panel.set_notice(f"当前已有识别任务运行中，已将「{entry.display_name}」加入任务队列。")
+                self._right_sidebar.set_notice(f"当前已有识别任务运行中，已将「{entry.display_name}」加入任务队列。")
             return added > 0
         return self._controller.start_transcription(target_key) is not None
 
@@ -1113,19 +1168,19 @@ class SubtitleStudioModule(QObject):
         if completed_keys:
             choice = self._confirm_batch_overwrite(len(keys), len(completed_keys))
             if choice == "cancel":
-                self._player_panel.set_notice("已取消批量入队，原有字幕保持不变。")
+                self._right_sidebar.set_notice("已取消批量入队，原有字幕保持不变。")
                 return
             skip_completed = choice == "skip"
-        self._player_panel.clear_notice()
+        self._right_sidebar.clear_notice()
         added = self._controller.enqueue_batch_transcription(keys, skip_completed=skip_completed)
         if added > 0:
-            self._player_panel.set_notice(f"已将 {added} 个录播加入任务队列。")
+            self._right_sidebar.set_notice(f"已将 {added} 个录播加入任务队列。")
         elif skip_completed:
-            self._player_panel.set_notice("所选录播均已完成识别，未重复入队。")
+            self._right_sidebar.set_notice("所选录播均已完成识别，未重复入队。")
 
     def _on_clear_transcript_requested(self, media_key: str) -> None:
         if self._controller.is_media_actively_transcribing(media_key):
-            self._player_panel.set_notice("该录播正在转写中，请先取消识别后再清除字幕缓存。")
+            self._right_sidebar.set_notice("该录播正在转写中，请先取消识别后再清除字幕缓存。")
             return
         entry = self._controller.media_store.get_media_file(media_key)
         if entry is None:
@@ -1136,11 +1191,11 @@ class SubtitleStudioModule(QObject):
         ):
             return
         deleted = self._controller.clear_media_transcript(media_key)
-        self._player_panel.set_notice(f"已清除「{entry.display_name}」的 {deleted} 条字幕缓存。")
+        self._right_sidebar.set_notice(f"已清除「{entry.display_name}」的 {deleted} 条字幕缓存。")
 
     def _on_remove_media_entry_requested(self, media_key: str) -> None:
         if self._controller.is_media_actively_transcribing(media_key):
-            self._player_panel.set_notice("该录播正在转写中，请先取消识别后再移除记录。")
+            self._right_sidebar.set_notice("该录播正在转写中，请先取消识别后再移除记录。")
             return
         entry = self._controller.media_store.get_media_file(media_key)
         if entry is None:
@@ -1152,7 +1207,7 @@ class SubtitleStudioModule(QObject):
         ):
             return
         self._controller.delete_media_entries([media_key])
-        self._player_panel.set_notice(f"已从字幕库移除「{entry.display_name}」。")
+        self._right_sidebar.set_notice(f"已从字幕库移除「{entry.display_name}」。")
 
     def open_cache_manager(self) -> SubtitleCacheManagerDialog:
         """Open the Subtitle Cache & Orphaned Missing-Source Transcript Manager dialog."""
@@ -1192,7 +1247,7 @@ class SubtitleStudioModule(QObject):
     def _on_search_hit_clicked(self, hit_obj: object) -> None:
         if not isinstance(hit_obj, SubtitleSearchHit):
             return
-        self._player_panel.clear_notice()
+        self._right_sidebar.clear_notice()
         wid: int | None = None
         if not self._controller.uses_injected_player and self._controller.check_readiness().is_playback_ready:
             wid = self._player_panel.native_wid_if_valid()
@@ -1207,7 +1262,9 @@ class SubtitleStudioModule(QObject):
             self.media_changed.emit(hit_obj.media_key)
 
     def close(self) -> None:
-        """Cleanly terminate background directory scanners, SSE listeners, and owned player."""
+        """Cleanly terminate background directory scanners, SSE listeners, immersive overlay, and owned player."""
+        self._unsubscribe_pointer()
+        self._player_panel.shutdown()
         self._left_sidebar.shutdown()
         self._right_sidebar.shutdown()
         self._controller.close()
