@@ -1,11 +1,25 @@
-"""Main Player Panel for Subtitle Studio: native `--wid` viewport, info bar, live captions, shortcuts."""
+"""Pure Video Player Panel for Subtitle Studio: native `--wid` viewport, GY/T subtitles & immersive bar."""
 
 from __future__ import annotations
 
 import os
 
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QHideEvent, QKeyEvent, QMoveEvent, QPalette, QResizeEvent, QShowEvent
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QHideEvent,
+    QKeyEvent,
+    QMoveEvent,
+    QPainter,
+    QPainterPath,
+    QPaintEvent,
+    QPalette,
+    QPen,
+    QResizeEvent,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QAbstractButton,
     QAbstractSpinBox,
@@ -35,6 +49,16 @@ from wield.tools.subtitle_studio.controller import (
     status_display_label,
     status_symbol_glyph,
 )
+from wield.tools.subtitle_studio.gb_subtitle import (
+    GB_BOTTOM_MARGIN_RATIO_CONTROLS,
+    GB_DEFAULT_FONT_FAMILY,
+    GB_DEFAULT_RES_X,
+    GB_DEFAULT_RES_Y,
+    GbSubtitleLayout,
+    build_mpv_gb_ass_overlay,
+    compute_gb_subtitle_layout,
+)
+from wield.tools.subtitle_studio.immersive_bar import IMMERSIVE_BAR_HEIGHT, BilibiliImmersiveBar
 from wield.ui_kit.icons import make_tinted_icon
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.widgets import WieldCard, repolish_widget
@@ -73,6 +97,10 @@ class _NativeVideoSurface(QWidget):
     Defers `WA_NativeWindow` until an actual desktop `mpv` session requests `--wid`, and strictly
     pairs `WA_DontCreateNativeAncestors` + `AA_DontCreateNativeWidgetSiblings` so sibling/ancestor
     chrome widgets (titlebar, sidebars, status bar) are NEVER promoted to native child `HWND`s.
+
+    When real native `mpv` rendering is inactive (offscreen tests or mock preview), renders the
+    active GY/T 301-2016 / GY/T 357-2021 broadcast-standard subtitle directly onto the lower video
+    safe zone using stroked `QPainterPath` white Heiti text with crisp black outline & soft shadow.
     """
 
     def __init__(
@@ -88,10 +116,14 @@ class _NativeVideoSurface(QWidget):
         self._syncing_geometry: bool = False
         self._sync_scheduled: bool = False
         self._sync_force_pending: bool = False
+        self._gb_layout = GbSubtitleLayout(lines=(), font_px_1080p=52, bottom_margin_ratio=0.08)
+        self._gb_render_in_qt: bool = True
+
         self.setObjectName("SubtitleVideoSurface")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors, True)
         self.setAutoFillBackground(True)
+        self.setMouseTracking(True)
         self.setMinimumSize(320, 220)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -102,7 +134,7 @@ class _NativeVideoSurface(QWidget):
         self.setPalette(palette)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setContentsMargins(24, 24, 24, 96)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.setSpacing(8)
 
@@ -115,7 +147,7 @@ class _NativeVideoSurface(QWidget):
         self._overlay_title.setPalette(title_pal)
         layout.addWidget(self._overlay_title)
 
-        self._overlay_meta = QLabel("支持 .mp4 / .ts / .flv 毫秒级精准跳转与实时 AI 普通话字幕", self)
+        self._overlay_meta = QLabel("支持 .mp4 / .ts / .flv 毫秒级精准跳转与国标画面实时字幕", self)
         self._overlay_meta.setObjectName("SubtitleViewportOverlayMeta")
         self._overlay_meta.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._overlay_meta.setWordWrap(True)
@@ -123,6 +155,17 @@ class _NativeVideoSurface(QWidget):
         meta_pal.setColor(QPalette.ColorRole.WindowText, QColor(*VIDEO_OVERLAY_META_RGB))
         self._overlay_meta.setPalette(meta_pal)
         layout.addWidget(self._overlay_meta)
+
+    @property
+    def gb_subtitle_layout(self) -> GbSubtitleLayout:
+        return self._gb_layout
+
+    def set_gb_subtitle_layout(self, layout: GbSubtitleLayout, *, render_in_qt: bool = True) -> None:
+        changed = layout != self._gb_layout or bool(render_in_qt) != self._gb_render_in_qt
+        self._gb_layout = layout
+        self._gb_render_in_qt = bool(render_in_qt)
+        if changed:
+            self.update()
 
     def _resolve_chrome_backend(self) -> WindowChromeBackend:
         if self._chrome_backend is not None:
@@ -282,6 +325,68 @@ class _NativeVideoSurface(QWidget):
         if self.has_native_window():
             self.sync_native_geometry()
 
+    def paintEvent(self, event: QPaintEvent) -> None:
+        super().paintEvent(event)
+        if not self._gb_render_in_qt or self._gb_layout.is_empty:
+            return
+        w = self.width()
+        h = self.height()
+        if w < 160 or h < 120:
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        scale = h / float(GB_DEFAULT_RES_Y)
+        font_px = max(16, min(56, int(round(self._gb_layout.font_px_1080p * scale))))
+        font = QFont(GB_DEFAULT_FONT_FAMILY)
+        font.setPixelSize(font_px)
+        font.setWeight(QFont.Weight.Bold)
+        fm = QFontMetrics(font)
+
+        lines = self._gb_layout.lines
+        line_h = fm.height()
+        line_gap = max(2, int(round(font_px * 0.16)))
+        total_h = (line_h * len(lines)) + (line_gap * max(0, len(lines) - 1))
+
+        # Bottom-center broadcast safe zone (lifts cleanly above immersive bar when controls are visible).
+        bottom_y = int(round(h * (1.0 - self._gb_layout.bottom_margin_ratio)))
+        top_y = max(12, bottom_y - total_h)
+        stroke_w = max(2.0, min(5.0, font_px * 0.095))
+
+        outline_pen = QPen(
+            QColor(0, 0, 0, 238),
+            stroke_w,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+        shadow_color = QColor(0, 0, 0, 145)
+        fill_color = QColor(255, 255, 255, 255)
+
+        cur_y = top_y
+        for line in lines:
+            text_w = fm.horizontalAdvance(line)
+            x = max(16.0, (w - text_w) / 2.0)
+            baseline_y = float(cur_y + fm.ascent())
+
+            path = QPainterPath()
+            path.addText(x, baseline_y, font, line)
+
+            # Soft drop shadow
+            painter.save()
+            painter.translate(1.4, 1.8)
+            painter.fillPath(path, shadow_color)
+            painter.restore()
+
+            # Crisp black broadcast outline + pure white fill
+            painter.strokePath(path, outline_pen)
+            painter.fillPath(path, fill_color)
+            cur_y += line_h + line_gap
+
+        painter.end()
+
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if watched in self._watched_ancestors and self.has_native_window():
             ev_type = event.type()
@@ -302,13 +407,14 @@ class _NativeVideoSurface(QWidget):
 
 
 class SubtitlePlayerPanel(QWidget):
-    """Main center panel: top media info bar, native video viewport / empty state, and live captions."""
+    """Pure video player center panel: media title bar, native viewport, GY/T subtitles & immersive bar."""
 
     open_module_requested = Signal(str)
     toggle_pause_requested = Signal()
     step_ms_requested = Signal(int)
     step_subtitle_requested = Signal(int)
     step_speed_requested = Signal(int)
+    subtitle_overlay_changed = Signal(str)  # ASS payload for mpv osd-overlay (empty clears)
 
     def __init__(
         self,
@@ -326,6 +432,10 @@ class SubtitlePlayerPanel(QWidget):
         self._mpv_missing = False
         self._current_entry: MediaFileEntry | None = None
         self._snapshot = PlaybackSnapshot()
+        self._active_segment: TranscriptSegment | None = None
+        self._subtitles_enabled = True
+        self._last_ass_overlay: str = ""
+        self._last_overlay_dispatch_key: tuple[str, bool, str] | None = None
 
         self._build_ui()
         self._theme.theme_changed.connect(self._on_theme_changed)
@@ -335,20 +445,12 @@ class SubtitlePlayerPanel(QWidget):
         return self._video_surface
 
     @property
+    def immersive_bar(self) -> BilibiliImmersiveBar:
+        return self._immersive_bar
+
+    @property
     def missing_mpv_button(self) -> QPushButton:
         return self._missing_mpv_btn
-
-    @property
-    def notice_logs_button(self) -> QPushButton:
-        return self._notice_logs_btn
-
-    @property
-    def caption_text_label(self) -> QLabel:
-        return self._caption_text
-
-    @property
-    def caption_time_label(self) -> QLabel:
-        return self._caption_time
 
     @property
     def media_title_label(self) -> QLabel:
@@ -362,10 +464,26 @@ class SubtitlePlayerPanel(QWidget):
     def is_missing_mpv_visible(self) -> bool:
         return self._viewport_stack.currentWidget() is self._missing_mpv_page
 
+    @property
+    def subtitles_enabled(self) -> bool:
+        return self._subtitles_enabled
+
+    @property
+    def active_video_subtitle_lines(self) -> tuple[str, ...]:
+        return self._video_surface.gb_subtitle_layout.lines
+
+    @property
+    def active_video_subtitle_text(self) -> str:
+        return self._video_surface.gb_subtitle_layout.display_text
+
+    @property
+    def active_ass_overlay(self) -> str:
+        return self._last_ass_overlay
+
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(10)
+        layout.setContentsMargins(14, 10, 14, 12)
+        layout.setSpacing(8)
 
         # ---- Top Media Info Bar (borderless quiet header) ----
         self._info_bar = QFrame(self)
@@ -391,39 +509,7 @@ class SubtitlePlayerPanel(QWidget):
 
         layout.addWidget(self._info_bar)
 
-        # ---- Inline notice/error banner (hidden unless needed) ----
-        self._notice_bar = QFrame(self)
-        self._notice_bar.setObjectName("SubtitleNoticeBar")
-        self._notice_bar.setVisible(False)
-        notice_layout = QHBoxLayout(self._notice_bar)
-        notice_layout.setContentsMargins(10, 6, 10, 6)
-        notice_layout.setSpacing(8)
-
-        self._notice_label = QLabel("", self._notice_bar)
-        self._notice_label.setObjectName("WieldSecondaryText")
-        self._notice_label.setWordWrap(True)
-        notice_layout.addWidget(self._notice_label, 1)
-
-        self._notice_action_btn = QPushButton("前往模型与组件中心", self._notice_bar)
-        self._notice_action_btn.setObjectName("WieldSubtleButton")
-        self._notice_action_btn.setMinimumSize(32, 32)
-        self._notice_action_btn.setAccessibleName("前往模型与组件中心安装依赖")
-        self._notice_action_btn.setToolTip("切换到模型与组件下载管理页")
-        self._notice_action_btn.clicked.connect(lambda: self.open_module_requested.emit("model_hub"))
-        notice_layout.addWidget(self._notice_action_btn, 0)
-
-        self._notice_logs_btn = QPushButton("查看日志", self._notice_bar)
-        self._notice_logs_btn.setObjectName("SubtitleGhostButton")
-        self._notice_logs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._notice_logs_btn.setMinimumSize(32, 32)
-        self._notice_logs_btn.setAccessibleName("查看运行日志")
-        self._notice_logs_btn.setToolTip("前往设置中的运行日志页面排查详细错误信息")
-        self._notice_logs_btn.clicked.connect(lambda: self.open_module_requested.emit("settings_center:logs"))
-        self._notice_logs_btn.setVisible(False)
-        notice_layout.addWidget(self._notice_logs_btn, 0)
-        layout.addWidget(self._notice_bar)
-
-        # ---- Video Viewport Stack (Native mpv Surface vs Missing mpv Empty State) ----
+        # ---- Pure Full-Bleed Video Viewport (Native mpv Surface + Immersive Overlay Bar) ----
         self._viewport_frame = QFrame(self)
         self._viewport_frame.setObjectName("SubtitleViewportFrame")
         vp_layout = QVBoxLayout(self._viewport_frame)
@@ -433,6 +519,13 @@ class SubtitlePlayerPanel(QWidget):
         self._viewport_stack = QStackedWidget(self._viewport_frame)
         self._video_surface = _NativeVideoSurface(parent=self._viewport_stack)
         self._viewport_stack.addWidget(self._video_surface)
+
+        self._immersive_bar = BilibiliImmersiveBar(
+            theme=self._theme,
+            host_surface=self._video_surface,
+        )
+        self._immersive_bar.controls_visibility_changed.connect(self._on_immersive_visibility_changed)
+        self._immersive_bar.subtitles_toggled.connect(self.set_subtitles_enabled)
 
         # Empty-state card when mpv.exe is not installed
         self._missing_mpv_page = QWidget(self._viewport_stack)
@@ -480,32 +573,6 @@ class SubtitlePlayerPanel(QWidget):
         vp_layout.addWidget(self._viewport_stack)
         layout.addWidget(self._viewport_frame, 1)
 
-        # ---- Live Active-Subtitle Caption Strip (borderless tonal strip) ----
-        self._caption_strip = QFrame(self)
-        self._caption_strip.setObjectName("SubtitleCaptionStrip")
-        self._caption_strip.setMinimumHeight(68)
-        self._caption_strip.setMaximumHeight(116)
-        cap_layout = QHBoxLayout(self._caption_strip)
-        cap_layout.setContentsMargins(16, 12, 16, 12)
-        cap_layout.setSpacing(12)
-
-        self._caption_time = QLabel("[--:--:--]", self._caption_strip)
-        self._caption_time.setObjectName("SubtitleCaptionTime")
-        self._caption_time.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._caption_time.setMinimumWidth(84)
-        cap_layout.addWidget(self._caption_time, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        self._caption_text = QLabel("当前时间点暂无字幕 · 点击右侧任意时间戳字幕即可精准跳转", self._caption_strip)
-        self._caption_text.setObjectName("SubtitleCaptionText")
-        self._caption_text.setProperty("empty", True)
-        self._caption_text.setWordWrap(True)
-        self._caption_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self._caption_text.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        self._caption_text.setAccessibleName("当前活动字幕")
-        cap_layout.addWidget(self._caption_text, 1)
-
-        layout.addWidget(self._caption_strip, 0)
-
         self._refresh_icons()
 
     def _refresh_icons(self) -> None:
@@ -514,8 +581,10 @@ class SubtitlePlayerPanel(QWidget):
 
     def _on_theme_changed(self, _resolved: str) -> None:
         self._refresh_icons()
-        repolish_widget(self._caption_strip)
         repolish_widget(self._media_status_badge)
+
+    def _on_immersive_visibility_changed(self, _visible: bool) -> None:
+        self._refresh_video_subtitle()
 
     def native_wid_if_valid(self) -> int | None:
         return self._video_surface.native_wid_if_valid()
@@ -526,25 +595,14 @@ class SubtitlePlayerPanel(QWidget):
             self._viewport_stack.setCurrentWidget(self._missing_mpv_page)
         else:
             self._viewport_stack.setCurrentWidget(self._video_surface)
+            self._immersive_bar.sync_geometry()
 
-    def set_notice(
-        self,
-        message: str,
-        *,
-        show_model_hub_button: bool = False,
-        show_logs_button: bool = False,
-    ) -> None:
-        cleaned = message.strip()
-        self._notice_bar.setVisible(bool(cleaned))
-        self._notice_label.setText(cleaned)
-        self._notice_action_btn.setVisible(show_model_hub_button)
-        self._notice_logs_btn.setVisible(show_logs_button)
-
-    def clear_notice(self) -> None:
-        self._notice_bar.setVisible(False)
-        self._notice_label.setText("")
-        self._notice_action_btn.setVisible(False)
-        self._notice_logs_btn.setVisible(False)
+    def set_subtitles_enabled(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if flag != self._subtitles_enabled:
+            self._subtitles_enabled = flag
+            self._immersive_bar.set_subtitles_enabled(flag, emit_signal=False)
+            self._refresh_video_subtitle()
 
     def set_media_entry(self, entry: MediaFileEntry | None) -> None:
         self._current_entry = entry
@@ -557,8 +615,9 @@ class SubtitlePlayerPanel(QWidget):
             self._video_surface.set_overlay_state(
                 visible=True,
                 title="从左侧录播目录选择视频开始浏览",
-                meta="支持 .mp4 / .ts / .flv 毫秒级精准跳转与实时 AI 普通话字幕",
+                meta="支持 .mp4 / .ts / .flv 毫秒级精准跳转与国标画面实时字幕",
             )
+            self.set_active_caption(None)
             return
 
         self._media_title.setText(entry.display_name)
@@ -582,29 +641,72 @@ class SubtitlePlayerPanel(QWidget):
             size_str = format_file_size(self._current_entry.size_bytes)
             self._media_meta.setText(f"{ext_tag} · {format_time_hms(snapshot.duration_ms)} · {size_str}")
 
+        self._immersive_bar.update_playback(snapshot)
         self.set_active_caption(active_segment)
         self._refresh_viewport_overlay()
 
     def set_active_caption(self, segment: TranscriptSegment | None) -> None:
-        if segment is None:
-            self._caption_time.setText("[--:--:--]")
-            self._caption_text.setText("当前时间点暂无字幕 · 点击右侧任意时间戳字幕即可精准跳转")
-            self._caption_text.setProperty("empty", True)
-        else:
-            self._caption_time.setText(f"[{format_time_hms(segment.start_ms)}]")
-            self._caption_text.setText(segment.text)
-            self._caption_text.setProperty("empty", False)
-        repolish_widget(self._caption_text)
+        self._active_segment = segment
+        self._refresh_video_subtitle()
 
-    def _refresh_viewport_overlay(self) -> None:
-        # When real desktop mpv renders onto a native HWND, hide the placeholder overlay cleanly.
-        real_native_mpv = (not self._uses_injected_player) and self._video_surface.has_native_window()
-        if real_native_mpv and self._snapshot.state in {
+    def _is_real_native_mpv_active(self) -> bool:
+        return (
+            (not self._uses_injected_player)
+            and self._video_surface.has_native_window()
+            and self._snapshot.state
+            in {
+                PlaybackState.LOADING,
+                PlaybackState.PLAYING,
+                PlaybackState.PAUSED,
+                PlaybackState.ENDED,
+            }
+        )
+
+    def _effective_controls_margin_ratio(self) -> float:
+        surface_h = self._video_surface.height()
+        if surface_h > 0:
+            dynamic_ratio = (IMMERSIVE_BAR_HEIGHT + 12) / float(surface_h)
+            return max(GB_BOTTOM_MARGIN_RATIO_CONTROLS, min(0.45, dynamic_ratio))
+        return GB_BOTTOM_MARGIN_RATIO_CONTROLS
+
+    def _refresh_video_subtitle(self) -> None:
+        controls_visible = self._immersive_bar.is_controls_visible
+        controls_margin = self._effective_controls_margin_ratio()
+        raw_text = self._active_segment.text if (self._subtitles_enabled and self._active_segment is not None) else ""
+        layout = compute_gb_subtitle_layout(
+            raw_text,
+            controls_visible=controls_visible,
+            controls_margin_ratio=controls_margin,
+        )
+        native_mpv = self._is_real_native_mpv_active()
+        self._video_surface.set_gb_subtitle_layout(layout, render_in_qt=not native_mpv)
+
+        ass_payload = (
+            build_mpv_gb_ass_overlay(
+                layout.lines,
+                controls_visible=controls_visible,
+                controls_margin_ratio=controls_margin,
+                res_x=GB_DEFAULT_RES_X,
+                res_y=GB_DEFAULT_RES_Y,
+            )
+            if layout.lines
+            else ""
+        )
+        self._last_ass_overlay = ass_payload
+        playback_active = self._snapshot.state in {
             PlaybackState.LOADING,
             PlaybackState.PLAYING,
             PlaybackState.PAUSED,
             PlaybackState.ENDED,
-        }:
+        }
+        dispatch_key = (ass_payload, playback_active, self._snapshot.media_path)
+        if dispatch_key != self._last_overlay_dispatch_key:
+            self._last_overlay_dispatch_key = dispatch_key
+            self.subtitle_overlay_changed.emit(ass_payload)
+
+    def _refresh_viewport_overlay(self) -> None:
+        # When real desktop mpv renders onto a native HWND, hide the placeholder overlay cleanly.
+        if self._is_real_native_mpv_active():
             self._video_surface.set_overlay_state(visible=False)
             return
 
@@ -612,7 +714,7 @@ class SubtitlePlayerPanel(QWidget):
             self._video_surface.set_overlay_state(
                 visible=True,
                 title="从左侧录播目录选择视频开始浏览",
-                meta="支持 .mp4 / .ts / .flv 毫秒级精准跳转与实时 AI 普通话字幕",
+                meta="支持 .mp4 / .ts / .flv 毫秒级精准跳转与国标画面实时字幕",
             )
             return
 
@@ -634,6 +736,10 @@ class SubtitlePlayerPanel(QWidget):
             meta=f"{state_text}  ·  {pos} / {dur}  ·  {speed}",
         )
 
+    def shutdown(self) -> None:
+        """Cleanly tear down the floating immersive bar overlay."""
+        self._immersive_bar.shutdown()
+
     # ------------------------------------------------------------------
     # CJK-IME & Input-Safe Scoped Keyboard Shortcuts
     # ------------------------------------------------------------------
@@ -648,24 +754,31 @@ class SubtitlePlayerPanel(QWidget):
         if isinstance(focus_widget, QComboBox) and key in (Qt.Key.Key_Space, Qt.Key.Key_Up, Qt.Key.Key_Down):
             return False
         if key == Qt.Key.Key_Space:
+            self._immersive_bar.wake_controls()
             self.toggle_pause_requested.emit()
             return True
         if key == Qt.Key.Key_Left:
+            self._immersive_bar.wake_controls()
             self.step_ms_requested.emit(-5_000)
             return True
         if key == Qt.Key.Key_Right:
+            self._immersive_bar.wake_controls()
             self.step_ms_requested.emit(5_000)
             return True
         if allow_vertical and key == Qt.Key.Key_Up:
+            self._immersive_bar.wake_controls()
             self.step_subtitle_requested.emit(-1)
             return True
         if allow_vertical and key == Qt.Key.Key_Down:
+            self._immersive_bar.wake_controls()
             self.step_subtitle_requested.emit(1)
             return True
         if key == Qt.Key.Key_BracketLeft:
+            self._immersive_bar.wake_controls()
             self.step_speed_requested.emit(-1)
             return True
         if key == Qt.Key.Key_BracketRight:
+            self._immersive_bar.wake_controls()
             self.step_speed_requested.emit(1)
             return True
         return False
