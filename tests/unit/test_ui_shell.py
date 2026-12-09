@@ -204,6 +204,10 @@ def test_main_dock_geometry_regions_and_registration_contract(qapp) -> None:
     assert win.is_right_sidebar_visible() is True
     assert win.is_bottom_bar_visible() is True
     assert win.bottom_bar_frame.height() >= 52
+    # Bottom-bar layout toggle button is temporarily hidden in the titlebar while left/right stay visible.
+    assert win._left_toggle_btn.isVisibleTo(win) is True
+    assert win._right_toggle_btn.isVisibleTo(win) is True
+    assert win._bottom_toggle_btn.isVisibleTo(win) is False
 
     # Validation guards
     with pytest.raises(ValueError):

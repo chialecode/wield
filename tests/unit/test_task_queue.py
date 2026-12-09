@@ -573,7 +573,7 @@ def _gui_case_task_queue_overwrite_guard_cache_dialog_and_compact_sidebar(tmp_pa
     # (b) Single-file overwrite confirmation guard
     studio.open_media(k_done, autoplay=False)
     QCoreApplication.processEvents()
-    studio.bottom_bar.transcribe_clicked.emit()
+    studio.right_sidebar.transcribe_clicked.emit()
     QCoreApplication.processEvents()
     assert overwrite_prompts == [k_done]
     assert len(gw.submitted) == 0, "Cancelling overwrite prompt MUST NOT submit ASR or wipe existing subtitles"
@@ -594,7 +594,7 @@ def _gui_case_task_queue_overwrite_guard_cache_dialog_and_compact_sidebar(tmp_pa
 
     # (d) Confirmed overwrite while k_new is active safely ENQUEUES k_done without clobbering k_new!
     allow_overwrite = True
-    studio.bottom_bar.transcribe_clicked.emit()
+    studio.right_sidebar.transcribe_clicked.emit()
     QCoreApplication.processEvents()
     assert len(gw.submitted) == 1
     assert [e.media_key for e in studio.controller.list_asr_queue_entries()] == [k_done]
@@ -696,7 +696,7 @@ def _gui_case_task_queue_overwrite_guard_cache_dialog_and_compact_sidebar(tmp_pa
     studio.open_media(k_gone, autoplay=False)
     QCoreApplication.processEvents()
     assert studio.right_sidebar.subtitle_model.rowCount() == 1
-    assert studio.bottom_bar.hotwords_button.property("active") is True
+    assert studio.right_sidebar.hotwords_button.property("active") is True
     dlg = studio.open_cache_manager()
     try:
         assert "workspace.db" in dlg.db_path_label.text()
@@ -707,7 +707,7 @@ def _gui_case_task_queue_overwrite_guard_cache_dialog_and_compact_sidebar(tmp_pa
         assert dlg.entry_list.count() == 0
         assert store.get_media_file(k_gone) is None
         assert studio.right_sidebar.subtitle_model.rowCount() == 0
-        assert studio.bottom_bar.hotwords_button.property("active") is False
+        assert studio.right_sidebar.hotwords_button.property("active") is False
     finally:
         dlg.close()
         dlg.deleteLater()

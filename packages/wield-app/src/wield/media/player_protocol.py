@@ -22,6 +22,7 @@ from typing import Protocol, runtime_checkable
 from wield.sdk.media_types import MediaProbeInfo, PlaybackSnapshot, PlaybackState
 
 PlaybackSnapshotCallback = Callable[[PlaybackSnapshot], None]
+PointerActivityCallback = Callable[[bool], None]
 
 MIN_PLAYBACK_SPEED = 0.1
 MAX_PLAYBACK_SPEED = 8.0
@@ -455,8 +456,11 @@ class MockMediaPlayerBackend:
         self._snapshot = PlaybackSnapshot()
         self._running = False
         self._listeners: list[PlaybackSnapshotCallback] = []
+        self._pointer_listeners: list[PointerActivityCallback] = []
         self.started_wid: int | None = None
         self.loaded_subtitles: list[Path] = []
+        self.last_subtitle_overlay: str = ""
+        self.subtitle_overlays: list[str] = []
         self.commands: list[tuple[object, ...]] = []
 
     @property
@@ -556,8 +560,27 @@ class MockMediaPlayerBackend:
         self.loaded_subtitles.append(path)
         self.commands.append(("load_subtitle", str(path)))
 
+    def set_subtitle_overlay(self, ass_data: str, *, res_x: int = 1920, res_y: int = 1080) -> None:
+        self.last_subtitle_overlay = ass_data
+        self.subtitle_overlays.append(ass_data)
+        self.commands.append(("set_subtitle_overlay", ass_data, res_x, res_y))
+
+    def add_pointer_listener(self, callback: PointerActivityCallback) -> Callable[[], None]:
+        self._pointer_listeners.append(callback)
+
+        def _unsubscribe() -> None:
+            if callback in self._pointer_listeners:
+                self._pointer_listeners.remove(callback)
+
+        return _unsubscribe
+
+    def simulate_pointer_activity(self, *, hover: bool = True) -> None:
+        for cb in list(self._pointer_listeners):
+            cb(bool(hover))
+
     def stop(self) -> None:
         self.commands.append(("stop",))
+        self.last_subtitle_overlay = ""
         self._emit(
             replace(
                 self._snapshot,
@@ -572,6 +595,7 @@ class MockMediaPlayerBackend:
     def close(self) -> None:
         self.commands.append(("close",))
         self._running = False
+        self.last_subtitle_overlay = ""
         self._emit(
             replace(
                 self._snapshot,
@@ -629,6 +653,7 @@ __all__ = [
     "MediaProbeError",
     "MockMediaPlayerBackend",
     "PlaybackSnapshotCallback",
+    "PointerActivityCallback",
     "build_ffmpeg_pcm_command",
     "build_ffprobe_command",
     "extract_pcm_f32le",

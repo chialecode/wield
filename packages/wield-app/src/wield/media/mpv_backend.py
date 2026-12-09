@@ -36,6 +36,7 @@ import uuid
 from wield.media.player_protocol import (
     MediaPlayerError,
     PlaybackSnapshotCallback,
+    PointerActivityCallback,
     _clamp_volume,
     _validate_speed,
     probe_media as _probe_media_subprocess,
@@ -52,6 +53,7 @@ OBSERVED_PROPERTIES: tuple[tuple[int, str], ...] = (
     (7, "eof-reached"),
     (8, "path"),
     (9, "idle-active"),
+    (10, "mouse-pos"),
 )
 
 HR_SEEK_DEMUXER_OFFSET_SECONDS = "1.5"
@@ -130,9 +132,14 @@ def build_mpv_command(
     return argv
 
 
-def encode_ipc_command(command: Sequence[object], *, request_id: int | None = None) -> bytes:
-    """Encode an mpv JSON IPC command as a newline-terminated UTF-8 frame."""
-    payload: dict[str, object] = {"command": list(command)}
+def encode_ipc_command(
+    command: Sequence[object] | Mapping[str, object],
+    *,
+    request_id: int | None = None,
+) -> bytes:
+    """Encode an mpv JSON IPC command (positional list or named dict) as a newline-terminated UTF-8 frame."""
+    encoded_cmd: object = dict(command) if isinstance(command, Mapping) else list(command)
+    payload: dict[str, object] = {"command": encoded_cmd}
     if request_id is not None:
         payload["request_id"] = request_id
     return (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
@@ -1286,6 +1293,11 @@ class MpvSubprocessPlayer:
         self._lock = threading.RLock()
         self._state = MpvStateMachine()
         self._listeners: list[PlaybackSnapshotCallback] = []
+        self._pointer_listeners: list[PointerActivityCallback] = []
+        self._last_pointer_emit_mono: float = 0.0
+        self._last_pointer_hover: bool | None = None
+        self._last_mouse_xy: tuple[int, int] | None = None
+        self._last_overlay_payload: tuple[str, int, int] | None = None
         self._process: ManagedProcess | None = None
         self._transport: MpvIpcTransport | None = None
         self._active_ipc_address: str = ""
@@ -1330,6 +1342,24 @@ class MpvSubprocessPlayer:
 
         return _unsubscribe
 
+    def add_pointer_listener(self, callback: PointerActivityCallback) -> Callable[[], None]:
+        """Subscribe to throttled pointer activity over the native `mpv` viewport (`mouse-pos`)."""
+        with self._lock:
+            self._pointer_listeners.append(callback)
+
+        def _unsubscribe() -> None:
+            with self._lock:
+                if callback in self._pointer_listeners:
+                    self._pointer_listeners.remove(callback)
+
+        return _unsubscribe
+
+    def _notify_pointer(self, hover: bool) -> None:
+        with self._lock:
+            listeners = list(self._pointer_listeners)
+        for listener in listeners:
+            listener(hover)
+
     def _notify(self, snap: PlaybackSnapshot) -> None:
         with self._lock:
             listeners = list(self._listeners)
@@ -1349,7 +1379,7 @@ class MpvSubprocessPlayer:
             self._request_counter += 1
             return self._request_counter
 
-    def _send_command(self, command: Sequence[object]) -> int:
+    def _send_command(self, command: Sequence[object] | Mapping[str, object]) -> int:
         req_id = self._next_request_id()
         frame = encode_ipc_command(command, request_id=req_id)
         with self._lock:
@@ -1361,15 +1391,38 @@ class MpvSubprocessPlayer:
 
     def _handle_ipc_message(self, message: dict[str, object]) -> None:
         pending_seek: tuple[int, bool] | None = None
+        pointer_notify: bool | None = None
         with self._lock:
             event = message.get("event")
-            if event == "file-loaded" and self._pending_seek is not None:
-                pending_seek = self._pending_seek
-                self._pending_seek = None
-                self._state.arm_seek_guard(pending_seek[0], deferred=False)
-            elif event == "end-file" and str(message.get("reason", "")).lower() in {"stop", "error"}:
-                self._pending_seek = None
-            updated = self._state.apply_message(message)
+            if event == "property-change" and str(message.get("name", "")) == "mouse-pos":
+                raw_pos = message.get("data")
+                if isinstance(raw_pos, Mapping):
+                    hover = bool(raw_pos.get("hover", False))
+                    raw_x = raw_pos.get("x", 0)
+                    raw_y = raw_pos.get("y", 0)
+                    xy = (
+                        int(raw_x) if isinstance(raw_x, int | float) else 0,
+                        int(raw_y) if isinstance(raw_y, int | float) else 0,
+                    )
+                    now_mono = time.monotonic()
+                    hover_changed = hover != self._last_pointer_hover
+                    moved = xy != self._last_mouse_xy
+                    if hover_changed or (hover and moved and (now_mono - self._last_pointer_emit_mono) >= 0.08):
+                        self._last_pointer_hover = hover
+                        self._last_mouse_xy = xy
+                        self._last_pointer_emit_mono = now_mono
+                        pointer_notify = hover
+                updated = None
+            else:
+                if event == "file-loaded" and self._pending_seek is not None:
+                    pending_seek = self._pending_seek
+                    self._pending_seek = None
+                    self._state.arm_seek_guard(pending_seek[0], deferred=False)
+                elif event == "end-file" and str(message.get("reason", "")).lower() in {"stop", "error"}:
+                    self._pending_seek = None
+                updated = self._state.apply_message(message)
+        if pointer_notify is not None:
+            self._notify_pointer(pointer_notify)
         if pending_seek is not None:
             target_ms, exact = pending_seek
             seconds = round(target_ms / 1000.0, 6)
@@ -1434,6 +1487,9 @@ class MpvSubprocessPlayer:
             self._active_ipc_address = ipc_addr
             self._last_argv = tuple(argv)
             self._started_wid = wid
+            self._last_overlay_payload = None
+            self._last_pointer_hover = None
+            self._last_mouse_xy = None
             snap = self._state.reset()
 
             for prop_id, prop_name in OBSERVED_PROPERTIES:
@@ -1449,7 +1505,12 @@ class MpvSubprocessPlayer:
         self._ensure_started()
         media_str = str(path)
         with self._lock:
+            had_overlay = self._last_overlay_payload is not None and bool(self._last_overlay_payload[0])
+        if had_overlay:
+            self.set_subtitle_overlay("")
+        with self._lock:
             self._pending_seek = None
+            self._last_overlay_payload = None
             snap = self._state.on_load_requested(media_str, autoplay=autoplay)
         self._send_command(["set_property", "pause", not autoplay])
         self._send_command(["loadfile", media_str, "replace"])
@@ -1544,12 +1605,49 @@ class MpvSubprocessPlayer:
         self._ensure_started()
         self._send_command(["sub-add", str(path), "select"])
 
+    def set_subtitle_overlay(self, ass_data: str, *, res_x: int = 1920, res_y: int = 1080) -> None:
+        """Render or clear a native live ASS subtitle overlay via `mpv` `osd-overlay` (zero temp files)."""
+        normalized = ass_data.strip()
+        safe_x = max(320, int(res_x))
+        safe_y = max(180, int(res_y))
+        key = (normalized, safe_x, safe_y)
+        with self._lock:
+            if not (self._process is not None and self._process.is_running and self._transport is not None):
+                self._last_overlay_payload = None
+                return
+            if self._last_overlay_payload == key:
+                return
+        if normalized:
+            cmd: dict[str, object] = {
+                "name": "osd-overlay",
+                "id": 1,
+                "format": "ass-events",
+                "data": normalized,
+                "res_x": safe_x,
+                "res_y": safe_y,
+            }
+        else:
+            cmd = {
+                "name": "osd-overlay",
+                "id": 1,
+                "format": "none",
+                "data": "",
+            }
+        try:
+            self._send_command(cmd)
+        except MediaPlayerError:
+            return
+        with self._lock:
+            self._last_overlay_payload = key
+
     def stop(self) -> None:
         if not self.is_running:
             return
+        self.set_subtitle_overlay("")
         self._send_command(["stop"])
         with self._lock:
             self._pending_seek = None
+            self._last_overlay_payload = None
             snap = self._state.on_optimistic_stop()
         self._notify(snap)
 
@@ -1561,6 +1659,9 @@ class MpvSubprocessPlayer:
             self._process = None
             self._started_wid = None
             self._pending_seek = None
+            self._last_overlay_payload = None
+            self._last_pointer_hover = None
+            self._last_mouse_xy = None
 
         if transport is not None:
             if transport.is_connected:

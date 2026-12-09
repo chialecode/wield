@@ -1,4 +1,4 @@
-"""Right Sidebar for Subtitle Studio: virtualized streaming timeline + cross-file Mandarin FTS5 search."""
+"""Right Sidebar for Subtitle Studio: ASR controls, single-line notice strip, timeline & FTS5 search."""
 
 from __future__ import annotations
 
@@ -26,6 +26,8 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QGuiApplication, QKeyEvent, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -34,18 +36,37 @@ from PySide6.QtWidgets import (
     QMenu,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from wield.sdk.glossary_types import GlossarySet
 from wield.sdk.media_types import SubtitleSearchHit, TranscriptSegment
-from wield.tools.subtitle_studio.controller import AsrStateSnapshot, format_time_hms
+from wield.tools.subtitle_studio.control_bar import (
+    AsrHotwordsDialog,
+    _CompactToolButton,
+    _ElidedLabel,
+    _is_prompt_capable_active,
+    _is_whisper_torch_active,
+    compact_asr_model_label,
+)
+from wield.tools.subtitle_studio.controller import (
+    QUICK_ASR_LANGUAGE_OPTIONS,
+    AsrStateSnapshot,
+    DependencyReadiness,
+    format_missing_asr_dependency_zh,
+    format_time_hms,
+    normalize_session_asr_prompt,
+)
 from wield.tools.subtitle_studio.file_model import parse_theme_color
 from wield.ui_kit.theme import WieldTheme
+from wield.ui_kit.widgets import repolish_widget
 
 CROSS_SEARCH_DEBOUNCE_MS = 200
 SUBTITLE_ROW_MIN_HEIGHT = 54
@@ -499,12 +520,20 @@ class SearchHitDelegate(QStyledItemDelegate):
 
 
 class SubtitleRightSidebar(QWidget):
-    """Collapsible right sidebar with Tab 1 (`字幕时间轴`) and Tab 2 (`跨录播搜索`)."""
+    """Collapsible right sidebar: ASR control header, single-line notice strip, timeline & FTS5 search."""
 
     segment_clicked = Signal(object)  # TranscriptSegment
     search_query_requested = Signal(str)
     search_hit_clicked = Signal(object)  # SubtitleSearchHit
     manage_queue_requested = Signal()
+    transcribe_clicked = Signal()
+    cancel_transcribe_clicked = Signal()
+    asr_language_changed = Signal(str)
+    asr_prompt_changed = Signal(str)
+    glossary_binding_changed = Signal(str, object)  # (scope_kind, glossary_id | None)
+    export_srt_requested = Signal()
+    export_txt_requested = Signal(bool)  # include_timestamps
+    open_module_requested = Signal(str)
 
     def __init__(
         self,
@@ -527,6 +556,22 @@ class SubtitleRightSidebar(QWidget):
         self._programmatic_scroll = False
         self._scroll_anim: QVariantAnimation | None = None
 
+        self._is_transcribing = False
+        self._asr_language = "zh"
+        self._asr_prompt = ""
+        self._available_glossaries: list[GlossarySet] = []
+        self._media_bound_glossary_ids: list[str] = []
+        self._root_bound_glossary_ids: list[str] = []
+        self._bound_glossary_names: list[str] = []
+        self._bound_glossary_prompt = ""
+        self._has_current_media = False
+        self._has_current_root = False
+        self._current_media_label = ""
+        self._current_root_label = ""
+        self._active_engine_key = ""
+        self._active_model_id = ""
+        self._active_engine_label = ""
+
         self._cross_search_timer = QTimer(self)
         self._cross_search_timer.setSingleShot(True)
         self._cross_search_timer.setInterval(CROSS_SEARCH_DEBOUNCE_MS)
@@ -534,10 +579,62 @@ class SubtitleRightSidebar(QWidget):
 
         self._build_ui()
         self._wire_signals()
+        self._refresh_hotwords_button_visual()
 
     @property
     def tabs(self) -> QTabWidget:
         return self._tabs
+
+    @property
+    def asr_model_label(self) -> _ElidedLabel:
+        return self._asr_model_label
+
+    @property
+    def language_combo(self) -> QComboBox:
+        return self._language_combo
+
+    @property
+    def hotwords_button(self) -> QPushButton:
+        return self._hotwords_btn
+
+    @property
+    def transcribe_button(self) -> QPushButton:
+        return self._transcribe_btn
+
+    @property
+    def missing_deps_button(self) -> QPushButton:
+        return self._missing_deps_btn
+
+    @property
+    def export_button(self) -> QToolButton:
+        return self._export_btn
+
+    @property
+    def asr_control_widgets(self) -> tuple[QWidget, ...]:
+        return (
+            self._asr_model_label,
+            self._language_combo,
+            self._hotwords_btn,
+            self._transcribe_btn,
+            self._missing_deps_btn,
+            self._export_btn,
+        )
+
+    @property
+    def notice_bar(self) -> QFrame:
+        return self._notice_bar
+
+    @property
+    def notice_label(self) -> _ElidedLabel:
+        return self._notice_label
+
+    @property
+    def notice_logs_button(self) -> QPushButton:
+        return self._notice_logs_btn
+
+    @property
+    def notice_dismiss_button(self) -> QPushButton:
+        return self._notice_dismiss_btn
 
     @property
     def subtitle_model(self) -> SubtitleListModel:
@@ -579,6 +676,139 @@ class SubtitleRightSidebar(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
+
+        # ---- Top ASR Control Panel (Model, Language, Hotwords, Start/Cancel CTA, Export) ----
+        self._asr_card = QFrame(self)
+        self._asr_card.setObjectName("SubtitleAsrControlCard")
+        asr_layout = QVBoxLayout(self._asr_card)
+        asr_layout.setContentsMargins(10, 8, 10, 8)
+        asr_layout.setSpacing(6)
+
+        row_meta = QHBoxLayout()
+        row_meta.setContentsMargins(0, 0, 0, 0)
+        row_meta.setSpacing(6)
+
+        self._asr_model_label = _ElidedLabel("", max_width=400, parent=self._asr_card)
+        self._asr_model_label.setObjectName("SubtitleAsrModelLabel")
+        self._asr_model_label.setMinimumHeight(32)
+        self._asr_model_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._asr_model_label.setAccessibleName("当前离线 ASR 模型")
+        self._asr_model_label.setVisible(False)
+        row_meta.addWidget(self._asr_model_label, 1)
+
+        self._language_combo = QComboBox(self._asr_card)
+        self._language_combo.setObjectName("SubtitleFlatComboBox")
+        self._language_combo.setMinimumSize(56, 32)
+        self._language_combo.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._language_combo.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._language_combo.setAccessibleName("离线字幕识别语言")
+        self._language_combo.setToolTip("选择本次离线字幕识别语言（自动 / 中文 / 日语 / 英语）")
+        for code, label in QUICK_ASR_LANGUAGE_OPTIONS:
+            self._language_combo.addItem(label, code)
+        zh_idx = self._language_combo.findData("zh")
+        if zh_idx >= 0:
+            self._language_combo.setCurrentIndex(zh_idx)
+        row_meta.addWidget(self._language_combo, 0)
+
+        self._hotwords_btn = QPushButton("热词", self._asr_card)
+        self._hotwords_btn.setObjectName("SubtitleHotwordsButton")
+        self._hotwords_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._hotwords_btn.setMinimumSize(46, 32)
+        self._hotwords_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._hotwords_btn.setProperty("active", False)
+        self._hotwords_btn.setProperty("promptSkipped", False)
+        self._hotwords_btn.setAccessibleName("编辑本次识别热词与术语提示")
+        self._hotwords_btn.setToolTip("编辑本次识别热词 / 绑定术语集（角色名、声优名与专有名词）")
+        row_meta.addWidget(self._hotwords_btn, 0)
+        asr_layout.addLayout(row_meta)
+
+        row_cta = QHBoxLayout()
+        row_cta.setContentsMargins(0, 0, 0, 0)
+        row_cta.setSpacing(6)
+
+        self._transcribe_btn = QPushButton("开始 AI 识别", self._asr_card)
+        self._transcribe_btn.setObjectName("SubtitlePrimaryCta")
+        self._transcribe_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._transcribe_btn.setMinimumSize(88, 32)
+        self._transcribe_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._transcribe_btn.setProperty("transcribing", False)
+        self._transcribe_btn.setAccessibleName("开始 AI 字幕识别")
+        self._transcribe_btn.setToolTip("调用本地 L1 网关离线流式识别当前录播字幕")
+        row_cta.addWidget(self._transcribe_btn, 1)
+
+        self._missing_deps_btn = QPushButton("装组件", self._asr_card)
+        self._missing_deps_btn.setObjectName("SubtitleWarnButton")
+        self._missing_deps_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._missing_deps_btn.setMinimumSize(52, 32)
+        self._missing_deps_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._missing_deps_btn.setAccessibleName("安装缺失的离线识别组件")
+        self._missing_deps_btn.setToolTip("前往模型与组件中心下载 FFmpeg、VAD 或 ASR 模型")
+        self._missing_deps_btn.setVisible(False)
+        row_cta.addWidget(self._missing_deps_btn, 0)
+
+        self._export_btn = _CompactToolButton("导出", self._asr_card)
+        self._export_btn.setObjectName("SubtitleExportButton")
+        self._export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._export_btn.setMinimumSize(44, 32)
+        self._export_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._export_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._export_btn.setAccessibleName("导出字幕文件")
+        self._export_btn.setToolTip("将当前字幕导出为标准 .srt 或纯文本 .txt")
+        self._export_menu = QMenu(self._export_btn)
+        self._action_export_srt = QAction("导出标准 .srt 字幕", self._export_menu)
+        self._action_export_txt = QAction("导出纯文本 .txt", self._export_menu)
+        self._action_export_txt_ts = QAction("导出含时间戳 .txt", self._export_menu)
+        self._export_menu.addAction(self._action_export_srt)
+        self._export_menu.addAction(self._action_export_txt)
+        self._export_menu.addAction(self._action_export_txt_ts)
+        self._export_btn.setMenu(self._export_menu)
+        row_cta.addWidget(self._export_btn, 0)
+
+        asr_layout.addLayout(row_cta)
+
+        # Compact strictly single-line dismissible notice/error strip (never dumps multi-line logs onto video!)
+        self._notice_bar = QFrame(self._asr_card)
+        self._notice_bar.setObjectName("SubtitleSidebarNoticeBar")
+        self._notice_bar.setVisible(False)
+        notice_layout = QHBoxLayout(self._notice_bar)
+        notice_layout.setContentsMargins(8, 4, 4, 4)
+        notice_layout.setSpacing(4)
+
+        self._notice_label = _ElidedLabel("", max_width=10_000, parent=self._notice_bar)
+        self._notice_label.setObjectName("SubtitleSidebarNoticeText")
+        self._notice_label.setWordWrap(False)
+        self._notice_label.setMinimumHeight(24)
+        self._notice_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        notice_layout.addWidget(self._notice_label, 1)
+
+        self._notice_action_btn = QPushButton("装组件", self._notice_bar)
+        self._notice_action_btn.setObjectName("SubtitleQueueLinkButton")
+        self._notice_action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._notice_action_btn.setMinimumSize(32, 26)
+        self._notice_action_btn.setAccessibleName("前往模型与组件中心安装依赖")
+        self._notice_action_btn.setToolTip("切换到模型与组件下载管理页")
+        self._notice_action_btn.setVisible(False)
+        notice_layout.addWidget(self._notice_action_btn, 0)
+
+        self._notice_logs_btn = QPushButton("查看日志", self._notice_bar)
+        self._notice_logs_btn.setObjectName("SubtitleQueueLinkButton")
+        self._notice_logs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._notice_logs_btn.setMinimumSize(32, 26)
+        self._notice_logs_btn.setAccessibleName("查看运行日志")
+        self._notice_logs_btn.setToolTip("前往设置中的运行日志页面排查详细错误信息")
+        self._notice_logs_btn.setVisible(False)
+        notice_layout.addWidget(self._notice_logs_btn, 0)
+
+        self._notice_dismiss_btn = QPushButton("×", self._notice_bar)
+        self._notice_dismiss_btn.setObjectName("SubtitleNoticeCloseButton")
+        self._notice_dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._notice_dismiss_btn.setFixedSize(24, 24)
+        self._notice_dismiss_btn.setAccessibleName("关闭提示")
+        self._notice_dismiss_btn.setToolTip("关闭当前提示条")
+        notice_layout.addWidget(self._notice_dismiss_btn, 0)
+        asr_layout.addWidget(self._notice_bar)
+
+        layout.addWidget(self._asr_card, 0)
 
         self._tabs = QTabWidget(self)
         self._tabs.setObjectName("SubtitleRightTabs")
@@ -704,6 +934,17 @@ class SubtitleRightSidebar(QWidget):
         layout.addWidget(self._tabs, 1)
 
     def _wire_signals(self) -> None:
+        self._language_combo.currentIndexChanged.connect(self._on_language_combo_changed)
+        self._hotwords_btn.clicked.connect(self.open_hotwords_dialog)
+        self._transcribe_btn.clicked.connect(self._on_transcribe_clicked)
+        self._missing_deps_btn.clicked.connect(lambda: self.open_module_requested.emit("model_hub"))
+        self._action_export_srt.triggered.connect(self.export_srt_requested.emit)
+        self._action_export_txt.triggered.connect(lambda: self.export_txt_requested.emit(False))
+        self._action_export_txt_ts.triggered.connect(lambda: self.export_txt_requested.emit(True))
+        self._notice_action_btn.clicked.connect(lambda: self.open_module_requested.emit("model_hub"))
+        self._notice_logs_btn.clicked.connect(lambda: self.open_module_requested.emit("settings_center:logs"))
+        self._notice_dismiss_btn.clicked.connect(self.clear_notice)
+
         self._timeline_filter.textChanged.connect(self._on_timeline_filter_changed)
         self._subtitle_view.clicked.connect(self._on_subtitle_row_clicked)
         self._subtitle_view.customContextMenuRequested.connect(self._on_subtitle_context_menu)
@@ -963,7 +1204,226 @@ class SubtitleRightSidebar(QWidget):
         if not self._programmatic_scroll:
             self.detach_follow_play()
 
+    # ------------------------------------------------------------------
+    # ASR Controls, Hotwords/Glossary Binding & Single-Line Notice Strip
+    # ------------------------------------------------------------------
+
+    def _on_language_combo_changed(self, index: int) -> None:
+        raw = self._language_combo.itemData(index)
+        if isinstance(raw, str) and raw.strip():
+            self._asr_language = raw.strip().lower()
+            self.asr_language_changed.emit(self._asr_language)
+
+    def _on_transcribe_clicked(self) -> None:
+        if self._is_transcribing:
+            self.cancel_transcribe_clicked.emit()
+        else:
+            self.transcribe_clicked.emit()
+
+    def set_asr_language(self, lang: str) -> None:
+        cleaned = lang.strip().lower() or "zh"
+        self._asr_language = cleaned
+        self._language_combo.blockSignals(True)
+        try:
+            idx = self._language_combo.findData(cleaned)
+            if idx < 0:
+                base_count = len(QUICK_ASR_LANGUAGE_OPTIONS)
+                while self._language_combo.count() > base_count:
+                    self._language_combo.removeItem(self._language_combo.count() - 1)
+                self._language_combo.addItem(cleaned, cleaned)
+                idx = self._language_combo.count() - 1
+            self._language_combo.setCurrentIndex(idx)
+        finally:
+            self._language_combo.blockSignals(False)
+
+    def set_asr_prompt(self, prompt: str) -> None:
+        self._asr_prompt = normalize_session_asr_prompt(prompt)
+        self._refresh_hotwords_button_visual()
+
+    def set_glossary_context(
+        self,
+        *,
+        available_glossaries: Sequence[GlossarySet] = (),
+        media_bound_ids: Sequence[str] = (),
+        root_bound_ids: Sequence[str] = (),
+        effective_glossary_names: Sequence[str] = (),
+        bound_prompt: str = "",
+        has_current_media: bool = False,
+        has_current_root: bool = False,
+        current_media_label: str = "",
+        current_root_label: str = "",
+    ) -> None:
+        self._available_glossaries = list(available_glossaries)
+        self._media_bound_glossary_ids = list(media_bound_ids)
+        self._root_bound_glossary_ids = list(root_bound_ids)
+        self._bound_glossary_names = [str(n) for n in effective_glossary_names if str(n).strip()]
+        self._bound_glossary_prompt = normalize_session_asr_prompt(bound_prompt)
+        self._has_current_media = bool(has_current_media)
+        self._has_current_root = bool(has_current_root)
+        self._current_media_label = current_media_label.strip()
+        self._current_root_label = current_root_label.strip()
+        self._refresh_hotwords_button_visual()
+
+    def build_hotwords_dialog(self, parent: QWidget | None = None) -> AsrHotwordsDialog:
+        return AsrHotwordsDialog(
+            theme=self._theme,
+            initial_prompt=self._asr_prompt,
+            active_engine_key=self._active_engine_key,
+            active_model_id=self._active_model_id,
+            active_engine_label=self._active_engine_label,
+            available_glossaries=self._available_glossaries,
+            media_bound_glossary_ids=self._media_bound_glossary_ids,
+            root_bound_glossary_ids=self._root_bound_glossary_ids,
+            has_current_media=self._has_current_media,
+            has_current_root=self._has_current_root,
+            current_media_label=self._current_media_label,
+            current_root_label=self._current_root_label,
+            parent=parent if parent is not None else self,
+        )
+
+    def open_hotwords_dialog(self) -> bool:
+        dlg = self.build_hotwords_dialog(self)
+        code = dlg.exec()
+        if dlg.open_glossary_hub_requested:
+            self.open_module_requested.emit("glossary_hub")
+            return False
+        if code != int(QDialog.DialogCode.Accepted):
+            return False
+        if dlg.scope_combo.isEnabled():
+            for scope_kind, glossary_id in dlg.modified_bindings().items():
+                self.glossary_binding_changed.emit(scope_kind, glossary_id)
+        updated = dlg.prompt_text()
+        self.set_asr_prompt(updated)
+        self.asr_prompt_changed.emit(updated)
+        return True
+
+    def _refresh_hotwords_button_visual(self) -> None:
+        has_manual = bool(self._asr_prompt)
+        has_bound = bool(self._bound_glossary_prompt or self._bound_glossary_names)
+        has_prompt = has_manual or has_bound
+        is_whisper_torch = _is_whisper_torch_active(
+            self._active_engine_key,
+            self._active_model_id,
+            self._active_engine_label,
+        )
+        is_prompt_capable = _is_prompt_capable_active(
+            self._active_engine_key,
+            self._active_model_id,
+            self._active_engine_label,
+        )
+        has_known_engine = bool(self._active_engine_key or self._active_model_id or self._active_engine_label)
+        is_prompt_skipped = is_whisper_torch or (has_known_engine and not is_prompt_capable)
+
+        self._hotwords_btn.setText("热词•" if has_prompt else "热词")
+        self._hotwords_btn.setProperty("active", has_prompt)
+        self._hotwords_btn.setProperty("promptSkipped", is_prompt_skipped)
+
+        tip_lines: list[str] = []
+        if self._bound_glossary_names:
+            tip_lines.append(f"已绑定术语集：{'、'.join(self._bound_glossary_names)}")
+        if has_manual:
+            preview = self._asr_prompt.replace("\n", " ")
+            if len(preview) > 48:
+                preview = preview[:48] + "…"
+            tip_lines.append(f"已设置本次识别热词（{len(self._asr_prompt)} 字）：{preview}")
+        if has_prompt:
+            total_len = len(self._asr_prompt) + len(self._bound_glossary_prompt)
+            self._hotwords_btn.setAccessibleName(f"本次识别热词或术语集已生效（约 {total_len} 字），点击编辑")
+        else:
+            tip_lines.append("编辑本次识别热词 / 绑定术语集（角色名、声优名与专有名词）")
+            self._hotwords_btn.setAccessibleName("编辑本次识别热词与术语提示")
+
+        if is_whisper_torch:
+            tip_lines.append("提示：当前引擎为 Anime-Whisper，为防幻觉转写时将自动跳过热词提示。")
+        elif is_prompt_skipped:
+            eng_name = self._active_engine_label or self._active_engine_key or "当前引擎"
+            tip_lines.append(f"提示：{eng_name} 暂不支持热词提示，转写时将自动跳过；切换至 Qwen3-ASR-1.7B 后生效。")
+        self._hotwords_btn.setToolTip("\n".join(tip_lines))
+        repolish_widget(self._hotwords_btn)
+        self._hotwords_btn.updateGeometry()
+
+    def set_readiness(
+        self,
+        readiness: DependencyReadiness,
+        *,
+        allow_injected_gateway: bool = False,
+        active_model_label: str = "",
+        active_engine_label: str = "",
+        active_model_id: str = "",
+        active_engine_key: str = "",
+    ) -> None:
+        show_missing = (not allow_injected_gateway) and (not readiness.is_asr_ready)
+        self._missing_deps_btn.setVisible(show_missing)
+        if show_missing:
+            if readiness.asr_readiness_hint:
+                self._missing_deps_btn.setToolTip(readiness.asr_readiness_hint)
+            else:
+                missing_str = "、".join(format_missing_asr_dependency_zh(item) for item in readiness.missing_for_asr)
+                self._missing_deps_btn.setToolTip(f"缺少识别依赖：{missing_str}；点击前往模型与组件中心安装")
+
+        model_name = (readiness.active_asr_display_name or active_model_label).strip()
+        engine_name = (readiness.active_asr_engine or active_engine_label).strip()
+        model_id = (readiness.active_asr_model_id or active_model_id).strip()
+        self._active_engine_key = active_engine_key.strip()
+        self._active_model_id = model_id
+        self._active_engine_label = engine_name
+
+        if model_name:
+            compact = compact_asr_model_label(model_name, model_id=model_id)
+            self._asr_model_label.set_full_text(compact)
+            self._asr_model_label.setVisible(True)
+            status_note = "已就绪" if readiness.is_asr_ready else "未就绪（可在模型中心下载）"
+            tip_lines = [f"当前默认离线 ASR 模型：{model_name}"]
+            if engine_name:
+                tip_lines.append(f"引擎：{engine_name}")
+            if model_id:
+                tip_lines.append(f"标识：{model_id}")
+            tip_lines.append(f"状态：{status_note}")
+            self._asr_model_label.setToolTip("\n".join(tip_lines))
+            self._asr_model_label.setAccessibleName(f"当前离线 ASR 模型：{model_name}")
+            self._transcribe_btn.setToolTip(
+                f"使用 {model_name}" + (f" ({engine_name})" if engine_name else "") + " 调用本地 L1 网关离线识别字幕"
+            )
+        else:
+            self._asr_model_label.set_full_text("")
+            self._asr_model_label.setVisible(False)
+        self._refresh_hotwords_button_visual()
+
+    def set_notice(
+        self,
+        message: str,
+        *,
+        show_model_hub_button: bool = False,
+        show_logs_button: bool = False,
+    ) -> None:
+        """Display a strictly single-line elided status or error banner inside the right sidebar."""
+        single_line = " ".join(str(message or "").split()).strip()
+        if not single_line:
+            self.clear_notice()
+            return
+        self._notice_bar.setProperty("errorTone", bool(show_logs_button))
+        repolish_widget(self._notice_bar)
+        self._notice_label.set_full_text(single_line)
+        self._notice_label.setToolTip(single_line)
+        self._notice_action_btn.setVisible(bool(show_model_hub_button))
+        self._notice_logs_btn.setVisible(bool(show_logs_button))
+        self._notice_bar.setVisible(True)
+
+    def clear_notice(self) -> None:
+        self._notice_bar.setVisible(False)
+        self._notice_label.set_full_text("")
+        self._notice_label.setToolTip("")
+        self._notice_action_btn.setVisible(False)
+        self._notice_logs_btn.setVisible(False)
+
     def update_asr_state(self, state: AsrStateSnapshot) -> None:
+        self._is_transcribing = bool(state.active)
+        self._transcribe_btn.setText("取消识别" if self._is_transcribing else "开始 AI 识别")
+        self._transcribe_btn.setAccessibleName("取消当前 AI 字幕识别" if self._is_transcribing else "开始 AI 字幕识别")
+        self._transcribe_btn.setProperty("transcribing", self._is_transcribing)
+        repolish_widget(self._transcribe_btn)
+        self._transcribe_btn.updateGeometry()
+
         show_box = bool(state.active or state.queue_length > 0)
         self._progress_box.setVisible(show_box)
         if not show_box:
