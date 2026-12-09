@@ -22,6 +22,7 @@ from wield.gateway.events_sse import GatewayEventBus
 from wield.gateway.telemetry import utc_now_iso
 from wield.gateway.vram_arbitrator import (
     ArbitratorSlotState,
+    InsufficientVramError,
     ManagedSlotProcess,
     PerSlotJobManager,
     SlotPriority,
@@ -32,6 +33,7 @@ from wield.gateway.workers import ASR_WORKER_SCRIPT
 from wield.sdk.events import (
     AsrJobCompletedEvent,
     AsrJobFailedEvent,
+    AsrJobProgressEvent,
     AsrJobStartedEvent,
     AsrSegmentReadyEvent,
     GatewayEventKind,
@@ -68,8 +70,12 @@ QWEN3_TORCH_VRAM_WITH_ALIGNER_MIB = 7168.0
 QWEN3_TORCH_BASE_MIN_AVAIL_MIB = 5200.0
 QWEN3_TORCH_ALIGNER_MIN_AVAIL_MIB = 7200.0
 WHISPER_TORCH_VRAM_MIB = 3072.0
-DEFAULT_ASR_LINE_TIMEOUT_SEC = 30.0
+DEFAULT_ASR_LINE_TIMEOUT_SEC = 90.0
+TORCH_ASR_LINE_TIMEOUT_SEC = 180.0
 QWEN3_TORCH_LOAD_TIMEOUT_SEC = 120.0
+VRAM_SETTLE_WINDOW_SEC = 5.0
+VRAM_SETTLE_MAX_WAIT_SEC = 3.5
+VRAM_SETTLE_POLL_SEC = 0.25
 MAX_ASR_PROMPT_CHARS = 4096
 PROMPT_CAPABLE_ASR_ENGINES: frozenset[AsrEngineKind] = frozenset({AsrEngineKind.QWEN3_ASR_TORCH})
 _TORCH_CUDA_ASR_ENGINES: frozenset[AsrEngineKind] = frozenset(
@@ -83,9 +89,41 @@ _ASR_WORKER_OFFLINE_ENV: Mapping[str, str] = {
     "HF_HUB_OFFLINE": "1",
     "TRANSFORMERS_OFFLINE": "1",
     "USE_KERNELS": "0",
+    "TQDM_DISABLE": "1",
+    "HF_HUB_DISABLE_PROGRESS_BARS": "1",
 }
 
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_TQDM_LINE_RE = re.compile(
+    r"(?:^\s*(?:Loading weights|Fetching\s+\d+\s+files?|Downloading|Map|Generating)\b.*\d+%\s*\|"
+    r"|\|\s*\d+/\d+\s*\[.*(?:it/s|s/it|B/s)\])"
+)
+
+
+def summarize_worker_stderr(raw_stderr: str, *, max_chars: int = 240) -> str:
+    """Extract a concise single-line diagnostic from worker stderr, stripping ANSI and tqdm bars."""
+    if not raw_stderr:
+        return ""
+    cleaned = _ANSI_ESCAPE_RE.sub("", raw_stderr)
+    meaningful: list[str] = []
+    for raw_line in cleaned.splitlines():
+        # Carriage-return progress bars overwrite the same line; keep only the final segment.
+        parts = [p.strip() for p in raw_line.split("\r") if p.strip()]
+        if not parts:
+            continue
+        candidate = parts[-1]
+        if _TQDM_LINE_RE.search(candidate):
+            continue
+        if candidate.startswith("Loading weights:") and "%|" in candidate:
+            continue
+        meaningful.append(candidate)
+    if not meaningful:
+        return ""
+    summary = meaningful[-1]
+    if len(summary) > max_chars:
+        summary = summary[: max(1, max_chars - 1)].rstrip() + "…"
+    return summary
 
 
 def normalize_asr_prompt(raw: str | None) -> str:
@@ -225,7 +263,10 @@ class SubprocessAsrWorkerRunner:
         model_dir_override: Path | None = None,
         ffmpeg_override: Path | None = None,
         line_timeout_sec: float = DEFAULT_ASR_LINE_TIMEOUT_SEC,
+        torch_line_timeout_sec: float = TORCH_ASR_LINE_TIMEOUT_SEC,
         qwen3_load_timeout_sec: float = QWEN3_TORCH_LOAD_TIMEOUT_SEC,
+        vram_settle_max_wait_sec: float = VRAM_SETTLE_MAX_WAIT_SEC,
+        vram_settle_poll_sec: float = VRAM_SETTLE_POLL_SEC,
     ) -> None:
         self._config = config
         self._arbitrator = vram_arbitrator
@@ -237,12 +278,25 @@ class SubprocessAsrWorkerRunner:
         self._model_dir_override = model_dir_override
         self._ffmpeg_override = ffmpeg_override
         self._line_timeout_sec = float(line_timeout_sec)
+        self._custom_line_timeout = float(line_timeout_sec) != DEFAULT_ASR_LINE_TIMEOUT_SEC
+        self._torch_line_timeout_sec = float(torch_line_timeout_sec)
         self._qwen3_load_timeout_sec = float(qwen3_load_timeout_sec)
+        self._vram_settle_max_wait_sec = max(0.0, float(vram_settle_max_wait_sec))
+        self._vram_settle_poll_sec = max(0.01, float(vram_settle_poll_sec))
+        self._last_cuda_release_monotonic: float = 0.0
 
     def effective_startup_timeout_sec(self, request: AsrJobRequest) -> float:
         """Return initial worker model-load timeout (`120s` default for PyTorch CUDA ASR engines)."""
         if request.engine in _TORCH_CUDA_ASR_ENGINES:
             return max(self._line_timeout_sec, self._qwen3_load_timeout_sec)
+        return self._line_timeout_sec
+
+    def effective_line_timeout_sec(self, request: AsrJobRequest) -> float:
+        """Return streaming inference inactivity timeout (`180s` default for Torch CUDA, `90s` CPU)."""
+        if self._custom_line_timeout:
+            return self._line_timeout_sec
+        if request.engine in _TORCH_CUDA_ASR_ENGINES:
+            return max(self._line_timeout_sec, self._torch_line_timeout_sec)
         return self._line_timeout_sec
 
     def _load_runtime_overrides(self) -> RuntimeConfigOverrides:
@@ -520,18 +574,36 @@ class SubprocessAsrWorkerRunner:
             proc_holder.append(proc)
             return proc.pid
 
-        acquire = self._arbitrator.acquire_slot(
-            model_id=f"{request.engine.value}:{model_id}",
-            estimated_vram_mib=plan.estimated_vram_mib,
-            capability=CapabilitySlot.ASR_BATCH,
-            priority=SlotPriority.P2_BATCH_MEDIA,
-            residency=SlotResidency.JIT_TTL,
-            allow_reuse=False,
-            spawn_fn=_spawn,
-        )
+        settle_deadline = time.monotonic() + self._vram_settle_max_wait_sec
+        while True:
+            try:
+                acquire = self._arbitrator.acquire_slot(
+                    model_id=f"{request.engine.value}:{model_id}",
+                    estimated_vram_mib=plan.estimated_vram_mib,
+                    capability=CapabilitySlot.ASR_BATCH,
+                    priority=SlotPriority.P2_BATCH_MEDIA,
+                    residency=SlotResidency.JIT_TTL,
+                    allow_reuse=False,
+                    spawn_fn=_spawn,
+                )
+                break
+            except InsufficientVramError:
+                recently_released_cuda = (
+                    plan.estimated_vram_mib > 0.0
+                    and self._last_cuda_release_monotonic > 0.0
+                    and (time.monotonic() - self._last_cuda_release_monotonic) <= VRAM_SETTLE_WINDOW_SEC
+                )
+                if not recently_released_cuda or cancel_event.is_set() or time.monotonic() >= settle_deadline:
+                    raise
+                # Windows WDDM asynchronously reclaims VRAM for ~150-500ms after a CUDA worker exits.
+                await asyncio.sleep(min(self._vram_settle_poll_sec, max(0.01, settle_deadline - time.monotonic())))
+                if cancel_event.is_set():
+                    raise AsrJobCancelledError("ASR job cancelled while waiting for VRAM reclamation") from None
+
         slot_id = acquire.slot.slot_id
         proc = proc_holder[0]
         stop_flag = threading.Event()
+        stream_line_timeout = self.effective_line_timeout_sec(request)
 
         def _cancel_watcher() -> None:
             stop_flag.set()
@@ -552,7 +624,7 @@ class SubprocessAsrWorkerRunner:
             last_activity = time.monotonic()
 
             while not stop_flag.is_set():
-                active_timeout = plan.startup_timeout_sec if not seen_first_segment else self._line_timeout_sec
+                active_timeout = plan.startup_timeout_sec if not seen_first_segment else stream_line_timeout
                 poll_slice = max(0.05, min(0.25, active_timeout))
                 try:
                     line = proc.read_stdout_line(timeout_sec=poll_slice)
@@ -562,10 +634,13 @@ class SubprocessAsrWorkerRunner:
                     elapsed_idle = time.monotonic() - last_activity
                     if active_timeout > 0.0 and elapsed_idle >= active_timeout:
                         proc.terminate_job(1)
+                        with contextlib.suppress(Exception):
+                            proc.wait(timeout_sec=3.0)
                         stderr_tail = proc.drain_stderr().strip()[-_MAX_LOGGED_STDERR_CHARS:]
+                        stderr_summary = summarize_worker_stderr(stderr_tail)
                         timeout_msg = (
-                            f"ASR worker timed out after {elapsed_idle:.1f}s "
-                            f"(limit={active_timeout:.1f}s, engine={request.engine.value}, model_id={model_id})"
+                            f"ASR 识别进程超时（{elapsed_idle:.0f}s 无输出，上限 {active_timeout:.0f}s，"
+                            f"engine={request.engine.value}, model_id={model_id}）"
                         )
                         logger.error(
                             "ASR worker timeout (job_id=%s, engine=%s, model_id=%s, env=%s): %s%s",
@@ -576,7 +651,9 @@ class SubprocessAsrWorkerRunner:
                             timeout_msg,
                             f" | stderr: {stderr_tail}" if stderr_tail else "",
                         )
-                        raise TimeoutError(f"{timeout_msg}: {stderr_tail}" if stderr_tail else timeout_msg) from None
+                        raise TimeoutError(
+                            f"{timeout_msg}：{stderr_summary}" if stderr_summary else timeout_msg
+                        ) from None
                     continue
                 if line is None:
                     break
@@ -602,6 +679,12 @@ class SubprocessAsrWorkerRunner:
                     ratio = _coerce_float(msg.get("progress_ratio"), 0.0)
                     duration_ms = max(duration_ms, processed_ms)
                     loop.call_soon_threadsafe(on_progress, processed_ms, total_ms, ratio)
+                elif msg_type == "ready":
+                    ready_total_ms = _coerce_int(msg.get("total_ms"), 0)
+                    if ready_total_ms > 0:
+                        loop.call_soon_threadsafe(on_progress, 0, ready_total_ms, 0.0)
+                elif msg_type == "heartbeat":
+                    continue
                 elif msg_type == "done":
                     segment_count = _coerce_int(msg.get("segment_count"), segment_count)
                     duration_ms = max(duration_ms, _coerce_int(msg.get("duration_ms"), duration_ms))
@@ -632,14 +715,20 @@ class SubprocessAsrWorkerRunner:
             if exit_code != 0:
                 stderr_text = proc.drain_stderr().strip()
                 stderr_tail = stderr_text[-_MAX_LOGGED_STDERR_CHARS:]
-                err_msg = f"ASR worker exited with code {exit_code}: {stderr_tail or 'no stderr output'}"
+                stderr_summary = summarize_worker_stderr(stderr_tail)
+                err_msg = (
+                    f"ASR 识别进程异常退出（code={exit_code}）：{stderr_summary}"
+                    if stderr_summary
+                    else f"ASR 识别进程异常退出（code={exit_code}），详情请查看运行日志"
+                )
                 logger.error(
-                    "ASR worker exited abnormally (job_id=%s, engine=%s, model_id=%s, env=%s): %s",
+                    "ASR worker exited abnormally (job_id=%s, engine=%s, model_id=%s, env=%s): code=%s | stderr: %s",
                     request.job_id,
                     request.engine.value,
                     model_id,
                     plan.env_name,
-                    err_msg,
+                    exit_code,
+                    stderr_tail or "no stderr output",
                 )
                 raise RuntimeError(err_msg)
             return AsrWorkerRunResult(segment_count=segment_count, duration_ms=duration_ms)
@@ -655,9 +744,15 @@ class SubprocessAsrWorkerRunner:
                     await cancel_task
                 except asyncio.CancelledError:
                     pass
-            # Deterministic Per-Slot teardown so zero worker/ffmpeg orphans survive.
+            # Deterministic Per-Slot teardown: wait briefly for OS process exit before freeing VRAM slot.
+            if not proc.is_exited():
+                proc.terminate_job(1)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout_sec=3.0)
             self._arbitrator.evict_slot(slot_id)
             proc.close()
+            if plan.estimated_vram_mib > 0.0:
+                self._last_cuda_release_monotonic = time.monotonic()
 
 
 @dataclass(slots=True)
@@ -848,10 +943,14 @@ class AsrService:
             rec.segments.append(segment)
             effective_total = max(total_ms, rec.progress.total_ms)
             effective_processed = max(processed_ms, segment.end_ms, rec.progress.processed_ms)
+            effective_ratio = progress_ratio
+            if effective_ratio <= 0.0 and effective_total > 0 and effective_processed > 0:
+                effective_ratio = round(min(1.0, max(0.0, effective_processed / float(effective_total))), 4)
+            effective_ratio = max(effective_ratio, rec.progress.progress_ratio)
             rec.progress = AsrJobProgress(
                 job_id=req.job_id,
                 status=TranscriptStatus.RUNNING,
-                progress_ratio=progress_ratio,
+                progress_ratio=effective_ratio,
                 processed_ms=effective_processed,
                 total_ms=effective_total,
                 latest_segment=segment,
@@ -863,25 +962,59 @@ class AsrService:
                     timestamp_utc=utc_now_iso(),
                     job_id=req.job_id,
                     segment=segment,
-                    progress_ratio=progress_ratio,
+                    progress_ratio=effective_ratio,
                     processed_ms=effective_processed,
                     total_ms=effective_total,
                     event_type=GatewayEventKind.ASR_SEGMENT_READY,
                 ),
             )
 
+        last_progress_emit_mono = 0.0
+        last_progress_emit_ratio = -1.0
+        last_progress_emit_total = 0
+
         def _on_progress(processed_ms: int, total_ms: int, progress_ratio: float) -> None:
+            nonlocal last_progress_emit_mono, last_progress_emit_ratio, last_progress_emit_total
             if rec.cancel_event.is_set() or rec.terminal_emitted:
                 return
+            eff_total = max(total_ms, rec.progress.total_ms)
+            eff_processed = max(processed_ms, rec.progress.processed_ms)
+            computed_ratio = progress_ratio
+            if computed_ratio <= 0.0 and eff_total > 0 and eff_processed > 0:
+                computed_ratio = round(min(1.0, max(0.0, eff_processed / float(eff_total))), 4)
+            eff_ratio = max(computed_ratio, rec.progress.progress_ratio)
             rec.progress = AsrJobProgress(
                 job_id=req.job_id,
                 status=TranscriptStatus.RUNNING,
-                progress_ratio=max(progress_ratio, rec.progress.progress_ratio),
-                processed_ms=max(processed_ms, rec.progress.processed_ms),
-                total_ms=max(total_ms, rec.progress.total_ms),
+                progress_ratio=eff_ratio,
+                processed_ms=eff_processed,
+                total_ms=eff_total,
                 latest_segment=rec.progress.latest_segment,
                 error_message="",
             )
+            now_mono = time.monotonic()
+            has_meaningful_progress = eff_processed > 0 or eff_ratio > 0.0
+            should_publish = has_meaningful_progress and (
+                (eff_total > 0 and last_progress_emit_total == 0)
+                or (eff_ratio - last_progress_emit_ratio >= 0.01)
+                or (now_mono - last_progress_emit_mono >= 1.5)
+            )
+            if should_publish:
+                last_progress_emit_mono = now_mono
+                last_progress_emit_ratio = eff_ratio
+                last_progress_emit_total = eff_total
+                self._event_bus.publish(
+                    GatewayEventKind.ASR_JOB_PROGRESS,
+                    AsrJobProgressEvent(
+                        timestamp_utc=utc_now_iso(),
+                        job_id=req.job_id,
+                        progress_ratio=eff_ratio,
+                        processed_ms=eff_processed,
+                        total_ms=eff_total,
+                        status="running",
+                        event_type=GatewayEventKind.ASR_JOB_PROGRESS,
+                    ),
+                )
 
         try:
             logger.info(

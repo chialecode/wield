@@ -19,6 +19,7 @@ class GatewayEventKind(StrEnum):
     """Canonical SSE event kinds emitted on `GET /internal/events`."""
 
     ASR_JOB_STARTED = "asr.job.started"
+    ASR_JOB_PROGRESS = "asr.job.progress"
     ASR_SEGMENT_READY = "asr.segment.ready"
     ASR_JOB_COMPLETED = "asr.job.completed"
     ASR_JOB_FAILED = "asr.job.failed"
@@ -231,6 +232,44 @@ class AsrJobStartedEvent:
             engine=_coerce_engine(payload.get("engine")),
             model_id=str(payload.get("model_id", "")),
             total_ms=_coerce_int(payload.get("total_ms"), 0),
+            event_type=event_type,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class AsrJobProgressEvent:
+    """Broadcast throttled offline ASR progress updates (model load, silent stretches, stream ratio)."""
+
+    timestamp_utc: str
+    job_id: str
+    progress_ratio: float = 0.0
+    processed_ms: int = 0
+    total_ms: int = 0
+    status: str = ""
+    event_type: str = GatewayEventKind.ASR_JOB_PROGRESS
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "timestamp_utc": self.timestamp_utc,
+            "job_id": self.job_id,
+            "progress_ratio": self.progress_ratio,
+            "processed_ms": self.processed_ms,
+            "total_ms": self.total_ms,
+            "status": self.status,
+            "event_type": str(self.event_type),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> AsrJobProgressEvent:
+        raw_event_type = payload.get("event_type")
+        event_type = str(raw_event_type) if raw_event_type is not None else GatewayEventKind.ASR_JOB_PROGRESS
+        return cls(
+            timestamp_utc=str(payload.get("timestamp_utc", "")),
+            job_id=str(payload.get("job_id", "")),
+            progress_ratio=_coerce_float(payload.get("progress_ratio"), 0.0),
+            processed_ms=_coerce_int(payload.get("processed_ms"), 0),
+            total_ms=_coerce_int(payload.get("total_ms"), 0),
+            status=str(payload.get("status", "")),
             event_type=event_type,
         )
 
@@ -458,6 +497,7 @@ GatewayEventPayload = (
     | PrivacyLockChangedEvent
     | SlotStateChangedEvent
     | AsrJobStartedEvent
+    | AsrJobProgressEvent
     | AsrSegmentReadyEvent
     | AsrJobCompletedEvent
     | AsrJobFailedEvent
@@ -477,6 +517,7 @@ def _decode_event_payload(event_type: str, raw_payload: object) -> GatewayEventP
         | PrivacyLockChangedEvent
         | SlotStateChangedEvent
         | AsrJobStartedEvent
+        | AsrJobProgressEvent
         | AsrSegmentReadyEvent
         | AsrJobCompletedEvent
         | AsrJobFailedEvent
@@ -502,6 +543,8 @@ def _decode_event_payload(event_type: str, raw_payload: object) -> GatewayEventP
         return SlotStateChangedEvent.from_dict(raw_payload)
     if event_type == GatewayEventKind.ASR_JOB_STARTED and "job_id" in raw_payload and "media_path" in raw_payload:
         return AsrJobStartedEvent.from_dict(raw_payload)
+    if event_type == GatewayEventKind.ASR_JOB_PROGRESS and "job_id" in raw_payload:
+        return AsrJobProgressEvent.from_dict(raw_payload)
     if event_type == GatewayEventKind.ASR_SEGMENT_READY and "job_id" in raw_payload and "segment" in raw_payload:
         return AsrSegmentReadyEvent.from_dict(raw_payload)
     if event_type == GatewayEventKind.ASR_JOB_COMPLETED and "job_id" in raw_payload:

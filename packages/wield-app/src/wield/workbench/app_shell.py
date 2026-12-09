@@ -88,6 +88,7 @@ from wield.workbench.main_dock import MainDockWindow
 _ASR_EVENT_KINDS: frozenset[GatewayEventKind] = frozenset(
     {
         GatewayEventKind.ASR_JOB_STARTED,
+        GatewayEventKind.ASR_JOB_PROGRESS,
         GatewayEventKind.ASR_SEGMENT_READY,
         GatewayEventKind.ASR_JOB_COMPLETED,
         GatewayEventKind.ASR_JOB_FAILED,

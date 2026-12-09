@@ -111,6 +111,7 @@ def test_enums_match_expected_wire_values() -> None:
     ]
     assert {kind.value for kind in SSE_EVENT_KINDS} == {
         "asr.job.started",
+        "asr.job.progress",
         "asr.segment.ready",
         "asr.job.completed",
         "asr.job.failed",

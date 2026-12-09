@@ -29,6 +29,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Protocol
 
 SAMPLE_RATE = 16000
@@ -307,11 +308,87 @@ def _append_bounded_stderr(buf: bytearray, data: bytes, limit: int = MAX_STDERR_
         del buf[:overflow]
 
 
+_FFMPEG_DURATION_RE = re.compile(r"Duration:\s*(\d{1,4}):(\d{2}):(\d{2}(?:\.\d+)?)")
+
+
+def parse_ffmpeg_duration_ms(stderr_text: str) -> int:
+    """Parse media duration in milliseconds from `ffmpeg` stderr `Duration: HH:MM:SS.xx`."""
+    match = _FFMPEG_DURATION_RE.search(stderr_text)
+    if match is None:
+        return 0
+    try:
+        hours = int(match.group(1))
+        minutes = int(match.group(2))
+        seconds = float(match.group(3))
+        total_sec = (hours * 3600.0) + (minutes * 60.0) + seconds
+        if total_sec <= 0.0:
+            return 0
+        return int(round(total_sec * 1000.0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def probe_media_duration_ms(
+    ffmpeg_path: Path | str,
+    media_path: Path | str,
+    *,
+    timeout_sec: float = 5.0,
+) -> int:
+    """Fast container-header duration probe via sibling `ffprobe` (returns `0` if unavailable)."""
+    ffmpeg_dir = Path(ffmpeg_path).expanduser().resolve().parent
+    ffprobe_exe: Path | None = None
+    for name in ("ffprobe.exe", "ffprobe"):
+        cand = ffmpeg_dir / name
+        if cand.is_file():
+            ffprobe_exe = cand
+            break
+    if ffprobe_exe is None:
+        return 0
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        completed = subprocess.run(
+            [
+                str(ffprobe_exe),
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            creationflags=creationflags,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    if completed.returncode != 0:
+        return 0
+    for line in completed.stdout.splitlines():
+        cleaned = line.strip()
+        if not cleaned or cleaned.upper() == "N/A":
+            continue
+        try:
+            sec = float(cleaned)
+            if sec > 0.0:
+                return int(round(sec * 1000.0))
+        except ValueError:
+            continue
+    return 0
+
+
 def iter_ffmpeg_f32le_chunks(
     ffmpeg_path: Path | str,
     media_path: Path | str,
     *,
     chunk_samples: int = VAD_WINDOW_SAMPLES,
+    on_duration_ms: Callable[[int], None] | None = None,
 ) -> Iterator[Any]:
     """Stream 16kHz mono float32 PCM chunks directly from `ffmpeg` stdout with zero temp files.
 
@@ -333,14 +410,24 @@ def iter_ffmpeg_f32le_chunks(
 
     stderr_buf = bytearray()
     stderr_stream = proc.stderr
+    duration_reported = False
 
     def _drain_stderr() -> None:
+        nonlocal duration_reported
         try:
             while True:
                 err_chunk = stderr_stream.read(4096)
                 if not err_chunk:
                     break
                 _append_bounded_stderr(stderr_buf, err_chunk)
+                if on_duration_ms is not None and not duration_reported:
+                    dur = parse_ffmpeg_duration_ms(stderr_buf.decode("utf-8", errors="replace"))
+                    if dur > 0:
+                        duration_reported = True
+                        try:
+                            on_duration_ms(dur)
+                        except Exception:
+                            pass
         except OSError:
             pass
 
@@ -1118,6 +1205,19 @@ def _from_pretrained_offline(model_cls: Any, model_dir: Path | str, **kwargs: An
         return model_cls.from_pretrained(str(model_dir), **call_kwargs)
 
 
+def _disable_transformers_progress_bars(transformers_mod: Any) -> None:
+    os.environ.setdefault("TQDM_DISABLE", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    utils_mod = getattr(transformers_mod, "utils", None)
+    logging_mod = getattr(utils_mod, "logging", None)
+    disable_fn = getattr(logging_mod, "disable_progress_bar", None)
+    if callable(disable_fn):
+        try:
+            disable_fn()
+        except Exception:
+            pass
+
+
 def create_qwen3_asr_torch_engine(
     model_dir: Path,
     *,
@@ -1132,10 +1232,13 @@ def create_qwen3_asr_torch_engine(
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ["USE_KERNELS"] = "0"
+    os.environ["TQDM_DISABLE"] = "1"
+    os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 
     resolved_model_dir = _resolve_hf_torch_model_dir(model_dir)
     torch = importlib.import_module("torch")
     transformers = importlib.import_module("transformers")
+    _disable_transformers_progress_bars(transformers)
     np = importlib.import_module("numpy")
 
     resolved_device, dtype = _select_torch_device_and_dtype(torch, device)
@@ -1291,10 +1394,13 @@ def create_whisper_torch_engine(
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ["USE_KERNELS"] = "0"
+    os.environ["TQDM_DISABLE"] = "1"
+    os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 
     resolved_model_dir = _resolve_hf_torch_model_dir(model_dir)
     torch = importlib.import_module("torch")
     transformers = importlib.import_module("transformers")
+    _disable_transformers_progress_bars(transformers)
     np = importlib.import_module("numpy")
 
     resolved_device, dtype = _select_torch_device_and_dtype(torch, device)
@@ -1429,8 +1535,10 @@ def stream_vad_and_asr(
     engine: AsrEngineAdapter,
     emit: Callable[[dict[str, object]], None],
     total_ms: int = 0,
+    total_ms_getter: Callable[[], int] | None = None,
     sample_rate: int = SAMPLE_RATE,
     progress_step_ms: int = 5000,
+    heartbeat_interval_sec: float = 2.0,
 ) -> tuple[int, int]:
     """Run streaming VAD -> ASR -> timeline mapping, emitting NDJSON dicts immediately per segment.
 
@@ -1439,14 +1547,38 @@ def stream_vad_and_asr(
     processed_samples = 0
     segment_index = 0
     last_progress_ms = 0
+    last_emit_mono = time.monotonic()
 
-    def _compute_ratio(processed_ms: int) -> float:
-        if total_ms <= 0:
+    def _effective_total_ms() -> int:
+        dynamic = 0
+        if total_ms_getter is not None:
+            try:
+                dynamic = max(0, int(total_ms_getter()))
+            except Exception:
+                dynamic = 0
+        return max(total_ms, dynamic)
+
+    def _compute_ratio(processed_ms: int, eff_total: int) -> float:
+        if eff_total <= 0:
             return 0.0
-        return round(min(1.0, max(0.0, processed_ms / float(total_ms))), 4)
+        return round(min(1.0, max(0.0, processed_ms / float(eff_total))), 4)
+
+    def _emit_progress(processed_ms: int) -> None:
+        nonlocal last_progress_ms, last_emit_mono
+        eff_total = _effective_total_ms()
+        last_progress_ms = max(last_progress_ms, processed_ms)
+        last_emit_mono = time.monotonic()
+        emit(
+            {
+                "type": "progress",
+                "processed_ms": processed_ms,
+                "total_ms": eff_total,
+                "progress_ratio": _compute_ratio(processed_ms, eff_total),
+            }
+        )
 
     def _drain_ready_segments() -> None:
-        nonlocal segment_index
+        nonlocal segment_index, last_emit_mono
         for speech_seg in vad_driver.pop_segments():
             seg_len = len(speech_seg.samples)
             if seg_len <= 0:
@@ -1459,17 +1591,23 @@ def stream_vad_and_asr(
                 result=rec,
                 sample_rate=sample_rate,
             )
+            eff_total = _effective_total_ms()
             if mapped is None:
+                # Emit progress even on empty/music/laughter VAD segments so watchdog and UI stay live.
+                cur_ms = int(round((processed_samples / float(sample_rate)) * 1000.0))
+                if heartbeat_interval_sec > 0.0 and (time.monotonic() - last_emit_mono) >= heartbeat_interval_sec:
+                    _emit_progress(cur_ms)
                 continue
             seg_end_ms = int(str(mapped["end_ms"]))
             processed_ms = max(seg_end_ms, int(round((processed_samples / float(sample_rate)) * 1000.0)))
+            last_emit_mono = time.monotonic()
             emit(
                 {
                     "type": "segment",
                     "segment": mapped,
                     "processed_ms": processed_ms,
-                    "total_ms": total_ms,
-                    "progress_ratio": _compute_ratio(processed_ms),
+                    "total_ms": eff_total,
+                    "progress_ratio": _compute_ratio(processed_ms, eff_total),
                 }
             )
             segment_index += 1
@@ -1483,21 +1621,15 @@ def stream_vad_and_asr(
         _drain_ready_segments()
 
         processed_ms = int(round((processed_samples / float(sample_rate)) * 1000.0))
-        if progress_step_ms > 0 and processed_ms - last_progress_ms >= progress_step_ms:
-            last_progress_ms = processed_ms
-            emit(
-                {
-                    "type": "progress",
-                    "processed_ms": processed_ms,
-                    "total_ms": total_ms,
-                    "progress_ratio": _compute_ratio(processed_ms),
-                }
-            )
+        due_by_audio = progress_step_ms > 0 and processed_ms - last_progress_ms >= progress_step_ms
+        due_by_time = heartbeat_interval_sec > 0.0 and (time.monotonic() - last_emit_mono) >= heartbeat_interval_sec
+        if due_by_audio or due_by_time:
+            _emit_progress(processed_ms)
 
     vad_driver.flush()
     _drain_ready_segments()
 
-    duration_ms = max(total_ms, int(round((processed_samples / float(sample_rate)) * 1000.0)))
+    duration_ms = max(_effective_total_ms(), int(round((processed_samples / float(sample_rate)) * 1000.0)))
     emit(
         {
             "type": "done",
@@ -1557,11 +1689,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.ffmpeg.is_file():
             raise FileNotFoundError(f"FFmpeg executable not found: {args.ffmpeg}")
 
+        resolved_total_ms = max(0, int(args.total_ms))
+        if resolved_total_ms <= 0:
+            resolved_total_ms = probe_media_duration_ms(args.ffmpeg, args.media)
+        total_ms_holder = [resolved_total_ms]
+
         _emit_ndjson_stdout(
             {
                 "type": "progress",
                 "processed_ms": 0,
-                "total_ms": 0,
+                "total_ms": total_ms_holder[0],
                 "progress_ratio": 0.0,
                 "status": "loading_model",
             }
@@ -1591,17 +1728,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "pid": os.getpid(),
                 "engine": args.engine,
                 "model_id": args.model_id,
-                "total_ms": max(0, int(args.total_ms)),
+                "total_ms": total_ms_holder[0],
             }
         )
 
-        pcm_iter = iter_ffmpeg_f32le_chunks(args.ffmpeg, args.media, chunk_samples=VAD_WINDOW_SAMPLES)
+        def _on_ffmpeg_duration(dur_ms: int) -> None:
+            if dur_ms > total_ms_holder[0]:
+                total_ms_holder[0] = dur_ms
+
+        pcm_iter = iter_ffmpeg_f32le_chunks(
+            args.ffmpeg,
+            args.media,
+            chunk_samples=VAD_WINDOW_SAMPLES,
+            on_duration_ms=_on_ffmpeg_duration,
+        )
         stream_vad_and_asr(
             pcm_chunks=pcm_iter,
             vad_driver=vad_driver,
             engine=engine,
             emit=_emit_ndjson_stdout,
-            total_ms=max(0, int(args.total_ms)),
+            total_ms=total_ms_holder[0],
+            total_ms_getter=lambda: total_ms_holder[0],
         )
         return 0
     except Exception as exc:

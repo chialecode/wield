@@ -21,6 +21,7 @@ GATEWAY_ASSETS_PATH = "/internal/assets"
 
 SSE_EVENT_KINDS: tuple[GatewayEventKind, ...] = (
     GatewayEventKind.ASR_JOB_STARTED,
+    GatewayEventKind.ASR_JOB_PROGRESS,
     GatewayEventKind.ASR_SEGMENT_READY,
     GatewayEventKind.ASR_JOB_COMPLETED,
     GatewayEventKind.ASR_JOB_FAILED,

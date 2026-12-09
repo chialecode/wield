@@ -10,6 +10,7 @@ from __future__ import annotations
 from wield.sdk.events import (
     AsrJobCompletedEvent,
     AsrJobFailedEvent,
+    AsrJobProgressEvent,
     AsrJobStartedEvent,
     AsrSegmentReadyEvent,
     AssetDownloadCompletedEvent,
@@ -110,6 +111,7 @@ __all__ = [
     "AsrJobCompletedEvent",
     "AsrJobFailedEvent",
     "AsrJobProgress",
+    "AsrJobProgressEvent",
     "AsrJobRequest",
     "AsrJobStartedEvent",
     "AsrSegmentReadyEvent",

@@ -967,10 +967,18 @@ class SubtitleRightSidebar(QWidget):
         show_box = bool(state.active or state.queue_length > 0)
         self._progress_box.setVisible(show_box)
         if show_box:
-            pct = max(0, min(100, int(round(state.progress_ratio * 100)))) if state.active else 0
-            self._progress_bar.setValue(pct)
+            is_indeterminate = state.active and state.progress_ratio <= 0.0 and state.processed_ms <= 0
+            if is_indeterminate:
+                if self._progress_bar.maximum() != 0:
+                    self._progress_bar.setRange(0, 0)
+            else:
+                if self._progress_bar.maximum() != 100:
+                    self._progress_bar.setRange(0, 100)
+                pct = max(0, min(100, int(round(state.progress_ratio * 100)))) if state.active else 0
+                self._progress_bar.setValue(pct)
             queue_note = f" · 队列剩余 {state.queue_length}" if state.queue_length > 0 else ""
-            text = state.status_text or (f"正在识别... {pct}%" if state.active else "等待任务排队中")
+            pct_text = max(0, min(100, int(round(state.progress_ratio * 100)))) if state.active else 0
+            text = state.status_text or (f"正在识别... {pct_text}%" if state.active else "等待任务排队中")
             self._progress_label.setText(f"{text}{queue_note}")
 
     def _on_timeline_filter_changed(self, text: str) -> None:
