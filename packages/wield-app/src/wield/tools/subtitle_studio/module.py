@@ -719,6 +719,7 @@ class SubtitleStudioModule(QObject):
         self._right_sidebar.search_query_requested.connect(self._on_cross_search_requested)
         self._right_sidebar.search_hit_clicked.connect(self._on_search_hit_clicked)
         self._right_sidebar.manage_queue_requested.connect(lambda: self.open_module_requested.emit("task_queue"))
+        self._right_sidebar.toggle_queue_pause_requested.connect(self._on_toggle_queue_pause)
 
     # ------------------------------------------------------------------
     # Public Facade Operations & Host Registration
@@ -1115,6 +1116,12 @@ class SubtitleStudioModule(QObject):
     def _on_transcribe_single(self, media_key: str) -> None:
         self._start_or_enqueue_single_guarded(media_key)
 
+    def _on_toggle_queue_pause(self) -> None:
+        if self._controller.is_asr_queue_paused:
+            self._controller.resume_asr_queue()
+        else:
+            self._controller.pause_asr_queue(stop_current=False)
+
     def _on_enqueue_batch(self, keys_obj: object) -> None:
         if not isinstance(keys_obj, list):
             return
@@ -1140,7 +1147,12 @@ class SubtitleStudioModule(QObject):
         self._right_sidebar.clear_notice()
         added = self._controller.enqueue_batch_transcription(keys, skip_completed=skip_completed)
         if added > 0:
-            self._right_sidebar.set_notice(f"已将 {added} 个录播加入任务队列。")
+            if self._controller.is_asr_queue_paused:
+                self._right_sidebar.set_notice(
+                    f"队列已暂停，已将 {added} 个录播加入等待队列（点击「继续」后恢复识别）。"
+                )
+            else:
+                self._right_sidebar.set_notice(f"已将 {added} 个录播加入任务队列。")
         elif skip_completed:
             self._right_sidebar.set_notice("所选录播均已完成识别，未重复入队。")
 

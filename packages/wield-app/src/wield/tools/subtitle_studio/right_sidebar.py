@@ -526,6 +526,7 @@ class SubtitleRightSidebar(QWidget):
     search_query_requested = Signal(str)
     search_hit_clicked = Signal(object)  # SubtitleSearchHit
     manage_queue_requested = Signal()
+    toggle_queue_pause_requested = Signal()
     transcribe_clicked = Signal()
     cancel_transcribe_clicked = Signal()
     asr_language_changed = Signal(str)
@@ -651,6 +652,18 @@ class SubtitleRightSidebar(QWidget):
     @property
     def back_to_current_button(self) -> QPushButton:
         return self._back_to_current_btn
+
+    @property
+    def progress_box(self) -> QFrame:
+        return self._progress_box
+
+    @property
+    def progress_label(self) -> QLabel:
+        return self._progress_label
+
+    @property
+    def pause_queue_button(self) -> QPushButton:
+        return self._pause_queue_btn
 
     @property
     def progress_bar(self) -> QProgressBar:
@@ -861,6 +874,14 @@ class SubtitleRightSidebar(QWidget):
         self._progress_label = QLabel("正在进行本地 AI 字幕识别...", self._progress_box)
         self._progress_label.setObjectName("WieldMonoText")
         prog_header.addWidget(self._progress_label, 1)
+
+        self._pause_queue_btn = QPushButton("暂停", self._progress_box)
+        self._pause_queue_btn.setObjectName("SubtitleQueueLinkButton")
+        self._pause_queue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pause_queue_btn.setAccessibleName("暂停字幕识别队列")
+        self._pause_queue_btn.setToolTip("暂停队列：当前识别完成后停止派发后续等待任务，不丢失等待列表")
+        self._pause_queue_btn.clicked.connect(self.toggle_queue_pause_requested.emit)
+        prog_header.addWidget(self._pause_queue_btn, 0)
 
         self._manage_queue_btn = QPushButton("管理队列", self._progress_box)
         self._manage_queue_btn.setObjectName("SubtitleQueueLinkButton")
@@ -1424,13 +1445,23 @@ class SubtitleRightSidebar(QWidget):
         repolish_widget(self._transcribe_btn)
         self._transcribe_btn.updateGeometry()
 
-        show_box = bool(state.active or state.queue_length > 0)
+        show_box = bool(state.active or state.queue_length > 0 or state.queue_paused)
         self._progress_box.setVisible(show_box)
         if not show_box:
             if self._progress_bar.maximum() != 100:
                 self._progress_bar.setRange(0, 100)
             self._progress_bar.setValue(0)
             return
+
+        if state.queue_paused:
+            self._pause_queue_btn.setText("继续")
+            self._pause_queue_btn.setAccessibleName("继续字幕识别队列")
+            self._pause_queue_btn.setToolTip("解除队列暂停，按原顺序继续串行识别等待中的录播")
+        else:
+            self._pause_queue_btn.setText("暂停")
+            self._pause_queue_btn.setAccessibleName("暂停字幕识别队列")
+            self._pause_queue_btn.setToolTip("暂停队列：当前识别完成后停止派发后续等待任务，不丢失等待列表")
+
         is_indeterminate = (
             state.active and state.progress_ratio <= 0.0 and (state.processed_ms <= 0 or state.total_ms <= 0)
         )
@@ -1442,10 +1473,15 @@ class SubtitleRightSidebar(QWidget):
                 self._progress_bar.setRange(0, 100)
             pct = max(0, min(100, int(round(state.progress_ratio * 100)))) if state.active else 0
             self._progress_bar.setValue(pct)
+
+        if state.queue_paused and not state.active:
+            self._progress_label.setText(f"⏸ 队列已暂停 · 剩余 {state.queue_length}")
+            return
         queue_note = f" · 队列剩余 {state.queue_length}" if state.queue_length > 0 else ""
+        pause_note = " · 当前完成后暂停" if (state.queue_paused and state.active) else ""
         pct_text = max(0, min(100, int(round(state.progress_ratio * 100)))) if state.active else 0
         text = state.status_text or (f"正在识别... {pct_text}%" if state.active else "等待任务排队中")
-        self._progress_label.setText(f"{text}{queue_note}")
+        self._progress_label.setText(f"{text}{queue_note}{pause_note}")
 
     def _on_timeline_filter_changed(self, text: str) -> None:
         self._subtitle_model.set_filter_query(text)

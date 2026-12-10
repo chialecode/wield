@@ -23,6 +23,8 @@ from wield.media.player_protocol import MockMediaPlayerBackend
 from wield.sdk.events import (
     AsrJobCompletedEvent,
     AsrJobFailedEvent,
+    AsrJobProgressEvent,
+    AsrSegmentReadyEvent,
     GatewayEvent,
     GatewayEventKind,
 )
@@ -39,6 +41,7 @@ from wield.tools.task_queue.controller import (
     TaskQueueActions,
     TaskQueueController,
     TaskQueueItem,
+    build_task_queue_snapshot,
 )
 
 _SKIP_NO_EGL_EXIT_CODE = 86
@@ -369,6 +372,331 @@ def test_subtitle_controller_queue_management_and_active_job_guard(tmp_path: Pat
         unsub()
         ctrl.cancel_active_transcription(clear_queue=True)
         assert seen_states == []
+    finally:
+        ctrl.close()
+        store.close()
+
+
+def test_task_queue_controller_pause_resume_and_draining_snapshot() -> None:
+    paused = False
+    running = True
+    pause_calls: list[bool] = []
+    resume_calls = 0
+
+    def _provider() -> list[TaskQueueItem]:
+        out: list[TaskQueueItem] = []
+        if running:
+            out.append(
+                TaskQueueItem(
+                    task_id="asr:active:job-1",
+                    category="asr",
+                    state="running",
+                    title="ep01.mp4",
+                    detail="实时流式识别中 · 40%",
+                    progress_ratio=0.4,
+                    media_key="k1",
+                    can_cancel=True,
+                )
+            )
+        out.append(
+            TaskQueueItem(
+                task_id="asr:queue:k2",
+                category="asr",
+                state="queued",
+                title="ep02.mp4",
+                detail="已暂停 · 等待继续" if paused else "等待串行识别",
+                media_key="k2",
+                queue_index=0,
+                can_remove=True,
+                can_reorder=True,
+            )
+        )
+        return out
+
+    def _pause(stop_current: bool) -> bool:
+        nonlocal paused, running
+        pause_calls.append(stop_current)
+        changed = (not paused) or (stop_current and running)
+        paused = True
+        if stop_current:
+            running = False
+        return changed
+
+    def _resume() -> bool:
+        nonlocal paused, running, resume_calls
+        resume_calls += 1
+        if not paused:
+            return False
+        paused = False
+        running = True
+        return True
+
+    ctrl = TaskQueueController(
+        TaskQueueActions(
+            snapshot_provider=_provider,
+            is_queue_paused=lambda: paused,
+            pause_queue=_pause,
+            resume_queue=_resume,
+        )
+    )
+    snap0 = ctrl.refresh()
+    assert snap0.queue_paused is False
+    assert snap0.pausing_draining is False
+    assert snap0.asr_running_count == 1
+    assert snap0.asr_queued_count == 1
+
+    # Graceful toggle -> draining state (paused=True, running=1)
+    assert ctrl.toggle_queue_pause() is True
+    assert pause_calls == [False]
+    assert ctrl.snapshot.queue_paused is True
+    assert ctrl.snapshot.pausing_draining is True
+
+    # Immediate stop-current -> fully paused (paused=True, running=0)
+    assert ctrl.pause_queue(stop_current=True) is True
+    assert pause_calls == [False, True]
+    assert ctrl.snapshot.queue_paused is True
+    assert ctrl.snapshot.pausing_draining is False
+    assert ctrl.snapshot.asr_running_count == 0
+
+    # Toggle while paused -> resumes cleanly
+    assert ctrl.toggle_queue_pause() is True
+    assert resume_calls == 1
+    assert ctrl.snapshot.queue_paused is False
+    assert ctrl.snapshot.pausing_draining is False
+    assert ctrl.snapshot.asr_running_count == 1
+
+    # Helper snapshot builder matches exact pausing_draining invariant
+    built = build_task_queue_snapshot(_provider(), queue_paused=True)
+    assert built.queue_paused is True
+    assert built.pausing_draining is True
+
+
+def test_subtitle_controller_pause_graceful_immediate_requeue_guards_and_resume(tmp_path: Path) -> None:
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    store = MediaStore(paths.workspace / "workspace.db")
+    root = tmp_path / "batch"
+    root.mkdir()
+    files = []
+    for name in ("01_a.mp4", "02_b.mp4", "03_c.mp4", "04_d.mp4", "05_e.mp4"):
+        p = root / name
+        p.write_bytes(b"mp4-" + name.encode("utf-8"))
+        files.append(p)
+    store.scan_directory(root)
+    k_a, k_b, k_c, k_d, k_e = (compute_media_key(p) for p in files)
+
+    gw = _RecordingGatewayClient()
+    ctrl = SubtitleStudioController(
+        media_store=store,
+        paths=paths,
+        player=MockMediaPlayerBackend(),
+        gateway_client=gw,
+    )
+    try:
+        # 1. Enqueue [k_a, k_b, k_c] -> k_a starts, [k_b, k_c] queued.
+        assert ctrl.enqueue_batch_transcription([k_a, k_b, k_c], start_sse=False) == 3
+        assert len(gw.submitted) == 1
+        job_a = gw.submitted[0][0].job_id
+        assert gw.submitted[0][1] == k_a
+        assert [e.media_key for e in ctrl.list_asr_queue_entries()] == [k_b, k_c]
+
+        # 2. Graceful pause (`stop_current=False`): active job keeps running, queue_paused=True.
+        assert ctrl.pause_asr_queue(stop_current=False) is True
+        assert ctrl.pause_asr_queue(stop_current=False) is False  # idempotent
+        assert ctrl.is_asr_queue_paused is True
+        assert ctrl.asr_state.active is True
+        assert ctrl.asr_state.queue_paused is True
+        assert gw.cancelled == []
+
+        # Progress event while draining MUST propagate queue_paused=True.
+        ctrl.handle_gateway_event(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_JOB_PROGRESS,
+                timestamp_utc="2026-12-10T00:00:01Z",
+                sequence=1,
+                payload=AsrJobProgressEvent(
+                    timestamp_utc="2026-12-10T00:00:01Z",
+                    job_id=job_a,
+                    progress_ratio=0.5,
+                    processed_ms=30_000,
+                    total_ms=60_000,
+                ),
+            )
+        )
+        assert ctrl.asr_state.queue_paused is True
+        assert ctrl.asr_state.progress_ratio == pytest.approx(0.5)
+
+        # Completing k_a while gracefully paused MUST NOT start k_b!
+        ctrl.handle_gateway_event(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_JOB_COMPLETED,
+                timestamp_utc="2026-12-10T00:00:02Z",
+                sequence=2,
+                payload=AsrJobCompletedEvent(
+                    timestamp_utc="2026-12-10T00:00:02Z",
+                    job_id=job_a,
+                    media_key=k_a,
+                    segment_count=4,
+                    duration_ms=60_000,
+                ),
+            )
+        )
+        assert len(gw.submitted) == 1
+        assert ctrl.asr_state.active is False
+        assert ctrl.asr_state.queue_paused is True
+        assert ctrl.asr_state.queue_length == 2
+        assert [e.media_key for e in ctrl.list_asr_queue_entries()] == [k_b, k_c]
+
+        # 3. Enqueue & retry while paused MUST append without starting or unpausing!
+        assert ctrl.enqueue_batch_transcription([k_d], start_sse=False) == 1
+        assert ctrl.retry_asr_media(k_e, start_sse=False) is True
+        assert len(gw.submitted) == 1
+        assert ctrl.is_asr_queue_paused is True
+        assert ctrl.asr_state.active is False
+        assert ctrl.asr_state.queue_paused is True
+        assert [e.media_key for e in ctrl.list_asr_queue_entries()] == [k_b, k_c, k_d, k_e]
+
+        # 4. Resume starts index-0 item (k_b) immediately and clears queue_paused.
+        assert ctrl.resume_asr_queue(start_sse=False) is True
+        assert ctrl.resume_asr_queue(start_sse=False) is False  # already unpaused & active
+        assert ctrl.is_asr_queue_paused is False
+        assert ctrl.asr_state.active is True
+        assert ctrl.asr_state.queue_paused is False
+        assert len(gw.submitted) == 2
+        job_b = gw.submitted[1][0].job_id
+        assert gw.submitted[1][1] == k_b
+        assert [e.media_key for e in ctrl.list_asr_queue_entries()] == [k_c, k_d, k_e]
+
+        # 5. Immediate pause (`stop_current=True`): cancels gateway job, puts k_b back at index 0,
+        #    resets status to UNTRANSCRIBED (NOT FAILED/CANCELLED), records ZERO failure/cancel history,
+        #    and ignores all late SSE events for job_b!
+        history_before = len(ctrl.list_asr_history())
+        assert ctrl.pause_asr_queue(stop_current=True) is True
+        assert ctrl.pause_asr_queue(stop_current=True) is False  # already paused & nothing active
+        assert gw.cancelled == [job_b]
+        assert ctrl.is_asr_queue_paused is True
+        assert ctrl.asr_state.active is False
+        assert ctrl.asr_state.queue_paused is True
+        assert "当前任务已放回队首" in ctrl.asr_state.status_text
+        assert [e.media_key for e in ctrl.list_asr_queue_entries()] == [k_b, k_c, k_d, k_e]
+        assert len(ctrl.list_asr_history()) == history_before
+
+        entry_b = store.get_media_file(k_b)
+        assert entry_b is not None
+        assert entry_b.transcript_status == TranscriptStatus.UNTRANSCRIBED
+
+        # Late SSE events (segment, progress, failed/cancelled, completed) for finalized job_b are ignored!
+        for seq, ev in (
+            (
+                10,
+                GatewayEvent(
+                    event_type=GatewayEventKind.ASR_SEGMENT_READY,
+                    timestamp_utc="2026-12-10T00:00:03Z",
+                    sequence=10,
+                    payload=AsrSegmentReadyEvent(
+                        timestamp_utc="2026-12-10T00:00:03Z",
+                        job_id=job_b,
+                        segment=TranscriptSegment(0, 0, 1_500, "迟到分片"),
+                        progress_ratio=0.1,
+                        processed_ms=1_500,
+                        total_ms=60_000,
+                    ),
+                ),
+            ),
+            (
+                11,
+                GatewayEvent(
+                    event_type=GatewayEventKind.ASR_JOB_FAILED,
+                    timestamp_utc="2026-12-10T00:00:04Z",
+                    sequence=11,
+                    payload=AsrJobFailedEvent(
+                        timestamp_utc="2026-12-10T00:00:04Z",
+                        job_id=job_b,
+                        error_message="cancelled",
+                        cancelled=True,
+                    ),
+                ),
+            ),
+            (
+                12,
+                GatewayEvent(
+                    event_type=GatewayEventKind.ASR_JOB_COMPLETED,
+                    timestamp_utc="2026-12-10T00:00:05Z",
+                    sequence=12,
+                    payload=AsrJobCompletedEvent(
+                        timestamp_utc="2026-12-10T00:00:05Z",
+                        job_id=job_b,
+                        media_key=k_b,
+                        segment_count=1,
+                        duration_ms=60_000,
+                    ),
+                ),
+            ),
+        ):
+            del seq
+            ctrl.handle_gateway_event(ev)
+
+        assert len(ctrl.list_asr_history()) == history_before
+        entry_b_after = store.get_media_file(k_b)
+        assert entry_b_after is not None
+        assert entry_b_after.transcript_status == TranscriptStatus.UNTRANSCRIBED
+        assert store.get_segments(k_b) == []
+        assert [e.media_key for e in ctrl.list_asr_queue_entries()] == [k_b, k_c, k_d, k_e]
+        assert len(gw.submitted) == 2
+
+        # Verify skip_completed=True still treats k_b as pending if re-enqueued after removal.
+        assert ctrl.remove_from_asr_queue([k_b]) == 1
+        assert ctrl.enqueue_batch_transcription([k_b], skip_completed=True, start_sse=False) == 1
+        assert ctrl.move_asr_queue_item(k_b, target_index=0) is True
+        assert [e.media_key for e in ctrl.list_asr_queue_entries()] == [k_b, k_c, k_d, k_e]
+
+        # 6. Resume starts k_b first; then graceful pause + cancel_active(clear_queue=False) MUST NOT advance!
+        assert ctrl.resume_asr_queue(start_sse=False) is True
+        assert len(gw.submitted) == 3
+        assert gw.submitted[2][1] == k_b
+        assert ctrl.pause_asr_queue(stop_current=False) is True
+        assert ctrl.cancel_active_transcription(clear_queue=False) is True
+        assert len(gw.submitted) == 3  # k_c MUST NOT auto-start while paused!
+        assert ctrl.asr_state.active is False
+        assert ctrl.asr_state.queue_paused is True
+        assert [e.media_key for e in ctrl.list_asr_queue_entries()] == [k_c, k_d, k_e]
+
+        # 7. Explicit single-file start_transcription while paused runs k_e without unpausing [k_c, k_d]!
+        job_e = ctrl.start_transcription(k_e, start_sse=False)
+        assert job_e is not None
+        assert ctrl.is_asr_queue_paused is True
+        assert [e.media_key for e in ctrl.list_asr_queue_entries()] == [k_c, k_d]
+        ctrl.handle_gateway_event(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_JOB_COMPLETED,
+                timestamp_utc="2026-12-10T00:00:06Z",
+                sequence=20,
+                payload=AsrJobCompletedEvent(
+                    timestamp_utc="2026-12-10T00:00:06Z",
+                    job_id=job_e,
+                    media_key=k_e,
+                    segment_count=2,
+                    duration_ms=20_000,
+                ),
+            )
+        )
+        assert ctrl.asr_state.active is False
+        assert ctrl.is_asr_queue_paused is True
+        assert [e.media_key for e in ctrl.list_asr_queue_entries()] == [k_c, k_d]
+
+        # 8. clear_asr_queue() while idle resets paused state cleanly!
+        assert ctrl.clear_asr_queue() == 2
+        assert ctrl.is_asr_queue_paused is False
+        assert ctrl.asr_state.queue_paused is False
+        assert ctrl.asr_state.queue_length == 0
+
+        # 9. cancel_active_transcription(clear_queue=True) while active+paused also resets paused state!
+        assert ctrl.enqueue_batch_transcription([k_c, k_d], start_sse=False) == 2
+        assert ctrl.pause_asr_queue(stop_current=False) is True
+        assert ctrl.cancel_active_transcription(clear_queue=True) is True
+        assert ctrl.is_asr_queue_paused is False
+        assert ctrl.asr_state.queue_paused is False
+        assert ctrl.list_asr_queue_entries() == []
     finally:
         ctrl.close()
         store.close()
@@ -780,6 +1108,140 @@ def _exec_gui_case_in_subprocess(func_name: str, tmp_path: Path) -> None:
         pytest.fail(f"Isolated GUI test {func_name} exited with {proc.returncode}:\n{detail}")
 
 
+def _gui_case_task_queue_pause_resume_and_requeue(tmp_path: Path) -> None:
+    from PySide6.QtCore import QCoreApplication
+    from PySide6.QtWidgets import QApplication
+
+    from wield.platform import NullWindowChromeBackend
+    from wield.workbench.app_shell import WieldDesktopShell
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(["wield-test-task-queue-pause"])
+
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    root = tmp_path / "streams"
+    root.mkdir()
+    clips = []
+    for name in ("01_ep.mp4", "02_ep.mp4", "03_ep.mp4"):
+        p = root / name
+        p.write_bytes(b"MP4-" + name.encode("utf-8"))
+        clips.append(p)
+
+    shell = WieldDesktopShell(
+        paths=paths,
+        hide_on_close=True,
+        chrome_backend=NullWindowChromeBackend(),
+        backdrop="none",
+        auto_start_gateway=False,
+    )
+    gw = _RecordingGatewayClient()
+    try:
+        studio = shell.subtitle_studio
+        studio_ctrl = studio.controller
+        studio_ctrl._gateway_client = gw
+        studio_ctrl._injected_gateway = True
+        studio_ctrl.scan_root_sync(root)
+        k1, k2, k3 = (compute_media_key(p) for p in clips)
+
+        # Idle state: pause buttons disabled, paused banner hidden.
+        tq_panel = shell.task_queue.panel
+        tq_sidebar = shell.task_queue.sidebar
+        right_sb = studio.right_sidebar
+        status_bar = shell.main_dock.status_bar
+        shell.main_dock.activate_module("task_queue")
+        QCoreApplication.processEvents()
+        assert tq_panel.pause_resume_button.isEnabled() is False
+        assert tq_sidebar.pause_resume_button.isEnabled() is False
+        assert tq_panel.paused_banner.isVisible() is False
+
+        # Enqueue 3 recordings -> k1 active, [k2, k3] queued.
+        assert studio_ctrl.enqueue_batch_transcription([k1, k2, k3], start_sse=False) == 3
+        shell._refresh_task_queue_and_badge(force_panel_refresh=True)
+        QCoreApplication.processEvents()
+        assert len(gw.submitted) == 1
+        assert gw.submitted[0][1] == k1
+        assert tq_panel.pause_resume_button.isEnabled() is True
+        assert tq_panel.pause_resume_button.text() == "暂停队列"
+        assert tq_sidebar.pause_resume_button.isEnabled() is True
+        assert tq_sidebar.pause_resume_button.text() == "暂停队列"
+        assert right_sb.progress_box.isHidden() is False
+        assert right_sb.pause_queue_button.text() == "暂停"
+        assert "队列已暂停" not in status_bar.jobs_button.toolTip()
+
+        # 1. Click TaskQueuePanel header `暂停队列` -> graceful draining pause!
+        tq_panel.pause_resume_button.click()
+        QCoreApplication.processEvents()
+        assert studio_ctrl.is_asr_queue_paused is True
+        assert studio_ctrl.asr_state.active is True
+        assert tq_panel.pause_resume_button.text() == "继续队列"
+        assert tq_sidebar.pause_resume_button.text() == "继续队列"
+        assert "当前收尾中" in tq_sidebar.asr_stat_label.text()
+        assert tq_panel.paused_banner.isHidden() is False
+        assert "当前识别完成后将停止继续派发" in tq_panel.paused_banner_label.text()
+        assert tq_panel.stop_requeue_button.isHidden() is False
+        assert right_sb.pause_queue_button.text() == "继续"
+        assert "当前完成后暂停" in right_sb.progress_label.text()
+        assert "（队列已暂停）" in status_bar.jobs_button.toolTip()
+
+        # Check item details in TaskQueuePanel reflect draining/paused state.
+        items_draining = list(shell.task_queue.controller.snapshot.items)
+        running_item = next(it for it in items_draining if it.state == "running")
+        queued_items = [it for it in items_draining if it.state == "queued"]
+        assert "当前完成后暂停" in running_item.detail
+        assert all(it.detail == "已暂停 · 等待继续" for it in queued_items)
+
+        # 2. Click `立即停止当前并放回队首` -> cancels k1, puts k1 at index 0, switches banner to fully paused!
+        job1 = gw.submitted[0][0].job_id
+        tq_panel.stop_requeue_button.click()
+        QCoreApplication.processEvents()
+        assert gw.cancelled == [job1]
+        assert studio_ctrl.asr_state.active is False
+        assert studio_ctrl.is_asr_queue_paused is True
+        assert [e.media_key for e in studio_ctrl.list_asr_queue_entries()] == [k1, k2, k3]
+        assert tq_panel.paused_banner.isHidden() is False
+        assert "剩余 3 项等待任务保留原顺序" in tq_panel.paused_banner_label.text()
+        assert tq_panel.stop_requeue_button.isHidden() is True
+        assert "已暂停 · 排队 3" in tq_sidebar.asr_stat_label.text()
+        assert right_sb.progress_box.isHidden() is False
+        assert "队列已暂停 · 剩余 3" in right_sb.progress_label.text()
+        assert right_sb.progress_bar.maximum() == 100
+        assert right_sb.progress_bar.value() == 0
+        assert "（队列已暂停）" in status_bar.jobs_button.toolTip()
+
+        # 3. Click SubtitleRightSidebar quick `继续` -> resumes k1 (index 0) and hides paused banner!
+        right_sb.pause_queue_button.click()
+        shell._refresh_task_queue_and_badge(force_panel_refresh=True)
+        QCoreApplication.processEvents()
+        assert studio_ctrl.is_asr_queue_paused is False
+        assert studio_ctrl.asr_state.active is True
+        assert len(gw.submitted) == 2
+        assert gw.submitted[1][1] == k1
+        assert [e.media_key for e in studio_ctrl.list_asr_queue_entries()] == [k2, k3]
+        assert tq_panel.paused_banner.isHidden() is True
+        assert tq_panel.pause_resume_button.text() == "暂停队列"
+        assert right_sb.pause_queue_button.text() == "暂停"
+        assert "队列已暂停" not in status_bar.jobs_button.toolTip()
+
+        # 4. Click TaskQueueSidebar `暂停队列` then banner `继续队列` round-trip!
+        tq_sidebar.pause_resume_button.click()
+        QCoreApplication.processEvents()
+        assert studio_ctrl.is_asr_queue_paused is True
+        assert tq_panel.paused_banner.isHidden() is False
+        tq_panel.banner_resume_button.click()
+        QCoreApplication.processEvents()
+        assert studio_ctrl.is_asr_queue_paused is False
+        assert tq_panel.paused_banner.isHidden() is True
+    finally:
+        shell.close_all()
+
+
 @pytest.mark.gui
 def test_task_queue_overwrite_guard_cache_dialog_and_compact_sidebar_gui(tmp_path: Path) -> None:
     _exec_gui_case_in_subprocess("_gui_case_task_queue_overwrite_guard_cache_dialog_and_compact_sidebar", tmp_path)
+
+
+@pytest.mark.gui
+def test_task_queue_pause_resume_and_requeue_gui(tmp_path: Path) -> None:
+    _exec_gui_case_in_subprocess("_gui_case_task_queue_pause_resume_and_requeue", tmp_path)
