@@ -80,6 +80,8 @@ class TaskQueueSnapshot:
     asr_running_count: int = 0
     asr_queued_count: int = 0
     download_active_count: int = 0
+    queue_paused: bool = False
+    pausing_draining: bool = False
 
     @property
     def total_active_badge_count(self) -> int:
@@ -111,9 +113,16 @@ class TaskQueueActions:
     retry_task: Callable[[TaskQueueItem], bool] | None = None
     open_task_target: Callable[[TaskQueueItem], None] | None = None
     clear_history: Callable[[], None] | None = None
+    is_queue_paused: Callable[[], bool] | None = None
+    pause_queue: Callable[[bool], bool] | None = None
+    resume_queue: Callable[[], bool] | None = None
 
 
-def build_task_queue_snapshot(items: Sequence[TaskQueueItem]) -> TaskQueueSnapshot:
+def build_task_queue_snapshot(
+    items: Sequence[TaskQueueItem],
+    *,
+    queue_paused: bool = False,
+) -> TaskQueueSnapshot:
     """Aggregate normalized items into a `TaskQueueSnapshot`."""
     ordered = tuple(items)
     running = 0
@@ -140,6 +149,7 @@ def build_task_queue_snapshot(items: Sequence[TaskQueueItem]) -> TaskQueueSnapsh
             completed += 1
         else:
             failed += 1
+    paused_flag = bool(queue_paused)
     return TaskQueueSnapshot(
         items=ordered,
         running_count=running,
@@ -149,6 +159,8 @@ def build_task_queue_snapshot(items: Sequence[TaskQueueItem]) -> TaskQueueSnapsh
         asr_running_count=asr_running,
         asr_queued_count=asr_queued,
         download_active_count=dl_active,
+        queue_paused=paused_flag,
+        pausing_draining=paused_flag and asr_running > 0,
     )
 
 
@@ -191,8 +203,10 @@ class TaskQueueController:
     def refresh(self) -> TaskQueueSnapshot:
         with self._lock:
             provider = self._actions.snapshot_provider
+            paused_getter = self._actions.is_queue_paused
         raw_items: Sequence[TaskQueueItem] = provider() if provider is not None else ()
-        snap = build_task_queue_snapshot(raw_items)
+        is_paused = bool(paused_getter()) if paused_getter is not None else False
+        snap = build_task_queue_snapshot(raw_items, queue_paused=is_paused)
         with self._lock:
             self._snapshot = snap
         self._notify(snap)
@@ -294,3 +308,30 @@ class TaskQueueController:
         if fn is not None:
             fn()
         self.refresh()
+
+    def pause_queue(self, *, stop_current: bool = False) -> bool:
+        with self._lock:
+            fn = self._actions.pause_queue
+        if fn is None:
+            return False
+        ok = bool(fn(bool(stop_current)))
+        self.refresh()
+        return ok
+
+    def resume_queue(self) -> bool:
+        with self._lock:
+            fn = self._actions.resume_queue
+        if fn is None:
+            return False
+        ok = bool(fn())
+        self.refresh()
+        return ok
+
+    def toggle_queue_pause(self) -> bool:
+        with self._lock:
+            paused_getter = self._actions.is_queue_paused
+            cached_paused = self._snapshot.queue_paused
+        currently_paused = bool(paused_getter()) if paused_getter is not None else cached_paused
+        if currently_paused:
+            return self.resume_queue()
+        return self.pause_queue(stop_current=False)

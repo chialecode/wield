@@ -18,6 +18,7 @@ from wield.tools.task_queue.controller import (
     TaskQueueFilter,
     TaskQueueItem,
     TaskQueueSnapshot,
+    build_task_queue_snapshot,
     task_category_label_zh,
     task_state_label_zh,
 )
@@ -58,6 +59,7 @@ __all__ = [
     "TaskQueuePanel",
     "TaskQueueSidebar",
     "TaskQueueSnapshot",
+    "build_task_queue_snapshot",
     "task_category_label_zh",
     "task_state_label_zh",
 ]

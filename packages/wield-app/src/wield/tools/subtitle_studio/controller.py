@@ -917,6 +917,7 @@ class AsrStateSnapshot:
     total_ms: int = 0
     queue_length: int = 0
     status_text: str = ""
+    queue_paused: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1011,6 +1012,7 @@ class SubtitleStudioController:
         self._asr_language_override: str | None = None
         self._asr_prompt: str = ""
         self._asr_queue: list[str] = []
+        self._asr_queue_paused: bool = False
         self._asr_history: deque[AsrTaskHistoryEntry] = deque(maxlen=200)
         self._finalized_job_ids: set[str] = set()
         self._job_history_seq: int = 0
@@ -1111,6 +1113,12 @@ class SubtitleStudioController:
     def asr_state(self) -> AsrStateSnapshot:
         with self._lock:
             return self._asr_state
+
+    @property
+    def is_asr_queue_paused(self) -> bool:
+        """Whether automatic dispatch of queued offline ASR recordings is paused."""
+        with self._lock:
+            return self._asr_queue_paused
 
     @property
     def asr_language_override(self) -> str | None:
@@ -2118,8 +2126,16 @@ class SubtitleStudioController:
             before_q = len(self._asr_queue)
             self._asr_queue = [k for k in self._asr_queue if k not in target_set]
             queue_changed = len(self._asr_queue) != before_q
-            if queue_changed:
-                self._asr_state = replace(self._asr_state, queue_length=len(self._asr_queue))
+            unpaused = self._sync_empty_pause_guard_locked()
+            if queue_changed or unpaused:
+                next_status = "" if (unpaused and not self._asr_state.active) else self._asr_state.status_text
+                self._asr_state = replace(
+                    self._asr_state,
+                    queue_length=len(self._asr_queue),
+                    queue_paused=self._asr_queue_paused,
+                    status_text=next_status,
+                )
+                queue_changed = True
         with self._borrow_media_store() as store:
             deleted = store.delete_media_entries(list(target_set))
         with self._lock:
@@ -2283,6 +2299,13 @@ class SubtitleStudioController:
             self._asr_history.clear()
         self._emit_asr_state()
 
+    def _sync_empty_pause_guard_locked(self) -> bool:
+        """Auto-clear `_asr_queue_paused` whenever both active job and pending queue are empty."""
+        if self._asr_queue_paused and self._active_asr_job_id is None and not self._asr_queue:
+            self._asr_queue_paused = False
+            return True
+        return False
+
     def remove_from_asr_queue(self, media_keys: Sequence[str]) -> int:
         """Remove specified pending `media_keys` from the serial ASR queue without interrupting active job."""
         target_set = {k for k in media_keys if k}
@@ -2292,9 +2315,16 @@ class SubtitleStudioController:
             before = len(self._asr_queue)
             self._asr_queue = [k for k in self._asr_queue if k not in target_set]
             removed = before - len(self._asr_queue)
-            if removed > 0:
-                self._asr_state = replace(self._asr_state, queue_length=len(self._asr_queue))
-        if removed > 0:
+            unpaused = self._sync_empty_pause_guard_locked()
+            if removed > 0 or unpaused:
+                next_status = "" if (unpaused and not self._asr_state.active) else self._asr_state.status_text
+                self._asr_state = replace(
+                    self._asr_state,
+                    queue_length=len(self._asr_queue),
+                    queue_paused=self._asr_queue_paused,
+                    status_text=next_status,
+                )
+        if removed > 0 or unpaused:
             self._emit_asr_state()
         return removed
 
@@ -2325,12 +2355,127 @@ class SubtitleStudioController:
         """Remove all pending items from the serial ASR queue while letting any active job finish."""
         with self._lock:
             cleared = len(self._asr_queue)
-            if cleared == 0:
-                return 0
             self._asr_queue.clear()
-            self._asr_state = replace(self._asr_state, queue_length=0)
+            unpaused = self._sync_empty_pause_guard_locked()
+            if cleared == 0 and not unpaused:
+                return 0
+            next_status = (
+                "" if (not self._asr_state.active and not self._asr_queue_paused) else self._asr_state.status_text
+            )
+            self._asr_state = replace(
+                self._asr_state,
+                queue_length=0,
+                queue_paused=self._asr_queue_paused,
+                status_text=next_status,
+            )
         self._emit_asr_state()
         return cleared
+
+    def pause_asr_queue(self, *, stop_current: bool = False) -> bool:
+        """Pause automatic serial ASR queue dispatch without losing pending items.
+
+        - Returns `False` immediately when idle with an empty queue (never latches empty pause).
+        - `stop_current=False` (graceful): keeps any active ASR job running to completion and
+          halts advancing `_asr_queue` afterward.
+        - `stop_current=True` (immediate): cancels the active L1 gateway ASR job to free
+          GPU/CPU immediately, re-inserts its recording at index `0` of `_asr_queue` (preserving
+          remaining queue order), and clears partial streaming segments via `clear_transcript()`
+          so status returns cleanly to `UNTRANSCRIBED` with `segment_count=0` and zero failure
+          history entries.
+        """
+        stopped_job_id: str | None = None
+        stopped_media_key: str | None = None
+        with self._lock:
+            if self._active_asr_job_id is None and not self._asr_queue:
+                if self._asr_queue_paused:
+                    self._asr_queue_paused = False
+                    self._asr_state = replace(self._asr_state, queue_paused=False)
+                return False
+            was_paused = self._asr_queue_paused
+            self._asr_queue_paused = True
+            if stop_current and self._active_asr_job_id is not None and self._active_asr_media_key is not None:
+                stopped_job_id = self._active_asr_job_id
+                stopped_media_key = self._active_asr_media_key
+                # Mark finalized FIRST so late SSE `failed`/`cancelled`/`segment` events never mutate state.
+                self._mark_job_finalized_locked(stopped_job_id)
+                self._active_asr_job_id = None
+                self._active_asr_media_key = None
+                self._asr_queue = [k for k in self._asr_queue if k != stopped_media_key]
+                self._asr_queue.insert(0, stopped_media_key)
+                self._asr_state = AsrStateSnapshot(
+                    active=False,
+                    job_id="",
+                    media_key="",
+                    progress_ratio=0.0,
+                    processed_ms=0,
+                    total_ms=0,
+                    queue_length=len(self._asr_queue),
+                    status_text="队列已暂停 · 当前任务已放回队首",
+                    queue_paused=True,
+                )
+            else:
+                if was_paused:
+                    return False
+                next_status = self._asr_state.status_text if self._asr_state.active else "队列已暂停"
+                self._asr_state = replace(
+                    self._asr_state,
+                    queue_length=len(self._asr_queue),
+                    queue_paused=True,
+                    status_text=next_status,
+                )
+
+        if stopped_job_id is not None and stopped_media_key is not None:
+            client = self._ensure_gateway_client()
+            with contextlib.suppress(Exception):
+                client.cancel_asr_job(stopped_job_id)
+            refreshed_entry: MediaFileEntry | None = None
+            with contextlib.suppress(KeyError), self._borrow_media_store() as store:
+                store.clear_transcript(stopped_media_key)
+                refreshed_entry = store.get_media_file(stopped_media_key)
+            reloaded_current: tuple[MediaFileEntry, Path | None] | None = None
+            with self._lock:
+                if stopped_media_key == self._current_media_key:
+                    self._current_segments = []
+                    self._active_segment_index = -1
+                    if refreshed_entry is not None:
+                        self._current_media = refreshed_entry
+                        reloaded_current = (refreshed_entry, self._current_media_path)
+                    elif self._current_media is not None:
+                        reloaded_current = (self._current_media, self._current_media_path)
+            if reloaded_current is not None:
+                for cb in list(self._media_loaded_listeners):
+                    cb(reloaded_current[0], reloaded_current[1], [])
+            self._emit_library_changed()
+            self._emit_asr_state()
+            return True
+
+        self._emit_asr_state()
+        return True
+
+    def resume_asr_queue(self, *, start_sse: bool = True) -> bool:
+        """Clear queue pause state and immediately start the next queued item if idle."""
+        with self._lock:
+            was_paused = self._asr_queue_paused
+            idle = self._active_asr_job_id is None
+            has_queued = len(self._asr_queue) > 0
+            if not was_paused and not (idle and has_queued):
+                return False
+            self._asr_queue_paused = False
+            next_status = (
+                self._asr_state.status_text
+                if self._asr_state.active
+                else ("队列已继续，准备识别..." if has_queued else "")
+            )
+            self._asr_state = replace(
+                self._asr_state,
+                queue_length=len(self._asr_queue),
+                queue_paused=False,
+                status_text=next_status,
+            )
+        self._emit_asr_state()
+        if idle and has_queued:
+            self._advance_asr_queue(start_sse=start_sse)
+        return True
 
     def retry_asr_media(self, media_key: str, *, start_sse: bool = True) -> bool:
         """Re-enqueue (or immediately start if idle) a failed/cancelled recording."""
@@ -2349,26 +2494,63 @@ class SubtitleStudioController:
         start_sse: bool = True,
     ) -> str | None:
         """Submit an offline ASR job to the L1 gateway for `media_key` (or active media)."""
-        eff_engine = engine if engine is not None else self._default_engine()
-        eff_model_id = model_id if model_id else self._default_model_id(eff_engine)
-        job_id = f"asr-{uuid.uuid4().hex[:12]}"
+        return self._start_transcription_impl(
+            media_key=media_key,
+            engine=engine,
+            model_id=model_id,
+            language=language,
+            prompt=prompt,
+            start_sse=start_sse,
+            from_queue=False,
+        )
 
+    def _start_transcription_impl(
+        self,
+        media_key: str | None = None,
+        *,
+        engine: AsrEngineKind | None = None,
+        model_id: str | None = None,
+        language: str | None = None,
+        prompt: str | None = None,
+        start_sse: bool = True,
+        from_queue: bool = False,
+    ) -> str | None:
+        """Internal ASR job submission with atomic queue pop+claim and mid-submit pause/cancel guards."""
+        job_id = f"asr-{uuid.uuid4().hex[:12]}"
         should_enqueue_instead = False
         with self._lock:
-            target_key = media_key if media_key is not None else self._current_media_key
-            if not target_key:
-                target_key = ""
-            elif self._active_asr_job_id is not None:
-                if target_key == self._active_asr_media_key:
-                    return self._active_asr_job_id
-                should_enqueue_instead = True
-            else:
-                # Claim the active ASR slot atomically under `_lock` to prevent concurrent UI vs queue races.
+            if from_queue:
+                if self._asr_queue_paused or self._active_asr_job_id is not None or not self._asr_queue:
+                    return None
+                target_key = self._asr_queue.pop(0)
+                eff_engine = engine if engine is not None else self._active_asr_engine
+                eff_model_id = model_id if model_id else self._active_asr_model_id
                 self._active_asr_job_id = job_id
                 self._active_asr_media_key = target_key
                 self._active_asr_engine = eff_engine
                 self._active_asr_model_id = eff_model_id
                 self._job_media_keys[job_id] = target_key
+            else:
+                eff_engine = engine if engine is not None else self._default_engine()
+                eff_model_id = model_id if model_id else self._default_model_id(eff_engine)
+                target_key = media_key if media_key is not None else self._current_media_key
+                if not target_key:
+                    target_key = ""
+                elif self._active_asr_job_id is not None:
+                    if target_key == self._active_asr_media_key:
+                        return self._active_asr_job_id
+                    should_enqueue_instead = True
+                else:
+                    # Claim the active ASR slot atomically under `_lock` to prevent concurrent UI vs queue races.
+                    if target_key in self._asr_queue:
+                        self._asr_queue = [k for k in self._asr_queue if k != target_key]
+                    if self._asr_queue_paused and not self._asr_queue:
+                        self._asr_queue_paused = False
+                    self._active_asr_job_id = job_id
+                    self._active_asr_media_key = target_key
+                    self._active_asr_engine = eff_engine
+                    self._active_asr_model_id = eff_model_id
+                    self._job_media_keys[job_id] = target_key
 
         if not target_key:
             self._emit_error("请先从左侧录播目录选择一个音视频文件")
@@ -2378,21 +2560,33 @@ class SubtitleStudioController:
             self.enqueue_batch_transcription([target_key], engine=engine, start_sse=start_sse)
             return None
 
-        def _release_claimed_slot(status_text: str = "") -> None:
+        def _is_job_aborted_locked() -> bool:
+            return job_id in self._finalized_job_ids or self._active_asr_job_id != job_id
+
+        def _release_claimed_slot(status_text: str = "", *, requeue_front: bool = False) -> bool:
             with self._lock:
-                if self._active_asr_job_id == job_id:
-                    self._active_asr_job_id = None
-                    self._active_asr_media_key = None
-                    self._asr_state = AsrStateSnapshot(
-                        active=False,
-                        queue_length=len(self._asr_queue),
-                        status_text=status_text,
-                    )
+                if self._active_asr_job_id != job_id:
+                    return False
+                self._active_asr_job_id = None
+                self._active_asr_media_key = None
+                if requeue_front and target_key:
+                    self._asr_queue = [k for k in self._asr_queue if k != target_key]
+                    self._asr_queue.insert(0, target_key)
+                self._sync_empty_pause_guard_locked()
+                self._asr_state = AsrStateSnapshot(
+                    active=False,
+                    queue_length=len(self._asr_queue),
+                    status_text=status_text,
+                    queue_paused=self._asr_queue_paused,
+                )
+                return True
 
         if not self._injected_gateway:
             readiness = self.check_readiness()
             if not readiness.is_asr_ready:
-                _release_claimed_slot()
+                released = _release_claimed_slot(requeue_front=from_queue)
+                if released:
+                    self._emit_asr_state()
                 detail = readiness.asr_readiness_hint or (
                     f"缺少：{'、'.join(format_missing_asr_dependency_zh(item) for item in readiness.missing_for_asr)}；"
                     "请前往「模型与组件中心」安装。"
@@ -2403,7 +2597,8 @@ class SubtitleStudioController:
         with self._borrow_media_store() as store:
             media_path = store.get_media_path(target_key)
         if media_path is None:
-            _release_claimed_slot("未找到对应的媒体文件路径")
+            if not _release_claimed_slot("未找到对应的媒体文件路径"):
+                return None
             self._record_asr_history(
                 job_id=job_id,
                 media_key=target_key,
@@ -2415,28 +2610,57 @@ class SubtitleStudioController:
             self._advance_asr_queue(start_sse=start_sse)
             return None
 
+        with self._lock:
+            if _is_job_aborted_locked():
+                return None
+
         with self._borrow_media_store() as store:
             store.begin_transcription(target_key, eff_engine, eff_model_id)
             refreshed_entry = store.get_media_file(target_key)
 
+        aborted_before_submit = False
+        requeued_while_paused = False
         reloaded_current: tuple[MediaFileEntry, Path | None] | None = None
         with self._lock:
-            if target_key == self._current_media_key:
-                self._current_segments = []
-                self._active_segment_index = -1
-                if self._current_media is not None:
-                    self._current_media = refreshed_entry or self._current_media
-                    reloaded_current = (self._current_media, self._current_media_path)
-            self._asr_state = AsrStateSnapshot(
-                active=True,
-                job_id=job_id,
-                media_key=target_key,
-                progress_ratio=0.0,
-                processed_ms=0,
-                total_ms=0,
-                queue_length=len(self._asr_queue),
-                status_text="正在提交离线 AI 字幕识别任务...",
-            )
+            if _is_job_aborted_locked():
+                aborted_before_submit = True
+                requeued_while_paused = self._asr_queue_paused and target_key in self._asr_queue
+            else:
+                if target_key == self._current_media_key:
+                    self._current_segments = []
+                    self._active_segment_index = -1
+                    if self._current_media is not None:
+                        self._current_media = refreshed_entry or self._current_media
+                        reloaded_current = (self._current_media, self._current_media_path)
+                self._asr_state = AsrStateSnapshot(
+                    active=True,
+                    job_id=job_id,
+                    media_key=target_key,
+                    progress_ratio=0.0,
+                    processed_ms=0,
+                    total_ms=0,
+                    queue_length=len(self._asr_queue),
+                    status_text="正在提交离线 AI 字幕识别任务...",
+                    queue_paused=self._asr_queue_paused,
+                )
+
+        if aborted_before_submit:
+            with self._lock:
+                restarted = self._active_asr_job_id is not None and self._active_asr_media_key == target_key
+            if not restarted:
+                restored_entry: MediaFileEntry | None = None
+                with contextlib.suppress(KeyError), self._borrow_media_store() as store:
+                    if requeued_while_paused:
+                        store.clear_transcript(target_key)
+                    else:
+                        store.finish_transcription(target_key, TranscriptStatus.CANCELLED)
+                    restored_entry = store.get_media_file(target_key)
+                if restored_entry is not None:
+                    with self._lock:
+                        if target_key == self._current_media_key:
+                            self._current_media = restored_entry
+                self._emit_library_changed()
+            return None
 
         if reloaded_current is not None:
             for cb in list(self._media_loaded_listeners):
@@ -2462,6 +2686,10 @@ class SubtitleStudioController:
         try:
             progress = client.submit_asr_job(req, media_key=target_key)
         except Exception as exc:
+            with self._lock:
+                already_finalized = _is_job_aborted_locked()
+            if already_finalized:
+                return None
             with contextlib.suppress(KeyError), self._borrow_media_store() as store:
                 store.finish_transcription(target_key, TranscriptStatus.FAILED)
             _release_claimed_slot(f"提交识别失败：{exc}")
@@ -2478,19 +2706,31 @@ class SubtitleStudioController:
             return None
 
         resolved_job_id = progress.job_id or job_id
+        aborted_mid_submit = False
         with self._lock:
-            self._active_asr_job_id = resolved_job_id
-            self._job_media_keys[resolved_job_id] = target_key
-            self._asr_state = AsrStateSnapshot(
-                active=True,
-                job_id=resolved_job_id,
-                media_key=target_key,
-                progress_ratio=progress.progress_ratio,
-                processed_ms=progress.processed_ms,
-                total_ms=progress.total_ms,
-                queue_length=len(self._asr_queue),
-                status_text="离线 AI 字幕识别进行中...",
-            )
+            if _is_job_aborted_locked():
+                aborted_mid_submit = True
+                # Mark gateway-assigned job_id finalized too so late SSE events never pollute history or state.
+                if resolved_job_id:
+                    self._mark_job_finalized_locked(resolved_job_id)
+            else:
+                self._active_asr_job_id = resolved_job_id
+                self._job_media_keys[resolved_job_id] = target_key
+                self._asr_state = AsrStateSnapshot(
+                    active=True,
+                    job_id=resolved_job_id,
+                    media_key=target_key,
+                    progress_ratio=progress.progress_ratio,
+                    processed_ms=progress.processed_ms,
+                    total_ms=progress.total_ms,
+                    queue_length=len(self._asr_queue),
+                    status_text="离线 AI 字幕识别进行中...",
+                    queue_paused=self._asr_queue_paused,
+                )
+        if aborted_mid_submit:
+            with contextlib.suppress(Exception):
+                client.cancel_asr_job(resolved_job_id)
+            return None
 
         self._emit_library_changed()
         self._emit_asr_state()
@@ -2506,7 +2746,7 @@ class SubtitleStudioController:
         skip_completed: bool = False,
         start_sse: bool = True,
     ) -> int:
-        """Append media keys to the serial offline ASR queue and start if idle."""
+        """Append media keys to the serial offline ASR queue and start if idle and not paused."""
         candidates = list(media_keys)
         if skip_completed and candidates:
             with self._borrow_media_store() as store:
@@ -2532,6 +2772,12 @@ class SubtitleStudioController:
                 self._active_asr_engine = engine
                 self._active_asr_model_id = self._default_model_id(engine)
             idle = self._active_asr_job_id is None
+            paused = self._asr_queue_paused
+            default_status = (
+                f"队列已暂停 · 等待 {len(self._asr_queue)} 个任务"
+                if (paused and not self._asr_state.active and len(self._asr_queue) > 0)
+                else (f"已加入 {len(self._asr_queue)} 个待识别任务" if added else "")
+            )
             self._asr_state = AsrStateSnapshot(
                 active=self._asr_state.active,
                 job_id=self._asr_state.job_id,
@@ -2540,63 +2786,87 @@ class SubtitleStudioController:
                 processed_ms=self._asr_state.processed_ms,
                 total_ms=self._asr_state.total_ms,
                 queue_length=len(self._asr_queue),
-                status_text=self._asr_state.status_text
-                or (f"已加入 {len(self._asr_queue)} 个待识别任务" if added else ""),
+                status_text=self._asr_state.status_text or default_status,
+                queue_paused=paused,
             )
         if added > 0:
             self._emit_asr_state()
-        if idle:
+        if idle and not paused:
             self._advance_asr_queue(start_sse=start_sse)
         return added
 
     def _advance_asr_queue(self, *, start_sse: bool = True) -> str | None:
-        with self._lock:
-            if self._active_asr_job_id is not None or not self._asr_queue:
-                return None
-            next_key = self._asr_queue.pop(0)
-            engine = self._active_asr_engine
-            model_id = self._active_asr_model_id
-        return self.start_transcription(next_key, engine=engine, model_id=model_id, start_sse=start_sse)
+        return self._start_transcription_impl(None, start_sse=start_sse, from_queue=True)
 
     def cancel_active_transcription(self, *, clear_queue: bool = False) -> bool:
         """Cancel the currently active ASR job via L1 gateway `DELETE /internal/asr/jobs/{id}`.
 
-        When `clear_queue=False` and pending items remain in `_asr_queue`, automatically advances
-        to the next queued item so single-task cancellation never strands the queue.
+        When `clear_queue=False`, not paused, and pending items remain in `_asr_queue`,
+        automatically advances to the next queued item so single-task cancellation never
+        strands the queue. When paused, strictly halts without auto-advancing.
         """
+        cleared_while_idle = False
+        first_finalization = False
+        has_next = False
         with self._lock:
             job_id = self._active_asr_job_id
             media_key = self._active_asr_media_key
             if clear_queue:
+                had_queued = len(self._asr_queue) > 0
+                was_paused = self._asr_queue_paused
                 self._asr_queue.clear()
+                if not job_id and (had_queued or was_paused):
+                    self._asr_queue_paused = False
+                    self._asr_state = replace(
+                        self._asr_state,
+                        queue_length=0,
+                        queue_paused=False,
+                        status_text="" if not self._asr_state.active else self._asr_state.status_text,
+                    )
+                    cleared_while_idle = True
             if not job_id:
-                return False
-            first_finalization = self._mark_job_finalized_locked(job_id)
-            self._active_asr_job_id = None
-            self._active_asr_media_key = None
-            has_next = not clear_queue and len(self._asr_queue) > 0
-            self._asr_state = AsrStateSnapshot(
-                active=False,
-                job_id="",
-                media_key="",
-                progress_ratio=0.0,
-                processed_ms=0,
-                total_ms=0,
-                queue_length=len(self._asr_queue),
-                status_text="已取消字幕识别",
-            )
+                job_to_cancel = None
+            else:
+                job_to_cancel = job_id
+                first_finalization = self._mark_job_finalized_locked(job_id)
+                self._active_asr_job_id = None
+                self._active_asr_media_key = None
+                self._sync_empty_pause_guard_locked()
+                has_next = not clear_queue and not self._asr_queue_paused and len(self._asr_queue) > 0
+                self._asr_state = AsrStateSnapshot(
+                    active=False,
+                    job_id="",
+                    media_key="",
+                    progress_ratio=0.0,
+                    processed_ms=0,
+                    total_ms=0,
+                    queue_length=len(self._asr_queue),
+                    status_text="已取消字幕识别",
+                    queue_paused=self._asr_queue_paused,
+                )
+
+        if job_to_cancel is None:
+            if cleared_while_idle:
+                self._emit_asr_state()
+            return False
 
         client = self._ensure_gateway_client()
         with contextlib.suppress(Exception):
-            client.cancel_asr_job(job_id)
+            client.cancel_asr_job(job_to_cancel)
 
+        refreshed_cancelled: MediaFileEntry | None = None
         if media_key is not None:
             with contextlib.suppress(KeyError), self._borrow_media_store() as store:
                 store.finish_transcription(media_key, TranscriptStatus.CANCELLED)
+                refreshed_cancelled = store.get_media_file(media_key)
+        if refreshed_cancelled is not None and media_key is not None:
+            with self._lock:
+                if media_key == self._current_media_key:
+                    self._current_media = refreshed_cancelled
 
         if first_finalization and media_key is not None:
             self._record_asr_history(
-                job_id=job_id,
+                job_id=job_to_cancel,
                 media_key=media_key,
                 status="cancelled",
                 detail="用户手动取消",
@@ -2705,6 +2975,7 @@ class SubtitleStudioController:
                 total_ms=eff_total,
                 queue_length=len(self._asr_queue),
                 status_text=status_text,
+                queue_paused=self._asr_queue_paused,
             )
             self._asr_state = snap
         return snap
@@ -2734,6 +3005,7 @@ class SubtitleStudioController:
                     total_ms=eff_total,
                     queue_length=len(self._asr_queue),
                     status_text=f"正在识别（{asr_engine_display_name(payload.engine)}）...",
+                    queue_paused=self._asr_queue_paused,
                 )
             self._emit_asr_state()
             return
@@ -2818,6 +3090,7 @@ class SubtitleStudioController:
                     self._active_asr_job_id = None
                     self._active_asr_media_key = None
                     should_advance = True
+                self._sync_empty_pause_guard_locked()
                 if media_key and media_key == self._current_media_key and refreshed_completed is not None:
                     self._current_media = refreshed_completed
                 if is_current_active:
@@ -2830,6 +3103,7 @@ class SubtitleStudioController:
                         total_ms=payload.duration_ms,
                         queue_length=len(self._asr_queue),
                         status_text=f"字幕识别完成（{payload.segment_count} 条）",
+                        queue_paused=self._asr_queue_paused,
                     )
             self._record_asr_history(
                 job_id=payload.job_id,
@@ -2863,6 +3137,7 @@ class SubtitleStudioController:
                     self._active_asr_job_id = None
                     self._active_asr_media_key = None
                     should_advance = True
+                self._sync_empty_pause_guard_locked()
                 if media_key and media_key == self._current_media_key and refreshed_failed is not None:
                     self._current_media = refreshed_failed
                 if is_current_active:
@@ -2875,6 +3150,7 @@ class SubtitleStudioController:
                         total_ms=0,
                         queue_length=len(self._asr_queue),
                         status_text="已取消字幕识别" if payload.cancelled else f"识别失败：{payload.error_message}",
+                        queue_paused=self._asr_queue_paused,
                     )
             self._record_asr_history(
                 job_id=payload.job_id,
