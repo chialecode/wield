@@ -497,6 +497,9 @@ class WieldDesktopShell(QObject):
             retry_task=self._retry_task_queue_item,
             open_task_target=self._open_task_queue_target,
             clear_history=self._subtitle_studio.controller.clear_asr_history,
+            is_queue_paused=lambda: self._subtitle_studio.controller.is_asr_queue_paused,
+            pause_queue=self._pause_task_queue,
+            resume_queue=self._resume_task_queue,
         )
 
     def _collect_task_queue_items(self) -> list[TaskQueueItem]:
@@ -513,7 +516,10 @@ class WieldDesktopShell(QObject):
                 total_hms = format_time_hms(asr_state.total_ms)
                 if total_hms not in asr_state.status_text:
                     time_note = f"{format_time_hms(asr_state.processed_ms)} / {total_hms}"
-            detail = " · ".join(p for p in (asr_state.status_text, time_note) if p)
+            pause_note = (
+                "当前完成后暂停" if (asr_state.queue_paused and "当前完成后暂停" not in asr_state.status_text) else ""
+            )
+            detail = " · ".join(p for p in (asr_state.status_text, time_note, pause_note) if p)
             items.append(
                 TaskQueueItem(
                     task_id=f"asr:active:{asr_state.job_id or asr_state.media_key}",
@@ -595,6 +601,7 @@ class WieldDesktopShell(QObject):
             )
 
         # 3. Queued Subtitle Studio ASR items (ordered)
+        queue_detail = "已暂停 · 等待继续" if asr_state.queue_paused else "等待串行识别"
         for q_entry in studio_ctrl.list_asr_queue_entries():
             dur_note = format_duration_compact(q_entry.duration_ms)
             sub_parts = [p for p in (q_entry.rel_path, f"时长 {dur_note}" if dur_note != "--:--" else "") if p]
@@ -605,7 +612,7 @@ class WieldDesktopShell(QObject):
                     state="queued",
                     title=q_entry.display_name,
                     subtitle=" · ".join(sub_parts),
-                    detail="等待串行识别",
+                    detail=queue_detail,
                     media_key=q_entry.media_key,
                     queue_index=q_entry.queue_index,
                     can_remove=True,
@@ -660,6 +667,16 @@ class WieldDesktopShell(QObject):
     def _clear_task_queue_pending(self) -> int:
         return self._subtitle_studio.controller.clear_asr_queue()
 
+    def _pause_task_queue(self, stop_current: bool) -> bool:
+        changed = self._subtitle_studio.controller.pause_asr_queue(stop_current=stop_current)
+        self._sync_status_bar_jobs_badge()
+        return changed
+
+    def _resume_task_queue(self) -> bool:
+        changed = self._subtitle_studio.controller.resume_asr_queue()
+        self._sync_status_bar_jobs_badge()
+        return changed
+
     def _cancel_all_background_tasks(self) -> None:
         self._subtitle_studio.controller.cancel_active_transcription(clear_queue=True)
         self._subtitle_studio.controller.clear_asr_queue()
@@ -697,9 +714,10 @@ class WieldDesktopShell(QObject):
         total_running = effective_asr_running + dl_active
         total_queued = asr_queued + dl_queued
         total_badge = total_running + total_queued
+        paused_suffix = "（队列已暂停）" if asr_state.queue_paused else ""
         tooltip = (
             f"运行中 {total_running} · 等待队列 {total_queued} · 模型下载 {dl_active + dl_queued}"
-            "（点击打开任务队列管理页）"
+            f"{paused_suffix}（点击打开任务队列管理页）"
         )
         self._main_dock.status_bar.set_active_jobs(total_badge, tooltip=tooltip)
 

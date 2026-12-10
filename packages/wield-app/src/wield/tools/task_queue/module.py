@@ -45,6 +45,7 @@ class TaskQueueModule(QObject):
         )
 
         self._sidebar.filter_changed.connect(self._on_filter_changed)
+        self._sidebar.toggle_pause_requested.connect(self._controller.toggle_queue_pause)
         self._sidebar.clear_queue_requested.connect(self._panel.request_clear_queue)
         self._sidebar.cancel_all_requested.connect(self._panel.request_cancel_all)
         self.snapshot_updated.connect(self._apply_snapshot_on_gui)
