@@ -21,6 +21,7 @@ import contextlib
 import ctypes
 from dataclasses import replace
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -34,9 +35,11 @@ from typing import Any, Protocol
 import uuid
 
 from wield.media.player_protocol import (
+    FrameGeometryCallback,
     MediaPlayerError,
     PlaybackSnapshotCallback,
     PointerActivityCallback,
+    VideoFrameGeometry,
     _clamp_volume,
     _validate_speed,
     probe_media as _probe_media_subprocess,
@@ -54,7 +57,42 @@ OBSERVED_PROPERTIES: tuple[tuple[int, str], ...] = (
     (8, "path"),
     (9, "idle-active"),
     (10, "mouse-pos"),
+    (11, "osd-dimensions"),
 )
+
+
+def parse_osd_dimensions(raw: object) -> VideoFrameGeometry | None:
+    """Parse mpv `osd-dimensions` property dict (`w, h, ml, mr, mt, mb`) into `VideoFrameGeometry`."""
+    if not isinstance(raw, Mapping):
+        return None
+
+    def _as_int(key: str) -> int | None:
+        val = raw.get(key)
+        if isinstance(val, bool) or not isinstance(val, int | float):
+            return None
+        fval = float(val)
+        if not math.isfinite(fval):
+            return None
+        return int(round(fval))
+
+    w = _as_int("w")
+    h = _as_int("h")
+    if w is None or h is None or w <= 0 or h <= 0:
+        return None
+    ml = max(0, _as_int("ml") or 0)
+    mr = max(0, _as_int("mr") or 0)
+    mt = max(0, _as_int("mt") or 0)
+    mb = max(0, _as_int("mb") or 0)
+    geom = VideoFrameGeometry(
+        osd_width=w,
+        osd_height=h,
+        margin_left=ml,
+        margin_right=mr,
+        margin_top=mt,
+        margin_bottom=mb,
+    )
+    return geom if geom.is_valid else None
+
 
 HR_SEEK_DEMUXER_OFFSET_SECONDS = "1.5"
 SEEK_GUARD_WINDOW_SEC: float = 0.65
@@ -1294,9 +1332,11 @@ class MpvSubprocessPlayer:
         self._state = MpvStateMachine()
         self._listeners: list[PlaybackSnapshotCallback] = []
         self._pointer_listeners: list[PointerActivityCallback] = []
+        self._frame_geometry_listeners: list[FrameGeometryCallback] = []
         self._last_pointer_emit_mono: float = 0.0
         self._last_pointer_hover: bool | None = None
         self._last_mouse_xy: tuple[int, int] | None = None
+        self._last_frame_geometry: VideoFrameGeometry | None = None
         self._last_overlay_payload: tuple[str, int, int] | None = None
         self._process: ManagedProcess | None = None
         self._transport: MpvIpcTransport | None = None
@@ -1331,6 +1371,11 @@ class MpvSubprocessPlayer:
         with self._lock:
             return self._last_argv
 
+    @property
+    def frame_geometry(self) -> VideoFrameGeometry | None:
+        with self._lock:
+            return self._last_frame_geometry
+
     def add_listener(self, callback: PlaybackSnapshotCallback) -> Callable[[], None]:
         with self._lock:
             self._listeners.append(callback)
@@ -1359,6 +1404,24 @@ class MpvSubprocessPlayer:
             listeners = list(self._pointer_listeners)
         for listener in listeners:
             listener(hover)
+
+    def add_frame_geometry_listener(self, callback: FrameGeometryCallback) -> Callable[[], None]:
+        """Subscribe to active video frame geometry updates from mpv `osd-dimensions`."""
+        with self._lock:
+            self._frame_geometry_listeners.append(callback)
+
+        def _unsubscribe() -> None:
+            with self._lock:
+                if callback in self._frame_geometry_listeners:
+                    self._frame_geometry_listeners.remove(callback)
+
+        return _unsubscribe
+
+    def _notify_frame_geometry(self, geometry: VideoFrameGeometry | None) -> None:
+        with self._lock:
+            listeners = list(self._frame_geometry_listeners)
+        for listener in listeners:
+            listener(geometry)
 
     def _notify(self, snap: PlaybackSnapshot) -> None:
         with self._lock:
@@ -1392,9 +1455,12 @@ class MpvSubprocessPlayer:
     def _handle_ipc_message(self, message: dict[str, object]) -> None:
         pending_seek: tuple[int, bool] | None = None
         pointer_notify: bool | None = None
+        frame_geom_changed = False
+        frame_geom_value: VideoFrameGeometry | None = None
         with self._lock:
             event = message.get("event")
-            if event == "property-change" and str(message.get("name", "")) == "mouse-pos":
+            prop_name = str(message.get("name", "")) if event == "property-change" else ""
+            if event == "property-change" and prop_name == "mouse-pos":
                 raw_pos = message.get("data")
                 if isinstance(raw_pos, Mapping):
                     hover = bool(raw_pos.get("hover", False))
@@ -1413,6 +1479,13 @@ class MpvSubprocessPlayer:
                         self._last_pointer_emit_mono = now_mono
                         pointer_notify = hover
                 updated = None
+            elif event == "property-change" and prop_name == "osd-dimensions":
+                parsed_geom = parse_osd_dimensions(message.get("data"))
+                if parsed_geom != self._last_frame_geometry:
+                    self._last_frame_geometry = parsed_geom
+                    frame_geom_changed = True
+                    frame_geom_value = parsed_geom
+                updated = None
             else:
                 if event == "file-loaded" and self._pending_seek is not None:
                     pending_seek = self._pending_seek
@@ -1423,6 +1496,8 @@ class MpvSubprocessPlayer:
                 updated = self._state.apply_message(message)
         if pointer_notify is not None:
             self._notify_pointer(pointer_notify)
+        if frame_geom_changed:
+            self._notify_frame_geometry(frame_geom_value)
         if pending_seek is not None:
             target_ms, exact = pending_seek
             seconds = round(target_ms / 1000.0, 6)
@@ -1490,6 +1565,7 @@ class MpvSubprocessPlayer:
             self._last_overlay_payload = None
             self._last_pointer_hover = None
             self._last_mouse_xy = None
+            self._last_frame_geometry = None
             snap = self._state.reset()
 
             for prop_id, prop_name in OBSERVED_PROPERTIES:
@@ -1511,7 +1587,11 @@ class MpvSubprocessPlayer:
         with self._lock:
             self._pending_seek = None
             self._last_overlay_payload = None
+            had_frame_geom = self._last_frame_geometry is not None
+            self._last_frame_geometry = None
             snap = self._state.on_load_requested(media_str, autoplay=autoplay)
+        if had_frame_geom:
+            self._notify_frame_geometry(None)
         self._send_command(["set_property", "pause", not autoplay])
         self._send_command(["loadfile", media_str, "replace"])
         self._notify(snap)
@@ -1648,7 +1728,11 @@ class MpvSubprocessPlayer:
         with self._lock:
             self._pending_seek = None
             self._last_overlay_payload = None
+            had_frame_geom = self._last_frame_geometry is not None
+            self._last_frame_geometry = None
             snap = self._state.on_optimistic_stop()
+        if had_frame_geom:
+            self._notify_frame_geometry(None)
         self._notify(snap)
 
     def close(self) -> None:
@@ -1662,6 +1746,7 @@ class MpvSubprocessPlayer:
             self._last_overlay_payload = None
             self._last_pointer_hover = None
             self._last_mouse_xy = None
+            self._last_frame_geometry = None
 
         if transport is not None:
             if transport.is_connected:
@@ -1716,6 +1801,7 @@ __all__ = [
     "default_process_launcher",
     "encode_ipc_command",
     "is_valid_native_window",
+    "parse_osd_dimensions",
 ]
 if sys.platform == "win32":
     __all__.extend(
