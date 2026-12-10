@@ -658,12 +658,16 @@ class SubtitleRightSidebar(QWidget):
         return self._progress_box
 
     @property
-    def progress_label(self) -> QLabel:
+    def progress_label(self) -> _ElidedLabel:
         return self._progress_label
 
     @property
     def pause_queue_button(self) -> QPushButton:
         return self._pause_queue_btn
+
+    @property
+    def manage_queue_button(self) -> QPushButton:
+        return self._manage_queue_btn
 
     @property
     def progress_bar(self) -> QProgressBar:
@@ -860,7 +864,7 @@ class SubtitleRightSidebar(QWidget):
         meta_row.addWidget(self._back_to_current_btn, 0)
         t1_layout.addLayout(meta_row)
 
-        # Compact transcription progress bar (visible only while transcribing)
+        # Compact transcription progress card (2-row layout prevents clipping/min-width bloat at 240px)
         self._progress_box = QFrame(tab1)
         self._progress_box.setObjectName("SubtitleProgressBox")
         self._progress_box.setVisible(False)
@@ -868,29 +872,38 @@ class SubtitleRightSidebar(QWidget):
         prog_layout.setContentsMargins(8, 6, 8, 6)
         prog_layout.setSpacing(4)
 
-        prog_header = QHBoxLayout()
-        prog_header.setContentsMargins(0, 0, 0, 0)
-        prog_header.setSpacing(6)
-        self._progress_label = QLabel("正在进行本地 AI 字幕识别...", self._progress_box)
+        self._progress_label = _ElidedLabel("正在进行本地 AI 字幕识别...", max_width=10_000, parent=self._progress_box)
         self._progress_label.setObjectName("WieldMonoText")
-        prog_header.addWidget(self._progress_label, 1)
+        self._progress_label.setWordWrap(False)
+        self._progress_label.setMinimumHeight(20)
+        self._progress_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        prog_layout.addWidget(self._progress_label)
+
+        prog_actions = QHBoxLayout()
+        prog_actions.setContentsMargins(0, 0, 0, 0)
+        prog_actions.setSpacing(6)
+        prog_actions.addStretch(1)
 
         self._pause_queue_btn = QPushButton("暂停", self._progress_box)
         self._pause_queue_btn.setObjectName("SubtitleQueueLinkButton")
         self._pause_queue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pause_queue_btn.setMinimumSize(44, 32)
+        self._pause_queue_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._pause_queue_btn.setAccessibleName("暂停字幕识别队列")
         self._pause_queue_btn.setToolTip("暂停队列：当前识别完成后停止派发后续等待任务，不丢失等待列表")
         self._pause_queue_btn.clicked.connect(self.toggle_queue_pause_requested.emit)
-        prog_header.addWidget(self._pause_queue_btn, 0)
+        prog_actions.addWidget(self._pause_queue_btn, 0)
 
         self._manage_queue_btn = QPushButton("管理队列", self._progress_box)
         self._manage_queue_btn.setObjectName("SubtitleQueueLinkButton")
         self._manage_queue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._manage_queue_btn.setMinimumSize(64, 32)
+        self._manage_queue_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._manage_queue_btn.setAccessibleName("打开任务队列管理页")
         self._manage_queue_btn.setToolTip("前往任务队列页查看、调整顺序或取消排队任务")
         self._manage_queue_btn.clicked.connect(self.manage_queue_requested.emit)
-        prog_header.addWidget(self._manage_queue_btn, 0)
-        prog_layout.addLayout(prog_header)
+        prog_actions.addWidget(self._manage_queue_btn, 0)
+        prog_layout.addLayout(prog_actions)
 
         self._progress_bar = QProgressBar(self._progress_box)
         self._progress_bar.setObjectName("SubtitleAsrProgressBar")
@@ -1475,13 +1488,17 @@ class SubtitleRightSidebar(QWidget):
             self._progress_bar.setValue(pct)
 
         if state.queue_paused and not state.active:
-            self._progress_label.setText(f"⏸ 队列已暂停 · 剩余 {state.queue_length}")
+            paused_line = f"⏸ 队列已暂停 · 剩余 {state.queue_length}"
+            self._progress_label.set_full_text(paused_line)
+            self._progress_label.setToolTip(paused_line)
             return
         queue_note = f" · 队列剩余 {state.queue_length}" if state.queue_length > 0 else ""
         pause_note = " · 当前完成后暂停" if (state.queue_paused and state.active) else ""
         pct_text = max(0, min(100, int(round(state.progress_ratio * 100)))) if state.active else 0
         text = state.status_text or (f"正在识别... {pct_text}%" if state.active else "等待任务排队中")
-        self._progress_label.setText(f"{text}{queue_note}{pause_note}")
+        full_line = f"{text}{queue_note}{pause_note}"
+        self._progress_label.set_full_text(full_line)
+        self._progress_label.setToolTip(full_line)
 
     def _on_timeline_filter_changed(self, text: str) -> None:
         self._subtitle_model.set_filter_query(text)

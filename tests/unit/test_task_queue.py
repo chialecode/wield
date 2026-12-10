@@ -36,7 +36,7 @@ from wield.sdk.media_types import (
     TranscriptSegment,
     TranscriptStatus,
 )
-from wield.tools.subtitle_studio.controller import SubtitleStudioController
+from wield.tools.subtitle_studio.controller import DependencyReadiness, SubtitleStudioController
 from wield.tools.task_queue.controller import (
     TaskQueueActions,
     TaskQueueController,
@@ -567,9 +567,34 @@ def test_subtitle_controller_pause_graceful_immediate_requeue_guards_and_resume(
         assert gw.submitted[1][1] == k_b
         assert [e.media_key for e in ctrl.list_asr_queue_entries()] == [k_c, k_d, k_e]
 
-        # 5. Immediate pause (`stop_current=True`): cancels gateway job, puts k_b back at index 0,
-        #    resets status to UNTRANSCRIBED (NOT FAILED/CANCELLED), records ZERO failure/cancel history,
-        #    and ignores all late SSE events for job_b!
+        # 5. Stream partial segments into active k_b, then trigger immediate pause (`stop_current=True`):
+        #    MUST cancel gateway job, put k_b back at index 0, clear partial segments & FTS5 via
+        #    `clear_transcript()` so status=UNTRANSCRIBED and segment_count=0 (leaving skip_completed=True
+        #    intact), notify media_loaded_listeners for open k_b, record ZERO failure/cancel history,
+        #    and suppress all late SSE events for job_b!
+        ctrl.open_media(k_b, autoplay=False)
+        reloaded_seg_counts: list[int] = []
+        ctrl.add_media_loaded_listener(lambda _e, _p, segs: reloaded_seg_counts.append(len(segs)))
+        for seg_idx, seg_text in ((0, "第一句流式字幕内容"), (1, "第二句流式字幕内容")):
+            ctrl.handle_gateway_event(
+                GatewayEvent(
+                    event_type=GatewayEventKind.ASR_SEGMENT_READY,
+                    timestamp_utc="2026-12-10T00:00:02Z",
+                    sequence=3 + seg_idx,
+                    payload=AsrSegmentReadyEvent(
+                        timestamp_utc="2026-12-10T00:00:02Z",
+                        job_id=job_b,
+                        segment=TranscriptSegment(seg_idx, seg_idx * 2_000, (seg_idx + 1) * 2_000, seg_text),
+                        progress_ratio=0.1 * (seg_idx + 1),
+                        processed_ms=(seg_idx + 1) * 2_000,
+                        total_ms=60_000,
+                    ),
+                )
+            )
+        assert len(store.get_segments(k_b)) == 2
+        assert len(store.search_subtitles("流式字幕")) == 2
+        assert len(ctrl.current_segments) == 2
+
         history_before = len(ctrl.list_asr_history())
         assert ctrl.pause_asr_queue(stop_current=True) is True
         assert ctrl.pause_asr_queue(stop_current=True) is False  # already paused & nothing active
@@ -584,6 +609,11 @@ def test_subtitle_controller_pause_graceful_immediate_requeue_guards_and_resume(
         entry_b = store.get_media_file(k_b)
         assert entry_b is not None
         assert entry_b.transcript_status == TranscriptStatus.UNTRANSCRIBED
+        assert entry_b.segment_count == 0
+        assert store.get_segments(k_b) == []
+        assert store.search_subtitles("流式字幕") == []
+        assert ctrl.current_segments == ()
+        assert reloaded_seg_counts and reloaded_seg_counts[-1] == 0
 
         # Late SSE events (segment, progress, failed/cancelled, completed) for finalized job_b are ignored!
         for seq, ev in (
@@ -697,6 +727,186 @@ def test_subtitle_controller_pause_graceful_immediate_requeue_guards_and_resume(
         assert ctrl.is_asr_queue_paused is False
         assert ctrl.asr_state.queue_paused is False
         assert ctrl.list_asr_queue_entries() == []
+    finally:
+        ctrl.close()
+        store.close()
+
+
+def test_subtitle_controller_pause_empty_exit_paths_and_mid_submit_races(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression coverage for empty-queue pause auto-reset and mid-submit/queue-dispatch races."""
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    store = MediaStore(paths.workspace / "workspace.db")
+    root = tmp_path / "races"
+    root.mkdir()
+    files = []
+    for name in ("01_r.mp4", "02_r.mp4", "03_r.mp4"):
+        p = root / name
+        p.write_bytes(b"mp4-" + name.encode("utf-8"))
+        files.append(p)
+    store.scan_directory(root)
+    k1, k2, k3 = (compute_media_key(p) for p in files)
+
+    gw = _RecordingGatewayClient()
+    ctrl = SubtitleStudioController(
+        media_store=store,
+        paths=paths,
+        player=MockMediaPlayerBackend(),
+        gateway_client=gw,
+    )
+    try:
+        # (a) Idle + empty queue: pause_asr_queue MUST return False and never latch queue_paused=True.
+        assert ctrl.pause_asr_queue(stop_current=False) is False
+        assert ctrl.pause_asr_queue(stop_current=True) is False
+        assert ctrl.is_asr_queue_paused is False
+        assert ctrl.asr_state.queue_paused is False
+
+        # (b) Solo active job paused -> completes -> auto-resets queue_paused=False!
+        j1 = ctrl.start_transcription(k1, start_sse=False)
+        assert j1 is not None
+        assert ctrl.pause_asr_queue(stop_current=False) is True
+        assert ctrl.is_asr_queue_paused is True
+        ctrl.handle_gateway_event(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_JOB_COMPLETED,
+                timestamp_utc="2026-12-10T01:00:00Z",
+                sequence=1,
+                payload=AsrJobCompletedEvent(
+                    timestamp_utc="2026-12-10T01:00:00Z",
+                    job_id=j1,
+                    media_key=k1,
+                    segment_count=1,
+                    duration_ms=10_000,
+                ),
+            )
+        )
+        assert ctrl.is_asr_queue_paused is False
+        assert ctrl.asr_state.queue_paused is False
+
+        # (c) Solo active job paused -> fails -> auto-resets queue_paused=False!
+        j2 = ctrl.start_transcription(k2, start_sse=False)
+        assert j2 is not None
+        assert ctrl.pause_asr_queue(stop_current=False) is True
+        ctrl.handle_gateway_event(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_JOB_FAILED,
+                timestamp_utc="2026-12-10T01:00:01Z",
+                sequence=2,
+                payload=AsrJobFailedEvent(
+                    timestamp_utc="2026-12-10T01:00:01Z",
+                    job_id=j2,
+                    error_message="boom",
+                    cancelled=False,
+                ),
+            )
+        )
+        assert ctrl.is_asr_queue_paused is False
+        assert ctrl.asr_state.queue_paused is False
+
+        # (d) Solo active job paused -> cancel_active_transcription(clear_queue=False) -> auto-resets!
+        j3 = ctrl.start_transcription(k2, start_sse=False)
+        assert j3 is not None
+        assert ctrl.pause_asr_queue(stop_current=False) is True
+        assert ctrl.cancel_active_transcription(clear_queue=False) is True
+        assert ctrl.is_asr_queue_paused is False
+        assert ctrl.asr_state.queue_paused is False
+
+        # (e) Emptying a paused idle queue via remove_from_asr_queue resets queue_paused=False!
+        assert ctrl.enqueue_batch_transcription([k2], start_sse=False) == 1
+        assert ctrl.pause_asr_queue(stop_current=True) is True
+        assert ctrl.is_asr_queue_paused is True
+        assert ctrl.remove_from_asr_queue([k2]) == 1
+        assert ctrl.is_asr_queue_paused is False
+        assert ctrl.asr_state.queue_paused is False
+
+        # (f) Emptying a paused idle queue via delete_media_entries resets queue_paused=False!
+        assert ctrl.enqueue_batch_transcription([k3], start_sse=False) == 1
+        assert ctrl.pause_asr_queue(stop_current=True) is True
+        assert ctrl.is_asr_queue_paused is True
+        assert ctrl.delete_media_entries([k3]) == 1
+        assert ctrl.is_asr_queue_paused is False
+        assert ctrl.asr_state.queue_paused is False
+
+        # (g) Mid-submit race #1: pause_asr_queue(stop_current=True) fires during store.begin_transcription!
+        orig_begin = store.begin_transcription
+        fired_begin_race = False
+
+        def _racy_begin(mk: str, eng: AsrEngineKind | str, mid: str) -> None:
+            nonlocal fired_begin_race
+            orig_begin(mk, eng, mid)
+            if not fired_begin_race:
+                fired_begin_race = True
+                ctrl.pause_asr_queue(stop_current=True)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(store, "begin_transcription", _racy_begin)
+            assert ctrl.start_transcription(k2, start_sse=False) is None
+        assert fired_begin_race is True
+        assert ctrl.asr_state.active is False
+        assert ctrl.is_asr_queue_paused is True
+        assert [e.media_key for e in ctrl.list_asr_queue_entries()] == [k2]
+        entry_k2 = store.get_media_file(k2)
+        assert entry_k2 is not None and entry_k2.transcript_status == TranscriptStatus.UNTRANSCRIBED
+        assert ctrl.clear_asr_queue() == 1
+
+        # (h) Mid-submit race #2: pause_asr_queue(stop_current=True) fires during submit_asr_job
+        #     AND gateway returns a DIFFERENT resolved_job_id -> finalized + cancelled, late SSE ignored!
+        class _RewritingRacyGateway(_RecordingGatewayClient):
+            def submit_asr_job(self, request: AsrJobRequest, *, media_key: str = "") -> AsrJobProgress:
+                self.submitted.append((request, media_key))
+                ctrl.pause_asr_queue(stop_current=True)
+                return AsrJobProgress(
+                    job_id="gw-assigned-999",
+                    status=TranscriptStatus.RUNNING,
+                    progress_ratio=0.0,
+                )
+
+        racy_gw = _RewritingRacyGateway()
+        ctrl._gateway_client = racy_gw
+        hist_before = len(ctrl.list_asr_history())
+        assert ctrl.start_transcription(k2, start_sse=False) is None
+        assert "gw-assigned-999" in racy_gw.cancelled
+        assert ctrl.asr_state.active is False
+        assert ctrl.is_asr_queue_paused is True
+        assert "当前任务已放回队首" in ctrl.asr_state.status_text
+        # Late cancelled event with gateway-assigned ID MUST be suppressed cleanly!
+        ctrl.handle_gateway_event(
+            GatewayEvent(
+                event_type=GatewayEventKind.ASR_JOB_FAILED,
+                timestamp_utc="2026-12-10T01:00:09Z",
+                sequence=99,
+                payload=AsrJobFailedEvent(
+                    timestamp_utc="2026-12-10T01:00:09Z",
+                    job_id="gw-assigned-999",
+                    error_message="cancelled",
+                    cancelled=True,
+                ),
+            )
+        )
+        assert len(ctrl.list_asr_history()) == hist_before
+        assert "当前任务已放回队首" in ctrl.asr_state.status_text
+        assert ctrl.clear_asr_queue() == 1
+
+        # (i) Readiness failure during _advance_asr_queue MUST requeue next_key at index 0 & emit state!
+        unready_ctrl = SubtitleStudioController(
+            media_store=store,
+            paths=paths,
+            player=MockMediaPlayerBackend(),
+            gateway_client=None,
+            readiness_checker=lambda: DependencyReadiness(missing_for_asr=("ffmpeg-essentials",)),
+        )
+        try:
+            state_events: list[int] = []
+            unready_ctrl.add_asr_state_listener(lambda st: state_events.append(st.queue_length))
+            assert unready_ctrl.enqueue_batch_transcription([k1, k2], start_sse=False) == 2
+            assert [e.media_key for e in unready_ctrl.list_asr_queue_entries()] == [k1, k2]
+            assert unready_ctrl.asr_state.active is False
+            assert unready_ctrl.asr_state.queue_length == 2
+            assert state_events and state_events[-1] == 2
+        finally:
+            unready_ctrl.close()
     finally:
         ctrl.close()
         store.close()
@@ -1182,8 +1392,51 @@ def _gui_case_task_queue_pause_resume_and_requeue(tmp_path: Path) -> None:
         assert "当前识别完成后将停止继续派发" in tq_panel.paused_banner_label.text()
         assert tq_panel.stop_requeue_button.isHidden() is False
         assert right_sb.pause_queue_button.text() == "继续"
-        assert "当前完成后暂停" in right_sb.progress_label.text()
+        assert "当前完成后暂停" in right_sb.progress_label.full_text()
+        assert right_sb.progress_label.toolTip() == right_sb.progress_label.full_text()
         assert "（队列已暂停）" in status_bar.jobs_button.toolTip()
+
+        # Geometry & zero-overlap checks at 960x640 (panel header, banner, narrow 180px sidebar, 240px right sidebar)
+        shell.main_dock.resize(960, 640)
+        shell.main_dock.show()
+        QCoreApplication.processEvents()
+        assert tq_panel.minimumSizeHint().width() <= tq_panel.width()
+        header_widgets = (
+            tq_panel._title_label,
+            tq_panel.search_input,
+            tq_panel.pause_resume_button,
+            tq_panel._clear_history_btn,
+            tq_panel._refresh_btn,
+        )
+        for idx, widget in enumerate(header_widgets):
+            geom = widget.geometry()
+            if idx > 0:
+                prev_geom = header_widgets[idx - 1].geometry()
+                assert prev_geom.right() < geom.left(), (
+                    f"Header overlap at 960x640: {header_widgets[idx - 1].objectName()} vs {widget.objectName()}"
+                )
+            if widget is not tq_panel.search_input:
+                assert geom.width() >= widget.sizeHint().width()
+        assert tq_panel.paused_banner_label.geometry().right() < tq_panel.stop_requeue_button.geometry().left()
+        assert tq_panel.stop_requeue_button.geometry().right() < tq_panel.banner_resume_button.geometry().left()
+        assert tq_panel.stop_requeue_button.height() >= 32
+        assert tq_panel.banner_resume_button.height() >= 32
+        assert tq_sidebar.asr_stat_label.wordWrap() is True
+        assert tq_sidebar.minimumSizeHint().width() <= 180
+
+        # Switch to subtitle_studio at 960x640 and verify 240px right sidebar progress card geometry
+        shell.main_dock.activate_module("subtitle_studio")
+        right_sb.resize(240, 560)
+        QCoreApplication.processEvents()
+        assert right_sb.minimumSizeHint().width() <= 240
+        assert right_sb.pause_queue_button.height() >= 32
+        assert right_sb.manage_queue_button.height() >= 32
+        assert right_sb.pause_queue_button.width() >= right_sb.pause_queue_button.sizeHint().width()
+        assert right_sb.manage_queue_button.width() >= right_sb.manage_queue_button.sizeHint().width()
+        assert right_sb.progress_label.geometry().bottom() < right_sb.pause_queue_button.geometry().top()
+        assert right_sb.pause_queue_button.geometry().right() < right_sb.manage_queue_button.geometry().left()
+        shell.main_dock.activate_module("task_queue")
+        QCoreApplication.processEvents()
 
         # Check item details in TaskQueuePanel reflect draining/paused state.
         items_draining = list(shell.task_queue.controller.snapshot.items)
@@ -1205,7 +1458,8 @@ def _gui_case_task_queue_pause_resume_and_requeue(tmp_path: Path) -> None:
         assert tq_panel.stop_requeue_button.isHidden() is True
         assert "已暂停 · 排队 3" in tq_sidebar.asr_stat_label.text()
         assert right_sb.progress_box.isHidden() is False
-        assert "队列已暂停 · 剩余 3" in right_sb.progress_label.text()
+        assert "队列已暂停 · 剩余 3" in right_sb.progress_label.full_text()
+        assert right_sb.progress_label.toolTip() == right_sb.progress_label.full_text()
         assert right_sb.progress_bar.maximum() == 100
         assert right_sb.progress_bar.value() == 0
         assert "（队列已暂停）" in status_bar.jobs_button.toolTip()

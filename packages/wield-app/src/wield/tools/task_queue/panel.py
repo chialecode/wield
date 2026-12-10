@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
@@ -495,7 +496,7 @@ class TaskQueueSidebar(QWidget):
 
         body = QWidget(self)
         body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(10, 10, 10, 10)
+        body_layout.setContentsMargins(8, 10, 8, 10)
         body_layout.setSpacing(6)
 
         self._group = QButtonGroup(self)
@@ -528,8 +529,12 @@ class TaskQueueSidebar(QWidget):
         card_layout.setSpacing(4)
         self._asr_stat_label = QLabel("字幕识别：空闲", card)
         self._asr_stat_label.setObjectName("TaskQueueMetaText")
+        self._asr_stat_label.setWordWrap(True)
+        self._asr_stat_label.setMinimumWidth(0)
         self._dl_stat_label = QLabel("模型下载：空闲", card)
         self._dl_stat_label.setObjectName("TaskQueueMetaText")
+        self._dl_stat_label.setWordWrap(True)
+        self._dl_stat_label.setMinimumWidth(0)
         card_layout.addWidget(self._asr_stat_label)
         card_layout.addWidget(self._dl_stat_label)
         body_layout.addWidget(card)
@@ -668,56 +673,62 @@ class TaskQueuePanel(QWidget):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
-        # Header row: title + search + utility actions
+        # Header row: title + search + utility actions (compact min-width so 960x640 never overlaps)
         top_row = QHBoxLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
         top_row.setSpacing(8)
 
-        title_col = QVBoxLayout()
-        title_col.setContentsMargins(0, 0, 0, 0)
-        title_col.setSpacing(2)
         self._title_label = QLabel("任务队列管理", self)
         self._title_label.setObjectName("TaskQueueSectionTitle")
-        self._summary_label = QLabel("当前无活跃或等待任务", self)
-        self._summary_label.setObjectName("TaskQueueMetaText")
-        title_col.addWidget(self._title_label)
-        title_col.addWidget(self._summary_label)
-        top_row.addLayout(title_col, 1)
+        top_row.addWidget(self._title_label, 0)
+
+        top_row.addStretch(1)
 
         self._search_input = QLineEdit(self)
         self._search_input.setObjectName("TaskQueueSearchInput")
         self._search_input.setPlaceholderText("搜索任务文件名、路径或模型...")
         self._search_input.setClearButtonEnabled(True)
-        self._search_input.setMinimumWidth(220)
-        self._search_input.setMaximumWidth(320)
+        self._search_input.setMinimumWidth(150)
+        self._search_input.setMaximumWidth(280)
         self._search_input.setMinimumHeight(32)
+        self._search_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._search_input.setAccessibleName("搜索任务队列")
-        top_row.addWidget(self._search_input)
+        top_row.addWidget(self._search_input, 1)
 
         self._pause_resume_btn = QPushButton("暂停队列", self)
         self._pause_resume_btn.setObjectName("TaskQueuePauseButton")
         self._pause_resume_btn.setProperty("paused", False)
         self._pause_resume_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._pause_resume_btn.setMinimumHeight(32)
+        self._pause_resume_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._pause_resume_btn.setEnabled(False)
         self._pause_resume_btn.setAccessibleName("暂停后台任务队列")
         self._pause_resume_btn.setToolTip("温和暂停队列：当前识别完成后停止派发后续等待任务，不丢失等待列表")
-        top_row.addWidget(self._pause_resume_btn)
+        top_row.addWidget(self._pause_resume_btn, 0)
 
         self._clear_history_btn = QPushButton("清空历史", self)
         self._clear_history_btn.setObjectName("TaskQueueActionButton")
         self._clear_history_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._clear_history_btn.setMinimumHeight(32)
+        self._clear_history_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._clear_history_btn.setAccessibleName("清空已完成与失败历史记录")
-        top_row.addWidget(self._clear_history_btn)
+        top_row.addWidget(self._clear_history_btn, 0)
 
         self._refresh_btn = QPushButton("刷新", self)
         self._refresh_btn.setObjectName("TaskQueueActionButton")
         self._refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._refresh_btn.setMinimumHeight(32)
+        self._refresh_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._refresh_btn.setAccessibleName("刷新任务队列列表")
-        top_row.addWidget(self._refresh_btn)
+        top_row.addWidget(self._refresh_btn, 0)
         layout.addLayout(top_row)
+
+        # Full-width summary line beneath header (wraps cleanly without inflating header min-width)
+        self._summary_label = QLabel("当前无活跃或等待任务", self)
+        self._summary_label.setObjectName("TaskQueueMetaText")
+        self._summary_label.setWordWrap(True)
+        self._summary_label.setMinimumWidth(0)
+        layout.addWidget(self._summary_label)
 
         # Slim contextual paused status banner (visible only while ASR queue is paused)
         self._paused_banner = QFrame(self)
@@ -730,12 +741,14 @@ class TaskQueuePanel(QWidget):
         self._paused_banner_label = QLabel("", self._paused_banner)
         self._paused_banner_label.setObjectName("TaskQueuePausedBannerText")
         self._paused_banner_label.setWordWrap(True)
+        self._paused_banner_label.setMinimumWidth(0)
         banner_layout.addWidget(self._paused_banner_label, 1)
 
         self._stop_requeue_btn = QPushButton("立即停止当前并放回队首", self._paused_banner)
         self._stop_requeue_btn.setObjectName("TaskQueueActionButton")
         self._stop_requeue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._stop_requeue_btn.setMinimumHeight(30)
+        self._stop_requeue_btn.setMinimumHeight(32)
+        self._stop_requeue_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._stop_requeue_btn.setAccessibleName("立即停止当前识别并放回队首")
         self._stop_requeue_btn.setToolTip("立即中止当前运行中的识别任务释放显存/算力，并将其无损放回等待队列第 1 位")
         self._stop_requeue_btn.setVisible(False)
@@ -745,7 +758,8 @@ class TaskQueuePanel(QWidget):
         self._banner_resume_btn.setObjectName("TaskQueuePauseButton")
         self._banner_resume_btn.setProperty("paused", True)
         self._banner_resume_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._banner_resume_btn.setMinimumHeight(30)
+        self._banner_resume_btn.setMinimumHeight(32)
+        self._banner_resume_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._banner_resume_btn.setAccessibleName("继续执行等待中的任务队列")
         self._banner_resume_btn.setToolTip("解除队列暂停并按原顺序继续串行识别")
         banner_layout.addWidget(self._banner_resume_btn, 0)
