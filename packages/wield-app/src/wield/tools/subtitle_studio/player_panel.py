@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 import shiboken6
 
 from wield.media.mpv_backend import is_valid_native_window
+from wield.media.player_protocol import VideoFrameGeometry
 from wield.platform import WindowChromeBackend, create_window_chrome_backend
 from wield.sdk.media_types import MediaFileEntry, PlaybackSnapshot, PlaybackState, TranscriptSegment
 from wield.tools.subtitle_studio.controller import (
@@ -50,15 +51,18 @@ from wield.tools.subtitle_studio.controller import (
     status_symbol_glyph,
 )
 from wield.tools.subtitle_studio.gb_subtitle import (
-    GB_BOTTOM_MARGIN_RATIO_CONTROLS,
-    GB_DEFAULT_FONT_FAMILY,
+    GB_BOTTOM_MARGIN_RATIO,
     GB_DEFAULT_RES_X,
     GB_DEFAULT_RES_Y,
+    GB_HORIZONTAL_SAFE_MARGIN_RATIO,
+    GB_PRIMARY_FILL_RGB,
+    GB_SECONDARY_FILL_RGB,
     GbSubtitleLayout,
+    VideoFrameBox,
     build_mpv_gb_ass_overlay,
     compute_gb_subtitle_layout,
 )
-from wield.tools.subtitle_studio.immersive_bar import IMMERSIVE_BAR_HEIGHT, BilibiliImmersiveBar
+from wield.tools.subtitle_studio.immersive_bar import BilibiliImmersiveBar
 from wield.ui_kit.icons import make_tinted_icon
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.widgets import WieldCard, repolish_widget
@@ -116,8 +120,9 @@ class _NativeVideoSurface(QWidget):
         self._syncing_geometry: bool = False
         self._sync_scheduled: bool = False
         self._sync_force_pending: bool = False
-        self._gb_layout = GbSubtitleLayout(lines=(), font_px_1080p=52, bottom_margin_ratio=0.08)
+        self._gb_layout = GbSubtitleLayout(lines=(), font_px_1080p=54, bottom_margin_ratio=GB_BOTTOM_MARGIN_RATIO)
         self._gb_render_in_qt: bool = True
+        self._video_frame_geometry: VideoFrameGeometry | None = None
 
         self.setObjectName("SubtitleVideoSurface")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -160,12 +165,38 @@ class _NativeVideoSurface(QWidget):
     def gb_subtitle_layout(self) -> GbSubtitleLayout:
         return self._gb_layout
 
+    @property
+    def video_frame_geometry(self) -> VideoFrameGeometry | None:
+        return self._video_frame_geometry
+
     def set_gb_subtitle_layout(self, layout: GbSubtitleLayout, *, render_in_qt: bool = True) -> None:
         changed = layout != self._gb_layout or bool(render_in_qt) != self._gb_render_in_qt
         self._gb_layout = layout
         self._gb_render_in_qt = bool(render_in_qt)
         if changed:
             self.update()
+
+    def set_video_frame_geometry(self, geometry: VideoFrameGeometry | None) -> None:
+        normalized = geometry if (geometry is not None and geometry.is_valid) else None
+        if normalized != self._video_frame_geometry:
+            self._video_frame_geometry = normalized
+            self.update()
+
+    def _active_frame_rect(self) -> QRect:
+        w = self.width()
+        h = self.height()
+        g = self._video_frame_geometry
+        if g is None or not g.is_valid or w <= 0 or h <= 0:
+            return QRect(0, 0, max(0, w), max(0, h))
+        fx = int(round(w * (g.frame_x / float(g.osd_width))))
+        fy = int(round(h * (g.frame_y / float(g.osd_height))))
+        fw = max(1, int(round(w * (g.frame_width / float(g.osd_width)))))
+        fh = max(1, int(round(h * (g.frame_height / float(g.osd_height)))))
+        fx = max(0, min(w - 1, fx))
+        fy = max(0, min(h - 1, fy))
+        fw = max(1, min(w - fx, fw))
+        fh = max(1, min(h - fy, fh))
+        return QRect(fx, fy, fw, fh)
 
     def _resolve_chrome_backend(self) -> WindowChromeBackend:
         if self._chrome_backend is not None:
@@ -329,61 +360,175 @@ class _NativeVideoSurface(QWidget):
         super().paintEvent(event)
         if not self._gb_render_in_qt or self._gb_layout.is_empty:
             return
-        w = self.width()
-        h = self.height()
-        if w < 160 or h < 120:
+        frame = self._active_frame_rect()
+        fx, fy, fw, fh = frame.x(), frame.y(), frame.width(), frame.height()
+        if fw < 120 or fh < 90:
             return
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
-        scale = h / float(GB_DEFAULT_RES_Y)
-        font_px = max(16, min(56, int(round(self._gb_layout.font_px_1080p * scale))))
-        font = QFont(GB_DEFAULT_FONT_FAMILY)
-        font.setPixelSize(font_px)
-        font.setWeight(QFont.Weight.Bold)
-        fm = QFontMetrics(font)
+        layout = self._gb_layout
+        scale = fh / float(GB_DEFAULT_RES_Y)
+        prim_px = max(6, min(58, int(round(layout.font_px_1080p * scale))))
+        sec_px = max(5, min(42, int(round(layout.secondary_font_px_1080p * scale))))
+        if layout.is_bilingual:
+            sec_px = min(sec_px, max(5, int(round(prim_px * 0.78))))
 
-        lines = self._gb_layout.lines
-        line_h = fm.height()
-        line_gap = max(2, int(round(font_px * 0.16)))
-        total_h = (line_h * len(lines)) + (line_gap * max(0, len(lines) - 1))
+        prim_font = QFont(layout.primary_font_family)
+        prim_font.setPixelSize(prim_px)
+        prim_font.setWeight(QFont.Weight.Bold)
 
-        # Bottom-center broadcast safe zone (lifts cleanly above immersive bar when controls are visible).
-        bottom_y = int(round(h * (1.0 - self._gb_layout.bottom_margin_ratio)))
-        top_y = max(12, bottom_y - total_h)
-        stroke_w = max(2.0, min(5.0, font_px * 0.095))
+        sec_font = QFont(layout.secondary_font_family)
+        sec_font.setPixelSize(sec_px)
+        sec_font.setWeight(QFont.Weight.Medium)
 
-        outline_pen = QPen(
-            QColor(0, 0, 0, 238),
-            stroke_w,
-            Qt.PenStyle.SolidLine,
-            Qt.PenCapStyle.RoundCap,
-            Qt.PenJoinStyle.RoundJoin,
+        # Keep rendered lines inside the 10% horizontal title-safe zone on narrow/portrait frames.
+        safe_w = max(24.0, fw * (1.0 - 2.0 * GB_HORIZONTAL_SAFE_MARGIN_RATIO))
+        h_fit = 1.0
+        if layout.lines:
+            prim_fm_probe = QFontMetrics(prim_font)
+            max_prim_w = max(prim_fm_probe.horizontalAdvance(line) for line in layout.lines)
+            if max_prim_w > safe_w:
+                h_fit = min(h_fit, safe_w / float(max_prim_w))
+        if layout.secondary_lines:
+            sec_fm_probe = QFontMetrics(sec_font)
+            max_sec_w = max(sec_fm_probe.horizontalAdvance(line) for line in layout.secondary_lines)
+            if max_sec_w > safe_w:
+                h_fit = min(h_fit, safe_w / float(max_sec_w))
+
+        if h_fit < 0.999:
+            prim_px = max(6, int(round(prim_px * h_fit)))
+            sec_px = max(5, int(round(sec_px * h_fit)))
+            if layout.is_bilingual:
+                sec_px = min(sec_px, max(5, int(round(prim_px * 0.78))))
+            prim_font.setPixelSize(prim_px)
+            sec_font.setPixelSize(sec_px)
+
+        # Fine-adjust for integer pixel-size rounding / font hinting so lines fit cleanly inside `frame`.
+        max_fit_w = max(24.0, fw - 4.0)
+        for _ in range(4):
+            prim_over = (
+                bool(layout.lines)
+                and max(QFontMetrics(prim_font).horizontalAdvance(line) for line in layout.lines) > max_fit_w
+            )
+            sec_over = (
+                bool(layout.secondary_lines)
+                and max(QFontMetrics(sec_font).horizontalAdvance(line) for line in layout.secondary_lines) > max_fit_w
+            )
+            if not (prim_over or sec_over):
+                break
+            next_prim = max(6, prim_px - 1) if (prim_over or sec_over) else prim_px
+            next_sec = max(5, sec_px - 1) if (sec_over or layout.is_bilingual) else sec_px
+            if layout.is_bilingual:
+                next_sec = min(next_sec, max(5, int(round(next_prim * 0.78))))
+            if next_prim == prim_px and next_sec == sec_px:
+                break
+            prim_px, sec_px = next_prim, next_sec
+            prim_font.setPixelSize(prim_px)
+            sec_font.setPixelSize(sec_px)
+
+        prim_fm = QFontMetrics(prim_font)
+        sec_fm = QFontMetrics(sec_font)
+
+        prim_line_h = prim_fm.height()
+        prim_line_gap = max(1, int(round(prim_px * 0.14)))
+        prim_block_h = (
+            (prim_line_h * len(layout.lines)) + (prim_line_gap * max(0, len(layout.lines) - 1)) if layout.lines else 0
         )
-        shadow_color = QColor(0, 0, 0, 145)
-        fill_color = QColor(255, 255, 255, 255)
 
-        cur_y = top_y
-        for line in lines:
-            text_w = fm.horizontalAdvance(line)
-            x = max(16.0, (w - text_w) / 2.0)
-            baseline_y = float(cur_y + fm.ascent())
+        sec_line_h = sec_fm.height()
+        sec_line_gap = max(1, int(round(sec_px * 0.14)))
+        sec_block_h = (
+            (sec_line_h * len(layout.secondary_lines)) + (sec_line_gap * max(0, len(layout.secondary_lines) - 1))
+            if layout.secondary_lines
+            else 0
+        )
 
-            path = QPainterPath()
-            path.addText(x, baseline_y, font, line)
+        inter_gap = max(2, int(round(sec_px * layout.inter_lang_gap_ratio))) if layout.is_bilingual else 0
+        total_h = prim_block_h + inter_gap + sec_block_h
 
-            # Soft drop shadow
-            painter.save()
-            painter.translate(1.4, 1.8)
-            painter.fillPath(path, shadow_color)
+        # Strictly frame-anchored bottom-center broadcast safe zone (never shifts with toolbar).
+        bottom_y = fy + int(round(fh * (1.0 - layout.bottom_margin_ratio)))
+        top_y = max(fy + 4, bottom_y - total_h)
+
+        shadow_color = QColor(0, 0, 0, 153)
+
+        def _paint_lines(
+            lines_to_draw: tuple[str, ...],
+            start_y: int,
+            font_obj: QFont,
+            fm_obj: QFontMetrics,
+            line_h: int,
+            line_gap: int,
+            stroke_w: float,
+            outline_alpha: int,
+            fill_rgb: tuple[int, int, int],
+            shadow_dx: float,
+            shadow_dy: float,
+        ) -> None:
+            outline_pen = QPen(
+                QColor(0, 0, 0, outline_alpha),
+                stroke_w,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+            fill_color = QColor(*fill_rgb, 255)
+            cur_y = start_y
+            for line in lines_to_draw:
+                text_w = fm_obj.horizontalAdvance(line)
+                x = fx + (fw - text_w) / 2.0
+                baseline_y = float(cur_y + fm_obj.ascent())
+
+                path = QPainterPath()
+                path.addText(x, baseline_y, font_obj, line)
+
+                painter.save()
+                painter.translate(shadow_dx, shadow_dy)
+                painter.fillPath(path, shadow_color)
+                painter.restore()
+
+                painter.strokePath(path, outline_pen)
+                painter.fillPath(path, fill_color)
+                cur_y += line_h + line_gap
+
+        painter.save()
+        painter.setClipRect(frame)
+        try:
+            if layout.lines:
+                _paint_lines(
+                    layout.lines,
+                    top_y,
+                    prim_font,
+                    prim_fm,
+                    prim_line_h,
+                    prim_line_gap,
+                    max(1.0, min(4.8, prim_px * 0.09)),
+                    238,
+                    GB_PRIMARY_FILL_RGB,
+                    max(0.6, min(1.4, prim_px * 0.03)),
+                    max(0.6, min(1.4, prim_px * 0.03)),
+                )
+
+            if layout.secondary_lines:
+                sec_top_y = top_y + (prim_block_h + inter_gap if layout.is_bilingual else 0)
+                _paint_lines(
+                    layout.secondary_lines,
+                    sec_top_y,
+                    sec_font,
+                    sec_fm,
+                    sec_line_h,
+                    sec_line_gap,
+                    max(0.8, min(3.8, sec_px * 0.085)),
+                    232,
+                    GB_SECONDARY_FILL_RGB,
+                    max(0.5, min(1.2, sec_px * 0.03)),
+                    max(0.5, min(1.2, sec_px * 0.03)),
+                )
+        finally:
             painter.restore()
-
-            # Crisp black broadcast outline + pure white fill
-            painter.strokePath(path, outline_pen)
-            painter.fillPath(path, fill_color)
-            cur_y += line_h + line_gap
 
         painter.end()
 
@@ -434,8 +579,10 @@ class SubtitlePlayerPanel(QWidget):
         self._snapshot = PlaybackSnapshot()
         self._active_segment: TranscriptSegment | None = None
         self._subtitles_enabled = True
+        self._video_frame_geometry: VideoFrameGeometry | None = None
+        self._overlay_resolution: tuple[int, int] = (GB_DEFAULT_RES_X, GB_DEFAULT_RES_Y)
         self._last_ass_overlay: str = ""
-        self._last_overlay_dispatch_key: tuple[str, bool, str] | None = None
+        self._last_overlay_dispatch_key: tuple[str, int, int, bool, str] | None = None
 
         self._build_ui()
         self._theme.theme_changed.connect(self._on_theme_changed)
@@ -477,8 +624,20 @@ class SubtitlePlayerPanel(QWidget):
         return self._video_surface.gb_subtitle_layout.display_text
 
     @property
+    def active_gb_subtitle_layout(self) -> GbSubtitleLayout:
+        return self._video_surface.gb_subtitle_layout
+
+    @property
     def active_ass_overlay(self) -> str:
         return self._last_ass_overlay
+
+    @property
+    def overlay_resolution(self) -> tuple[int, int]:
+        return self._overlay_resolution
+
+    @property
+    def video_frame_geometry(self) -> VideoFrameGeometry | None:
+        return self._video_frame_geometry
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -524,7 +683,7 @@ class SubtitlePlayerPanel(QWidget):
             theme=self._theme,
             host_surface=self._video_surface,
         )
-        self._immersive_bar.controls_visibility_changed.connect(self._on_immersive_visibility_changed)
+        # Subtitles stay strictly frame-anchored and NEVER shift when the immersive bar toggles.
         self._immersive_bar.subtitles_toggled.connect(self.set_subtitles_enabled)
 
         # Empty-state card when mpv.exe is not installed
@@ -583,9 +742,6 @@ class SubtitlePlayerPanel(QWidget):
         self._refresh_icons()
         repolish_widget(self._media_status_badge)
 
-    def _on_immersive_visibility_changed(self, _visible: bool) -> None:
-        self._refresh_video_subtitle()
-
     def native_wid_if_valid(self) -> int | None:
         return self._video_surface.native_wid_if_valid()
 
@@ -607,6 +763,8 @@ class SubtitlePlayerPanel(QWidget):
     def set_media_entry(self, entry: MediaFileEntry | None) -> None:
         self._current_entry = entry
         if entry is None:
+            self._video_frame_geometry = None
+            self._video_surface.set_video_frame_geometry(None)
             self._media_title.setText("未选择录播")
             self._media_meta.setText("待加载 · --:--")
             self._media_status_badge.setText("○ 未转写")
@@ -662,44 +820,82 @@ class SubtitlePlayerPanel(QWidget):
             }
         )
 
-    def _effective_controls_margin_ratio(self) -> float:
-        surface_h = self._video_surface.height()
-        if surface_h > 0:
-            dynamic_ratio = (IMMERSIVE_BAR_HEIGHT + 12) / float(surface_h)
-            return max(GB_BOTTOM_MARGIN_RATIO_CONTROLS, min(0.45, dynamic_ratio))
-        return GB_BOTTOM_MARGIN_RATIO_CONTROLS
+    def set_video_frame_geometry(self, geometry: VideoFrameGeometry | None) -> None:
+        """Anchor GB subtitles to the active video frame reported by `mpv` `osd-dimensions`."""
+        normalized = geometry if (geometry is not None and geometry.is_valid) else None
+        if normalized == self._video_frame_geometry:
+            return
+        self._video_frame_geometry = normalized
+        self._video_surface.set_video_frame_geometry(normalized)
+        self._refresh_video_subtitle()
+
+    def _resolve_overlay_canvas(self) -> tuple[int, int, VideoFrameBox]:
+        geom = self._video_frame_geometry
+        if geom is None or not geom.is_valid:
+            return (
+                GB_DEFAULT_RES_X,
+                GB_DEFAULT_RES_Y,
+                VideoFrameBox(0, 0, GB_DEFAULT_RES_X, GB_DEFAULT_RES_Y),
+            )
+        osd_w = geom.osd_width
+        osd_h = geom.osd_height
+        if osd_w < 320 or osd_h < 180:
+            scale_up = max(320.0 / float(osd_w), 180.0 / float(osd_h))
+            res_x = max(320, int(round(osd_w * scale_up)))
+            res_y = max(180, int(round(osd_h * scale_up)))
+            box = VideoFrameBox(
+                x=int(round(geom.frame_x * scale_up)),
+                y=int(round(geom.frame_y * scale_up)),
+                width=max(1, int(round(geom.frame_width * scale_up))),
+                height=max(1, int(round(geom.frame_height * scale_up))),
+            )
+            return (res_x, res_y, box)
+        return (osd_w, osd_h, VideoFrameBox(*geom.as_frame_box()))
 
     def _refresh_video_subtitle(self) -> None:
-        controls_visible = self._immersive_bar.is_controls_visible
-        controls_margin = self._effective_controls_margin_ratio()
-        raw_text = self._active_segment.text if (self._subtitles_enabled and self._active_segment is not None) else ""
+        if self._subtitles_enabled and self._active_segment is not None:
+            translated = self._active_segment.translated_text.strip()
+            if translated:
+                primary_text = translated
+                secondary_text = self._active_segment.text
+                secondary_lang = self._active_segment.language
+            else:
+                primary_text = self._active_segment.text
+                secondary_text = ""
+                secondary_lang = ""
+        else:
+            primary_text = ""
+            secondary_text = ""
+            secondary_lang = ""
+
         layout = compute_gb_subtitle_layout(
-            raw_text,
-            controls_visible=controls_visible,
-            controls_margin_ratio=controls_margin,
+            primary_text,
+            secondary_text=secondary_text,
+            secondary_lang=secondary_lang,
         )
         native_mpv = self._is_real_native_mpv_active()
         self._video_surface.set_gb_subtitle_layout(layout, render_in_qt=not native_mpv)
 
+        res_x, res_y, frame_box = self._resolve_overlay_canvas()
         ass_payload = (
             build_mpv_gb_ass_overlay(
-                layout.lines,
-                controls_visible=controls_visible,
-                controls_margin_ratio=controls_margin,
-                res_x=GB_DEFAULT_RES_X,
-                res_y=GB_DEFAULT_RES_Y,
+                layout,
+                frame_box=frame_box,
+                res_x=res_x,
+                res_y=res_y,
             )
-            if layout.lines
+            if not layout.is_empty
             else ""
         )
         self._last_ass_overlay = ass_payload
+        self._overlay_resolution = (res_x, res_y)
         playback_active = self._snapshot.state in {
             PlaybackState.LOADING,
             PlaybackState.PLAYING,
             PlaybackState.PAUSED,
             PlaybackState.ENDED,
         }
-        dispatch_key = (ass_payload, playback_active, self._snapshot.media_path)
+        dispatch_key = (ass_payload, res_x, res_y, playback_active, self._snapshot.media_path)
         if dispatch_key != self._last_overlay_dispatch_key:
             self._last_overlay_dispatch_key = dispatch_key
             self.subtitle_overlay_changed.emit(ass_payload)
@@ -737,7 +933,9 @@ class SubtitlePlayerPanel(QWidget):
         )
 
     def shutdown(self) -> None:
-        """Cleanly tear down the floating immersive bar overlay."""
+        """Cleanly tear down the floating immersive bar overlay and clear cached frame geometry."""
+        self._video_frame_geometry = None
+        self._video_surface.set_video_frame_geometry(None)
         self._immersive_bar.shutdown()
 
     # ------------------------------------------------------------------

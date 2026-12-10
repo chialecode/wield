@@ -246,7 +246,7 @@ class TranscriptToken:
 
 @dataclass(frozen=True, slots=True)
 class TranscriptSegment:
-    """Single timestamped subtitle/transcript segment with optional token timings."""
+    """Single timestamped subtitle/transcript segment with optional token timings and bilingual translation."""
 
     index: int
     start_ms: int
@@ -254,9 +254,11 @@ class TranscriptSegment:
     text: str
     confidence: float | None = None
     tokens: tuple[TranscriptToken, ...] = ()
+    translated_text: str = ""
+    language: str = ""
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "index": self.index,
             "start_ms": self.start_ms,
             "end_ms": self.end_ms,
@@ -264,6 +266,11 @@ class TranscriptSegment:
             "confidence": self.confidence,
             "tokens": [token.to_dict() for token in self.tokens],
         }
+        if self.translated_text:
+            payload["translated_text"] = self.translated_text
+        if self.language:
+            payload["language"] = self.language
+        return payload
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, object]) -> TranscriptSegment:
@@ -275,6 +282,8 @@ class TranscriptSegment:
                     parsed_tokens.append(item)
                 elif isinstance(item, Mapping):
                     parsed_tokens.append(TranscriptToken.from_dict(item))
+        raw_translated = payload.get("translated_text")
+        raw_language = payload.get("language")
         return cls(
             index=_coerce_int(payload.get("index"), 0),
             start_ms=_coerce_int(payload.get("start_ms"), 0),
@@ -282,6 +291,8 @@ class TranscriptSegment:
             text=str(payload.get("text", "")),
             confidence=_coerce_optional_float(payload.get("confidence")),
             tokens=tuple(parsed_tokens),
+            translated_text="" if raw_translated is None else str(raw_translated),
+            language="" if raw_language is None else str(raw_language),
         )
 
 

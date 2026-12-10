@@ -182,7 +182,32 @@ def test_media_and_transcript_dtos_json_roundtrip() -> None:
         confidence=0.96,
         tokens=(token_a, token_b),
     )
-    assert TranscriptSegment.from_dict(_json_roundtrip(seg.to_dict())) == seg
+    seg_dict = seg.to_dict()
+    assert "translated_text" not in seg_dict
+    assert "language" not in seg_dict
+    assert TranscriptSegment.from_dict(_json_roundtrip(seg_dict)) == seg
+
+    bilingual_seg = TranscriptSegment(
+        index=1,
+        start_ms=1000,
+        end_ms=4200,
+        text="今日はいい天気ですね。",
+        confidence=0.98,
+        translated_text="今天的天气真不错呢。",
+        language="ja",
+    )
+    bilingual_dict = _json_roundtrip(bilingual_seg.to_dict())
+    assert bilingual_dict["translated_text"] == "今天的天气真不错呢。"
+    assert bilingual_dict["language"] == "ja"
+    assert TranscriptSegment.from_dict(bilingual_dict) == bilingual_seg
+
+    # Backward-compatible decoding when legacy payloads omit or null-fill optional bilingual fields.
+    legacy_seg_payload = dict(bilingual_dict)
+    legacy_seg_payload["translated_text"] = None
+    legacy_seg_payload.pop("language", None)
+    restored_legacy_seg = TranscriptSegment.from_dict(legacy_seg_payload)
+    assert restored_legacy_seg.translated_text == ""
+    assert restored_legacy_seg.language == ""
 
     doc = TranscriptDocument(
         media_key=entry.media_key,

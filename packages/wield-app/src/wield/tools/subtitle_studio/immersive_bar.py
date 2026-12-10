@@ -9,8 +9,8 @@ bottom dock bar:
   and mute/volume (converging cleanly down to 320px viewports with zero overlap or overflow).
 - Smart auto-hide while playing (~2.4s inactivity) woken by native `mpv` `mouse-pos` pointer
   tracking, Qt hover/motion, or playback shortcuts; stays visible while paused, hovered,
-  scrubbing, or while the speed popup is open; emits `controls_visibility_changed(bool)` so
-  GY/T video subtitles lift dynamically above the bar.
+  scrubbing, or while the speed popup is open; emits `controls_visibility_changed(bool)` for
+  optional host observers (GY/T video subtitles stay strictly frame-anchored without shifting).
 - Real desktop mode uses an owned frameless translucent `Qt.Tool` window (`WA_ShowWithoutActivating`)
   so DWM composites it cleanly above `mpv --wid`'s native child `HWND` with zero airspace clipping;
   offscreen/quiet mode embeds as a positioned child widget for deterministic headless GUI tests.

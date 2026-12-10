@@ -31,12 +31,14 @@ from wield.media.mpv_backend import (
     build_mpv_ipc_address,
     encode_ipc_command,
     is_valid_native_window,
+    parse_osd_dimensions,
 )
 from wield.media.player_protocol import (
     MediaPlayerBackend,
     MediaPlayerError,
     MediaProbeError,
     MockMediaPlayerBackend,
+    VideoFrameGeometry,
     build_ffmpeg_pcm_command,
     build_ffprobe_command,
     iter_pcm_f32le_chunks,
@@ -548,6 +550,122 @@ def test_mpv_subprocess_player_osd_subtitle_overlay_dedup_and_mouse_pos_listener
         )
         assert pointer_events == [True, False]
         assert snapshots == []
+
+        # 4. `osd-dimensions` notifies frame geometry listeners without emitting spurious PlaybackSnapshot,
+        #    deduplicates identical tuples, and resets cleanly on load_file() / stop().
+        frame_events: list[VideoFrameGeometry | None] = []
+        unsub_geom = player.add_frame_geometry_listener(frame_events.append)
+        try:
+            snapshots.clear()
+            transport.feed_message(
+                {
+                    "event": "property-change",
+                    "name": "osd-dimensions",
+                    "data": {"w": 1920, "h": 1320, "ml": 0, "mr": 0, "mt": 120, "mb": 120},
+                }
+            )
+            # Duplicate identical tuple is suppressed.
+            transport.feed_message(
+                {
+                    "event": "property-change",
+                    "name": "osd-dimensions",
+                    "data": {"w": 1920, "h": 1320, "ml": 0, "mr": 0, "mt": 120, "mb": 120},
+                }
+            )
+            expected_letterbox = VideoFrameGeometry(
+                osd_width=1920,
+                osd_height=1320,
+                margin_left=0,
+                margin_right=0,
+                margin_top=120,
+                margin_bottom=120,
+            )
+            assert expected_letterbox.is_valid is True
+            assert expected_letterbox.as_frame_box() == (0, 120, 1920, 1080)
+            assert frame_events == [expected_letterbox]
+            assert player.frame_geometry == expected_letterbox
+            assert snapshots == []
+
+            # Switching to another same-aspect file via load_file() clears cached geometry, and `file-loaded`
+            # explicitly queries `get_property osd-dimensions` so `--keep-open=yes` recovers active framing!
+            transport.sent_commands.clear()
+            player.load_file(tmp_path / "another_clip.mp4", autoplay=False)
+            assert player.frame_geometry is None
+            assert frame_events[-1] is None
+            transport.sent_commands.clear()
+            transport.feed_message({"event": "file-loaded"})
+            osd_queries = [c for c in transport.sent_commands if c.get("command") == ["get_property", "osd-dimensions"]]
+            assert len(osd_queries) == 1
+            query_req_id = osd_queries[0]["request_id"]
+            assert isinstance(query_req_id, int)
+            snapshots.clear()
+            transport.feed_message(
+                {
+                    "request_id": query_req_id,
+                    "error": "success",
+                    "data": {"w": 1920, "h": 1320, "ml": 0, "mr": 0, "mt": 120, "mb": 120},
+                }
+            )
+            assert player.frame_geometry == expected_letterbox
+            assert frame_events[-1] == expected_letterbox
+            assert snapshots == []
+
+            # Audio-only / `--vo=null` returning "property unavailable" for a tracked osd-dimensions query
+            # MUST stay silent (no error_message pollution, no spurious PlaybackSnapshot).
+            player.load_file(tmp_path / "audio_only.m4a", autoplay=False)
+            transport.sent_commands.clear()
+            transport.feed_message({"event": "video-reconfig"})
+            reconfig_queries = [
+                c for c in transport.sent_commands if c.get("command") == ["get_property", "osd-dimensions"]
+            ]
+            assert len(reconfig_queries) == 1
+            unavail_req_id = reconfig_queries[0]["request_id"]
+            assert isinstance(unavail_req_id, int)
+            snapshots.clear()
+            transport.feed_message({"request_id": unavail_req_id, "error": "property unavailable"})
+            assert player.snapshot.error_message == ""
+            assert player.frame_geometry is None
+            assert snapshots == []
+
+            # Pillarboxed 4:3 frame geometry update.
+            transport.feed_message(
+                {
+                    "event": "property-change",
+                    "name": "osd-dimensions",
+                    "data": {"w": 1920, "h": 1080, "ml": 240, "mr": 240, "mt": 0, "mb": 0},
+                }
+            )
+            expected_pillar = VideoFrameGeometry(1920, 1080, 240, 240, 0, 0)
+            assert expected_pillar.as_frame_box() == (240, 0, 1440, 1080)
+            assert frame_events[-1] == expected_pillar
+
+            # stop() resets cached frame geometry and emits None.
+            player.stop()
+            assert player.frame_geometry is None
+            assert frame_events[-1] is None
+
+            # close() also notifies None when frame geometry was active.
+            transport.feed_message(
+                {
+                    "event": "property-change",
+                    "name": "osd-dimensions",
+                    "data": {"w": 1920, "h": 1080, "ml": 240, "mr": 240, "mt": 0, "mb": 0},
+                }
+            )
+            assert player.frame_geometry == expected_pillar
+            player.close()
+            assert player.frame_geometry is None
+            assert frame_events[-1] is None
+
+            # Parser rejects zero, invalid, or overflowing margins cleanly.
+            assert parse_osd_dimensions(None) is None
+            assert parse_osd_dimensions({"w": 0, "h": 0, "ml": 0, "mr": 0, "mt": 0, "mb": 0}) is None
+            assert parse_osd_dimensions({"w": 1920, "h": 1080, "ml": 1000, "mr": 1000}) is None
+            assert parse_osd_dimensions({"w": True, "h": 1080}) is None
+            clamped_pan = parse_osd_dimensions({"w": 1920, "h": 1080, "ml": -40, "mr": -40, "mt": 0, "mb": 0})
+            assert clamped_pan == VideoFrameGeometry(1920, 1080, 0, 0, 0, 0)
+        finally:
+            unsub_geom()
     finally:
         unsub_ptr()
         unsub_snap()
@@ -753,6 +871,19 @@ def test_mock_media_player_backend_deterministic_state_and_listeners(tmp_path: P
     mock.load_subtitle(tmp_path / "demo.srt")
     assert mock.loaded_subtitles == [tmp_path / "demo.srt"]
 
+    geom_seen: list[VideoFrameGeometry | None] = []
+    unsub_geom = mock.add_frame_geometry_listener(geom_seen.append)
+    box_geom = VideoFrameGeometry(1920, 1320, 0, 0, 120, 120)
+    mock.simulate_frame_geometry(box_geom)
+    mock.simulate_frame_geometry(box_geom)  # deduped
+    assert geom_seen == [box_geom]
+    assert mock.frame_geometry == box_geom
+    mock.stop()
+    assert mock.frame_geometry is None
+    assert geom_seen == [box_geom, None]
+    unsub_geom()
+
+    mock.load_file(tmp_path / "demo.mp4", autoplay=True)
     mock.simulate_eof()
     assert mock.snapshot.state == PlaybackState.ENDED
     mock.simulate_error("decode error")

@@ -15,7 +15,7 @@ from wield.core.config import ConfigManager, WieldConfig
 from wield.core.glossary_store import GlossaryStore
 from wield.core.media_store import LibraryRoot, MediaStore
 from wield.core.paths import WieldPaths
-from wield.media.player_protocol import MediaPlayerBackend
+from wield.media.player_protocol import MediaPlayerBackend, VideoFrameGeometry
 from wield.sdk.media_types import (
     MediaFileEntry,
     PlaybackSnapshot,
@@ -533,6 +533,7 @@ class _ControllerSignalBridge(QObject):
     asr_options_changed = Signal(str, str)  # (effective_language, prompt)
     glossary_bindings_changed = Signal()
     pointer_activity = Signal(bool)
+    frame_geometry_changed = Signal(object)  # VideoFrameGeometry | None
     error_occurred = Signal(str)
 
 
@@ -595,6 +596,7 @@ class SubtitleStudioModule(QObject):
         )
         self._right_sidebar = SubtitleRightSidebar(theme=theme)
         self._unsubscribe_pointer: Callable[[], None] = lambda: None
+        self._unsubscribe_frame_geometry: Callable[[], None] = lambda: None
 
         self._shortcut_filter = SubtitleShortcutFilter(
             self._player_panel,
@@ -662,6 +664,9 @@ class SubtitleStudioModule(QObject):
         self._controller.add_glossary_bindings_listener(self._bridge.glossary_bindings_changed.emit)
         self._controller.add_error_listener(self._bridge.error_occurred.emit)
         self._unsubscribe_pointer = self._controller.add_player_pointer_listener(self._bridge.pointer_activity.emit)
+        self._unsubscribe_frame_geometry = self._controller.player.add_frame_geometry_listener(
+            self._bridge.frame_geometry_changed.emit
+        )
 
         self._bridge.roots_changed.connect(self._on_roots_changed)
         self._bridge.library_changed.connect(self._on_library_changed)
@@ -672,7 +677,12 @@ class SubtitleStudioModule(QObject):
         self._bridge.asr_options_changed.connect(self._on_asr_options_changed)
         self._bridge.glossary_bindings_changed.connect(self.refresh_glossaries)
         self._bridge.pointer_activity.connect(self._on_pointer_activity)
+        self._bridge.frame_geometry_changed.connect(self._on_frame_geometry_changed)
         self._bridge.error_occurred.connect(self._on_error_occurred)
+
+        initial_geom = getattr(self._controller.player, "frame_geometry", None)
+        if isinstance(initial_geom, VideoFrameGeometry):
+            self._player_panel.set_video_frame_geometry(initial_geom)
 
     def _wire_ui_actions(self) -> None:
         # Left sidebar -> controller
@@ -693,7 +703,7 @@ class SubtitleStudioModule(QObject):
         self._player_panel.step_ms_requested.connect(self._controller.step_ms)
         self._player_panel.step_subtitle_requested.connect(self._controller.step_subtitle)
         self._player_panel.step_speed_requested.connect(self._controller.step_speed)
-        self._player_panel.subtitle_overlay_changed.connect(self._controller.set_video_subtitle_overlay)
+        self._player_panel.subtitle_overlay_changed.connect(self._on_subtitle_overlay_changed)
 
         # Bilibili-style immersive overlay player bar -> controller
         bar = self._player_panel.immersive_bar
@@ -972,6 +982,14 @@ class SubtitleStudioModule(QObject):
     def _on_pointer_activity(self, hover: bool) -> None:
         self._player_panel.immersive_bar.notify_pointer_activity(hover=hover)
 
+    def _on_frame_geometry_changed(self, geom_obj: object) -> None:
+        geom = geom_obj if isinstance(geom_obj, VideoFrameGeometry) else None
+        self._player_panel.set_video_frame_geometry(geom)
+
+    def _on_subtitle_overlay_changed(self, ass_data: str) -> None:
+        res_x, res_y = self._player_panel.overlay_resolution
+        self._controller.set_video_subtitle_overlay(ass_data, res_x=res_x, res_y=res_y)
+
     def _on_segment_appended(
         self,
         media_key: str,
@@ -1230,6 +1248,9 @@ class SubtitleStudioModule(QObject):
     def close(self) -> None:
         """Cleanly terminate background directory scanners, SSE listeners, immersive overlay, and owned player."""
         self._unsubscribe_pointer()
+        self._unsubscribe_pointer = lambda: None
+        self._unsubscribe_frame_geometry()
+        self._unsubscribe_frame_geometry = lambda: None
         self._player_panel.shutdown()
         self._left_sidebar.shutdown()
         self._right_sidebar.shutdown()

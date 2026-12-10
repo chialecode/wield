@@ -8,7 +8,7 @@ processes (`shell=False`, `CREATE_NO_WINDOW` on Windows, `encoding="utf-8", erro
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from fractions import Fraction
 import json
 import math
@@ -21,8 +21,45 @@ from typing import Protocol, runtime_checkable
 
 from wield.sdk.media_types import MediaProbeInfo, PlaybackSnapshot, PlaybackState
 
+
+@dataclass(frozen=True, slots=True)
+class VideoFrameGeometry:
+    """Active video frame rectangle inside `mpv`'s OSD coordinate space (`osd-dimensions`)."""
+
+    osd_width: int
+    osd_height: int
+    margin_left: int = 0
+    margin_right: int = 0
+    margin_top: int = 0
+    margin_bottom: int = 0
+
+    @property
+    def frame_x(self) -> int:
+        return max(0, int(self.margin_left))
+
+    @property
+    def frame_y(self) -> int:
+        return max(0, int(self.margin_top))
+
+    @property
+    def frame_width(self) -> int:
+        return max(0, int(self.osd_width) - max(0, int(self.margin_left)) - max(0, int(self.margin_right)))
+
+    @property
+    def frame_height(self) -> int:
+        return max(0, int(self.osd_height) - max(0, int(self.margin_top)) - max(0, int(self.margin_bottom)))
+
+    @property
+    def is_valid(self) -> bool:
+        return int(self.osd_width) > 0 and int(self.osd_height) > 0 and self.frame_width > 0 and self.frame_height > 0
+
+    def as_frame_box(self) -> tuple[int, int, int, int]:
+        return (self.frame_x, self.frame_y, self.frame_width, self.frame_height)
+
+
 PlaybackSnapshotCallback = Callable[[PlaybackSnapshot], None]
 PointerActivityCallback = Callable[[bool], None]
+FrameGeometryCallback = Callable[[VideoFrameGeometry | None], None]
 
 MIN_PLAYBACK_SPEED = 0.1
 MAX_PLAYBACK_SPEED = 8.0
@@ -413,6 +450,8 @@ class MediaPlayerBackend(Protocol):
 
     def add_listener(self, callback: PlaybackSnapshotCallback) -> Callable[[], None]: ...
 
+    def add_frame_geometry_listener(self, callback: FrameGeometryCallback) -> Callable[[], None]: ...
+
     def start(self, wid: int | None = None) -> None: ...
 
     def load_file(self, path: Path, *, autoplay: bool = True) -> None: ...
@@ -457,11 +496,18 @@ class MockMediaPlayerBackend:
         self._running = False
         self._listeners: list[PlaybackSnapshotCallback] = []
         self._pointer_listeners: list[PointerActivityCallback] = []
+        self._frame_geometry_listeners: list[FrameGeometryCallback] = []
+        self._frame_geometry: VideoFrameGeometry | None = None
         self.started_wid: int | None = None
         self.loaded_subtitles: list[Path] = []
         self.last_subtitle_overlay: str = ""
+        self.last_subtitle_overlay_res: tuple[int, int] = (1920, 1080)
         self.subtitle_overlays: list[str] = []
         self.commands: list[tuple[object, ...]] = []
+
+    @property
+    def frame_geometry(self) -> VideoFrameGeometry | None:
+        return self._frame_geometry
 
     @property
     def snapshot(self) -> PlaybackSnapshot:
@@ -495,6 +541,10 @@ class MockMediaPlayerBackend:
         if not self._running:
             self.start(self.started_wid)
         self.commands.append(("load_file", str(path), autoplay))
+        if self._frame_geometry is not None:
+            self._frame_geometry = None
+            for cb in list(self._frame_geometry_listeners):
+                cb(None)
         probe = self._probe_results.get(str(path)) or self._probe_results.get(path.name)
         duration = probe.duration_ms if probe is not None else self._default_duration_ms
         next_state = PlaybackState.PLAYING if autoplay else PlaybackState.PAUSED
@@ -562,6 +612,7 @@ class MockMediaPlayerBackend:
 
     def set_subtitle_overlay(self, ass_data: str, *, res_x: int = 1920, res_y: int = 1080) -> None:
         self.last_subtitle_overlay = ass_data
+        self.last_subtitle_overlay_res = (int(res_x), int(res_y))
         self.subtitle_overlays.append(ass_data)
         self.commands.append(("set_subtitle_overlay", ass_data, res_x, res_y))
 
@@ -578,9 +629,30 @@ class MockMediaPlayerBackend:
         for cb in list(self._pointer_listeners):
             cb(bool(hover))
 
+    def add_frame_geometry_listener(self, callback: FrameGeometryCallback) -> Callable[[], None]:
+        self._frame_geometry_listeners.append(callback)
+
+        def _unsubscribe() -> None:
+            if callback in self._frame_geometry_listeners:
+                self._frame_geometry_listeners.remove(callback)
+
+        return _unsubscribe
+
+    def simulate_frame_geometry(self, geometry: VideoFrameGeometry | None) -> None:
+        normalized = geometry if (geometry is not None and geometry.is_valid) else None
+        if normalized == self._frame_geometry:
+            return
+        self._frame_geometry = normalized
+        for cb in list(self._frame_geometry_listeners):
+            cb(normalized)
+
     def stop(self) -> None:
         self.commands.append(("stop",))
         self.last_subtitle_overlay = ""
+        if self._frame_geometry is not None:
+            self._frame_geometry = None
+            for cb in list(self._frame_geometry_listeners):
+                cb(None)
         self._emit(
             replace(
                 self._snapshot,
@@ -596,6 +668,7 @@ class MockMediaPlayerBackend:
         self.commands.append(("close",))
         self._running = False
         self.last_subtitle_overlay = ""
+        self._frame_geometry = None
         self._emit(
             replace(
                 self._snapshot,
@@ -644,6 +717,7 @@ class MockMediaPlayerBackend:
 
 
 __all__ = [
+    "FrameGeometryCallback",
     "MAX_PLAYBACK_SPEED",
     "MAX_VOLUME",
     "MIN_PLAYBACK_SPEED",
@@ -654,6 +728,7 @@ __all__ = [
     "MockMediaPlayerBackend",
     "PlaybackSnapshotCallback",
     "PointerActivityCallback",
+    "VideoFrameGeometry",
     "build_ffmpeg_pcm_command",
     "build_ffprobe_command",
     "extract_pcm_f32le",
