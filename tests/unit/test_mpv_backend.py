@@ -586,18 +586,46 @@ def test_mpv_subprocess_player_osd_subtitle_overlay_dedup_and_mouse_pos_listener
             assert player.frame_geometry == expected_letterbox
             assert snapshots == []
 
-            # Switching files via load_file() clears cached geometry so identical dims on the next file re-deliver.
+            # Switching to another same-aspect file via load_file() clears cached geometry, and `file-loaded`
+            # explicitly queries `get_property osd-dimensions` so `--keep-open=yes` recovers active framing!
+            transport.sent_commands.clear()
             player.load_file(tmp_path / "another_clip.mp4", autoplay=False)
             assert player.frame_geometry is None
             assert frame_events[-1] is None
+            transport.sent_commands.clear()
+            transport.feed_message({"event": "file-loaded"})
+            osd_queries = [c for c in transport.sent_commands if c.get("command") == ["get_property", "osd-dimensions"]]
+            assert len(osd_queries) == 1
+            query_req_id = osd_queries[0]["request_id"]
+            assert isinstance(query_req_id, int)
+            snapshots.clear()
             transport.feed_message(
                 {
-                    "event": "property-change",
-                    "name": "osd-dimensions",
+                    "request_id": query_req_id,
+                    "error": "success",
                     "data": {"w": 1920, "h": 1320, "ml": 0, "mr": 0, "mt": 120, "mb": 120},
                 }
             )
+            assert player.frame_geometry == expected_letterbox
             assert frame_events[-1] == expected_letterbox
+            assert snapshots == []
+
+            # Audio-only / `--vo=null` returning "property unavailable" for a tracked osd-dimensions query
+            # MUST stay silent (no error_message pollution, no spurious PlaybackSnapshot).
+            player.load_file(tmp_path / "audio_only.m4a", autoplay=False)
+            transport.sent_commands.clear()
+            transport.feed_message({"event": "video-reconfig"})
+            reconfig_queries = [
+                c for c in transport.sent_commands if c.get("command") == ["get_property", "osd-dimensions"]
+            ]
+            assert len(reconfig_queries) == 1
+            unavail_req_id = reconfig_queries[0]["request_id"]
+            assert isinstance(unavail_req_id, int)
+            snapshots.clear()
+            transport.feed_message({"request_id": unavail_req_id, "error": "property unavailable"})
+            assert player.snapshot.error_message == ""
+            assert player.frame_geometry is None
+            assert snapshots == []
 
             # Pillarboxed 4:3 frame geometry update.
             transport.feed_message(
@@ -613,6 +641,19 @@ def test_mpv_subprocess_player_osd_subtitle_overlay_dedup_and_mouse_pos_listener
 
             # stop() resets cached frame geometry and emits None.
             player.stop()
+            assert player.frame_geometry is None
+            assert frame_events[-1] is None
+
+            # close() also notifies None when frame geometry was active.
+            transport.feed_message(
+                {
+                    "event": "property-change",
+                    "name": "osd-dimensions",
+                    "data": {"w": 1920, "h": 1080, "ml": 240, "mr": 240, "mt": 0, "mb": 0},
+                }
+            )
+            assert player.frame_geometry == expected_pillar
+            player.close()
             assert player.frame_geometry is None
             assert frame_events[-1] is None
 

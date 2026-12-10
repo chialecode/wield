@@ -1337,6 +1337,7 @@ class MpvSubprocessPlayer:
         self._last_pointer_hover: bool | None = None
         self._last_mouse_xy: tuple[int, int] | None = None
         self._last_frame_geometry: VideoFrameGeometry | None = None
+        self._osd_dims_request_ids: set[int] = set()
         self._last_overlay_payload: tuple[str, int, int] | None = None
         self._process: ManagedProcess | None = None
         self._transport: MpvIpcTransport | None = None
@@ -1452,15 +1453,45 @@ class MpvSubprocessPlayer:
         transport.send_line(frame)
         return req_id
 
+    def _query_osd_dimensions(self) -> None:
+        """Query `osd-dimensions` explicitly so same-aspect file switches recover active frame anchoring."""
+        with self._lock:
+            transport = self._transport
+            if transport is None:
+                return
+            self._request_counter += 1
+            req_id = self._request_counter
+            if len(self._osd_dims_request_ids) >= 64:
+                self._osd_dims_request_ids.clear()
+            self._osd_dims_request_ids.add(req_id)
+        frame = encode_ipc_command(["get_property", "osd-dimensions"], request_id=req_id)
+        try:
+            transport.send_line(frame)
+        except MediaPlayerError:
+            with self._lock:
+                self._osd_dims_request_ids.discard(req_id)
+
     def _handle_ipc_message(self, message: dict[str, object]) -> None:
         pending_seek: tuple[int, bool] | None = None
         pointer_notify: bool | None = None
         frame_geom_changed = False
         frame_geom_value: VideoFrameGeometry | None = None
+        query_osd_dims = False
         with self._lock:
             event = message.get("event")
+            req_id_raw = message.get("request_id")
+            req_id = req_id_raw if isinstance(req_id_raw, int) and not isinstance(req_id_raw, bool) else None
             prop_name = str(message.get("name", "")) if event == "property-change" else ""
-            if event == "property-change" and prop_name == "mouse-pos":
+            if "event" not in message and req_id is not None and req_id in self._osd_dims_request_ids:
+                self._osd_dims_request_ids.discard(req_id)
+                if str(message.get("error", "")) == "success":
+                    parsed_geom = parse_osd_dimensions(message.get("data"))
+                    if parsed_geom != self._last_frame_geometry:
+                        self._last_frame_geometry = parsed_geom
+                        frame_geom_changed = True
+                        frame_geom_value = parsed_geom
+                updated = None
+            elif event == "property-change" and prop_name == "mouse-pos":
                 raw_pos = message.get("data")
                 if isinstance(raw_pos, Mapping):
                     hover = bool(raw_pos.get("hover", False))
@@ -1487,10 +1518,14 @@ class MpvSubprocessPlayer:
                     frame_geom_value = parsed_geom
                 updated = None
             else:
-                if event == "file-loaded" and self._pending_seek is not None:
-                    pending_seek = self._pending_seek
-                    self._pending_seek = None
-                    self._state.arm_seek_guard(pending_seek[0], deferred=False)
+                if event == "file-loaded":
+                    query_osd_dims = self._transport is not None
+                    if self._pending_seek is not None:
+                        pending_seek = self._pending_seek
+                        self._pending_seek = None
+                        self._state.arm_seek_guard(pending_seek[0], deferred=False)
+                elif event == "video-reconfig" and self._last_frame_geometry is None:
+                    query_osd_dims = self._transport is not None
                 elif event == "end-file" and str(message.get("reason", "")).lower() in {"stop", "error"}:
                     self._pending_seek = None
                 updated = self._state.apply_message(message)
@@ -1498,6 +1533,8 @@ class MpvSubprocessPlayer:
             self._notify_pointer(pointer_notify)
         if frame_geom_changed:
             self._notify_frame_geometry(frame_geom_value)
+        if query_osd_dims:
+            self._query_osd_dimensions()
         if pending_seek is not None:
             target_ms, exact = pending_seek
             seconds = round(target_ms / 1000.0, 6)
@@ -1566,6 +1603,7 @@ class MpvSubprocessPlayer:
             self._last_pointer_hover = None
             self._last_mouse_xy = None
             self._last_frame_geometry = None
+            self._osd_dims_request_ids.clear()
             snap = self._state.reset()
 
             for prop_id, prop_name in OBSERVED_PROPERTIES:
@@ -1746,7 +1784,12 @@ class MpvSubprocessPlayer:
             self._last_overlay_payload = None
             self._last_pointer_hover = None
             self._last_mouse_xy = None
+            had_frame_geom = self._last_frame_geometry is not None
             self._last_frame_geometry = None
+            self._osd_dims_request_ids.clear()
+
+        if had_frame_geom:
+            self._notify_frame_geometry(None)
 
         if transport is not None:
             if transport.is_connected:

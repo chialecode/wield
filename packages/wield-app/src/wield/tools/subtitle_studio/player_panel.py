@@ -371,8 +371,10 @@ class _NativeVideoSurface(QWidget):
 
         layout = self._gb_layout
         scale = fh / float(GB_DEFAULT_RES_Y)
-        prim_px = max(14, min(58, int(round(layout.font_px_1080p * scale))))
-        sec_px = max(11, min(42, int(round(layout.secondary_font_px_1080p * scale))))
+        prim_px = max(6, min(58, int(round(layout.font_px_1080p * scale))))
+        sec_px = max(5, min(42, int(round(layout.secondary_font_px_1080p * scale))))
+        if layout.is_bilingual:
+            sec_px = min(sec_px, max(5, int(round(prim_px * 0.78))))
 
         prim_font = QFont(layout.primary_font_family)
         prim_font.setPixelSize(prim_px)
@@ -383,7 +385,7 @@ class _NativeVideoSurface(QWidget):
         sec_font.setWeight(QFont.Weight.Medium)
 
         # Keep rendered lines inside the 10% horizontal title-safe zone on narrow/portrait frames.
-        safe_w = max(80.0, fw * (1.0 - 2.0 * GB_HORIZONTAL_SAFE_MARGIN_RATIO))
+        safe_w = max(24.0, fw * (1.0 - 2.0 * GB_HORIZONTAL_SAFE_MARGIN_RATIO))
         h_fit = 1.0
         if layout.lines:
             prim_fm_probe = QFontMetrics(prim_font)
@@ -397,8 +399,33 @@ class _NativeVideoSurface(QWidget):
                 h_fit = min(h_fit, safe_w / float(max_sec_w))
 
         if h_fit < 0.999:
-            prim_px = max(12, int(round(prim_px * h_fit)))
-            sec_px = max(10, int(round(sec_px * h_fit)))
+            prim_px = max(6, int(round(prim_px * h_fit)))
+            sec_px = max(5, int(round(sec_px * h_fit)))
+            if layout.is_bilingual:
+                sec_px = min(sec_px, max(5, int(round(prim_px * 0.78))))
+            prim_font.setPixelSize(prim_px)
+            sec_font.setPixelSize(sec_px)
+
+        # Fine-adjust for integer pixel-size rounding / font hinting so lines fit cleanly inside `frame`.
+        max_fit_w = max(24.0, fw - 4.0)
+        for _ in range(4):
+            prim_over = (
+                bool(layout.lines)
+                and max(QFontMetrics(prim_font).horizontalAdvance(line) for line in layout.lines) > max_fit_w
+            )
+            sec_over = (
+                bool(layout.secondary_lines)
+                and max(QFontMetrics(sec_font).horizontalAdvance(line) for line in layout.secondary_lines) > max_fit_w
+            )
+            if not (prim_over or sec_over):
+                break
+            next_prim = max(6, prim_px - 1) if (prim_over or sec_over) else prim_px
+            next_sec = max(5, sec_px - 1) if (sec_over or layout.is_bilingual) else sec_px
+            if layout.is_bilingual:
+                next_sec = min(next_sec, max(5, int(round(next_prim * 0.78))))
+            if next_prim == prim_px and next_sec == sec_px:
+                break
+            prim_px, sec_px = next_prim, next_sec
             prim_font.setPixelSize(prim_px)
             sec_font.setPixelSize(sec_px)
 
@@ -406,25 +433,25 @@ class _NativeVideoSurface(QWidget):
         sec_fm = QFontMetrics(sec_font)
 
         prim_line_h = prim_fm.height()
-        prim_line_gap = max(2, int(round(prim_px * 0.14)))
+        prim_line_gap = max(1, int(round(prim_px * 0.14)))
         prim_block_h = (
             (prim_line_h * len(layout.lines)) + (prim_line_gap * max(0, len(layout.lines) - 1)) if layout.lines else 0
         )
 
         sec_line_h = sec_fm.height()
-        sec_line_gap = max(2, int(round(sec_px * 0.14)))
+        sec_line_gap = max(1, int(round(sec_px * 0.14)))
         sec_block_h = (
             (sec_line_h * len(layout.secondary_lines)) + (sec_line_gap * max(0, len(layout.secondary_lines) - 1))
             if layout.secondary_lines
             else 0
         )
 
-        inter_gap = max(3, int(round(sec_px * layout.inter_lang_gap_ratio))) if layout.is_bilingual else 0
+        inter_gap = max(2, int(round(sec_px * layout.inter_lang_gap_ratio))) if layout.is_bilingual else 0
         total_h = prim_block_h + inter_gap + sec_block_h
 
         # Strictly frame-anchored bottom-center broadcast safe zone (never shifts with toolbar).
         bottom_y = fy + int(round(fh * (1.0 - layout.bottom_margin_ratio)))
-        top_y = max(fy + 8, bottom_y - total_h)
+        top_y = max(fy + 4, bottom_y - total_h)
 
         shadow_color = QColor(0, 0, 0, 153)
 
@@ -452,7 +479,7 @@ class _NativeVideoSurface(QWidget):
             cur_y = start_y
             for line in lines_to_draw:
                 text_w = fm_obj.horizontalAdvance(line)
-                x = max(float(fx + 8), fx + (fw - text_w) / 2.0)
+                x = fx + (fw - text_w) / 2.0
                 baseline_y = float(cur_y + fm_obj.ascent())
 
                 path = QPainterPath()
@@ -467,36 +494,41 @@ class _NativeVideoSurface(QWidget):
                 painter.fillPath(path, fill_color)
                 cur_y += line_h + line_gap
 
-        if layout.lines:
-            _paint_lines(
-                layout.lines,
-                top_y,
-                prim_font,
-                prim_fm,
-                prim_line_h,
-                prim_line_gap,
-                max(1.8, min(4.8, prim_px * 0.09)),
-                238,
-                GB_PRIMARY_FILL_RGB,
-                1.4,
-                1.4,
-            )
+        painter.save()
+        painter.setClipRect(frame)
+        try:
+            if layout.lines:
+                _paint_lines(
+                    layout.lines,
+                    top_y,
+                    prim_font,
+                    prim_fm,
+                    prim_line_h,
+                    prim_line_gap,
+                    max(1.0, min(4.8, prim_px * 0.09)),
+                    238,
+                    GB_PRIMARY_FILL_RGB,
+                    max(0.6, min(1.4, prim_px * 0.03)),
+                    max(0.6, min(1.4, prim_px * 0.03)),
+                )
 
-        if layout.secondary_lines:
-            sec_top_y = top_y + (prim_block_h + inter_gap if layout.is_bilingual else 0)
-            _paint_lines(
-                layout.secondary_lines,
-                sec_top_y,
-                sec_font,
-                sec_fm,
-                sec_line_h,
-                sec_line_gap,
-                max(1.5, min(3.8, sec_px * 0.085)),
-                232,
-                GB_SECONDARY_FILL_RGB,
-                1.2,
-                1.2,
-            )
+            if layout.secondary_lines:
+                sec_top_y = top_y + (prim_block_h + inter_gap if layout.is_bilingual else 0)
+                _paint_lines(
+                    layout.secondary_lines,
+                    sec_top_y,
+                    sec_font,
+                    sec_fm,
+                    sec_line_h,
+                    sec_line_gap,
+                    max(0.8, min(3.8, sec_px * 0.085)),
+                    232,
+                    GB_SECONDARY_FILL_RGB,
+                    max(0.5, min(1.2, sec_px * 0.03)),
+                    max(0.5, min(1.2, sec_px * 0.03)),
+                )
+        finally:
+            painter.restore()
 
         painter.end()
 

@@ -324,6 +324,7 @@ def test_gb_broadcast_subtitle_fixed_frame_anchoring_single_and_bilingual_engine
     y_1080 = int(round(1080 * (1.0 - GB_BOTTOM_MARGIN_RATIO)))
     assert y_1080 == 1015
     assert rf"\pos(960,{y_1080})" in ass_hidden
+    assert r"\clip(" not in ass_hidden
 
     # 8. Active video frame anchoring (letterbox & pillarbox): stays strictly inside active frame, never in black bars!
     letterbox_ass = build_mpv_gb_ass_overlay(
@@ -334,6 +335,7 @@ def test_gb_broadcast_subtitle_fixed_frame_anchoring_single_and_bilingual_engine
     )
     expected_lb_y = 120 + int(round(1080 * (1.0 - GB_BOTTOM_MARGIN_RATIO)))  # 1135 (inside 120..1200, not 1200..1320!)
     assert rf"\pos(960,{expected_lb_y})" in letterbox_ass
+    assert r"\clip(0,120,1920,1200)" in letterbox_ass
     assert r"\fs54" in letterbox_ass
 
     scaled_lb_ass = build_mpv_gb_ass_overlay(
@@ -435,6 +437,41 @@ def test_gb_broadcast_subtitle_fixed_frame_anchoring_single_and_bilingual_engine
     assert m_p2 is not None and m_s2 is not None
     # With 2 secondary lines, primary sits noticeably higher above secondary than 1-line secondary!
     assert (int(m_s2.group(2)) - int(m_p2.group(2))) > (int(m_sec.group(2)) - int(m_prim.group(2)))
+
+    # 12. Real desktop Main Dock letterbox (610x343) preserves GB ~75% bilingual ratio; 9:16 pillarbox in
+    # 960x540 shrinks cleanly inside active width and emits libass `\clip(...)` to prevent black-bar spillover!
+    fs_re = re.compile(r"\\fs(\d+)")
+    dock_lb_ass = build_mpv_gb_ass_overlay(
+        long_zh_bilingual,
+        frame_box=VideoFrameBox(0, 168, 610, 343),
+        res_x=610,
+        res_y=680,
+    )
+    dock_prim_ev, dock_sec_ev = dock_lb_ass.split("\n")
+    m_dfs_p = fs_re.search(dock_prim_ev)
+    m_dfs_s = fs_re.search(dock_sec_ev)
+    assert m_dfs_p is not None and m_dfs_s is not None
+    dock_ratio = int(m_dfs_s.group(1)) / float(int(m_dfs_p.group(1)))
+    assert 0.70 <= dock_ratio <= 0.78, f"Expected GB ~75% bilingual ratio on 610x343, got {dock_ratio:.3f}"
+    assert r"\clip(0,168,610,511)" in dock_prim_ev and r"\clip(0,168,610,511)" in dock_sec_ev
+
+    portrait_ass = build_mpv_gb_ass_overlay(
+        long_zh_bilingual,
+        frame_box=VideoFrameBox(328, 0, 304, 540),
+        res_x=960,
+        res_y=540,
+    )
+    port_prim_ev, port_sec_ev = portrait_ass.split("\n")
+    m_pfs_p = fs_re.search(port_prim_ev)
+    m_pfs_s = fs_re.search(port_sec_ev)
+    assert m_pfs_p is not None and m_pfs_s is not None
+    assert r"\clip(328,0,632,540)" in port_prim_ev and r"\clip(328,0,632,540)" in port_sec_ev
+    from wield.tools.subtitle_studio.gb_subtitle import text_visual_width
+
+    max_prim_em = max(text_visual_width(line) for line in long_zh_bilingual.lines)
+    max_sec_em = max(text_visual_width(line) for line in long_zh_bilingual.secondary_lines)
+    assert int(m_pfs_p.group(1)) * max_prim_em <= 304
+    assert int(m_pfs_s.group(1)) * max_sec_em <= 304
 
 
 def test_formatting_speed_stepping_and_segment_binary_search() -> None:
@@ -3490,6 +3527,40 @@ def test_frame_anchored_osd_dimensions_and_bilingual_rendering_in_mpv_and_qt(qap
         assert _count_bright_pixels(int(h * 0.65), bot_bar_start) > 40, (
             "Expected visible painted GB bilingual subtitle pixels in active video frame lower safe zone"
         )
+
+        # 4b. Narrow pillarbox Qt pixel audit (9:16 in 640x360 & 4:3 in 320x220 with 2+1 bilingual):
+        # ZERO painted pixels may spill into left/right black bars!
+        dense_bilingual_seg = TranscriptSegment(
+            index=2,
+            start_ms=1_000,
+            end_ms=5_000,
+            text="今日はこのライブのオープニングからアンコールまで全部一緒に振り返っていきましょうね。",
+            translated_text="今天我们一起完整回顾这场演唱会，从开场曲到安可都精彩纷呈。",
+            language="ja",
+        )
+        module.main_widget.set_active_caption(dense_bilingual_seg)
+        for surf_w, surf_h, ml, mr in ((640, 360, 219, 218), (320, 220, 40, 40)):
+            module.main_widget.set_video_frame_geometry(VideoFrameGeometry(surf_w, surf_h, ml, mr, 0, 0))
+            surface.resize(surf_w, surf_h)
+            qapp.processEvents()
+            p_img = surface.grab().toImage()
+            pw, ph = p_img.width(), p_img.height()
+            frame_left = ml
+            frame_right = surf_w - mr
+            outside_bright = 0
+            inside_bright = 0
+            for yy in range(ph):
+                for xx in range(pw):
+                    c = p_img.pixelColor(xx, yy)
+                    if c.red() >= 160 and c.green() >= 160 and c.blue() >= 160:
+                        if xx < frame_left or xx >= frame_right:
+                            outside_bright += 1
+                        else:
+                            inside_bright += 1
+            assert outside_bright == 0, (
+                f"Pillarbox {surf_w}x{surf_h} (ml={ml}, mr={mr}) leaked {outside_bright} bright pixels into black bars"
+            )
+            assert inside_bright > 20, f"Expected visible bilingual pixels inside {surf_w}x{surf_h} active frame"
 
         # 5. Closing module unsubscribes frame geometry listener cleanly.
         module.close()

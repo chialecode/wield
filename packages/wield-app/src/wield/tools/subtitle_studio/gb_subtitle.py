@@ -567,47 +567,53 @@ def build_mpv_gb_ass_overlay(
         secondary_font_family or layout.secondary_font_family, GB_SECONDARY_JA_FONT_FAMILY
     )
 
-    prim_fs = max(14, int(round(layout.font_px_1080p * eff_scale)))
-    prim_bord = round(max(1.0, GB_PRIMARY_OUTLINE_PX_1080P * eff_scale), 2)
-    prim_shad = round(max(0.7, GB_PRIMARY_SHADOW_PX_1080P * eff_scale), 2)
+    prim_fs = max(6, int(round(layout.font_px_1080p * eff_scale)))
+    prim_bord = round(max(0.6, GB_PRIMARY_OUTLINE_PX_1080P * eff_scale), 2)
+    prim_shad = round(max(0.4, GB_PRIMARY_SHADOW_PX_1080P * eff_scale), 2)
 
-    sec_fs = max(12, int(round(layout.secondary_font_px_1080p * eff_scale)))
-    sec_bord = round(max(0.9, GB_SECONDARY_OUTLINE_PX_1080P * eff_scale), 2)
-    sec_shad = round(max(0.6, GB_SECONDARY_SHADOW_PX_1080P * eff_scale), 2)
+    sec_fs = max(5, int(round(layout.secondary_font_px_1080p * eff_scale)))
+    if layout.is_bilingual:
+        sec_fs = min(sec_fs, max(5, int(round(prim_fs * 0.78))))
+    sec_bord = round(max(0.5, GB_SECONDARY_OUTLINE_PX_1080P * eff_scale), 2)
+    sec_shad = round(max(0.35, GB_SECONDARY_SHADOW_PX_1080P * eff_scale), 2)
+
+    clip_tag = (
+        rf"\clip({fx},{fy},{fx + fw},{fy + fh})" if (fx > 0 or fy > 0 or fw < safe_res_x or fh < safe_res_y) else ""
+    )
 
     events: list[str] = []
     if layout.is_bilingual:
-        sec_bottom_y = max(fy + sec_fs + 8, bottom_y)
+        sec_bottom_y = max(fy + sec_fs + 4, bottom_y)
         sec_block_h = int(round(sec_fs * (1.08 + 1.14 * max(0, len(layout.secondary_lines) - 1))))
-        inter_gap = max(3, int(round(sec_fs * layout.inter_lang_gap_ratio)))
-        prim_bottom_y = max(fy + prim_fs + 8, sec_bottom_y - sec_block_h - inter_gap)
+        inter_gap = max(2, int(round(sec_fs * layout.inter_lang_gap_ratio)))
+        prim_bottom_y = max(fy + prim_fs + 4, sec_bottom_y - sec_block_h - inter_gap)
 
         prim_body = r"\N".join(escape_ass_text(line) for line in layout.lines)
         prim_tags = (
-            rf"{{\an2\pos({pos_x},{prim_bottom_y})\q2\fn{prim_font}\b1\fs{prim_fs}"
+            rf"{{\an2\pos({pos_x},{prim_bottom_y}){clip_tag}\q2\fn{prim_font}\b1\fs{prim_fs}"
             rf"\1c&HFAFAFA&\3c&H000000&\4c&H000000&\1a&H00&\3a&H00&\4a&H66&\bord{prim_bord}\shad{prim_shad}\blur0.6}}"
         )
         sec_body = r"\N".join(escape_ass_text(line) for line in layout.secondary_lines)
         sec_tags = (
-            rf"{{\an2\pos({pos_x},{sec_bottom_y})\q2\fn{sec_font}\b0\fs{sec_fs}"
+            rf"{{\an2\pos({pos_x},{sec_bottom_y}){clip_tag}\q2\fn{sec_font}\b0\fs{sec_fs}"
             rf"\1c&HF0F0F0&\3c&H000000&\4c&H000000&\1a&H00&\3a&H00&\4a&H66&\bord{sec_bord}\shad{sec_shad}\blur0.5}}"
         )
         events.append(f"{prim_tags}{prim_body}")
         events.append(f"{sec_tags}{sec_body}")
     elif layout.lines:
-        prim_bottom_y = max(fy + prim_fs + 8, bottom_y)
+        prim_bottom_y = max(fy + prim_fs + 4, bottom_y)
         prim_body = r"\N".join(escape_ass_text(line) for line in layout.lines)
         # ASS spec: `\1c`/`\3c`/`\4c` are 6-digit BGR (`&HBBGGRR&`); alphas use `\1a`/`\3a`/`\4a` (`&HAA&`).
         prim_tags = (
-            rf"{{\an2\pos({pos_x},{prim_bottom_y})\q2\fn{prim_font}\b1\fs{prim_fs}"
+            rf"{{\an2\pos({pos_x},{prim_bottom_y}){clip_tag}\q2\fn{prim_font}\b1\fs{prim_fs}"
             rf"\1c&HFAFAFA&\3c&H000000&\4c&H000000&\1a&H00&\3a&H00&\4a&H66&\bord{prim_bord}\shad{prim_shad}\blur0.6}}"
         )
         events.append(f"{prim_tags}{prim_body}")
     elif layout.secondary_lines:
-        sec_bottom_y = max(fy + sec_fs + 8, bottom_y)
+        sec_bottom_y = max(fy + sec_fs + 4, bottom_y)
         sec_body = r"\N".join(escape_ass_text(line) for line in layout.secondary_lines)
         sec_tags = (
-            rf"{{\an2\pos({pos_x},{sec_bottom_y})\q2\fn{sec_font}\b0\fs{sec_fs}"
+            rf"{{\an2\pos({pos_x},{sec_bottom_y}){clip_tag}\q2\fn{sec_font}\b0\fs{sec_fs}"
             rf"\1c&HF0F0F0&\3c&H000000&\4c&H000000&\1a&H00&\3a&H00&\4a&H66&\bord{sec_bord}\shad{sec_shad}\blur0.5}}"
         )
         events.append(f"{sec_tags}{sec_body}")
