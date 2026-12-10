@@ -32,7 +32,7 @@ from wield.core.media_store import (
 )
 from wield.core.paths import resolve_paths
 from wield.media.asset_catalog import sanitize_hf_repo_slug
-from wield.media.player_protocol import MockMediaPlayerBackend
+from wield.media.player_protocol import MockMediaPlayerBackend, VideoFrameGeometry
 from wield.platform import NullWindowChromeBackend
 from wield.sdk.events import (
     AsrJobCompletedEvent,
@@ -210,31 +210,57 @@ def test_subtitle_studio_architecture_zero_hex_zero_webview_and_pep420_namespace
                     assert node.module.split(".")[0].lower() != "pyside6"
 
 
-def test_gb_broadcast_subtitle_wrapping_kinsoku_ass_escape_and_safe_area_lift() -> None:
+def test_gb_broadcast_subtitle_fixed_frame_anchoring_single_and_bilingual_engine() -> None:
     from wield.tools.subtitle_studio.gb_subtitle import (
+        GB_BILINGUAL_INTER_LANG_GAP_RATIO,
+        GB_BOTTOM_MARGIN_RATIO,
         GB_BOTTOM_MARGIN_RATIO_CONTROLS,
         GB_BOTTOM_MARGIN_RATIO_HIDDEN,
+        GB_PRIMARY_FONT_FAMILY,
+        GB_SECONDARY_JA_FONT_FAMILY,
+        GB_SECONDARY_LATIN_FONT_FAMILY,
+        VideoFrameBox,
         build_mpv_gb_ass_overlay,
         compute_gb_subtitle_layout,
         escape_ass_text,
         format_gb_subtitle_lines,
+        resolve_gb_secondary_font,
     )
 
     # 1. Empty / whitespace returns empty tuple and empty ASS overlay.
     assert format_gb_subtitle_lines("   \n\t ") == ()
     assert build_mpv_gb_ass_overlay("   ") == ""
 
-    # 2. Short single-line Mandarin caption stays 1 line at 52px (1080p broadcast standard).
-    short_layout = compute_gb_subtitle_layout("欢迎来到本地字幕工坊。", controls_visible=False)
-    assert short_layout.lines == ("欢迎来到本地字幕工坊。",)
-    assert short_layout.font_px_1080p == 52
-    assert short_layout.bottom_margin_ratio == pytest.approx(GB_BOTTOM_MARGIN_RATIO_HIDDEN)
+    # 2. Fixed frame-anchored margin: controls_visible & controls_margin_ratio NEVER shift subtitle position!
+    assert GB_BOTTOM_MARGIN_RATIO == pytest.approx(0.06)
+    assert GB_BOTTOM_MARGIN_RATIO_HIDDEN == pytest.approx(GB_BOTTOM_MARGIN_RATIO)
+    assert GB_BOTTOM_MARGIN_RATIO_CONTROLS == pytest.approx(GB_BOTTOM_MARGIN_RATIO)
 
-    # 3. Medium sentence wraps cleanly into 2 balanced lines at natural punctuation with zero kinsoku violation.
-    med_lines = format_gb_subtitle_lines("今天我们测试离线语音转字幕，支持毫秒级精准跳转与国标显示。")
-    assert len(med_lines) == 2
-    assert med_lines[0].endswith("，")
-    assert not med_lines[1].startswith(("，", "。", "！", "？", "）"))
+    short_hidden = compute_gb_subtitle_layout("欢迎来到本地字幕工坊。", controls_visible=False)
+    short_shown = compute_gb_subtitle_layout(
+        "欢迎来到本地字幕工坊。",
+        controls_visible=True,
+        controls_margin_ratio=0.25,
+    )
+    assert short_hidden.lines == ("欢迎来到本地字幕工坊。",)
+    assert short_hidden.font_px_1080p == 54  # GY/T 357 5.0% of 1080p
+    assert short_hidden.bottom_margin_ratio == pytest.approx(GB_BOTTOM_MARGIN_RATIO)
+    assert short_shown == short_hidden
+
+    # 3. Single-language GY/T 357 sizing tiers: 54px (1 line) / 48px (balanced 2 lines) / 44px (dense 2 lines).
+    med_layout = compute_gb_subtitle_layout("今天我们测试离线语音转字幕，支持毫秒级精准跳转与国标显示。")
+    assert len(med_layout.lines) == 2
+    assert med_layout.lines[0].endswith("，")
+    assert not med_layout.lines[1].startswith(("，", "。", "！", "？", "）"))
+    assert med_layout.font_px_1080p == 48
+
+    dense_sentence = (
+        "这是一句高密度广播电视规范测试台词内容非常长超过十八点四个汉字宽度"
+        "用于验证密集双行字幕自动缩放到四十四像素并且依然清晰易读。"
+    )
+    dense_layout = compute_gb_subtitle_layout(dense_sentence)
+    assert len(dense_layout.lines) == 2
+    assert dense_layout.font_px_1080p == 44
 
     # 4. ASCII words/versions stay intact without mid-token split.
     tech_lines = format_gb_subtitle_lines("当前已切换至离线模型 Qwen3-1.7B 进行高质量实时转写。")
@@ -242,7 +268,7 @@ def test_gb_broadcast_subtitle_wrapping_kinsoku_ass_escape_and_safe_area_lift() 
     assert "Qwen3-1.7B" in tech_lines[0] or "Qwen3-1.7B" in tech_lines[1]
 
     # 5. Extreme run-on utterance caps strictly to <= 2 lines with graceful ellipsis, preserving
-    # kinsoku (no orphan opening bracket at line 1 end) and Latin/version token integrity!
+    # kinsoku (no orphan opening bracket at line 1 end, no Japanese small kana at line 2 start) and version integrity.
     extreme = (
         "这是一段非常非常长的连续口播字幕内容，用于验证广播电视国标规范"
         "在超过两行容量上限时能够自动保持最多两行并且不会遮挡视频中心画面。"
@@ -272,24 +298,180 @@ def test_gb_broadcast_subtitle_wrapping_kinsoku_ass_escape_and_safe_area_lift() 
     assert len(en_lines) == 2
     assert not en_lines[0].endswith(("the laz", "jum", "qui"))
 
+    ja_lines = format_gb_subtitle_lines("今日はとってもいい天気ですね、みんなでいっしょにライブを見に行きましょう！")
+    assert len(ja_lines) == 2
+    assert not ja_lines[1].startswith(("っ", "ょ", "ー", "、", "！"))
+
     # 6. ASS injection escaping neutralizes braces, `\N` control sequences, and embedded CR/LF newlines.
     escaped = escape_ass_text("{\\b0}测试\\N换行\n第二行\r\n第三行")
     assert r"\{" in escaped and r"\}" in escaped
     assert r"\N" not in escaped
     assert "\n" not in escaped and "\r" not in escaped
 
-    # 7. Native mpv ASS overlay uses libass-valid 6-digit BGR + explicit alpha tags and lifts when controls visible.
+    # 7. Native mpv ASS overlay uses broadcast 98% white (`&HFAFAFA&`), 2.2px border, and ZERO shift on controls toggle.
     ass_hidden = build_mpv_gb_ass_overlay("国标规范实时字幕测试", controls_visible=False)
-    ass_shown = build_mpv_gb_ass_overlay("国标规范实时字幕测试", controls_visible=True)
+    ass_shown = build_mpv_gb_ass_overlay(
+        "国标规范实时字幕测试",
+        controls_visible=True,
+        controls_margin_ratio=0.25,
+    )
+    assert ass_hidden == ass_shown
+    assert "\n" not in ass_hidden
     assert r"\an2" in ass_hidden
-    assert r"\fnMicrosoft YaHei\b1" in ass_hidden
-    assert r"\1c&HFFFFFF&\3c&H000000&\4c&H000000&\1a&H00&\3a&H00&\4a&H66&" in ass_hidden
-    assert r"\bord2.4" in ass_hidden
-    y_hidden = int(round(1080 * (1.0 - GB_BOTTOM_MARGIN_RATIO_HIDDEN)))
-    y_shown = int(round(1080 * (1.0 - GB_BOTTOM_MARGIN_RATIO_CONTROLS)))
-    assert rf"\pos(960,{y_hidden})" in ass_hidden
-    assert rf"\pos(960,{y_shown})" in ass_shown
-    assert y_shown < y_hidden
+    assert rf"\fn{GB_PRIMARY_FONT_FAMILY}\b1\fs54" in ass_hidden
+    assert r"\1c&HFAFAFA&\3c&H000000&\4c&H000000&\1a&H00&\3a&H00&\4a&H66&" in ass_hidden
+    assert r"\bord2.2\shad1.4" in ass_hidden
+    y_1080 = int(round(1080 * (1.0 - GB_BOTTOM_MARGIN_RATIO)))
+    assert y_1080 == 1015
+    assert rf"\pos(960,{y_1080})" in ass_hidden
+    assert r"\clip(" not in ass_hidden
+
+    # 8. Active video frame anchoring (letterbox & pillarbox): stays strictly inside active frame, never in black bars!
+    letterbox_ass = build_mpv_gb_ass_overlay(
+        "黑边锚定测试",
+        frame_box=VideoFrameBox(0, 120, 1920, 1080),
+        res_x=1920,
+        res_y=1320,
+    )
+    expected_lb_y = 120 + int(round(1080 * (1.0 - GB_BOTTOM_MARGIN_RATIO)))  # 1135 (inside 120..1200, not 1200..1320!)
+    assert rf"\pos(960,{expected_lb_y})" in letterbox_ass
+    assert r"\clip(0,120,1920,1200)" in letterbox_ass
+    assert r"\fs54" in letterbox_ass
+
+    scaled_lb_ass = build_mpv_gb_ass_overlay(
+        "缩放画幅测试",
+        frame_box=(0, 120, 1280, 720),
+        res_x=1280,
+        res_y=960,
+    )
+    expected_720_y = 120 + int(round(720 * (1.0 - GB_BOTTOM_MARGIN_RATIO)))
+    assert rf"\pos(640,{expected_720_y})" in scaled_lb_ass
+    assert r"\fs36" in scaled_lb_ass  # 54 * (720 / 1080) == 36 (exact 5.0% of 720p active frame)
+
+    asym_pillar_ass = build_mpv_gb_ass_overlay(
+        "左右黑边居中测试",
+        frame_box=(100, 50, 1520, 980),
+        res_x=1920,
+        res_y=1080,
+    )
+    expected_asym_x = 100 + 1520 // 2  # 860
+    expected_asym_y = 50 + int(round(980 * (1.0 - GB_BOTTOM_MARGIN_RATIO)))
+    assert rf"\pos({expected_asym_x},{expected_asym_y})" in asym_pillar_ass
+
+    # 9. Language-aware secondary font selection (Japanese -> Yu Gothic UI, Latin -> Arial, fallback -> YaHei).
+    assert resolve_gb_secondary_font("ja", "東京") == GB_SECONDARY_JA_FONT_FAMILY
+    assert resolve_gb_secondary_font("jpn", "東京") == GB_SECONDARY_JA_FONT_FAMILY
+    assert resolve_gb_secondary_font("", "今日はいい天気ですね") == GB_SECONDARY_JA_FONT_FAMILY
+    assert resolve_gb_secondary_font("en", "Good morning") == GB_SECONDARY_LATIN_FONT_FAMILY
+    assert resolve_gb_secondary_font("", "Good morning everyone!") == GB_SECONDARY_LATIN_FONT_FAMILY
+    assert resolve_gb_secondary_font("", "纯中文回退") == GB_PRIMARY_FONT_FAMILY
+
+    # 10. Bilingual dual-subtitle (Chinese TOP / Japanese BOTTOM): exact 75% hierarchy, 2 ASS events, y_top < y_bottom.
+    bilingual = compute_gb_subtitle_layout(
+        "今天的天气真不错呢。",
+        secondary_text="今日はいい天気ですね。",
+        secondary_lang="ja",
+    )
+    assert bilingual.is_bilingual is True
+    assert bilingual.font_px_1080p == 48
+    assert bilingual.secondary_font_px_1080p == 36
+    assert bilingual.secondary_font_px_1080p / bilingual.font_px_1080p == pytest.approx(0.75)
+    assert bilingual.primary_font_family == GB_PRIMARY_FONT_FAMILY
+    assert bilingual.secondary_font_family == GB_SECONDARY_JA_FONT_FAMILY
+    assert bilingual.inter_lang_gap_ratio == pytest.approx(GB_BILINGUAL_INTER_LANG_GAP_RATIO)
+    assert bilingual.total_lines <= 3
+
+    bilingual_ass = build_mpv_gb_ass_overlay(bilingual)
+    ass_lines = bilingual_ass.split("\n")
+    assert len(ass_lines) == 2
+    prim_ev, sec_ev = ass_lines
+    assert rf"\fn{GB_PRIMARY_FONT_FAMILY}\b1\fs48" in prim_ev
+    assert r"\1c&HFAFAFA&" in prim_ev and r"\bord2.2\shad1.4" in prim_ev
+    assert "今天的天气真不错呢。" in prim_ev
+    assert rf"\fn{GB_SECONDARY_JA_FONT_FAMILY}\b0\fs36" in sec_ev
+    assert r"\1c&HF0F0F0&" in sec_ev and r"\bord1.8\shad1.2" in sec_ev
+    assert "今日はいい天気ですね。" in sec_ev
+
+    pos_re = re.compile(r"\\pos\((\d+),(\d+)\)")
+    m_prim = pos_re.search(prim_ev)
+    m_sec = pos_re.search(sec_ev)
+    assert m_prim is not None and m_sec is not None
+    assert int(m_prim.group(1)) == 960 and int(m_sec.group(1)) == 960
+    assert int(m_sec.group(2)) == y_1080
+    assert int(m_prim.group(2)) < int(m_sec.group(2))
+
+    # English secondary selects Arial.
+    en_bilingual_ass = build_mpv_gb_ass_overlay(
+        "欢迎观看直播录播。",
+        secondary_text="Welcome to the recorded livestream.",
+        secondary_lang="en",
+    )
+    en_prim, en_sec = en_bilingual_ass.split("\n")
+    assert rf"\fn{GB_PRIMARY_FONT_FAMILY}\b1\fs48" in en_prim
+    assert rf"\fn{GB_SECONDARY_LATIN_FONT_FAMILY}\b0\fs36" in en_sec
+
+    # 11. Bilingual line budget strictly <= 3 lines: 2-line Chinese caps Japanese to 1 line & scales 44px / 32px.
+    long_zh_bilingual = compute_gb_subtitle_layout(
+        "今天我们一起完整回顾这场演唱会，从开场曲到安可都精彩纷呈。",
+        secondary_text="今日はこのライブのオープニングからアンコールまで全部一緒に振り返っていきましょうね。",
+        secondary_lang="ja",
+    )
+    assert len(long_zh_bilingual.lines) == 2
+    assert len(long_zh_bilingual.secondary_lines) == 1
+    assert long_zh_bilingual.total_lines <= 3
+    assert long_zh_bilingual.font_px_1080p == 44
+    assert long_zh_bilingual.secondary_font_px_1080p == 32
+
+    # 1-line Chinese + long Japanese allows up to 2 secondary lines (still <= 3 total!).
+    long_ja_bilingual = compute_gb_subtitle_layout(
+        "欢迎来到直播间。",
+        secondary_text="皆さんこんばんは、今日も配信に来てくれて本当にありがとうございます、最後まで楽しんでくださいね。",
+        secondary_lang="ja",
+    )
+    assert len(long_ja_bilingual.lines) == 1
+    assert len(long_ja_bilingual.secondary_lines) == 2
+    assert long_ja_bilingual.total_lines == 3
+    long_ja_ass_prim, long_ja_ass_sec = build_mpv_gb_ass_overlay(long_ja_bilingual).split("\n")
+    m_p2 = pos_re.search(long_ja_ass_prim)
+    m_s2 = pos_re.search(long_ja_ass_sec)
+    assert m_p2 is not None and m_s2 is not None
+    # With 2 secondary lines, primary sits noticeably higher above secondary than 1-line secondary!
+    assert (int(m_s2.group(2)) - int(m_p2.group(2))) > (int(m_sec.group(2)) - int(m_prim.group(2)))
+
+    # 12. Real desktop Main Dock letterbox (610x343) preserves GB ~75% bilingual ratio; 9:16 pillarbox in
+    # 960x540 shrinks cleanly inside active width and emits libass `\clip(...)` to prevent black-bar spillover!
+    fs_re = re.compile(r"\\fs(\d+)")
+    dock_lb_ass = build_mpv_gb_ass_overlay(
+        long_zh_bilingual,
+        frame_box=VideoFrameBox(0, 168, 610, 343),
+        res_x=610,
+        res_y=680,
+    )
+    dock_prim_ev, dock_sec_ev = dock_lb_ass.split("\n")
+    m_dfs_p = fs_re.search(dock_prim_ev)
+    m_dfs_s = fs_re.search(dock_sec_ev)
+    assert m_dfs_p is not None and m_dfs_s is not None
+    dock_ratio = int(m_dfs_s.group(1)) / float(int(m_dfs_p.group(1)))
+    assert 0.70 <= dock_ratio <= 0.78, f"Expected GB ~75% bilingual ratio on 610x343, got {dock_ratio:.3f}"
+    assert r"\clip(0,168,610,511)" in dock_prim_ev and r"\clip(0,168,610,511)" in dock_sec_ev
+
+    portrait_ass = build_mpv_gb_ass_overlay(
+        long_zh_bilingual,
+        frame_box=VideoFrameBox(328, 0, 304, 540),
+        res_x=960,
+        res_y=540,
+    )
+    port_prim_ev, port_sec_ev = portrait_ass.split("\n")
+    m_pfs_p = fs_re.search(port_prim_ev)
+    m_pfs_s = fs_re.search(port_sec_ev)
+    assert m_pfs_p is not None and m_pfs_s is not None
+    assert r"\clip(328,0,632,540)" in port_prim_ev and r"\clip(328,0,632,540)" in port_sec_ev
+    from wield.tools.subtitle_studio.gb_subtitle import text_visual_width
+
+    max_prim_em = max(text_visual_width(line) for line in long_zh_bilingual.lines)
+    max_sec_em = max(text_visual_width(line) for line in long_zh_bilingual.secondary_lines)
+    assert int(m_pfs_p.group(1)) * max_prim_em <= 304
+    assert int(m_pfs_s.group(1)) * max_sec_em <= 304
 
 
 def test_formatting_speed_stepping_and_segment_binary_search() -> None:
@@ -1483,6 +1665,10 @@ def test_real_mpv_subprocess_player_seek_guard_end_to_end(
             self._listeners.append(cb)
             return lambda: self._listeners.remove(cb) if cb in self._listeners else None
 
+        def add_frame_geometry_listener(self, cb):
+            del cb
+            return lambda: None
+
         def emit(self, snap: PlaybackSnapshot) -> None:
             self._snapshot = snap
             for cb in list(self._listeners):
@@ -2377,20 +2563,22 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
         assert module.main_widget.subtitles_enabled is True
         assert "第一句字幕" in player.last_subtitle_overlay
 
-        # Auto-hide while playing lowers GB subtitle to 8% safe margin; native pointer move wakes & lifts it!
+        # Auto-hide & pointer wake of immersive bar MUST keep GB subtitle strictly frame-anchored (zero shift)!
         player.play()
         qapp.processEvents()
         overlay_when_bar_visible = player.last_subtitle_overlay
+        overlays_before_toggle = len(player.subtitle_overlays)
+        assert r"\pos(960,1015)" in overlay_when_bar_visible
         module.immersive_bar._on_auto_hide_timeout()
         qapp.processEvents()
         assert module.immersive_bar.is_controls_visible is False
-        overlay_when_bar_hidden = player.last_subtitle_overlay
-        assert overlay_when_bar_hidden != overlay_when_bar_visible
-        assert r"\pos(960,994)" in overlay_when_bar_hidden
+        assert player.last_subtitle_overlay == overlay_when_bar_visible
+        assert len(player.subtitle_overlays) == overlays_before_toggle
         player.simulate_pointer_activity(hover=True)
         qapp.processEvents()
         assert module.immersive_bar.is_controls_visible is True
         assert player.last_subtitle_overlay == overlay_when_bar_visible
+        assert len(player.subtitle_overlays) == overlays_before_toggle
         player.pause()
         player.simulate_position_ms(0)
         qapp.processEvents()
@@ -2855,6 +3043,10 @@ def test_post_seek_pin_survives_sync_optimistic_echo_and_early_mpv_frame_boundar
 
             return _unsub
 
+        def add_frame_geometry_listener(self, cb: object) -> Callable[[], None]:
+            del cb
+            return lambda: None
+
         def _emit(self, snap: PlaybackSnapshot) -> None:
             self._snapshot = snap
             for cb in list(self._listeners):
@@ -3147,6 +3339,241 @@ def test_immersive_bar_floating_width_shutdown_guard_and_cold_start_mpv_osd(qapp
     finally:
         floating_bar.shutdown()
         floating_bar.deleteLater()
+        module.close()
+        win.close()
+        win.deleteLater()
+        store.close()
+
+
+@pytest.mark.gui
+def test_frame_anchored_osd_dimensions_and_bilingual_rendering_in_mpv_and_qt(qapp, tmp_path: Path) -> None:
+    """Verify mpv `osd-dimensions` active-frame anchoring, zero toolbar shift, and bilingual mpv+Qt rendering."""
+    from wield.media.mpv_backend import InMemoryIpcTransport, MpvSubprocessPlayer
+    from wield.tools.subtitle_studio.gb_subtitle import (
+        GB_BOTTOM_MARGIN_RATIO,
+        GB_PRIMARY_FONT_FAMILY,
+        GB_SECONDARY_JA_FONT_FAMILY,
+    )
+    from wield.tools.subtitle_studio.module import SubtitleStudioModule
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench import MainDockWindow
+
+    class _StubProc:
+        def __init__(self) -> None:
+            self.running = True
+
+        @property
+        def pid(self) -> int:
+            return 99998
+
+        @property
+        def is_running(self) -> bool:
+            return self.running
+
+        def terminate(self, *, timeout_sec: float = 1.5) -> None:
+            del timeout_sec
+            self.running = False
+
+        def close(self) -> None:
+            self.running = False
+
+    class _StubLauncher:
+        def spawn(self, argv: list[str]) -> _StubProc:
+            del argv
+            return _StubProc()
+
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    store = MediaStore(paths.workspace / "workspace.db")
+    media_root = tmp_path / "bilingual"
+    media_root.mkdir()
+    clip = media_root / "jp_live.mp4"
+    clip.write_bytes(b"mp4")
+    store.scan_directory(media_root)
+    key = compute_media_key(clip)
+    store.begin_transcription(key, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
+    store.append_segments(
+        key,
+        [TranscriptSegment(index=0, start_ms=500, end_ms=5_000, text="单语初始字幕")],
+    )
+    store.finish_transcription(key, TranscriptStatus.COMPLETED)
+
+    transport = InMemoryIpcTransport()
+    mpv_player = MpvSubprocessPlayer(
+        mpv_path=tmp_path / "mpv.exe",
+        process_launcher=_StubLauncher(),  # type: ignore[arg-type]
+        ipc_transport=transport,
+    )
+    theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+    module = SubtitleStudioModule(
+        media_store=store,
+        theme=theme,
+        paths=paths,
+        player=mpv_player,
+        gateway_client=_FakeAsrGatewayClient(),
+    )
+    module.register_on(win)
+    win.resize(1280, 800)
+    win.show()
+    qapp.processEvents()
+
+    try:
+        module.open_media(key, autoplay=True, seek_ms=1_000)
+        transport.feed_message({"event": "file-loaded"})
+        qapp.processEvents()
+
+        # 1. Feed letterboxed `osd-dimensions` (1280x960 OSD with 120px top/bottom black bars -> 1280x720 active video).
+        transport.sent_commands.clear()
+        transport.feed_message(
+            {
+                "event": "property-change",
+                "name": "osd-dimensions",
+                "data": {"w": 1280, "h": 960, "ml": 0, "mr": 0, "mt": 120, "mb": 120},
+            }
+        )
+        qapp.processEvents()
+
+        assert module.main_widget.video_frame_geometry == VideoFrameGeometry(1280, 960, 0, 0, 120, 120)
+        assert module.main_widget.overlay_resolution == (1280, 960)
+        osd_cmds = [
+            cmd
+            for c in transport.sent_commands
+            if isinstance((cmd := c.get("command")), dict) and cmd.get("name") == "osd-overlay"
+        ]
+        assert osd_cmds, "Expected osd-overlay re-dispatch when osd-dimensions changes"
+        latest_osd = osd_cmds[-1]
+        assert latest_osd["res_x"] == 1280
+        assert latest_osd["res_y"] == 960
+        expected_y = 120 + int(round(720 * (1.0 - GB_BOTTOM_MARGIN_RATIO)))  # 797 (inside 120..840 active video)
+        assert rf"\pos(640,{expected_y})" in str(latest_osd["data"])
+        assert r"\fs36" in str(latest_osd["data"])
+
+        # 2. Showing/hiding immersive bar emits ZERO additional osd-overlay commands and keeps ASS byte-identical!
+        transport.sent_commands.clear()
+        ass_before_hide = module.main_widget.active_ass_overlay
+        module.immersive_bar._on_auto_hide_timeout()
+        qapp.processEvents()
+        assert module.immersive_bar.is_controls_visible is False
+        assert module.main_widget.active_ass_overlay == ass_before_hide
+        assert transport.sent_commands == []
+        module.immersive_bar.wake_controls()
+        qapp.processEvents()
+        assert module.immersive_bar.is_controls_visible is True
+        assert module.main_widget.active_ass_overlay == ass_before_hide
+        assert transport.sent_commands == []
+
+        # 3. Bilingual TranscriptSegment switches both mpv ASS and Qt `_NativeVideoSurface` into GB dual-subtitle mode!
+        bilingual_seg = TranscriptSegment(
+            index=1,
+            start_ms=1_000,
+            end_ms=5_000,
+            text="今日はいい天気ですね。",
+            translated_text="今天的天气真不错呢。",
+            language="ja",
+        )
+        transport.sent_commands.clear()
+        module.main_widget.set_active_caption(bilingual_seg)
+        qapp.processEvents()
+
+        layout = module.main_widget.active_gb_subtitle_layout
+        assert layout.is_bilingual is True
+        assert layout.lines == ("今天的天气真不错呢。",)
+        assert layout.secondary_lines == ("今日はいい天気ですね。",)
+        assert layout.primary_font_family == GB_PRIMARY_FONT_FAMILY
+        assert layout.secondary_font_family == GB_SECONDARY_JA_FONT_FAMILY
+
+        bilingual_osd_cmds = [
+            cmd
+            for c in transport.sent_commands
+            if isinstance((cmd := c.get("command")), dict) and cmd.get("name") == "osd-overlay"
+        ]
+        assert bilingual_osd_cmds
+        bilingual_ass = str(bilingual_osd_cmds[-1]["data"])
+        ev_prim, ev_sec = bilingual_ass.split("\n")
+        assert "今天的天气真不错呢。" in ev_prim and rf"\fn{GB_PRIMARY_FONT_FAMILY}\b1" in ev_prim
+        assert "今日はいい天気ですね。" in ev_sec and rf"\fn{GB_SECONDARY_JA_FONT_FAMILY}\b0" in ev_sec
+        pos_re = re.compile(r"\\pos\((\d+),(\d+)\)")
+        m_p = pos_re.search(ev_prim)
+        m_s = pos_re.search(ev_sec)
+        assert m_p is not None and m_s is not None
+        assert int(m_p.group(1)) == 640 and int(m_s.group(1)) == 640
+        assert int(m_s.group(2)) == expected_y
+        assert int(m_p.group(2)) < int(m_s.group(2))
+
+        # 4. Qt `_NativeVideoSurface.paintEvent` paints bright pixels strictly inside active frame (not black bars)!
+        module.immersive_bar._on_auto_hide_timeout()
+        surface = module.main_widget.video_surface
+        surface.set_overlay_state(visible=False)
+        surface.resize(640, 480)
+        qapp.processEvents()
+        image = surface.grab().toImage()
+        w, h = image.width(), image.height()
+        # Letterbox (1280x960, mt=120, mb=120) maps to 12.5% top/bottom black bars on 640x480 -> y=60..420 active.
+        top_bar_end = int(h * 0.12)
+        bot_bar_start = int(h * 0.88)
+
+        def _count_bright_pixels(y0: int, y1: int) -> int:
+            count = 0
+            for yy in range(max(0, y0), min(h, y1)):
+                for xx in range(0, w, 2):
+                    c = image.pixelColor(xx, yy)
+                    if c.red() >= 180 and c.green() >= 180 and c.blue() >= 180:
+                        count += 1
+            return count
+
+        assert _count_bright_pixels(bot_bar_start, h) == 0, "Subtitles must NEVER paint into bottom letterbox black bar"
+        assert _count_bright_pixels(0, top_bar_end) == 0, "Subtitles must NEVER paint into top letterbox black bar"
+        assert _count_bright_pixels(int(h * 0.65), bot_bar_start) > 40, (
+            "Expected visible painted GB bilingual subtitle pixels in active video frame lower safe zone"
+        )
+
+        # 4b. Narrow pillarbox Qt pixel audit (9:16 in 640x360 & 4:3 in 320x220 with 2+1 bilingual):
+        # ZERO painted pixels may spill into left/right black bars!
+        dense_bilingual_seg = TranscriptSegment(
+            index=2,
+            start_ms=1_000,
+            end_ms=5_000,
+            text="今日はこのライブのオープニングからアンコールまで全部一緒に振り返っていきましょうね。",
+            translated_text="今天我们一起完整回顾这场演唱会，从开场曲到安可都精彩纷呈。",
+            language="ja",
+        )
+        module.main_widget.set_active_caption(dense_bilingual_seg)
+        for surf_w, surf_h, ml, mr in ((640, 360, 219, 218), (320, 220, 40, 40)):
+            module.main_widget.set_video_frame_geometry(VideoFrameGeometry(surf_w, surf_h, ml, mr, 0, 0))
+            surface.resize(surf_w, surf_h)
+            qapp.processEvents()
+            p_img = surface.grab().toImage()
+            pw, ph = p_img.width(), p_img.height()
+            frame_left = ml
+            frame_right = surf_w - mr
+            outside_bright = 0
+            inside_bright = 0
+            for yy in range(ph):
+                for xx in range(pw):
+                    c = p_img.pixelColor(xx, yy)
+                    if c.red() >= 160 and c.green() >= 160 and c.blue() >= 160:
+                        if xx < frame_left or xx >= frame_right:
+                            outside_bright += 1
+                        else:
+                            inside_bright += 1
+            assert outside_bright == 0, (
+                f"Pillarbox {surf_w}x{surf_h} (ml={ml}, mr={mr}) leaked {outside_bright} bright pixels into black bars"
+            )
+            assert inside_bright > 20, f"Expected visible bilingual pixels inside {surf_w}x{surf_h} active frame"
+
+        # 5. Closing module unsubscribes frame geometry listener cleanly.
+        module.close()
+        transport.feed_message(
+            {
+                "event": "property-change",
+                "name": "osd-dimensions",
+                "data": {"w": 1920, "h": 1080, "ml": 0, "mr": 0, "mt": 0, "mb": 0},
+            }
+        )
+        qapp.processEvents()
+        assert module.main_widget.video_frame_geometry is None
+    finally:
         module.close()
         win.close()
         win.deleteLater()
