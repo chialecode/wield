@@ -106,10 +106,10 @@ PR 只要触及以下任一项即判定为高风险，必须加 `risk:high` 标�
 
 <a id="cleanup-deps"></a>
 <a id="dependency-inventory"></a>
-## 8. 每周维护：7 天冷却依赖、漏洞审计与生成物
+## 8. 依赖更新、漏洞审计与每周维护
 
-每周（或开始一批较大功能迭代前）集中执行一次，结果记录在维护 PR 中：
+Dependabot 有新版本提示时随时按风险分级处理，定期审计与生成物清理至少每周（或开始一批较大功能迭代前）执行一次：
 
-1. **Dependabot 更新处理**：[.github/dependabot.yml](../../.github/dependabot.yml) 为 `uv`（每周）与 `github-actions`（每月）均配置 **7 天冷却期**并禁用自动 rebase。`uv` 更新 PR 仅含兼容小版本/补丁且 CI 全绿时按低风险合并；含任一主版本升级，或全部 `github-actions` 更新 PR（改 `.github/workflows/`），一律按[高风险](#high-risk)加 `risk:high` 等用户合并。**安全修复随时尽快处理**，不等每周，但风险分级不变。
-2. **7 天冷却盘点与 OSV 审计**：[`.github/workflows/release.yml`](../../.github/workflows/release.yml) 每周一自动在 Linux 执行 `python -B scripts/deps.py --audit`（即使 `main` 无新增提交的空闲周也会运行，并上传 7 天报告）；本地亦可随时手动运行核查锁定依赖的 7 天冷却期、OSV 已知漏洞以及 `.github/workflows/*.yml` 的 40 位 Action SHA 白名单一致性；业务可达漏洞必须修复，上游暂无补丁且确证不可达的须在 [scripts/deps-exceptions.json](../../scripts/deps-exceptions.json) 登记理由与复查日期 `reviewBy`。断网记 `not-run`。
+1. **Dependabot 每日即时更新提示**：[.github/dependabot.yml](../../.github/dependabot.yml) 为 `uv` 与 `github-actions` 均配置 **每日（`daily`，Dependabot 支持的最高频率）检查且不设发布等待限制**，并禁用自动 rebase，上游发布新版本后第一时间发起 PR 提示。`uv` 更新 PR 仅含兼容小版本/补丁且 CI 全绿时按低风险合并；含任一主版本升级，或全部 `github-actions` 更新 PR（改 `.github/workflows/`），一律按[高风险](#high-risk)加 `risk:high` 等用户合并。**安全修复随时尽快处理**，风险分级不变。
+2. **依赖盘点与 OSV 审计**：[`.github/workflows/release.yml`](../../.github/workflows/release.yml) 每周一自动在 Linux 执行 `python -B scripts/deps.py --audit`（即使 `main` 无新增提交的空闲周也会运行，并上传 7 天报告）；本地亦可随时手动运行核查锁定依赖的可用新版本（默认零等待立即提示）、OSV 已知漏洞以及 `.github/workflows/*.yml` 的 40 位 Action SHA 白名单一致性；业务可达漏洞必须修复，上游暂无补丁且确证不可达的须在 [scripts/deps-exceptions.json](../../scripts/deps-exceptions.json) 登记理由与复查日期 `reviewBy`。断网记 `not-run`。
 3. **生成物单份留新**：`dist/<通道>/` 与 `artifacts/<类别>/` 每类仅原子保留最新一份；**严禁执行 `git clean -fdx`** 或跨目录通配删除，严禁触碰 `.local/`、真实用户数据目录或模型目录。

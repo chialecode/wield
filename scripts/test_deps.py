@@ -175,8 +175,64 @@ class DepsTests(DepsFixtureCase):
         self.assertEqual(rc, 0)
         self.assertTrue(out_path.is_file())
         self.assertTrue(report["uvLockPresent"])
+        self.assertEqual(report["cooldownDays"], 0)
         self.assertEqual(report["directDependencies"][0]["cooldownStatus"], "upgrade-eligible")
         self.assertTrue(report["githubActions"][0]["shaMatch"])
+
+    def test_default_zero_cooldown_flags_brand_new_releases_immediately(self) -> None:
+        self.assertEqual(deps.DEFAULT_COOLDOWN_DAYS, 0)
+        self.write(
+            "pyproject.toml",
+            '[project]\nname = "wield"\nversion = "0.1.0"\ndependencies = ["httpx>=0.27"]\n',
+        )
+        self.write(
+            "uv.lock",
+            (
+                'version = 1\n\n[[package]]\nname = "httpx"\nversion = "0.27.0"\n'
+                'source = { registry = "https://pypi.org/simple" }\n'
+            ),
+        )
+        client = FakeHttpClient(
+            responses={
+                "https://pypi.org/pypi/httpx/json": {
+                    "releases": {
+                        "0.27.0": [{"upload_time_iso_8601": "2026-10-01T00:00:00Z"}],
+                        "0.28.0": [{"upload_time_iso_8601": "2026-12-06T11:00:00Z"}],
+                    }
+                },
+                "https://api.github.com/repos/actions/checkout/git/ref/tags/v7.0.1": {
+                    "object": {"type": "commit", "sha": VALID_SHA}
+                },
+                "https://api.github.com/repos/actions/checkout/releases/latest": {
+                    "tag_name": "v7.0.2",
+                    "published_at": "2026-12-06T11:00:00Z",
+                },
+            },
+            post_responses={
+                deps.OSV_BATCH_URL: {"results": [{}]},
+            },
+        )
+        out_path = self.root / "artifacts" / "audit" / "deps.json"
+        rc, report = deps.run_audit(self.root, client=client, now_utc=NOW, output_path=out_path)
+        self.assertEqual(rc, 0)
+        self.assertEqual(report["cooldownDays"], 0)
+        self.assertEqual(report["directDependencies"][0]["cooldownStatus"], "upgrade-eligible")
+        self.assertEqual(report["directDependencies"][0]["latestEligible"], "0.28.0")
+        self.assertEqual(report["githubActions"][0]["cooldownStatus"], "upgrade-eligible")
+        self.assertTrue(any("httpx" in w and "0.28.0" in w for w in report["warnings"]))
+        self.assertTrue(any("actions/checkout" in w and "v7.0.2" in w for w in report["warnings"]))
+
+        rc_opt, report_opt = deps.run_audit(
+            self.root,
+            client=client,
+            now_utc=NOW,
+            output_path=out_path,
+            cooldown_days=2,
+        )
+        self.assertEqual(rc_opt, 0)
+        self.assertEqual(report_opt["cooldownDays"], 2)
+        self.assertEqual(report_opt["directDependencies"][0]["cooldownStatus"], "cooling-down")
+        self.assertEqual(report_opt["githubActions"][0]["cooldownStatus"], "cooling-down")
 
     def test_network_error_records_not_run_and_exits_two(self) -> None:
         client = FakeHttpClient(
