@@ -1,19 +1,17 @@
 version: 2
-# Version updates wait 7 days after a release (cooldown). Their PRs are not
-# merged one by one: they are handled together in the weekly maintenance
-# (docs/dev-rules/workflow.md#dependency-inventory). Security updates are not
-# delayed by the cooldown.
+# Version updates have no release-age delay and check daily (the fastest
+# schedule interval Dependabot supports) so new upstream releases surface
+# immediately (docs/dev-rules/workflow.md#dependency-inventory). Security
+# updates remain immediate.
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: monthly
+      interval: daily
       time: "02:00"
       timezone: Asia/Shanghai
     open-pull-requests-limit: 1
     rebase-strategy: disabled
-    cooldown:
-      default-days: 7
     groups:
       actions:
         patterns:
@@ -24,14 +22,11 @@ updates:
   - package-ecosystem: uv
     directory: /
     schedule:
-      interval: weekly
-      day: monday
+      interval: daily
       time: "02:00"
       timezone: Asia/Shanghai
     open-pull-requests-limit: 3
     rebase-strategy: disabled
-    cooldown:
-      default-days: 7
     groups:
       uv-compatible:
         patterns:

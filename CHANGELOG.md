@@ -10,5 +10,5 @@
 
 - 建立仓库根治理与 AI 协作入口（[README](README.md)、[AGENTS](AGENTS.md)、[CLAUDE](CLAUDE.md)、[REVIEW](REVIEW.md)、[LESSONS](LESSONS.md)、[CONTRIBUTING](CONTRIBUTING.md)、[SECURITY](SECURITY.md)、[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)）及统一编辑器/行尾/忽略配置（`.python-version`、`.editorconfig`、`.gitattributes`、`.gitignore`）。
 - 落地精简二代分层文档架构（`docs/`）并无损归位产品需求正本（[docs/requirements.md](docs/requirements.md)）、纯 Python 技术架构总蓝图（[docs/design/architecture.md](docs/design/architecture.md)）、有效决定台账（[docs/decisions.md](docs/decisions.md)）、零 WebView 界面规范（[docs/ui.md](docs/ui.md)）、阶段交付路线（[docs/delivery/roadmap.md](docs/delivery/roadmap.md)）、开发规则三正本（`docs/dev-rules/`）与初始选型基线快照（[docs/research/2026-12-06-initial-stack-baseline.md](docs/research/2026-12-06-initial-stack-baseline.md)）。
-- 落地本地 Git 钩子（`.githooks/pre-push` 快速门禁与 `.githooks/prepare-commit-msg` 自动补签 DCO）及与远端零漂移的 `.github/` 配置镜像、Issue/PR 模板、Dependabot 7 天冷却策略、CI `repository-quality` 工作流（含 DCO 校验）与每周只读 `Release Build Check` 工作流。
+- 落地本地 Git 钩子（`.githooks/pre-push` 快速门禁与 `.githooks/prepare-commit-msg` 自动补签 DCO）及与远端零漂移的 `.github/` 配置镜像、Issue/PR 模板、Dependabot 每日即时更新策略、CI `repository-quality` 工作流（含 DCO 校验）与每周只读 `Release Build Check` 工作流。
 - 落地零第三方依赖的纯 Python 3.12 标准库治理脚本（`scripts/check_docs.py`、`scripts/check.py`、`scripts/deps.py`、`scripts/fetch_nsis.py`）及全套离线单元测试套件。
