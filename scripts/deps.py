@@ -1,4 +1,4 @@
-"""Zero-dependency dependency inventory, 7-day cooldown, OSV, and GitHub Action SHA audit for Wield.
+"""Zero-dependency dependency inventory, OSV, and GitHub Action SHA audit for Wield.
 
 Run from any directory:
     python -B scripts/deps.py --offline
@@ -42,7 +42,7 @@ OSV_BATCH_URL = "https://api.osv.dev/v1/querybatch"
 OSV_VULN_URL = "https://api.osv.dev/v1/vulns"
 GITHUB_API_BASE = "https://api.github.com"
 
-DEFAULT_COOLDOWN_DAYS = 7
+DEFAULT_COOLDOWN_DAYS = 0
 OSV_BATCH_SIZE = 500
 HTTP_TIMEOUT_SECONDS = 20
 MAX_AUDIT_WORKERS = 8
@@ -627,8 +627,11 @@ def audit_direct_dependencies(
         stable_releases.sort(key=lambda item: item[0])
         _, latest_ver, latest_dt = stable_releases[-1]
         locked_dt = next((dt for _k, ver, dt in stable_releases if ver == locked_pkg.version), None)
-        cutoff = now_utc - timedelta(days=cooldown_days)
-        eligible = [item for item in stable_releases if item[2] <= cutoff]
+        if cooldown_days <= 0:
+            eligible = list(stable_releases)
+        else:
+            cutoff = now_utc - timedelta(days=cooldown_days)
+            eligible = [item for item in stable_releases if item[2] <= cutoff]
         latest_eligible_ver = eligible[-1][1] if eligible else None
         latest_eligible_dt = eligible[-1][2] if eligible else None
 
@@ -637,11 +640,21 @@ def audit_direct_dependencies(
             cooldown_status = "up-to-date"
         elif latest_eligible_ver is not None and compare_versions(latest_eligible_ver, locked_pkg.version) > 0:
             cooldown_status = "upgrade-eligible"
-            elig_age = round((now_utc - latest_eligible_dt).total_seconds() / 86400.0, 1) if latest_eligible_dt else 0.0
-            warnings.append(
-                f"{dep.name}: locked {locked_pkg.version}, eligible upgrade {latest_eligible_ver} "
-                f"({elig_age:.1f}d >= {cooldown_days}d cooldown; latest stable {latest_ver})"
+            elig_age = (
+                max(0.0, round((now_utc - latest_eligible_dt).total_seconds() / 86400.0, 1))
+                if latest_eligible_dt
+                else 0.0
             )
+            if cooldown_days <= 0:
+                warnings.append(
+                    f"{dep.name}: locked {locked_pkg.version}, upgrade available {latest_eligible_ver} "
+                    f"({elig_age:.1f}d old; latest stable {latest_ver})"
+                )
+            else:
+                warnings.append(
+                    f"{dep.name}: locked {locked_pkg.version}, eligible upgrade {latest_eligible_ver} "
+                    f"({elig_age:.1f}d >= {cooldown_days}d cooldown; latest stable {latest_ver})"
+                )
         else:
             cooldown_status = "cooling-down"
 
@@ -917,16 +930,22 @@ def audit_github_actions(
                     latest_pub_str = format_iso_utc(latest_dt)
                     if ref.comment_tag and compare_versions(ref.comment_tag, latest_tag) >= 0:
                         action_cooldown = "up-to-date"
-                    elif now_utc - latest_dt >= timedelta(days=cooldown_days):
+                    elif cooldown_days <= 0 or now_utc - latest_dt >= timedelta(days=cooldown_days):
                         action_cooldown = "upgrade-eligible"
-                        age_days = (now_utc - latest_dt).total_seconds() / 86400.0
+                        age_days = max(0.0, (now_utc - latest_dt).total_seconds() / 86400.0)
                         warn_key = (ref.repo, ref.comment_tag)
                         if warn_key not in warned_upgrades:
                             warned_upgrades.add(warn_key)
-                            warnings.append(
-                                f"GitHub Action {ref.repo}: pinned {ref.comment_tag}, eligible release "
-                                f"{latest_tag} ({age_days:.1f}d >= {cooldown_days}d cooldown)"
-                            )
+                            if cooldown_days <= 0:
+                                warnings.append(
+                                    f"GitHub Action {ref.repo}: pinned {ref.comment_tag}, new release "
+                                    f"{latest_tag} ({age_days:.1f}d old)"
+                                )
+                            else:
+                                warnings.append(
+                                    f"GitHub Action {ref.repo}: pinned {ref.comment_tag}, eligible release "
+                                    f"{latest_tag} ({age_days:.1f}d >= {cooldown_days}d cooldown)"
+                                )
                     else:
                         action_cooldown = "cooling-down"
 
@@ -997,7 +1016,7 @@ def run_audit(
         locked, lock_errors = parse_uv_lock(lock_path)
         errors.extend(lock_errors)
     else:
-        warnings.append("uv.lock not present yet; skipping Python package cooldown and OSV scan")
+        warnings.append("uv.lock not present yet; skipping Python package version and OSV scan")
 
     if offline:
         actions_info, act_errors, act_warnings = audit_github_actions(
@@ -1136,7 +1155,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--audit",
         action="store_true",
-        help="Run full dependency, 7-day cooldown, OSV, and GitHub Action SHA audit.",
+        help="Run full dependency inventory, OSV, and GitHub Action SHA audit.",
     )
     parser.add_argument(
         "--offline",
@@ -1159,7 +1178,7 @@ def main(argv: list[str] | None = None) -> int:
         "--cooldown-days",
         type=int,
         default=DEFAULT_COOLDOWN_DAYS,
-        help="Minimum release age in days before flagging upgrades (default: 7).",
+        help="Minimum release age in days before flagging upgrades (default: 0, no wait).",
     )
     args = parser.parse_args(argv)
 
