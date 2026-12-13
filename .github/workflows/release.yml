@@ -291,12 +291,12 @@ jobs:
 
           build_info = {
               "schemaVersion": 1,
-              "stage": "MVP-1-skeleton-placeholder",
+              "stage": "MVP-1-release-check",
               "channel": "wield",
               "plannedFirstRelease": "0.1.1",
               "commit": commit,
               "builtAtUtc": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-              "nsisPackaging": "pending-mvp-2",
+              "nsisPackaging": "local-available-ci-integration-pending",
           }
           (out_dir / "build-info.json").write_text(
               json.dumps(build_info, indent=2) + "\n", encoding="utf-8", newline="\n"

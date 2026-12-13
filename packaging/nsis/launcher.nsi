@@ -79,6 +79,7 @@ Function EnsurePyvenvHome
   IfFileExists "$0" 0 done
 
   ; First pass: check whether `home = <expected>` already matches.
+  ClearErrors
   FileOpen $3 "$0" r
   IfErrors done
   StrCpy $4 "0"
@@ -105,6 +106,7 @@ Function EnsurePyvenvHome
     ${EndIf}
   ${Loop}
   FileClose $3
+  ClearErrors ; FileRead sets the sticky error flag upon reaching EOF
 
   ${If} $4 == "1"
     Goto done
@@ -112,6 +114,7 @@ Function EnsurePyvenvHome
 
   ; Second pass: rewrite atomically via same-directory temp file + MoveFileExW(MOVEFILE_REPLACE_EXISTING).
   StrCpy $6 "$EXEDIR\app\.venv\.pyvenv.cfg.heal.tmp"
+  ClearErrors
   FileOpen $3 "$0" r
   IfErrors done
   FileOpen $4 "$6" w

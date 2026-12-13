@@ -14,9 +14,9 @@ Maintenance & generation policy:
   plus `uv.lock` + `importlib.metadata` license audit) and
   `tests/compliance/test_import_dag.py`. This file tracks locked runtime
   dependencies and preserves upstream Apache-2.0 / MPL-2.0 / LGPL notices.
-- Starting in MVP-2, Windows packaging distributes `LICENSE` and
-  `THIRD-PARTY-NOTICES.txt` alongside the application and exposes them in
-  Settings -> About -> "查看第三方开源许可".
+- Windows per-user packaging (`scripts/package.py`, NSIS 3.13) distributes
+  `LICENSE` and `THIRD-PARTY-NOTICES.txt` alongside the application and exposes
+  them in Settings -> About -> "查看第三方开源许可".
 - No GPL or AGPL Python package is permitted anywhere in the Wield dependency
   tree (see `docs/design/architecture.md#compliance`).
 
@@ -149,8 +149,9 @@ Planned optional MPL-2.0 components in later stages:
 5. WINDOWS INSTALLER STUB (NSIS 3.13 — ZLIB/LIBPNG LICENSE)
 ===============================================================================
 
-Windows per-user installers (MVP-2+) are built with pinned NSIS 3.13
-(`makensis.exe`, fetched and SHA-256 verified by `scripts/fetch_nsis.py`).
+Windows per-user installers (`scripts/package.py` + `packaging/nsis/`) are built
+with pinned NSIS 3.13 (`makensis.exe`, fetched and SHA-256 verified by
+`scripts/fetch_nsis.py`).
 Both the NSIS installer stub and its decompression modules are licensed under
 the zlib/libpng license:
 

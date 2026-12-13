@@ -278,10 +278,12 @@ Function IsForeignUninstallPresent
 
   ; Safe if our channel marker file exists and matches WIELD_UNINSTALL_ID exactly.
   IfFileExists "$INSTDIR\${WIELD_CHANNEL_MARKER}" 0 is_foreign
+  ClearErrors
   FileOpen $1 "$INSTDIR\${WIELD_CHANNEL_MARKER}" r
   IfErrors is_foreign
   FileRead $1 $2
   FileClose $1
+  ClearErrors ; FileRead sets the sticky error flag upon reaching EOF
   ; Strip trailing CR/LF
   StrLen $3 $2
   ${DoWhile} $3 > 0
@@ -331,10 +333,12 @@ Function WriteAtomicPyvenvCfg
   StrCpy $2 "$INSTDIR\app\.venv\.pyvenv.cfg.install.tmp"
   StrCpy $6 "0"
 
+  ClearErrors
   FileOpen $4 "$2" w
   IfErrors write_err
 
   IfFileExists "$0" 0 write_fresh
+  ClearErrors
   FileOpen $3 "$0" r
   IfErrors write_fresh
 
@@ -384,6 +388,7 @@ Function WriteAtomicPyvenvCfg
   ClearErrors ; FileRead sets the sticky error flag upon reaching EOF
 
 write_fresh:
+  ClearErrors
   ${If} $6 == "0"
     FileWrite $4 "home = $1$\n"
   ${EndIf}

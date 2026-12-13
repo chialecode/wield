@@ -28,7 +28,7 @@
 
 - **一个 issue 一个小 PR**：从最新 `main` 切分支 `<type>/<issue号>-<简短描述>`（如 `feat/12-gateway-healthz`），提交遵循 Conventional Commits + DCO（`git commit -s`；克隆后先执行 `git config --local core.hooksPath .githooks`）。
 - **两级质量门禁**：日常开发与推送前跑快速门禁 `python -B scripts/check.py --quick`（≤ 5–10 分钟，安静无弹窗）；发布前及触碰打包、安装、依赖或门禁链路时跑完整门禁 `python -B scripts/check.py`（CI 运行 `python -B scripts/check.py --ci`）。
-- **自己完成到底**：实现 → 同步受影响文档 → 快速门禁 → push → 建 PR（按模板填验证证据与风险等级）→ CI `repository-quality` 通过 → 独立审查（干净上下文子代理或另一 Agent，按 [REVIEW](REVIEW.md)）→ 需用户审核或实机测试的 PR（MVP-2 落地安装包后）先在干净 PR 分支完成本机 `wield-dev` 自动安装并回填回执 → 合并 → 拉取 `main` 后同步本机开发版。push 与建 PR 长期授权。
+- **自己完成到底**：实现 → 同步受影响文档 → 快速门禁 → push → 建 PR（按模板填验证证据与风险等级）→ CI `repository-quality` 通过 → 独立审查（干净上下文子代理或另一 Agent，按 [REVIEW](REVIEW.md)）→ 需用户审核或实机测试的 PR 先在干净 PR 分支完成本机 `wield-dev` 自动安装（`python -B scripts/package.py --install`）并回填回执 → 合并 → 拉取 `main` 后同步本机开发版。push 与建 PR 长期授权。
 - **合并分级**：低风险 PR 审查通过后由 Agent 直接 squash 合并；碰了[高风险清单](docs/dev-rules/workflow.md#high-risk)的 PR 加 `risk:high` 标签，等用户测试确认后合并。
 - **需要用户时**：只有会改变产品范围、数据含义、隐私边界或造成不可逆结果的决定，以及必须真人判断的实机体验或未授权外部操作，才建 `needs-user` issue；其余按推荐可逆默认值继续推进并在 PR 说明。
 - **收尾**：如实报告结果、验证证据（命令 / 结果 / `not-run` 项）、限制与一个首选下一步；新坑写入 [LESSONS](LESSONS.md)。

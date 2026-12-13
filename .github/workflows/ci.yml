@@ -96,6 +96,7 @@ jobs:
 
           ROOT_DOC_FILES = {
               "README.md",
+              "README.en.md",
               "AGENTS.md",
               "CLAUDE.md",
               "CONTRIBUTING.md",
@@ -110,6 +111,8 @@ jobs:
               if norm in ROOT_DOC_FILES:
                   return True
               if norm.startswith("docs/") and norm.endswith(".md"):
+                  return True
+              if norm.startswith("docs/assets/") and norm.lower().endswith((".png", ".svg")):
                   return True
               if norm == ".github/PULL_REQUEST_TEMPLATE.md":
                   return True

@@ -205,35 +205,17 @@ sequenceDiagram
 <a id="contracts"></a>
 ### 3.4 官方固定选择性独立运行架构（7 大产品能力 ↔ 8 个静态 `tool_id`）
 
-架构声明层通过不可变 `ToolManifest` 静态固化每个模块的 `standalone` 枚举，**设置页绝不向用户开放自定义独立开关**；非官方扩展默认锁定为 `dock_only`。下表彻底拉齐 PRD 决策 4 的“7 大产品能力”与工程实现的“8 个静态 `tool_id`”：
+架构声明层通过不可变 `ToolManifest` 静态固化每个模块的 `standalone_mode` 枚举，**设置页绝不向用户开放自定义独立开关**；非官方扩展默认锁定为 `dock_only`。为防止文档抄录代码片段与源码漂移，具体类型与注册表以源码为唯一事实源：
 
-```python
-# packages/wield-sdk/src/wield/sdk/manifest.py
-from dataclasses import dataclass
-from typing import Literal
+| 契约符号 | 职责 | 源码唯一事实源 |
+| :--- | :--- | :--- |
+| `ToolManifest` | 不可变只读工具元数据（字段：`tool_id`、`display_name`、`category`、`capability_group`、`standalone_mode`、`process_layer`、`supports_detached_window`、`supports_direct_launch`、`supports_cli`、`uri_host`、`aumid_suffix`、方法 `aumid(prefix="Wield")`、`requires_gateway`、`stage`、`cli_aliases`、`context_exts`；属性 `is_standalone`） | [`packages/wield-sdk/src/wield/sdk/manifest.py`](../../packages/wield-sdk/src/wield/sdk/manifest.py) |
+| `StandaloneMode` / `GatewayDependency` / `DeliveryStage` | 固化运行模式（`dock_only` / `micro_resident` / `detached_and_direct` / `headless_daemon`）、网关依赖（`none` / `lazy` / `required`）与交付阶段（`MVP-1` / `MVP-2` / `V1` / `V2`，按 [DEC-023](../decisions.md#dec-023) 同步） | [`packages/wield-sdk/src/wield/sdk/manifest.py`](../../packages/wield-sdk/src/wield/sdk/manifest.py) |
+| `TOOL_MANIFESTS` / `STANDALONE_TOOL_IDS` / `get_tool_manifest` / `list_tool_manifests` / `list_standalone_tools` | 只读 `MappingProxyType` 注册表与查询函数（无任何运行时注册或修改 API；单测覆盖见 [`tests/unit/test_sdk_manifest.py`](../../tests/unit/test_sdk_manifest.py)） | [`packages/wield-sdk/src/wield/sdk/manifest.py`](../../packages/wield-sdk/src/wield/sdk/manifest.py) |
 
-StandaloneMode = Literal[
-    "dock_only",           # 仅内嵌主工作台（顶栏不渲染拆离/快捷方式按钮）
-    "micro_resident",      # L0 毫秒级热态常驻微工具（<200ms 唤起 + 独立浮窗/快捷直达）
-    "detached_and_direct", # L2 隔离重任务舱：拆离置顶浮窗 + .lnk / wield:// / CLI / 右键直达
-    "headless_daemon",     # L1 无头常驻守护 + wield gateway 纯终端直启
-]
-GatewayDependency = Literal["none", "lazy", "required"]
+下表彻底拉齐 PRD 决策 4 的“7 大产品能力”与工程实现的“8 个静态 `tool_id`”：
 
-@dataclass(frozen=True, slots=True)
-class ToolManifest:
-    tool_id: str
-    display_name: str
-    standalone: StandaloneMode
-    gateway_dep: GatewayDependency
-    aumid: str                          # 唯一 Windows AppUserModelID（任务栏独立分组）
-    cli_aliases: tuple[str, ...] = ()
-    uri_host: str | None = None
-    context_exts: tuple[str, ...] = ()  # 资源管理器右键精准扩展名白名单
-    mvp_stage: Literal["MVP-1", "MVP-2", "V1", "V2"] = "V1"
-```
-
-| PRD 产品能力序号 | 静态 `tool_id` | 模块名称 | `standalone`（硬固化） | 进程层 | `gateway_dep` | Windows `AppUserModelID` | CLI / URI 入口 | 落地阶段 |
+| PRD 产品能力序号 | 静态 `tool_id` | 模块名称 | `standalone_mode`（硬固化） | 进程层 | `requires_gateway` | Windows `AppUserModelID` | CLI / URI 入口 | 落地阶段（`stage`） |
 | :---: | :--- | :--- | :--- | :---: | :---: | :--- | :--- | :---: |
 | **独立能力 1** | `snap_pin` | 极速截图与贴图 | `micro_resident` | L0 热态 | `lazy` | `Wield.Tool.SnapPin` | `wield snap` / `wield://snap` | MVP-2 |
 | **独立能力 2** | `lingua_ocr` | 划词与截图 OCR/翻译 | `micro_resident` | L0 热态 | `lazy` | `Wield.Tool.Lingua` | `wield translate` / `wield://translate` | MVP-2 |
@@ -585,27 +567,30 @@ flowchart LR
 
 ```text
 wield/
-├── LICENSE                         # MIT License
-├── THIRD-PARTY-NOTICES.txt          # CI 自动生成的全栈依赖许可清单（含第三方 Apache-2.0 NOTICE 与 PySide6 LGPLv3 说明）
-├── pyproject.toml                  # uv workspace 根配置 + ruff / pyright / pytest / license-audit
-├── uv.lock
-├── launchers/                      # 极薄原生双启动器 (~150 行 Rust/C, MIT) -> wieldw.exe / wield.exe
-├── packaging/                      # build_dist.py (瘦核心组装) / nsis/ (wield.nsi) / portable/ / velopack/
+├── LICENSE                         # [已实现] MIT License
+├── THIRD-PARTY-NOTICES.txt         # [已实现] 全栈依赖许可清单（由 tests/compliance/test_licenses.py 校验覆盖率）
+├── pyproject.toml / uv.lock        # [已实现] uv 三包 workspace 根配置 + ruff / pyright / pytest / license-audit
+├── scripts/                        # [已实现] 零依赖标准库治理与打包脚本（check_docs / check / deps / fetch_uv / fetch_nsis / generate_icons / package / test_*）
+├── packaging/
+│   ├── assets/                     # [已实现] 双通道品牌图标正本与栅格产物（icon / icon-dev .{svg,png,ico}）
+│   ├── nsis/                       # [已实现] NSIS 3.13 每用户安装器与薄 GUI 启动器（wield.nsi / launcher.nsi）
+│   └── portable/ | velopack/       # [规划中] 扩展便携脚本与后续热更新接入（便携模式当前已由 .wield-portable 标记支持）
+├── launchers/                      # [规划中，V1] 极薄原生双启动器（wieldw.exe / wield.exe，当前由 packaging/nsis/launcher.nsi 承接）
 ├── packages/
-│   ├── wield-sdk/                  # 【包 1】src/wield/sdk/{manifest,tool,events,gateway_types,glossary_types}.py
-│   ├── wield-gateway/              # 【包 2】src/wield/gateway/{server,routes_openai,routes_anthropic,
-│   │                               #   router,privacy_transport,auth,vram_arbitrator,telemetry,gguf_meta,
-│   │                               #   model_registry,rag,mcp_server,workers/*}.py
-│   └── wield-app/                  # 【包 3】src/wield/
-│       ├── entrypoint.py           # 唯一统一入口（CLI / URI / 多选聚合 / L0 / L2 路由）
-│       ├── core/                   # paths / config / secrets / db(v1->v2 migrations) / glossary_store / ipc / gateway_boot / env_manager
-│       ├── media/                  # asset_catalog / bangumi_client / downloader / hf_hub / mpv_backend / network / player_protocol
-│       ├── platform/               # protocols.py / windows/* / macos/* (V2 预留)
-│       ├── ui_kit/                 # theme / frameless / markdown(block_sealed, ziamath, virtual_viewport)
-│       ├── workbench/              # tray / main_dock / clipboard_bus / l2_host
-│       └── tools/                  # snap_pin / lingua_ocr / voice_dictation / media_forge / subtitle_studio /
-│                                   # glossary_hub / task_queue / batch_ocr / quick_chat / ai_workbench / model_hub / settings_center / extensions
-└── tests/                          # unit/ | integration/ | compliance/(test_licenses.py, test_import_dag.py)
+│   ├── wield-sdk/                  # [已实现] 【包 1】src/wield/sdk/{manifest,tool,events,gateway_types,glossary_types,media_types,model_types}.py
+│   ├── wield-gateway/              # [已实现] 【包 2】src/wield/gateway/{app,asr_service,config,env_manager,events_sse,telemetry,vram_arbitrator,workers/*}.py
+│   │                               # [规划中] routes_openai / routes_anthropic / router / auth / gguf_meta / model_registry / rag / mcp_server
+│   └── wield-app/                  # [已实现] 【包 3】src/wield/
+│       ├── entrypoint.py           # [已实现] 统一入口（CLI / --gui / --background / --quit-for-update / --list-tools / --tool）
+│       ├── core/                   # [已实现] paths / config / db / glossary_store / media_store / gateway_boot / lifecycle / logging_setup
+│       │                           # [规划中] secrets (vault.enc 旧记录 56) / ipc / env_manager
+│       ├── media/                  # [已实现] asset_catalog / bangumi_client / downloader / hf_hub / mpv_backend / network / player_protocol
+│       ├── platform/               # [已实现] protocols.py / windows_chrome.py；[规划中] macos/* (V2 预留)
+│       ├── ui_kit/                 # [已实现] theme / frameless / icons / tokens / widgets；[规划中] markdown (block_sealed / ziamath, MVP-2)
+│       ├── workbench/              # [已实现] app_shell / main_dock / status_bar；[规划中] clipboard_bus / l2_host (MVP-2)
+│       └── tools/                  # [已实现] subtitle_studio / glossary_hub / model_hub / task_queue / settings_center
+│                                   # [规划中] snap_pin / lingua_ocr / media_forge / ai_workbench (MVP-2) / voice_dictation / batch_ocr / quick_chat / extensions (V1+)
+└── tests/                          # [已实现] unit/ | compliance/(test_licenses.py, test_import_dag.py)
 ```
 
 * **务实双层扩展契约（低样板快速新增日常小工具）**：

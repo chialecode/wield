@@ -40,8 +40,8 @@
 6. **独立审查**：CI `repository-quality` 全绿后，由干净上下文的独立审查者（新开子代理或另一 Agent）按 [REVIEW](../../REVIEW.md) 审查完整改动；**作者不得自审**，审查者只审不改。P0/P1 阻塞项修完再复审，P2 尽量修复或建 issue 跟踪。
 7. **审核前预装与分流合并**：
    - **低风险且无需用户预先实测的 PR**：CI 与独立审查通过后，由 Agent 直接执行 `gh pr merge <号> --squash --match-head-commit <头提交SHA>` 合并（不轮询 `gh pr checks --watch` 等长挂命令）；
-   - **`risk:high` 或涉及界面、行为、安装链路的 PR**：自 MVP-2 起，在请用户审核前先在干净 PR 分支运行 `python -B scripts/package.py --install` 更新本机 `wield-dev` 并把回执写入 PR 正文或 `Agent：` 评论（M1 骨架阶段尚无客户端二进制时诚实注明 `not-run`），保持 PR 打开等用户测试确认后再合并。
-8. **合并后收尾**：本地执行 `git switch main && git pull --ff-only`；待 MVP-2 客户端安装包落地后同步执行一次本机开发版安装保持与 `main` 一致；向用户报告结果、验证证据与一个首选下一步，并将新踩坑记入 [LESSONS](../../LESSONS.md)。
+   - **`risk:high` 或涉及界面、行为、安装链路的 PR**：在请用户审核前先在干净 PR 分支运行 `python -B scripts/package.py --install` 更新本机 `wield-dev` 并把回执写入 PR 正文或 `Agent：` 评论（非 Windows 环境诚实注明 `not-run`），保持 PR 打开等用户测试确认后再合并。
+8. **合并后收尾**：本地执行 `git switch main && git pull --ff-only`，并在 Windows 本机同步执行一次 `python -B scripts/package.py --install` 保持开发版与 `main` 一致；向用户报告结果、验证证据与一个首选下一步，并将新踩坑记入 [LESSONS](../../LESSONS.md)。
 
 <a id="high-risk"></a>
 ### 2.1 Wield 专属高风险清单（`risk:high`）

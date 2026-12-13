@@ -8,11 +8,14 @@ Supports --root and --ref-dir for isolated fixture verification.
 from __future__ import annotations
 
 import argparse
+import ast
 from collections import Counter
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tomllib
 from urllib.parse import unquote, urlsplit
 
 sys.dont_write_bytecode = True
@@ -75,8 +78,11 @@ REQUIRED_DOCS_FILES = (
 )
 
 ALLOWED_DOCS_SUBDIRS = {
+    "assets",
     "delivery",
     "design",
+    "guides",
+    "reference",
     "research",
     "dev-rules",
     "templates",
@@ -92,8 +98,36 @@ REF_LINK_DEF_RE = re.compile(r"^[ \t]{0,3}\[[^\]\n^][^\n\]]*\]:[ \t]+\S+", re.M)
 REF_LINK_USE_RE = re.compile(r"!?\[[^\]\n]+\]\[[^\]\n]*\]")
 INLINE_LINK_RE = re.compile(r"!?\[[^\]\n]*\]\((<[^>]+>|[^\s)]+)(?:\s+(?:\"[^\"]*\"|'[^']*'))?\)")
 HEADING_RE = re.compile(r"^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$", re.M)
+H2_HEADING_RE = re.compile(r"^ {0,3}##(?!#)[ \t]+.+?$", re.M)
+MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[([^\]]*)\]\((<[^>]+>|[^\s)]+)(?:\s+(?:\"[^\"]*\"|'[^']*'))?\)")
+HTML_A_LINK_RE = re.compile(r"<a\b[^>]*\bhref=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", re.I | re.S)
+HTML_SRC_ATTR_RE = re.compile(r"\b(?:src|srcset)=[\"']([^\"']+)[\"']", re.I)
+HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 HTML_ANCHOR_RE = re.compile(r'<(?:a|h[1-6]|span|div)\b[^>]*\b(?:id|name)=["\']([^"\']+)["\']', re.I)
 REF_HEADING_RE = re.compile(r"^#{2,4}[ \t]+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)[ \t]*$", re.M)
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+PYTHON_VERSION_REF_RE = re.compile(r"(?i)\bpython(?:[\s`_:-]+(?:>=|<=|>|<|\^|~)?\s*)(\d+\.\d+)(?:\.\d+)?")
+UV_VERSION_CONST_RE = re.compile(r'(?m)^UV_VERSION\s*=\s*["\'](\d+\.\d+\.\d+)["\']')
+UV_VERSION_REF_RE = re.compile(r"(?i)\buv[\s`_:-]+(\d+\.\d+\.\d+)\b")
+REQ_SPEC_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+UV_LOCK_NAME_RE = re.compile(r'(?m)^name\s*=\s*"([^"]+)"')
+
+LATEST_SCHEMA_CONST_RE = re.compile(r"(?m)^LATEST_SCHEMA_VERSION\s*=\s*(\d+)\b")
+SCHEMA_VERSION_REF_RE = re.compile(
+    r"(?i)(?:\bschema[\s_-]*version\s*(?:=|:)\s*`?v?(\d+)`?|\bschema\s+v(\d+)\b|\buser_version\s*=\s*(\d+))"
+)
+DOCK_ZONE_COUNT_RE = re.compile(r"(?i)(?:(\d+)\s*区|(\d+)-(?:zone|pane|panel)\b)")
+STANDALONE_TOOL_COUNT_RE = re.compile(
+    r"(?i)\b(\d+)\s*(?:个|official|fixed|static)?\s*(?:独立\s*|standalone\s+)?`?tool_id`?s?"
+)
+
+GHOST_PYTHON_PACKAGES: tuple[str, ...] = ("ctranslate2", "llama-server")
+PLANNED_HEADING_RE = re.compile(r"(?i)(?:规划路线图|后续规划|未来规划|planned\s+roadmap|future\s+roadmap)")
+ACTIVE_HEADING_RE = re.compile(r"(?i)(?:当前可用|已实现|现在即可使用|available\s+now|current\s+status|implemented)")
+MVP1_ACTIVE_HEADING_RE = re.compile(r"(?i)(?:现在即可使用|available\s+now)")
+PLANNED_TABLE_ROW_RE = re.compile(r"(?i)\|\s*(?:规划中|计划中|planned(?:\s*\([^)]*\))?)\s*\|")
+MERMAID_PLANNED_NODE_RE = re.compile(r"(?i)(?:规划中|planned)\s*[:：]")
 
 FORBIDDEN_FILE_PATTERNS = (
     re.compile(r"(?:^|/)\.env(?:\.(?!example$)[^/]+)?$", re.I),
@@ -180,6 +214,46 @@ CRLF_ALLOWED_EXTENSIONS = {".bat", ".cmd", ".ps1"}
 
 EXTERNAL_URL_STRIP_RE = re.compile(r"https?://(?!(?:www\.)?github\.com/example-owner/)[^\s\"'<>`)]+", re.I)
 PLAIN_ALPHA_NAME_RE = re.compile(r"[A-Za-z]+")
+CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+
+def _clean_git_env() -> dict[str, str]:
+    """Scrub inherited GIT_* variables so worktree/hook runs never redirect git queries."""
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+
+
+def _resolve_effective_repo_root(root: Path) -> Path:
+    """Resolve the main repository root via git-common-dir when running inside a linked worktree."""
+    if not (root / ".git").exists():
+        return root
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=root,
+            env=_clean_git_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+            check=False,
+        )
+    except OSError:
+        return root
+    if proc.returncode != 0:
+        return root
+    raw = proc.stdout.strip()
+    if not raw:
+        return root
+    common_dir = Path(raw)
+    if not common_dir.is_absolute():
+        common_dir = (root / common_dir).resolve()
+    else:
+        common_dir = common_dir.resolve()
+    if common_dir.name == ".git" and common_dir.parent.is_dir():
+        return common_dir.parent
+    return root
 
 
 def _build_strict_repo_pattern(cleaned: str) -> re.Pattern[str]:
@@ -307,7 +381,12 @@ def collect_anchors(text: str) -> set[str]:
     return found
 
 
-def find_reference_index_file(root: Path, ref_dir_override: str | None) -> Path | None:
+def find_reference_index_file(
+    root: Path,
+    ref_dir_override: str | None,
+    *,
+    effective_root: Path | None = None,
+) -> Path | None:
     """Locate external reference index file via --ref-dir, WIELD_REFERENCE_DIR, or ancestor scan."""
     candidates = ("README.md", "INDEX.md", "REFERENCE.md")
 
@@ -327,8 +406,9 @@ def find_reference_index_file(root: Path, ref_dir_override: str | None) -> Path 
     if env_dir:
         return probe_dir(Path(env_dir))
 
-    repo_name = root.name
-    cur = root.parent
+    base_root = effective_root if effective_root is not None else _resolve_effective_repo_root(root)
+    repo_name = base_root.name
+    cur = base_root.parent
     for _ in range(6):
         found = probe_dir(cur / "reference" / repo_name)
         if found is not None:
@@ -347,14 +427,16 @@ def load_forbidden_repo_terms(
 
     Returns ([(term, compiled_regex, strip_non_owner_urls)], status_message).
     """
-    repo_lower = root.name.lower()
+    effective_root = _resolve_effective_repo_root(root)
+    self_names = {root.name.lower(), effective_root.name.lower()}
+    self_slugs = {f"example-owner/{name}" for name in self_names}
     seen: set[str] = set()
     entries: list[tuple[str, re.Pattern[str], bool]] = []
 
     def add_term(term: str, *, strip_urls: bool, context_only: bool = False) -> None:
         cleaned = term.strip()
         key = cleaned.lower()
-        if not cleaned or key == repo_lower or key == f"example-owner/{repo_lower}" or key in seen:
+        if not cleaned or key in self_names or key in self_slugs or key in seen:
             return
         seen.add(key)
         if context_only:
@@ -372,7 +454,7 @@ def load_forbidden_repo_terms(
             explicit_ref_dir = Path(env_dir)
     explicit_override = explicit_ref_dir is not None
 
-    ref_index = find_reference_index_file(root, ref_dir_override)
+    ref_index = find_reference_index_file(root, ref_dir_override, effective_root=effective_root)
     ref_count = 0
     if ref_index is not None:
         try:
@@ -405,11 +487,12 @@ def load_forbidden_repo_terms(
     sibling_count = 0
     context_sibling_count = 0
     if not explicit_override:
+        workspace_parent = effective_root.parent
         sibling_dirs_lower: set[str] = set()
         sibling_git_children: list[Path] = []
-        if root.parent.is_dir():
+        if workspace_parent.is_dir():
             try:
-                for child in sorted(root.parent.iterdir()):
+                for child in sorted(workspace_parent.iterdir()):
                     if child.is_dir() and not child.name.startswith("."):
                         sibling_dirs_lower.add(child.name.lower())
                         if (child / ".git").exists():
@@ -417,11 +500,11 @@ def load_forbidden_repo_terms(
             except OSError:
                 pass
 
-        cur = root.parent
+        cur = workspace_parent
         for _ in range(4):
             ref_root = cur / "reference"
             if ref_root.is_dir():
-                repo_ref_dir = ref_root / root.name
+                repo_ref_dir = ref_root / effective_root.name
                 try:
                     ref_children = [
                         child
@@ -656,7 +739,459 @@ def check(
                     if wanted not in anchor_cache[target_rel]:
                         errors.append(f"{rel}: missing anchor #{parsed.fragment} in {target}")
 
+    errors.extend(_check_toolchain_lockfile_parity(root, documents))
+    errors.extend(_check_schema_and_manifest_parity(root, documents))
+    errors.extend(_check_anti_ghost_dependencies(root, documents))
+    errors.extend(_check_bilingual_readme_parity(root, documents))
+
     return errors, len(documents), info_msg
+
+
+def _readme_targets(documents: dict[str, str]) -> list[tuple[str, str]]:
+    """Return present root README documents in deterministic order."""
+    return [(rel, documents[rel]) for rel in ("README.md", "README.en.md") if rel in documents]
+
+
+def _normalize_pkg_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name.strip().lower())
+
+
+def _read_locked_python_versions(root: Path) -> tuple[str | None, str | None, str | None]:
+    """Return (py_from_dotfile, py_from_pyproject, raw_requires_python)."""
+    py_dotfile: str | None = None
+    dot_path = root / ".python-version"
+    if dot_path.is_file():
+        try:
+            raw = dot_path.read_text(encoding="utf-8-sig").strip()
+            mm = re.match(r"^(\d+\.\d+)", raw)
+            if mm:
+                py_dotfile = mm.group(1)
+        except (OSError, UnicodeDecodeError):
+            pass
+
+    py_pyproject: str | None = None
+    raw_req: str | None = None
+    pyproject_path = root / "pyproject.toml"
+    if pyproject_path.is_file():
+        try:
+            data = tomllib.loads(pyproject_path.read_text(encoding="utf-8-sig"))
+            req = data.get("project", {}).get("requires-python")
+            if isinstance(req, str) and req.strip():
+                raw_req = req.strip()
+                mm = re.search(r"(\d+\.\d+)", raw_req)
+                if mm:
+                    py_pyproject = mm.group(1)
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, AttributeError):
+            pass
+
+    return py_dotfile, py_pyproject, raw_req
+
+
+def _read_pinned_uv_version(root: Path) -> str | None:
+    fetch_uv_path = root / "scripts" / "fetch_uv.py"
+    if not fetch_uv_path.is_file():
+        return None
+    try:
+        text = fetch_uv_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return None
+    m = UV_VERSION_CONST_RE.search(text)
+    return m.group(1) if m else None
+
+
+def _check_toolchain_lockfile_parity(root: Path, documents: dict[str, str]) -> list[str]:
+    """Verify README.md and README.en.md match .python-version, pyproject.toml, and fetch_uv.py."""
+    errors: list[str] = []
+    targets = _readme_targets(documents)
+    if not targets:
+        return errors
+
+    py_dotfile, py_pyproject, raw_req = _read_locked_python_versions(root)
+    if py_dotfile and py_pyproject and py_dotfile != py_pyproject:
+        errors.append(f".python-version ({py_dotfile}) disagrees with pyproject.toml requires-python ({raw_req})")
+    expected_py = py_dotfile or py_pyproject
+    pinned_uv = _read_pinned_uv_version(root)
+
+    for rel, text in targets:
+        unquoted = unquote(text)
+        if expected_py is not None:
+            matched_py = [m.group(1) for m in PYTHON_VERSION_REF_RE.finditer(unquoted)]
+            if expected_py not in matched_py:
+                errors.append(
+                    f"{rel}: toolchain mismatch — must mention locked Python {expected_py} "
+                    "(from .python-version / pyproject.toml)"
+                )
+            for ver in sorted({v for v in matched_py if v != expected_py}):
+                errors.append(f"{rel}: stale Python version '{ver}' (locked version is Python {expected_py})")
+
+        if pinned_uv is not None:
+            matched_uv = [m.group(1) for m in UV_VERSION_REF_RE.finditer(unquoted)]
+            for ver in sorted({v for v in matched_uv if v != pinned_uv}):
+                errors.append(f"{rel}: stale uv version '{ver}' (scripts/fetch_uv.py pins uv {pinned_uv})")
+            if "fetch_uv.py" in text and pinned_uv not in matched_uv:
+                errors.append(f"{rel}: mentions scripts/fetch_uv.py without pinned uv {pinned_uv}")
+
+    return errors
+
+
+def _extract_wield_schema_version(root: Path) -> int | None:
+    db_path = root / "packages" / "wield-app" / "src" / "wield" / "core" / "db.py"
+    if not db_path.is_file():
+        return None
+    try:
+        text = db_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return None
+    m = LATEST_SCHEMA_CONST_RE.search(text)
+    return int(m.group(1)) if m else None
+
+
+def _parse_tool_manifests(manifest_path: Path) -> list[dict[str, str]]:
+    """Extract ToolManifest(tool_id, stage, standalone_mode, process_layer) via stdlib ast."""
+    if not manifest_path.is_file():
+        return []
+    try:
+        tree = ast.parse(manifest_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return []
+    found: list[dict[str, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else "")
+        if name != "ToolManifest":
+            continue
+        entry: dict[str, str] = {}
+        for kw in node.keywords:
+            if (
+                kw.arg in {"tool_id", "stage", "standalone_mode", "process_layer"}
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                entry[kw.arg] = kw.value.value
+        if "tool_id" in entry and "stage" in entry:
+            found.append(entry)
+    return found
+
+
+def _extract_mvp1_section(text: str) -> str:
+    """Return the active MVP-1 section body if explicitly headed, otherwise active non-fenced text."""
+    lines = strip_fenced_code(text).splitlines()
+    captured: list[str] = []
+    active_level: int | None = None
+    for line in lines:
+        heading = re.match(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$", line)
+        if heading:
+            lvl = len(heading.group(1))
+            title = heading.group(2)
+            if active_level is not None and lvl <= active_level:
+                break
+            if active_level is None and MVP1_ACTIVE_HEADING_RE.search(title) and not PLANNED_HEADING_RE.search(title):
+                active_level = lvl
+                continue
+        if active_level is not None:
+            captured.append(line)
+    if captured:
+        return "\n".join(captured)
+    return "\n".join(line for _, line in _iter_active_readme_lines(strip_fenced_code(text)))
+
+
+def _check_schema_and_manifest_parity(root: Path, documents: dict[str, str]) -> list[str]:
+    """Verify README storage schema version and ToolManifest MVP-1 tool parity with live source."""
+    errors: list[str] = []
+    targets = _readme_targets(documents)
+    if not targets:
+        return errors
+
+    schema_ver = _extract_wield_schema_version(root)
+    manifest_path = root / "packages" / "wield-sdk" / "src" / "wield" / "sdk" / "manifest.py"
+    manifests = _parse_tool_manifests(manifest_path)
+
+    mvp1_dock_ids = [
+        m["tool_id"]
+        for m in manifests
+        if m.get("stage") == "MVP-1" and m.get("standalone_mode", "dock_only") != "headless_daemon"
+    ]
+    planned_ids = [m["tool_id"] for m in manifests if m.get("stage") != "MVP-1"]
+    standalone_count = sum(1 for m in manifests if m.get("standalone_mode", "dock_only") != "dock_only")
+
+    for rel, text in targets:
+        non_fenced = strip_fenced_code(text)
+        if schema_ver is not None:
+            for line_no, line in enumerate(non_fenced.splitlines(), start=1):
+                for m in SCHEMA_VERSION_REF_RE.finditer(line):
+                    found = int(m.group(1) or m.group(2) or m.group(3))
+                    if found != schema_ver:
+                        errors.append(
+                            f"{rel}:{line_no}: schema version mismatch — found v{found}, "
+                            f"but live source LATEST_SCHEMA_VERSION is {schema_ver}"
+                        )
+
+        if manifests:
+            mvp1_text = _extract_mvp1_section(text)
+            for tid in mvp1_dock_ids:
+                if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(tid)}(?![A-Za-z0-9_])", mvp1_text):
+                    errors.append(
+                        f"{rel}: active MVP-1 section missing registered UI tool_id '{tid}' (from manifest.py)"
+                    )
+            for tid in planned_ids:
+                if re.search(rf"(?<![A-Za-z0-9_]){re.escape(tid)}(?![A-Za-z0-9_])", mvp1_text):
+                    errors.append(
+                        f"{rel}: active MVP-1 section lists non-MVP-1 tool_id '{tid}' (stage != MVP-1 in manifest.py)"
+                    )
+
+            for line_no, line in enumerate(non_fenced.splitlines(), start=1):
+                if mvp1_dock_ids:
+                    for m in DOCK_ZONE_COUNT_RE.finditer(line):
+                        found_zones = int(m.group(1) or m.group(2))
+                        if found_zones != len(mvp1_dock_ids):
+                            errors.append(
+                                f"{rel}:{line_no}: dock module count mismatch — found {found_zones}, "
+                                f"but manifest.py registers {len(mvp1_dock_ids)} MVP-1 UI tool(s)"
+                            )
+                if standalone_count:
+                    for m in STANDALONE_TOOL_COUNT_RE.finditer(line):
+                        found_standalone = int(m.group(1))
+                        if found_standalone != standalone_count:
+                            errors.append(
+                                f"{rel}:{line_no}: standalone tool_id count mismatch — found {found_standalone}, "
+                                f"but manifest.py defines {standalone_count} standalone tool(s)"
+                            )
+
+    return errors
+
+
+def _collect_installed_python_packages(root: Path) -> set[str]:
+    """Collect normalized package names from uv.lock and workspace pyproject.toml files."""
+    installed: set[str] = set()
+    lock_path = root / "uv.lock"
+    if lock_path.is_file():
+        try:
+            lock_text = lock_path.read_text(encoding="utf-8-sig")
+            for name in UV_LOCK_NAME_RE.findall(lock_text):
+                installed.add(_normalize_pkg_name(name))
+        except (OSError, UnicodeDecodeError):
+            pass
+
+    pyprojects: list[Path] = []
+    root_pyproject = root / "pyproject.toml"
+    if root_pyproject.is_file():
+        pyprojects.append(root_pyproject)
+    packages_dir = root / "packages"
+    if packages_dir.is_dir():
+        for child in sorted(packages_dir.iterdir()):
+            cand = child / "pyproject.toml"
+            if cand.is_file():
+                pyprojects.append(cand)
+
+    for path in pyprojects:
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            continue
+        project = data.get("project", {})
+        if isinstance(project, dict):
+            deps = project.get("dependencies", [])
+            if isinstance(deps, list):
+                for spec in deps:
+                    if isinstance(spec, str) and (m := REQ_SPEC_NAME_RE.match(spec)):
+                        installed.add(_normalize_pkg_name(m.group(1)))
+            opt_deps = project.get("optional-dependencies", {})
+            if isinstance(opt_deps, dict):
+                for group in opt_deps.values():
+                    if isinstance(group, list):
+                        for spec in group:
+                            if isinstance(spec, str) and (m := REQ_SPEC_NAME_RE.match(spec)):
+                                installed.add(_normalize_pkg_name(m.group(1)))
+        dep_groups = data.get("dependency-groups", {})
+        if isinstance(dep_groups, dict):
+            for group in dep_groups.values():
+                if isinstance(group, list):
+                    for spec in group:
+                        if isinstance(spec, str) and (m := REQ_SPEC_NAME_RE.match(spec)):
+                            installed.add(_normalize_pkg_name(m.group(1)))
+    return installed
+
+
+def _iter_active_readme_lines(text: str) -> list[tuple[int, str]]:
+    """Return (line_no, line) pairs outside planned/roadmap sections and planned table rows."""
+    active: list[tuple[int, str]] = []
+    fence: str | None = None
+    planned_level: int | None = None
+
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        if fence is None:
+            fence_match = FENCE_OPEN_RE.match(line)
+            if fence_match:
+                fence = fence_match.group(1)
+                continue
+            heading_match = re.match(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$", line)
+            if heading_match:
+                lvl = len(heading_match.group(1))
+                title = heading_match.group(2)
+                if planned_level is not None and lvl <= planned_level:
+                    planned_level = None
+                if PLANNED_HEADING_RE.search(title) and not ACTIVE_HEADING_RE.search(title):
+                    planned_level = lvl
+                    continue
+            if planned_level is not None:
+                continue
+            if line.lstrip().startswith("|") and PLANNED_TABLE_ROW_RE.search(line):
+                continue
+            active.append((line_no, line))
+        else:
+            stripped = line.strip()
+            if len(stripped) >= len(fence) and set(stripped) == {fence[0]}:
+                fence = None
+                continue
+            if planned_level is not None:
+                continue
+            if MERMAID_PLANNED_NODE_RE.search(line):
+                continue
+            active.append((line_no, line))
+    return active
+
+
+def _check_anti_ghost_dependencies(root: Path, documents: dict[str, str]) -> list[str]:
+    """Ensure active README sections do not list uninstalled packages (ctranslate2, llama-server)."""
+    errors: list[str] = []
+    targets = _readme_targets(documents)
+    if not targets:
+        return errors
+    if not ((root / "pyproject.toml").is_file() or (root / "uv.lock").is_file()):
+        return errors
+
+    installed = _collect_installed_python_packages(root)
+    uninstalled_ghosts = [pkg for pkg in GHOST_PYTHON_PACKAGES if _normalize_pkg_name(pkg) not in installed]
+    if not uninstalled_ghosts:
+        return errors
+
+    ghost_patterns = [
+        (pkg, re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(pkg)}(?![A-Za-z0-9_-])", re.I)) for pkg in uninstalled_ghosts
+    ]
+    for rel, text in targets:
+        for line_no, line in _iter_active_readme_lines(text):
+            for pkg, pat in ghost_patterns:
+                if pat.search(line):
+                    errors.append(
+                        f"{rel}:{line_no}: active section references uninstalled package "
+                        f"'{pkg}' (not present in pyproject.toml/uv.lock)"
+                    )
+    return errors
+
+
+def _normalize_rel_target(raw_target: str) -> str:
+    """Strip angle brackets, query/fragment, and leading './' from a relative link target."""
+    cleaned = raw_target.strip().strip("<>")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme or parsed.netloc:
+        return ""
+    path_part = unquote(parsed.path).replace("\\", "/")
+    while path_part.startswith("./"):
+        path_part = path_part[2:]
+    return path_part
+
+
+def _extract_readme_links(text: str) -> list[tuple[str, str]]:
+    """Extract (label, raw_target) for Markdown and HTML anchor links outside code blocks/spans."""
+    prose = strip_code_blocks_and_spans(text)
+    links: list[tuple[str, str]] = []
+    for m in MARKDOWN_LINK_RE.finditer(prose):
+        links.append((m.group(1).strip(), m.group(2).strip().strip("<>")))
+    for m in HTML_A_LINK_RE.finditer(prose):
+        label = HTML_TAG_STRIP_RE.sub("", m.group(2)).strip()
+        links.append((label, m.group(1).strip()))
+    return links
+
+
+def _extract_docs_assets(text: str) -> set[str]:
+    """Extract normalized docs/assets/* paths from Markdown links/images and HTML src/srcset."""
+    prose = strip_code_blocks_and_spans(text)
+    assets: set[str] = set()
+
+    def maybe_add(raw: str) -> None:
+        norm = _normalize_rel_target(raw)
+        if norm.startswith("docs/assets/"):
+            assets.add(norm)
+
+    for m in INLINE_LINK_RE.finditer(prose):
+        maybe_add(m.group(1))
+    for m in HTML_SRC_ATTR_RE.finditer(prose):
+        for candidate in m.group(1).split(","):
+            tokens = candidate.strip().split()
+            if tokens:
+                maybe_add(tokens[0])
+    return assets
+
+
+def _check_bilingual_readme_parity(root: Path, documents: dict[str, str]) -> list[str]:
+    """Verify structural, switcher, image-asset, and (zh-CN) link parity when README.en.md exists."""
+    errors: list[str] = []
+    if "README.en.md" not in documents:
+        return errors
+    if "README.md" not in documents:
+        errors.append("README.en.md: exists without primary README.md")
+        return errors
+
+    zh_text = documents["README.md"]
+    en_text = documents["README.en.md"]
+
+    # (a) Exact same H2 heading count
+    zh_h2 = H2_HEADING_RE.findall(strip_fenced_code(zh_text))
+    en_h2 = H2_HEADING_RE.findall(strip_fenced_code(en_text))
+    if len(zh_h2) != len(en_h2):
+        errors.append(f"README.en.md: H2 heading count mismatch with README.md ({len(en_h2)} vs {len(zh_h2)})")
+
+    # (b) Mutual language switcher links
+    zh_links = _extract_readme_links(zh_text)
+    en_links = _extract_readme_links(en_text)
+    if not any(_normalize_rel_target(target) == "README.en.md" for _, target in zh_links):
+        errors.append("README.md: missing language switcher link to README.en.md")
+    if not any(_normalize_rel_target(target) == "README.md" for _, target in en_links):
+        errors.append("README.en.md: missing language switcher link to README.md")
+
+    # (c) Identical referenced docs/assets/* image set (all existing on disk)
+    zh_assets = _extract_docs_assets(zh_text)
+    en_assets = _extract_docs_assets(en_text)
+    if zh_assets != en_assets:
+        missing_in_en = sorted(zh_assets - en_assets)
+        extra_in_en = sorted(en_assets - zh_assets)
+        parts: list[str] = []
+        if missing_in_en:
+            parts.append(f"missing in README.en.md: {', '.join(missing_in_en)}")
+        if extra_in_en:
+            parts.append(f"extra in README.en.md: {', '.join(extra_in_en)}")
+        errors.append(f"README.en.md: docs/assets image set mismatch with README.md ({'; '.join(parts)})")
+
+    for asset_rel in sorted(zh_assets | en_assets):
+        dest = (root / asset_rel).resolve()
+        if not dest.is_relative_to(root) or not dest.is_file():
+            errors.append(f"README.en.md: referenced docs/assets file does not exist on disk: {asset_rel}")
+
+    # (d) Every link in README.en.md pointing to a Chinese-only docs/ markdown file carries (zh-CN)
+    for label, raw_target in en_links:
+        norm = _normalize_rel_target(raw_target)
+        if not norm:
+            continue
+        dest = (root / norm).resolve()
+        if not dest.is_relative_to(root) or not dest.is_file():
+            continue
+        target_rel = dest.relative_to(root).as_posix()
+        if not (target_rel.startswith("docs/") and target_rel.endswith(".md")):
+            continue
+        if target_rel.endswith(".en.md"):
+            continue
+        target_text = documents.get(target_rel)
+        if target_text is None:
+            continue
+        if CJK_RE.search(target_text) and "(zh-CN)" not in label:
+            errors.append(
+                f"README.en.md: link to Chinese-only doc '{target_rel}' must carry '(zh-CN)' "
+                f"in link text (got {label!r})"
+            )
+
+    return errors
 
 
 def main(argv: list[str] | None = None) -> int:

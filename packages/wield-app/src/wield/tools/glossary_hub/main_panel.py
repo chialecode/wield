@@ -913,6 +913,10 @@ class GlossaryHubMainPanel(QWidget):
         try:
             self._row_entry_ids = [entry.entry_id for entry in entries]
             self._row_source_terms = [entry.source_term for entry in entries]
+            # Remove previous cell widgets cleanly so repopulating never leaves
+            # orphaned QComboBox/QPushButton overlays painted at viewport (0, 0).
+            self._table.clearContents()
+            self._table.setRowCount(0)
             self._table.setRowCount(len(entries))
             for row_idx, entry in enumerate(entries):
                 # Col 0: Enabled checkbox item
@@ -942,7 +946,7 @@ class GlossaryHubMainPanel(QWidget):
                 self._table.setItem(row_idx, COL_TARGET, tgt_item)
 
                 # Col 4: Category dropdown
-                cat_combo = QComboBox(self._table)
+                cat_combo = QComboBox()
                 cat_combo.setObjectName("GlossaryCellCategoryCombo")
                 cat_combo.setFocusPolicy(Qt.FocusPolicy.TabFocus)
                 cat_combo.setAccessibleName(f"{entry.source_term} 的词条类别")
@@ -960,7 +964,7 @@ class GlossaryHubMainPanel(QWidget):
                 self._table.setItem(row_idx, COL_NOTES, notes_item)
 
                 # Col 6: Delete button
-                del_btn = QPushButton("删", self._table)
+                del_btn = QPushButton("删")
                 del_btn.setObjectName("GlossaryDangerGhostBtn")
                 del_btn.setMinimumSize(32, 32)
                 del_btn.setCursor(Qt.CursorShape.PointingHandCursor)

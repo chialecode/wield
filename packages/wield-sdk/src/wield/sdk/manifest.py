@@ -1,17 +1,17 @@
 """Immutable static ToolManifest registry enforcing Wield's Fixed Selective Standalone list.
 
-Architecture baseline (7 product standalone capabilities / 8 static standalone tool IDs):
-1. `snap_pin`        -> capability `snap_and_pin`         (L0 `micro_resident`, MVP-1)
-2. `lingua_ocr`      -> capability `lingua_ocr_translate` (L0 `micro_resident`, MVP-1)
+Architecture baseline (7 product standalone capabilities / 8 static standalone tool IDs; stages aligned with DEC-023):
+1. `snap_pin`        -> capability `snap_and_pin`         (L0 `micro_resident`, MVP-2)
+2. `lingua_ocr`      -> capability `lingua_ocr_translate` (L0 `micro_resident`, MVP-2)
 3. `media_forge`     -> capability `media_transcode`      (L2 `detached_and_direct`, MVP-2)
-4a. `subtitle_studio` -> capability `speech_and_subtitle` (L2 `detached_and_direct`, MVP-2)
+4a. `subtitle_studio` -> capability `speech_and_subtitle` (L2 `detached_and_direct`, MVP-1)
 4b. `voice_dictation` -> capability `speech_and_subtitle` (L0 `micro_resident`, V1)
 5. `ai_gateway`      -> capability `local_ai_gateway`     (L1 `headless_daemon`, MVP-1)
 6. `batch_ocr`       -> capability `batch_ocr`            (L2 `detached_and_direct`, V1)
 7. `quick_chat`      -> capability `quick_chat`           (L2 `detached_and_direct`, V1)
 
-Management modules (`ai_workbench`, `glossary_hub`, `task_queue`, `model_hub`, `settings_center`) are permanently
-locked to `dock_only`. No runtime mutation or user-customizable standalone API exists.
+Management modules (`glossary_hub`, `task_queue`, `model_hub`, `settings_center` in MVP-1; `ai_workbench` in MVP-2)
+are permanently locked to `dock_only`. No runtime mutation or user-customizable standalone API exists.
 """
 
 from __future__ import annotations
@@ -86,7 +86,7 @@ _RAW_MANIFESTS: tuple[ToolManifest, ...] = (
         uri_host="snap",
         aumid_suffix="Tool.SnapPin",
         requires_gateway="lazy",
-        stage="MVP-1",
+        stage="MVP-2",
         cli_aliases=("snap",),
     ),
     ToolManifest(
@@ -102,7 +102,7 @@ _RAW_MANIFESTS: tuple[ToolManifest, ...] = (
         uri_host="translate",
         aumid_suffix="Tool.Lingua",
         requires_gateway="lazy",
-        stage="MVP-1",
+        stage="MVP-2",
         cli_aliases=("translate",),
     ),
     ToolManifest(
@@ -135,7 +135,7 @@ _RAW_MANIFESTS: tuple[ToolManifest, ...] = (
         uri_host="asr",
         aumid_suffix="Tool.SubtitleStudio",
         requires_gateway="lazy",
-        stage="MVP-2",
+        stage="MVP-1",
         cli_aliases=("asr",),
         context_exts=(".mp4", ".mkv", ".mov", ".mp3", ".wav", ".flac", ".m4a", ".ogg"),
     ),
@@ -218,7 +218,7 @@ _RAW_MANIFESTS: tuple[ToolManifest, ...] = (
         uri_host=None,
         aumid_suffix="App.MainDock",
         requires_gateway="required",
-        stage="MVP-1",
+        stage="MVP-2",
     ),
     ToolManifest(
         tool_id="glossary_hub",

@@ -13,6 +13,8 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -145,11 +147,17 @@ class FormatAndLayoutTests(FixtureCase):
 
     def test_layout_requires_dated_research_and_allowed_subdirs(self) -> None:
         self.write("docs/research/undated.md", "# Undated\n")
+        self.write("docs/guides/quick-start.md", "# Quick Start\n")
+        self.write("docs/reference/cli-and-env.md", "# CLI\n")
+        self.write("docs/assets/icon.svg", "<svg/>\n")
         self.write("docs/unknown-dir/note.md", "# Note\n")
         errors = self.run_check(check_layout=True)
         self.assertFlags("missing required file: AGENTS.md", errors)
         self.assertFlags("dated research file matching YYYY-MM-DD-<topic>.md", errors)
-        self.assertFlags("unexpected docs subdirectory", errors)
+        self.assertFlags("docs/unknown-dir: unexpected docs subdirectory", errors)
+        self.assertFalse(any("docs/guides:" in err for err in errors))
+        self.assertFalse(any("docs/reference:" in err for err in errors))
+        self.assertFalse(any("docs/assets:" in err for err in errors))
 
 
 class HygieneTests(FixtureCase):
@@ -354,6 +362,58 @@ class ReferenceNameTests(FixtureCase):
         self.write("docs/guide.md", GOOD_GUIDE + "\nMentions cipher directly.\n")
         self.assertFlags("(cipher)", self.run_check())
 
+    def test_linked_worktree_resolves_git_common_dir_parent_siblings(self) -> None:
+        if not shutil.which("git"):
+            self.skipTest("git executable not available")
+        main_parent = self.workspace / "main-ws"
+        main_repo = main_parent / "alpha-app"
+        ((main_parent / "zeta-quill") / ".git").mkdir(parents=True)
+        main_repo.mkdir(parents=True)
+
+        git_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        creation_flags = 0x08000000 if sys.platform == "win32" else 0
+
+        def run_git(cwd: Path, *args: str) -> None:
+            proc = subprocess.run(
+                ["git", *args],
+                cwd=cwd,
+                env=git_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=creation_flags,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"git {args} failed: {proc.stderr}")
+
+        run_git(main_repo, "init", "-b", "main")
+        run_git(main_repo, "config", "user.name", "Fixture User")
+        run_git(main_repo, "config", "user.email", "fixture@example.invalid")
+        (main_repo / "README.md").write_text("# Main\n", encoding="utf-8", newline="\n")
+        run_git(main_repo, "add", "README.md")
+        run_git(main_repo, "commit", "-m", "chore: init")
+
+        wt_root = self.workspace / "isolated-slot" / "wt-alpha"
+        wt_root.parent.mkdir(parents=True)
+        run_git(main_repo, "worktree", "add", "-b", "docs/test", str(wt_root), "main")
+        try:
+            self.assertEqual(check_docs._resolve_effective_repo_root(wt_root), main_repo.resolve())
+            (wt_root / "README.md").write_text("# Main\n\nBorrowed from zeta-quill.\n", encoding="utf-8", newline="\n")
+            errors, _, _ = check_docs.check(wt_root, check_layout=False)
+            self.assertFlags("forbidden reference or sibling repository name (zeta-quill)", errors)
+        finally:
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", str(wt_root)],
+                cwd=main_repo,
+                env=git_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                creationflags=creation_flags,
+                check=False,
+            )
+
 
 class CliTests(FixtureCase):
     def test_exit_codes(self) -> None:
@@ -376,6 +436,249 @@ class CliTests(FixtureCase):
         self.assertIn("API secret key", err_buf.getvalue())
         self.assertNotIn(sample, err_buf.getvalue())
         self.assertNotIn(sample, out_buf.getvalue())
+
+
+class ToolchainParityTests(FixtureCase):
+    def _write_toolchain_files(
+        self,
+        py_ver: str = "3.12",
+        requires_py: str = ">=3.12,<3.13",
+        uv_ver: str = "0.13.7",
+    ) -> None:
+        self.write(".python-version", f"{py_ver}\n")
+        self.write(
+            "pyproject.toml",
+            f'[project]\nname = "fixture-ws"\nrequires-python = "{requires_py}"\n',
+        )
+        self.write("scripts/fetch_uv.py", f'UV_VERSION = "{uv_ver}"\n')
+
+    def test_matching_python_and_uv_versions_pass(self) -> None:
+        self._write_toolchain_files()
+        self.write(
+            "README.md",
+            "# Fixture\n\n[English](README.en.md)\n\n"
+            "## Quick Start\n\nPython `3.12`, `scripts/fetch_uv.py` (uv 0.13.7).\n",
+        )
+        self.write(
+            "README.en.md",
+            "# Fixture\n\n[简体中文](README.md)\n\n"
+            "## Quick Start\n\nPython `3.12`, `scripts/fetch_uv.py` (uv 0.13.7).\n",
+        )
+        self.assertEqual(self.run_check(), [])
+
+    def test_stale_python_and_uv_versions_fail(self) -> None:
+        self._write_toolchain_files()
+        self.write(
+            "README.md",
+            "# Fixture\n\nRuns on Python 3.11 with scripts/fetch_uv.py (uv 0.12.0).\n",
+        )
+        errors = self.run_check()
+        self.assertFlags("must mention locked Python 3.12", errors)
+        self.assertFlags("stale Python version '3.11'", errors)
+        self.assertFlags("stale uv version '0.12.0'", errors)
+        self.assertFlags("without pinned uv 0.13.7", errors)
+
+    def test_python_version_and_pyproject_disagreement_fails(self) -> None:
+        self._write_toolchain_files(py_ver="3.12", requires_py=">=3.13,<3.14")
+        self.write("README.md", "# Fixture\n\nPython 3.12.\n")
+        self.assertFlags(".python-version (3.12) disagrees with pyproject.toml", self.run_check())
+
+
+class SchemaAndManifestParityTests(FixtureCase):
+    def _write_db_and_manifest(self, schema_ver: int = 2) -> None:
+        self.write(
+            "packages/wield-app/src/wield/core/db.py",
+            f"LATEST_SCHEMA_VERSION = {schema_ver}\n",
+        )
+        self.write(
+            "packages/wield-sdk/src/wield/sdk/manifest.py",
+            "\n".join(
+                [
+                    "_RAW = (",
+                    '    ToolManifest(tool_id="subtitle_studio", stage="MVP-1", '
+                    'standalone_mode="detached_and_direct", process_layer="L2"),',
+                    '    ToolManifest(tool_id="glossary_hub", stage="MVP-1", '
+                    'standalone_mode="dock_only", process_layer="L0"),',
+                    '    ToolManifest(tool_id="ai_gateway", stage="MVP-1", '
+                    'standalone_mode="headless_daemon", process_layer="L1"),',
+                    '    ToolManifest(tool_id="snap_pin", stage="MVP-2", '
+                    'standalone_mode="micro_resident", process_layer="L0"),',
+                    ")",
+                    "",
+                ]
+            ),
+        )
+
+    def test_matching_schema_and_mvp1_manifest_pass(self) -> None:
+        self._write_db_and_manifest(2)
+        self.write(
+            "README.md",
+            "# Fixture\n\n[English](README.en.md)\n\n"
+            "## 当前可用（MVP-1）与规划路线图\n\n"
+            "### 现在即可使用（MVP-1）\n\n"
+            "2 区 Main Dock: `subtitle_studio`, `glossary_hub` (`workspace.db` Schema v2).\n"
+            "Fixed 3 standalone `tool_id`s.\n\n"
+            "### 规划路线图\n\n`snap_pin` planned for MVP-2.\n",
+        )
+        self.write(
+            "README.en.md",
+            "# Fixture\n\n[简体中文](README.md)\n\n"
+            "## Available Now (MVP-1) and Planned Roadmap\n\n"
+            "### Available Now (MVP-1)\n\n"
+            "2-zone Main Dock: `subtitle_studio`, `glossary_hub` (`workspace.db` Schema v2).\n"
+            "Fixed 3 standalone `tool_id`s.\n\n"
+            "### Planned Roadmap\n\n`snap_pin` planned for MVP-2.\n",
+        )
+        self.assertEqual(self.run_check(), [])
+
+    def test_schema_version_mismatch_fails(self) -> None:
+        self._write_db_and_manifest(2)
+        self.write(
+            "README.md",
+            "# Fixture\n\n### Available Now\n\n`subtitle_studio` and `glossary_hub` (Schema v1).\n",
+        )
+        self.assertFlags("schema version mismatch", self.run_check())
+
+    def test_missing_or_planned_tool_in_active_mvp1_section_fails(self) -> None:
+        self._write_db_and_manifest(2)
+        self.write(
+            "README.md",
+            "# Fixture\n\n### Available Now\n\nOnly `subtitle_studio` and premature `snap_pin`.\n",
+        )
+        errors = self.run_check()
+        self.assertFlags("missing registered UI tool_id 'glossary_hub'", errors)
+        self.assertFlags("lists non-MVP-1 tool_id 'snap_pin'", errors)
+
+    def test_mismatched_dock_and_standalone_counts_fail(self) -> None:
+        self._write_db_and_manifest(2)
+        self.write(
+            "README.md",
+            "# Fixture\n\n### Available Now\n\n"
+            "5-pane dock with `subtitle_studio`, `glossary_hub`, and 9 standalone `tool_id`s.\n",
+        )
+        errors = self.run_check()
+        self.assertFlags("dock module count mismatch", errors)
+        self.assertFlags("standalone tool_id count mismatch", errors)
+
+
+class AntiGhostDependencyTests(FixtureCase):
+    def _write_manifests(self, extra_pkg: str | None = None) -> None:
+        extra = f'  "{extra_pkg}",\n' if extra_pkg else ""
+        self.write(
+            "pyproject.toml",
+            '[project]\nname = "fixture-ws"\nrequires-python = ">=3.12,<3.13"\n'
+            f'dependencies = [\n  "fastapi>=0.115",\n{extra}]\n',
+        )
+        lock_extra = f'\n[[package]]\nname = "{extra_pkg}"\nversion = "1.0.0"\n' if extra_pkg else ""
+        self.write(
+            "uv.lock",
+            f'[[package]]\nname = "fastapi"\nversion = "0.115.0"\n{lock_extra}',
+        )
+
+    def test_uninstalled_ghost_packages_flagged_in_active_sections(self) -> None:
+        self._write_manifests()
+        self.write(
+            "README.md",
+            "# Fixture\n\nPython 3.12.\n\n## Active Stack\n\nUses `ctranslate2` and `llama-server`.\n",
+        )
+        errors = self.run_check()
+        self.assertFlags("uninstalled package 'ctranslate2'", errors)
+        self.assertFlags("uninstalled package 'llama-server'", errors)
+
+    def test_ghost_packages_allowed_in_planned_roadmap_mermaid_or_when_installed(self) -> None:
+        self._write_manifests()
+        self.write(
+            "README.md",
+            "# Fixture\n\nPython 3.12.\n\n"
+            "### 规划路线图\n\nSelf-hosted `llama-server` and optional `ctranslate2`.\n\n"
+            "## Architecture\n\n```mermaid\nflowchart LR\n"
+            '  PlannedW["Planned: llama-server (V1)"]\n```\n',
+        )
+        self.assertEqual(self.run_check(), [])
+
+        self._write_manifests(extra_pkg="ctranslate2")
+        self.write("README.md", "# Fixture\n\nPython 3.12.\n\nUses `ctranslate2`.\n")
+        self.assertEqual(self.run_check(), [])
+
+
+class BilingualParityTests(FixtureCase):
+    def _write_clean_pair(self) -> None:
+        self.write("docs/guide.md", "# 使用指南\n\n## 用法\n\n中文文档。\n")
+        self.write("docs/english-note.md", "# English Note\n\nPlain ASCII English.\n")
+        self.write("docs/assets/shot-dark.png", "", raw=b"\x89PNG\r\n\x1a\n")
+        self.write("docs/assets/shot-light.png", "", raw=b"\x89PNG\r\n\x1a\n")
+        self.write(
+            "README.md",
+            "# 项目\n\n**简体中文** · [English](README.en.md)\n\n"
+            "<picture>\n"
+            '  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/shot-dark.png">\n'
+            '  <img src="docs/assets/shot-light.png" alt="Shot">\n'
+            "</picture>\n\n"
+            "## 概览\n\n见[指南](docs/guide.md)。\n\n"
+            "## 文档\n\n```markdown\n## Ignored Fenced H2\n```\n",
+        )
+        self.write(
+            "README.en.md",
+            "# Project\n\n[简体中文](README.md) · **English**\n\n"
+            "<picture>\n"
+            '  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/shot-dark.png">\n'
+            '  <img src="docs/assets/shot-light.png" alt="Shot">\n'
+            "</picture>\n\n"
+            "## Overview\n\nSee [Guide (zh-CN)](docs/guide.md) and [English Note](docs/english-note.md).\n\n"
+            '## Docs\n\n<a href="docs/guide.md">Guide (zh-CN)</a>\n',
+        )
+
+    def test_clean_bilingual_pair_passes(self) -> None:
+        self._write_clean_pair()
+        self.assertEqual(self.run_check(), [])
+
+    def test_h2_heading_count_mismatch_fails(self) -> None:
+        self._write_clean_pair()
+        en = (self.root / "README.en.md").read_text(encoding="utf-8") + "\n## Extra Section\n"
+        self.write("README.en.md", en)
+        self.assertFlags("H2 heading count mismatch", self.run_check())
+
+    def test_missing_mutual_language_switchers_fail(self) -> None:
+        self._write_clean_pair()
+        self.write(
+            "README.md",
+            (self.root / "README.md").read_text(encoding="utf-8").replace("[English](README.en.md)", "English"),
+        )
+        self.assertFlags("README.md: missing language switcher link to README.en.md", self.run_check())
+
+        self._write_clean_pair()
+        self.write(
+            "README.en.md",
+            (self.root / "README.en.md").read_text(encoding="utf-8").replace("[简体中文](README.md)", "简体中文"),
+        )
+        self.assertFlags("README.en.md: missing language switcher link to README.md", self.run_check())
+
+    def test_docs_assets_mismatch_and_missing_file_fail(self) -> None:
+        self._write_clean_pair()
+        self.write(
+            "README.en.md",
+            (self.root / "README.en.md").read_text(encoding="utf-8").replace("shot-dark.png", "shot-light.png"),
+        )
+        self.assertFlags("docs/assets image set mismatch", self.run_check())
+
+        self._write_clean_pair()
+        (self.root / "docs" / "assets" / "shot-dark.png").unlink()
+        self.assertFlags("does not exist on disk: docs/assets/shot-dark.png", self.run_check())
+
+    def test_chinese_docs_link_missing_zh_cn_tag_fails(self) -> None:
+        self._write_clean_pair()
+        self.write(
+            "README.en.md",
+            (self.root / "README.en.md").read_text(encoding="utf-8").replace("[Guide (zh-CN)]", "[Guide]"),
+        )
+        self.assertFlags("must carry '(zh-CN)' in link text", self.run_check())
+
+        self._write_clean_pair()
+        self.write(
+            "README.en.md",
+            (self.root / "README.en.md").read_text(encoding="utf-8").replace(">Guide (zh-CN)<", ">Guide<"),
+        )
+        self.assertFlags("must carry '(zh-CN)' in link text", self.run_check())
 
 
 if __name__ == "__main__":

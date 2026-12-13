@@ -129,6 +129,26 @@ def test_dock_only_management_modules_are_never_standalone() -> None:
     assert glossary.stage == "MVP-1"
 
 
+def test_tool_manifest_stages_match_dec_023_and_roadmap() -> None:
+    expected_stages = {
+        "subtitle_studio": "MVP-1",
+        "ai_gateway": "MVP-1",
+        "glossary_hub": "MVP-1",
+        "task_queue": "MVP-1",
+        "model_hub": "MVP-1",
+        "settings_center": "MVP-1",
+        "snap_pin": "MVP-2",
+        "lingua_ocr": "MVP-2",
+        "media_forge": "MVP-2",
+        "ai_workbench": "MVP-2",
+        "voice_dictation": "V1",
+        "batch_ocr": "V1",
+        "quick_chat": "V1",
+    }
+    actual_stages = {m.tool_id: m.stage for m in list_tool_manifests()}
+    assert actual_stages == expected_stages
+
+
 def test_tool_manifest_registry_is_strictly_immutable() -> None:
     mutable_view: Any = TOOL_MANIFESTS
     with pytest.raises(TypeError):

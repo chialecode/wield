@@ -490,6 +490,14 @@ class NsisStaticContractTests(unittest.TestCase):
             self.assertIsNone(win_drive_re.search(text), f"{name} must not contain Windows drive paths")
             self.assertNotIn("taskkill", text.lower(), f"{name} must never force-kill")
             self.assertNotIn("terminateprocess", text.lower(), f"{name} must never force-kill")
+            # Every FileRead loop must clear the sticky EOF error flag before subsequent IfErrors checks.
+            for match in re.finditer(r"(?is)\bFileRead\b.*?\bFileClose\b[^\n]*", text):
+                after_close = text[match.end() : match.end() + 200]
+                self.assertRegex(
+                    after_close,
+                    r"\bClearErrors\b",
+                    f"{name}: missing ClearErrors after FileRead/FileClose EOF",
+                )
 
         # Launcher-specific contracts
         self.assertIn("SilentInstall silent", launcher_nsi)
