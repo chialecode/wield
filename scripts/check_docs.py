@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import ast
 from collections import Counter
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -566,6 +567,204 @@ def load_forbidden_repo_terms(
     )
 
 
+def _is_text_rel_path(rel: str) -> bool:
+    """Return True if repository-relative POSIX path `rel` should be scanned as text."""
+    p = Path(rel)
+    return p.suffix.lower() in TEXT_EXTENSIONS or p.name in TEXT_FILENAMES or rel.split("/", 1)[0] in TEXT_DIRS
+
+
+def _scan_text_hygiene(
+    rel: str,
+    raw_bytes: bytes,
+    forbidden_terms: list[tuple[str, re.Pattern[str], bool]],
+    *,
+    label_prefix: str = "",
+) -> tuple[list[str], str | None]:
+    """Validate encoding, line endings, and public hygiene rules on raw UTF-8 text bytes."""
+    errors: list[str] = []
+    suffix = Path(rel).suffix.lower()
+    display = f"{label_prefix}{rel}"
+
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        errors.append(f"{display}: UTF-8 BOM is not allowed")
+    if b"\r\n" in raw_bytes and suffix not in CRLF_ALLOWED_EXTENSIONS:
+        errors.append(f"{display}: CRLF line endings are not allowed (use LF)")
+
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        errors.append(f"{display}: invalid UTF-8 encoding: {exc}")
+        return errors, None
+
+    if rel != "scripts/check_docs.py":
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            if WIN_ABS_PATH_RE.search(line):
+                errors.append(f"{display}:{line_no}: contains machine-specific Windows absolute path")
+            if UNIX_HOME_PATH_RE.search(line):
+                errors.append(f"{display}:{line_no}: contains machine-specific Unix home path")
+            for rule_id, rule_re in DISALLOWED_CONTENT_PATTERNS:
+                if rule_re.search(line):
+                    label = DISALLOWED_CONTENT_LABELS[rule_id]
+                    errors.append(f"{display}:{line_no}: contains forbidden {label}")
+
+        if forbidden_terms:
+            stripped_urls_text = EXTERNAL_URL_STRIP_RE.sub(" ", text)
+            stripped_urls_lower = stripped_urls_text.lower()
+            text_lower = text.lower()
+            for term, term_re, strip_urls in forbidden_terms:
+                haystack_lower = stripped_urls_lower if strip_urls else text_lower
+                if term.isascii() and term.lower() not in haystack_lower:
+                    continue
+                haystack = stripped_urls_text if strip_urls else text
+                if term_re.search(haystack):
+                    errors.append(f"{display}: contains forbidden reference or sibling repository name ({term})")
+
+    return errors, text
+
+
+def read_git_index_entries(root: Path) -> list[tuple[str, str, str]]:
+    """Return `(mode, oid, rel_posix)` for every staged entry via `git ls-files --stage -z`."""
+    if not (root / ".git").exists():
+        return []
+    try:
+        proc = subprocess.run(
+            ["git", "ls-files", "--stage", "-z"],
+            cwd=root,
+            env=_clean_git_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            creationflags=CREATE_NO_WINDOW,
+            check=False,
+        )
+    except OSError:
+        return []
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+
+    entries: list[tuple[str, str, str]] = []
+    for record in proc.stdout.split(b"\x00"):
+        if not record:
+            continue
+        meta_bytes, sep, path_bytes = record.partition(b"\t")
+        if not sep:
+            continue
+        meta_parts = meta_bytes.decode("ascii", errors="replace").split()
+        if len(meta_parts) < 3:
+            continue
+        mode, oid = meta_parts[0], meta_parts[1]
+        rel = path_bytes.decode("utf-8", errors="surrogateescape").replace("\\", "/")
+        entries.append((mode, oid, rel))
+    return entries
+
+
+def batch_read_git_blobs(root: Path, oids: list[str]) -> dict[str, bytes]:
+    """Read multiple Git blob objects in a single `git cat-file --batch` invocation."""
+    unique_oids = list(dict.fromkeys(oid for oid in oids if oid))
+    if not unique_oids:
+        return {}
+    stdin_payload = ("\n".join(unique_oids) + "\n").encode("ascii")
+    try:
+        proc = subprocess.run(
+            ["git", "cat-file", "--batch"],
+            cwd=root,
+            env=_clean_git_env(),
+            input=stdin_payload,
+            capture_output=True,
+            creationflags=CREATE_NO_WINDOW,
+            check=False,
+        )
+    except OSError:
+        return {}
+    if proc.returncode != 0:
+        return {}
+
+    stdout = proc.stdout
+    total = len(stdout)
+    pos = 0
+    blobs: dict[str, bytes] = {}
+    for req_oid in unique_oids:
+        if pos >= total:
+            break
+        nl = stdout.find(b"\n", pos)
+        if nl < 0:
+            break
+        header = stdout[pos:nl].decode("utf-8", errors="replace")
+        pos = nl + 1
+        if header.endswith(" missing") or header.endswith(" ambiguous"):
+            continue
+        parts = header.split()
+        if len(parts) < 3:
+            break
+        obj_type = parts[1]
+        try:
+            size = int(parts[2])
+        except ValueError:
+            break
+        if size < 0 or pos + size > total:
+            break
+        data = stdout[pos : pos + size]
+        pos += size
+        if pos < total and stdout[pos : pos + 1] == b"\n":
+            pos += 1
+        if obj_type == "blob":
+            blobs[req_oid] = data
+    return blobs
+
+
+def check_git_index_snapshot(
+    root: Path,
+    forbidden_terms: list[tuple[str, re.Pattern[str], bool]],
+    *,
+    worktree_digests: dict[str, bytes] | None = None,
+    worktree_forbidden_rels: set[str] | None = None,
+) -> list[str]:
+    """Scan staged Git Index blobs in batch so staged-only leaks cannot bypass hygiene checks."""
+    entries = read_git_index_entries(root)
+    if not entries:
+        return []
+
+    errors: list[str] = []
+    already_forbidden = worktree_forbidden_rels or set()
+    staged_text_entries: list[tuple[str, str]] = []
+
+    for mode, oid, rel in entries:
+        if rel not in already_forbidden:
+            for pattern in FORBIDDEN_FILE_PATTERNS:
+                if pattern.search(rel):
+                    errors.append(f"[git-index] {rel}: forbidden sensitive or database file in repository")
+                    break
+
+        if mode not in {"100644", "100755"}:
+            continue
+        if any(part in EXCLUDED for part in rel.split("/")[:-1]):
+            continue
+        if not _is_text_rel_path(rel):
+            continue
+        staged_text_entries.append((oid, rel))
+
+    if not staged_text_entries:
+        return errors
+
+    blobs = batch_read_git_blobs(root, [oid for oid, _ in staged_text_entries])
+    for oid, rel in staged_text_entries:
+        raw_bytes = blobs.get(oid)
+        if raw_bytes is None:
+            continue
+        if worktree_digests is not None and worktree_digests.get(rel) == hashlib.sha256(raw_bytes).digest():
+            continue
+        hygiene_errors, text = _scan_text_hygiene(
+            rel,
+            raw_bytes,
+            forbidden_terms,
+            label_prefix="[git-index] ",
+        )
+        errors.extend(hygiene_errors)
+        if rel == "CLAUDE.md" and text is not None and text.rstrip("\r\n") != "@AGENTS.md":
+            errors.append("[git-index] CLAUDE.md: must contain strictly '@AGENTS.md' (single line)")
+
+    return errors
+
+
 def check(
     root: Path,
     *,
@@ -608,6 +807,8 @@ def check(
 
     documents: dict[str, str] = {}
     anchor_cache: dict[str, set[str]] = {}
+    worktree_digests: dict[str, bytes] = {}
+    worktree_forbidden_rels: set[str] = set()
     forbidden_terms, info_msg = load_forbidden_repo_terms(root, ref_dir_override)
 
     for directory, children, files in os.walk(root, followlinks=False):
@@ -627,11 +828,11 @@ def check(
 
             for pattern in FORBIDDEN_FILE_PATTERNS:
                 if pattern.search(rel):
+                    worktree_forbidden_rels.add(rel)
                     errors.append(f"{rel}: forbidden sensitive or database file in repository")
 
             suffix = path.suffix.lower()
-            is_text = suffix in TEXT_EXTENSIONS or filename in TEXT_FILENAMES or rel.split("/", 1)[0] in TEXT_DIRS
-            if not is_text:
+            if not _is_text_rel_path(rel):
                 continue
 
             try:
@@ -640,15 +841,10 @@ def check(
                 errors.append(f"{rel}: cannot read file: {exc}")
                 continue
 
-            if raw_bytes.startswith(b"\xef\xbb\xbf"):
-                errors.append(f"{rel}: UTF-8 BOM is not allowed")
-            if b"\r\n" in raw_bytes and suffix not in CRLF_ALLOWED_EXTENSIONS:
-                errors.append(f"{rel}: CRLF line endings are not allowed (use LF)")
-
-            try:
-                text = raw_bytes.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                errors.append(f"{rel}: invalid UTF-8 encoding: {exc}")
+            worktree_digests[rel] = hashlib.sha256(raw_bytes).digest()
+            hygiene_errors, text = _scan_text_hygiene(rel, raw_bytes, forbidden_terms)
+            errors.extend(hygiene_errors)
+            if text is None:
                 continue
 
             if suffix == ".md":
@@ -659,28 +855,14 @@ def check(
                     if not KEBAB_MD_RE.match(path.name):
                         errors.append(f"{rel}: docs Markdown filename must use lowercase kebab-case.md")
 
-            if rel != "scripts/check_docs.py":
-                for line_no, line in enumerate(text.splitlines(), start=1):
-                    if WIN_ABS_PATH_RE.search(line):
-                        errors.append(f"{rel}:{line_no}: contains machine-specific Windows absolute path")
-                    if UNIX_HOME_PATH_RE.search(line):
-                        errors.append(f"{rel}:{line_no}: contains machine-specific Unix home path")
-                    for rule_id, rule_re in DISALLOWED_CONTENT_PATTERNS:
-                        if rule_re.search(line):
-                            label = DISALLOWED_CONTENT_LABELS[rule_id]
-                            errors.append(f"{rel}:{line_no}: contains forbidden {label}")
-
-                if forbidden_terms:
-                    stripped_urls_text = EXTERNAL_URL_STRIP_RE.sub(" ", text)
-                    stripped_urls_lower = stripped_urls_text.lower()
-                    text_lower = text.lower()
-                    for term, term_re, strip_urls in forbidden_terms:
-                        haystack_lower = stripped_urls_lower if strip_urls else text_lower
-                        if term.isascii() and term.lower() not in haystack_lower:
-                            continue
-                        haystack = stripped_urls_text if strip_urls else text
-                        if term_re.search(haystack):
-                            errors.append(f"{rel}: contains forbidden reference or sibling repository name ({term})")
+    errors.extend(
+        check_git_index_snapshot(
+            root,
+            forbidden_terms,
+            worktree_digests=worktree_digests,
+            worktree_forbidden_rels=worktree_forbidden_rels,
+        )
+    )
 
     if "CLAUDE.md" in documents or check_layout:
         claude_text = documents.get("CLAUDE.md")

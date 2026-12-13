@@ -681,5 +681,82 @@ class BilingualParityTests(FixtureCase):
         self.assertFlags("must carry '(zh-CN)' in link text", self.run_check())
 
 
+class GitIndexDualSnapshotTests(FixtureCase):
+    def _git(self, *args: str) -> None:
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"git {' '.join(args)} failed: {proc.stderr}")
+
+    def test_staged_only_leaks_caught_via_batched_cat_file_without_git_show(self) -> None:
+        if not shutil.which("git"):
+            self.skipTest("git executable not available")
+
+        # Create a synthetic sibling git repository to verify sibling detection inside staged blobs.
+        sibling = self.workspace / "zephyr-vault"
+        (sibling / ".git").mkdir(parents=True)
+
+        self._git("init", "-q")
+        self._git("config", "user.name", "Fixture Tester")
+        self._git("config", "user.email", "tester@example.invalid")
+
+        # Stage leaks into Git Index, then clean/delete them in the working tree.
+        drive_prefix = chr(67) + ":\\Users\\alice\\notes.txt"
+        marker_sample = "ghp_" + ("9" * 24)
+        self.write(
+            "docs/guide.md",
+            f"# Guide\n\n## Usage\n\nPath {drive_prefix}\nSample {marker_sample}\nSee zephyr-vault repo.\n",
+        )
+        self.write("CLAUDE.md", "wrong content\n")
+        self.write(".env.local", "MODE=dev\n")
+        self._git("add", "README.md", "docs/guide.md", "CLAUDE.md", ".env.local")
+
+        # Restore working tree to completely clean state without updating the Git Index.
+        self.write("docs/guide.md", GOOD_GUIDE)
+        self.write("CLAUDE.md", "@AGENTS.md\n")
+        (self.root / ".env.local").unlink()
+
+        real_run = subprocess.run
+        git_invocations: list[list[str]] = []
+
+        def _spy_run(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) == "git":
+                git_invocations.append([str(part) for part in cmd])
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch("check_docs.subprocess.run", side_effect=_spy_run):
+            errors = self.run_check()
+
+        self.assertFlags("[git-index] docs/guide.md:5: contains machine-specific Windows absolute path", errors)
+        self.assertFlags("[git-index] docs/guide.md:6: contains forbidden GitHub token", errors)
+        self.assertFlags("[git-index] docs/guide.md: contains forbidden reference or sibling repository name", errors)
+        self.assertFlags("[git-index] .env.local: forbidden sensitive or database file in repository", errors)
+        self.assertFlags("[git-index] CLAUDE.md: must contain strictly '@AGENTS.md'", errors)
+
+        # Verify single batched cat-file --batch & ls-files --stage -z, and ZERO per-file git show calls.
+        self.assertTrue(any(cmd[:3] == ["git", "ls-files", "--stage"] for cmd in git_invocations))
+        cat_file_calls = [cmd for cmd in git_invocations if cmd[:3] == ["git", "cat-file", "--batch"]]
+        self.assertEqual(len(cat_file_calls), 1, f"expected single batched cat-file call, got {git_invocations}")
+        self.assertFalse(
+            any(len(cmd) >= 2 and cmd[1] == "show" for cmd in git_invocations),
+            f"per-file git show is forbidden: {git_invocations}",
+        )
+
+        # Once the clean working tree files are staged and .env.local unstaged, gate passes cleanly.
+        self._git("rm", "--cached", "-q", ".env.local")
+        self._git("add", "docs/guide.md", "CLAUDE.md")
+        self.assertEqual(self.run_check(), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

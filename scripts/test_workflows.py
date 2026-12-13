@@ -288,13 +288,9 @@ class WorkflowAndPolicyContractTests(unittest.TestCase):
         self.assertNotIn("astral-sh/setup-uv", self.ci_text)
         scope_steps = [s for s in steps if s.get("id") == "scope"]
         self.assertEqual(len(scope_steps), 1)
-        scope_run = str(scope_steps[0].get("run", ""))
-        self.assertIn("docs_only=", scope_run)
-        self.assertIn('"README.en.md"', scope_run)
-        self.assertIn("docs/assets/", scope_run)
-        self.assertIn('(".png", ".svg")', scope_run)
-        self.assertNotIn("THIRD-PARTY-NOTICES.txt", scope_run)
-        self.assertNotIn('"LICENSE"', scope_run)
+        scope_run = str(scope_steps[0].get("run", "")).strip()
+        self.assertEqual(scope_run, "python -B scripts/check.py --ci-scope")
+        self.assertNotIn("is_docs_only_path", self.ci_text)
 
     def test_release_workflow_is_read_only_main_guarded_and_never_publishes(self) -> None:
         self.assertEqual(_unquote(self.rel_blocks["name"][0]), "Release Build Check")

@@ -1,0 +1,7 @@
+{
+  "schema": "wield.release-signing-key.v1",
+  "key_id": "wield-release-2026-v1",
+  "algorithm": "Ed25519",
+  "public_key_hex": "98d881ce7c19fb7a73f454feca60e2cb8c0f80f29db3fdc7b1ed289a5856eb62",
+  "public_key_base64": "mNiBznwZ+3pz9FT+ymDiy4wPgPKds/3Hse0omlhW62I="
+}

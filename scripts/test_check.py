@@ -275,5 +275,176 @@ class GateOrchestrationTests(unittest.TestCase):
         self.assertEqual(err.getvalue(), "")
 
 
+class CiScopeAndReverseDepTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="wield-scope-")
+        self.root = Path(self._tmp.name) / "repo"
+        (self.root / "tests" / "unit").mkdir(parents=True)
+        (self.root / "tests" / "compliance").mkdir(parents=True)
+        (self.root / "tests" / "unit" / "test_sdk_manifest.py").write_text(
+            "from wield.sdk.manifest import TOOL_MANIFESTS\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (self.root / "tests" / "unit" / "test_gateway_health.py").write_text(
+            "from wield.gateway.app import create_app\nfrom wield.sdk.events import GatewayEvent\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (self.root / "tests" / "unit" / "test_app_paths.py").write_text(
+            "from wield.core.paths import resolve_paths\nfrom wield.sdk.manifest import TOOL_MANIFESTS\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_docs_only_classification_and_sensitive_escalations(self) -> None:
+        pure_docs = [
+            "README.md",
+            "README.en.md",
+            "docs/guides/quick-start.md",
+            "docs/assets/wield-model-hub-dark.png",
+            "docs/assets/diagram.svg",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            ".github/ISSUE_TEMPLATE/bug.yml",
+        ]
+        scope_docs = check.classify_changes(pure_docs, root=self.root)
+        self.assertTrue(scope_docs.docs_only)
+        self.assertFalse(scope_docs.full_escalation)
+        self.assertEqual(scope_docs.affected_packages, ())
+        self.assertEqual(scope_docs.pytest_targets, ())
+
+        for critical_path in (
+            "LICENSE",
+            "THIRD-PARTY-NOTICES.txt",
+            ".github/workflows/ci.yml",
+            ".github/workflows/release.yml",
+            "pyproject.toml",
+            "uv.lock",
+            "packaging/nsis/wield.nsi",
+            "scripts/check.py",
+        ):
+            with self.subTest(critical_path=critical_path):
+                scope = check.classify_changes(["README.md", critical_path], root=self.root)
+                self.assertFalse(scope.docs_only)
+                self.assertTrue(scope.full_escalation)
+                self.assertEqual(scope.affected_packages, ("wield-sdk", "wield-gateway", "wield-app"))
+                self.assertEqual(scope.pytest_targets, ("tests/unit", "tests/compliance"))
+
+    def test_package_reverse_dependency_pruning_chain(self) -> None:
+        # 1. wield-sdk -> affects wield-sdk, wield-gateway, wield-app (full unit + compliance)
+        sdk_scope = check.classify_changes(["packages/wield-sdk/src/wield/sdk/manifest.py"], root=self.root)
+        self.assertFalse(sdk_scope.docs_only)
+        self.assertFalse(sdk_scope.full_escalation)
+        self.assertEqual(sdk_scope.affected_packages, ("wield-sdk", "wield-gateway", "wield-app"))
+        self.assertEqual(sdk_scope.pytest_targets, ("tests/unit", "tests/compliance"))
+
+        # 2. wield-gateway -> affects wield-gateway + wield-app (prunes sdk-only test)
+        gw_scope = check.classify_changes(["packages/wield-gateway/src/wield/gateway/app.py"], root=self.root)
+        self.assertFalse(gw_scope.docs_only)
+        self.assertFalse(gw_scope.full_escalation)
+        self.assertEqual(gw_scope.affected_packages, ("wield-gateway", "wield-app"))
+        self.assertIn("tests/unit/test_gateway_health.py", gw_scope.pytest_targets)
+        self.assertIn("tests/unit/test_app_paths.py", gw_scope.pytest_targets)
+        self.assertIn("tests/compliance", gw_scope.pytest_targets)
+        self.assertNotIn("tests/unit/test_sdk_manifest.py", gw_scope.pytest_targets)
+
+        # 3. wield-app -> affects wield-app only (prunes sdk-only and gateway-only tests)
+        app_scope = check.classify_changes(["packages/wield-app/src/wield/core/paths.py"], root=self.root)
+        self.assertFalse(app_scope.docs_only)
+        self.assertFalse(app_scope.full_escalation)
+        self.assertEqual(app_scope.affected_packages, ("wield-app",))
+        self.assertEqual(app_scope.pytest_targets, ("tests/unit/test_app_paths.py", "tests/compliance"))
+
+        # 4. Shared unit-test helpers like conftest.py must fail open to full escalation
+        (self.root / "tests" / "unit" / "conftest.py").write_text(
+            "from wield.core.paths import resolve_paths\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        for shared_helper in ("tests/unit/conftest.py", "tests/unit/_helpers.py"):
+            with self.subTest(shared_helper=shared_helper):
+                helper_scope = check.classify_changes([shared_helper], root=self.root)
+                self.assertFalse(helper_scope.docs_only)
+                self.assertTrue(helper_scope.full_escalation)
+                self.assertEqual(helper_scope.affected_packages, ("wield-sdk", "wield-gateway", "wield-app"))
+                self.assertEqual(helper_scope.pytest_targets, ("tests/unit", "tests/compliance"))
+
+    def test_detect_ci_scope_and_cli_github_output_fail_open_semantics(self) -> None:
+        # Non-PR events always fail-open to full gate
+        push_scope = check.detect_ci_scope(
+            root=self.root,
+            event_name="push",
+            base_sha="aaa",
+            head_sha="bbb",
+        )
+        self.assertFalse(push_scope.docs_only)
+        self.assertTrue(push_scope.full_escalation)
+
+        # Git diff failure fails open
+        def _failing_git(cmd: list[str], cwd: Path, env: dict[str, str]) -> check.CommandResult:
+            return check.CommandResult(128, "", "bad revision")
+
+        err_scope = check.detect_ci_scope(
+            root=self.root,
+            event_name="pull_request",
+            base_sha="aaa",
+            head_sha="bbb",
+            runner=_failing_git,
+            tool_finder=lambda name: "/mock/git" if name == "git" else None,
+        )
+        self.assertFalse(err_scope.docs_only)
+        self.assertTrue(err_scope.full_escalation)
+
+        # Empty diff fails open
+        def _empty_git(cmd: list[str], cwd: Path, env: dict[str, str]) -> check.CommandResult:
+            return check.CommandResult(0, "\n", "")
+
+        empty_scope = check.detect_ci_scope(
+            root=self.root,
+            event_name="pull_request",
+            base_sha="aaa",
+            head_sha="bbb",
+            runner=_empty_git,
+            tool_finder=lambda name: "/mock/git" if name == "git" else None,
+        )
+        self.assertFalse(empty_scope.docs_only)
+        self.assertTrue(empty_scope.full_escalation)
+
+        # Pure docs PR emits docs_only=true to GITHUB_OUTPUT
+        gh_out = self.root / "gh_output.txt"
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(
+                check,
+                "detect_ci_scope",
+                return_value=check.classify_changes(["docs/guides/quick-start.md", "README.en.md"], root=self.root),
+            ),
+            mock.patch("sys.stdout", stdout),
+        ):
+            rc = check.main(
+                [
+                    "--ci-scope",
+                    "--root",
+                    str(self.root),
+                    "--event",
+                    "pull_request",
+                    "--base",
+                    "111",
+                    "--head",
+                    "222",
+                    "--github-output",
+                    str(gh_out),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        written = gh_out.read_text(encoding="utf-8")
+        self.assertIn("docs_only=true\n", written)
+        self.assertIn("full_escalation=false\n", written)
+        self.assertIn("CI scope: docs_only=true", stdout.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

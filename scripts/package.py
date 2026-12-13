@@ -13,7 +13,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 import ctypes
 from ctypes import wintypes
 from dataclasses import asdict, dataclass
@@ -24,12 +24,16 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
+import sqlite3
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
 from typing import Any
+from urllib.parse import quote as url_quote
 import uuid
 
 sys.dont_write_bytecode = True
@@ -54,8 +58,77 @@ DEFAULT_QUIT_TIMEOUT_SECONDS = 30.0
 DEFAULT_INSTALLER_TIMEOUT_SECONDS = 600.0  # 10 minutes
 
 _SUBPROCESS_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+ERROR_ACCESS_DENIED = 5
 _VERSION_CORE_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$")
 _DEV_STAMP_RE = re.compile(r"^dev\.(\d{12})(?:\..+)?$")
+
+DYNAMIC_MSVC_CRT_PREFIXES: tuple[str, ...] = (
+    "vcruntime",
+    "msvcp",
+    "msvcr",
+    "concrt",
+    "vccorlib",
+)
+
+DEFAULT_FORBIDDEN_PE_APIS: frozenset[str] = frozenset(
+    {
+        "WriteProcessMemory",
+        "VirtualAllocEx",
+        "VirtualAllocExNuma",
+        "CreateRemoteThread",
+        "CreateRemoteThreadEx",
+        "NtQueueApcThread",
+        "QueueUserAPC",
+        "SetWindowsHookExA",
+        "SetWindowsHookExW",
+    }
+)
+
+BACKUP_EXCLUDED_DIRS: frozenset[str] = frozenset(
+    {
+        "secrets",
+        "credentials",
+        ".secrets",
+        "vault",
+        "cache",
+        "logs",
+        "run",
+        "models",
+        "envs",
+        "bin",
+        "backups",
+    }
+)
+
+BACKUP_EXCLUDED_FILE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:^|/)vault\.enc$", re.I),
+    re.compile(r"(?:^|/)\.env(?:\.[^/]+)?$", re.I),
+    re.compile(r"\.(?:dpapi|key|pem|p12|pfx|wal|shm)$", re.I),
+    re.compile(r"\.(?:sqlite|db)-(?:wal|shm|journal)$", re.I),
+    re.compile(r"(?:^|/)id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$", re.I),
+)
+
+SOURCE_FINGERPRINT_ROOTS: tuple[str, ...] = (
+    "packages",
+    "packaging",
+    "scripts/package.py",
+    "pyproject.toml",
+    "uv.lock",
+)
+
+SOURCE_FINGERPRINT_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        "__pycache__",
+        ".venv",
+        ".git",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        "node_modules",
+        "dist",
+        "build",
+    }
+)
 
 # LGPLv3-safe PySide6-Essentials pruning list (verified in POC-4: removes only
 # unused independent Qt modules, dev tools, and non-zh/en translations; NEVER
@@ -121,6 +194,10 @@ PYSIDE6_KEEP_TRANSLATIONS: frozenset[str] = frozenset(
 
 class PackageError(RuntimeError):
     """Raised when packaging, staging, or rehearsal fails."""
+
+
+class PreUpdateBackupError(PackageError):
+    """Raised when pre-update snapshot backup fails or detects symlink/junction escape."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +286,39 @@ class BuildArtifact:
     prune_audit: PruneAudit
 
 
+@dataclass(frozen=True, slots=True)
+class PeImportSummary:
+    """Static PE32/PE32+ import and delay-import directory summary."""
+
+    path: str
+    is_pe64: bool
+    dlls: tuple[str, ...]
+    imports_by_dll: Mapping[str, tuple[str, ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class PeAuditReport:
+    """Static PE binary import audit report."""
+
+    scanned_files: int
+    summaries: tuple[PeImportSummary, ...]
+    violations: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PreUpdateBackupResult:
+    """Metadata produced by an atomic pre-update snapshot backup."""
+
+    backup_dir: Path
+    manifest_path: Path
+    channel: str
+    old_version: str | None
+    new_version: str
+    file_count: int
+    total_bytes: int
+    excluded_count: int
+
+
 @dataclass(slots=True)
 class InstallDevReceipt:
     """Sanitized camelCase receipt written to `artifacts/package/install-dev.json`."""
@@ -233,6 +343,9 @@ class InstallDevReceipt:
     inJob: bool = False
     branch: str = ""
     gitSha: str = ""
+    gitHeadSha: str = ""
+    sourceFingerprint: str = ""
+    backupManifest: str = ""
     dirty: bool = False
     elapsedMs: int = 0
     at: str = ""
@@ -508,6 +621,557 @@ def should_create_start_menu_shortcut(*, is_update: bool, is_relocation: bool) -
 
 
 # ---------------------------------------------------------------------------
+# Pure-Python PE32 / PE32+ static import table audit (zero third-party deps)
+# ---------------------------------------------------------------------------
+
+
+def _read_pe_cstr(data: bytes, offset: int, max_len: int = 512) -> str:
+    if offset < 0 or offset >= len(data):
+        return ""
+    end = data.find(b"\x00", offset, min(len(data), offset + max_len))
+    if end < 0:
+        end = min(len(data), offset + max_len)
+    return data[offset:end].decode("ascii", errors="replace")
+
+
+def parse_pe_imports(source: bytes | Path, *, label: str | None = None) -> PeImportSummary:
+    """Parse standard Import and Delay-Import tables of a Windows PE32/PE32+ binary."""
+    if isinstance(source, Path):
+        data = source.read_bytes()
+        display_path = label or source.name
+    else:
+        data = bytes(source)
+        display_path = label or "<memory.pe>"
+
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise PackageError(f"{display_path}: invalid PE binary (missing MZ DOS header)")
+
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if e_lfanew + 24 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        raise PackageError(f"{display_path}: invalid PE binary (missing PE signature)")
+
+    _machine, num_sections, _ts, _sym_ptr, _sym_cnt, opt_size, _chars = struct.unpack_from(
+        "<HHIIIHH", data, e_lfanew + 4
+    )
+    opt_off = e_lfanew + 24
+    if opt_size < 96 or opt_off + opt_size > len(data):
+        raise PackageError(f"{display_path}: truncated PE optional header")
+
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic == 0x20B:
+        is_pe64 = True
+        image_base = struct.unpack_from("<Q", data, opt_off + 24)[0]
+        dd_count_off = opt_off + 108
+        dd_off = opt_off + 112
+    elif magic == 0x10B:
+        is_pe64 = False
+        image_base = struct.unpack_from("<I", data, opt_off + 28)[0]
+        dd_count_off = opt_off + 92
+        dd_off = opt_off + 96
+    else:
+        raise PackageError(f"{display_path}: unsupported PE optional header magic 0x{magic:04x}")
+
+    if dd_off > opt_off + opt_size:
+        raise PackageError(f"{display_path}: truncated PE data directory table")
+    num_rva_and_sizes = struct.unpack_from("<I", data, dd_count_off)[0]
+
+    sec_off = opt_off + opt_size
+    if sec_off + num_sections * 40 > len(data):
+        raise PackageError(f"{display_path}: truncated PE section table")
+
+    sections: list[tuple[int, int, int, int]] = []
+    for idx in range(num_sections):
+        entry_off = sec_off + idx * 40
+        virt_size, virt_addr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, entry_off + 8)
+        sections.append((virt_size, virt_addr, raw_size, raw_ptr))
+
+    def _rva_to_off(rva: int) -> int | None:
+        if rva <= 0:
+            return None
+        for virt_size, virt_addr, raw_size, raw_ptr in sections:
+            if raw_size == 0:
+                continue
+            delta = rva - virt_addr
+            if 0 <= delta < raw_size and (virt_size == 0 or delta < virt_size):
+                off = raw_ptr + delta
+                return off if 0 <= off < len(data) else None
+        return None
+
+    def _data_dir(index: int) -> tuple[int, int]:
+        if index >= num_rva_and_sizes:
+            return 0, 0
+        off = dd_off + index * 8
+        if off + 8 > opt_off + opt_size:
+            return 0, 0
+        return struct.unpack_from("<II", data, off)
+
+    imports_map: dict[str, list[str]] = {}
+
+    def _read_thunk_list(thunk_rva: int, *, va_base: int = 0) -> list[str]:
+        funcs: list[str] = []
+        off = _rva_to_off(thunk_rva)
+        if off is None:
+            return funcs
+        stride = 8 if is_pe64 else 4
+        fmt = "<Q" if is_pe64 else "<I"
+        ord_mask = (1 << 63) if is_pe64 else (1 << 31)
+        for _ in range(8192):
+            if off + stride > len(data):
+                break
+            val = struct.unpack_from(fmt, data, off)[0]
+            off += stride
+            if val == 0:
+                break
+            if val & ord_mask:
+                funcs.append(f"ordinal#{val & 0xFFFF}")
+            else:
+                addr = int(val & 0x7FFFFFFFFFFFFFFF) if is_pe64 else int(val & 0x7FFFFFFF)
+                if va_base:
+                    if addr < va_base:
+                        continue
+                    name_rva = addr - va_base
+                else:
+                    name_rva = addr
+                name_off = _rva_to_off(name_rva)
+                if name_off is not None and name_off + 2 < len(data):
+                    fn = _read_pe_cstr(data, name_off + 2)
+                    if fn:
+                        funcs.append(fn)
+        return funcs
+
+    # 1. Standard Import Directory (IMAGE_DIRECTORY_ENTRY_IMPORT = 1)
+    imp_rva, _imp_size = _data_dir(1)
+    imp_off = _rva_to_off(imp_rva)
+    if imp_off is not None:
+        for _ in range(4096):
+            if imp_off + 20 > len(data):
+                break
+            orig_ft, _ts, _fwd, name_rva, first_thunk = struct.unpack_from("<IIIII", data, imp_off)
+            imp_off += 20
+            if orig_ft == 0 and name_rva == 0 and first_thunk == 0:
+                break
+            dll_off = _rva_to_off(name_rva)
+            if dll_off is None:
+                continue
+            dll_name = _read_pe_cstr(data, dll_off)
+            if not dll_name:
+                continue
+            thunk_rva = orig_ft if orig_ft != 0 else first_thunk
+            bucket = imports_map.setdefault(dll_name, [])
+            for fn in _read_thunk_list(thunk_rva):
+                if fn not in bucket:
+                    bucket.append(fn)
+
+    # 2. Delay-Import Directory (IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT = 13)
+    # Supports both v2 RVA-based (attrs & 1) and v1 VA-based (attrs == 0) descriptors.
+    dimp_rva, _dimp_size = _data_dir(13)
+    dimp_off = _rva_to_off(dimp_rva)
+    if dimp_off is not None:
+        for _ in range(4096):
+            if dimp_off + 32 > len(data):
+                break
+            attrs, dll_name_val, _mod_h, _iat_val, int_val, _biat, _uiat, _ts = struct.unpack_from(
+                "<IIIIIIII", data, dimp_off
+            )
+            dimp_off += 32
+            if dll_name_val == 0 and int_val == 0:
+                break
+            is_rva_based = bool(attrs & 1)
+            va_base = 0 if is_rva_based else image_base
+            if not is_rva_based and (dll_name_val < image_base or (int_val and int_val < image_base)):
+                continue
+            dll_rva = dll_name_val - va_base
+            int_rva = (int_val - va_base) if int_val else 0
+            dll_off = _rva_to_off(dll_rva)
+            if dll_off is None:
+                continue
+            dll_name = _read_pe_cstr(data, dll_off)
+            if not dll_name:
+                continue
+            bucket = imports_map.setdefault(dll_name, [])
+            for fn in _read_thunk_list(int_rva, va_base=va_base):
+                if fn not in bucket:
+                    bucket.append(fn)
+
+    ordered_dlls = tuple(sorted(imports_map, key=str.lower))
+    frozen_map = {dll: tuple(imports_map[dll]) for dll in ordered_dlls}
+    return PeImportSummary(path=display_path, is_pe64=is_pe64, dlls=ordered_dlls, imports_by_dll=frozen_map)
+
+
+def audit_pe_imports(
+    target: Path,
+    *,
+    bundled_dlls: Collection[str] | None = None,
+    forbid_dynamic_crt: bool = True,
+    forbidden_apis: Collection[str] = DEFAULT_FORBIDDEN_PE_APIS,
+) -> PeAuditReport:
+    """Statically audit PE binary import tables for dynamic CRT leaks and forbidden Win32 APIs."""
+    if target.is_file():
+        files = [target]
+        base_root = target.parent
+    elif target.is_dir():
+        files = sorted(p for p in target.rglob("*") if p.is_file() and p.suffix.lower() in {".exe", ".dll", ".pyd"})
+        base_root = target
+    else:
+        raise PackageError(f"PE audit target does not exist: {target.name}")
+
+    if bundled_dlls is not None:
+        bundled_lower = {name.lower() for name in bundled_dlls}
+    elif target.is_dir():
+        bundled_lower = {p.name.lower() for p in files if p.suffix.lower() == ".dll"}
+    else:
+        bundled_lower = set()
+
+    forbidden_lower = {api.lower() for api in forbidden_apis}
+    summaries: list[PeImportSummary] = []
+    violations: list[str] = []
+
+    for pe_file in files:
+        rel_label = pe_file.relative_to(base_root).as_posix() if target.is_dir() else pe_file.name
+        summary = parse_pe_imports(pe_file, label=rel_label)
+        summaries.append(summary)
+        for dll in summary.dlls:
+            dll_low = dll.lower()
+            if forbid_dynamic_crt and dll_low.startswith(DYNAMIC_MSVC_CRT_PREFIXES) and dll_low not in bundled_lower:
+                violations.append(
+                    f"{rel_label}: dynamic MSVC CRT dependency '{dll}' is neither statically linked nor bundled"
+                )
+            for fn in summary.imports_by_dll.get(dll, ()):
+                if fn.lower() in forbidden_lower:
+                    violations.append(f"{rel_label}: imports forbidden API '{dll}!{fn}'")
+
+    return PeAuditReport(
+        scanned_files=len(summaries),
+        summaries=tuple(summaries),
+        violations=tuple(violations),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pre-update atomic snapshot backup + source-fingerprint receipt verification
+# ---------------------------------------------------------------------------
+
+
+def _is_symlink_or_reparse(path: Path) -> bool:
+    """Return True if `path` is a POSIX symlink or Windows symlink/NTFS junction reparse point."""
+    if path.is_symlink():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    return bool(attrs & reparse_flag)
+
+
+def _ensure_no_link_in_chain(base: Path, target: Path) -> None:
+    """Reject symlinks, NTFS junctions, and resolved-path escapes anywhere from `base` to `target`."""
+    if _is_symlink_or_reparse(base):
+        raise PreUpdateBackupError(f"UPDATE_BACKUP_FAILED: backup base is a symlink or junction: {base.name}")
+    try:
+        rel = target.relative_to(base)
+    except ValueError as exc:
+        raise PreUpdateBackupError("UPDATE_BACKUP_FAILED: path escapes backup root") from exc
+
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        if _is_symlink_or_reparse(cur):
+            raise PreUpdateBackupError(
+                f"UPDATE_BACKUP_FAILED: symlink or junction escape detected at '{rel.as_posix()}'"
+            )
+
+    try:
+        resolved_base = base.resolve()
+        resolved_target = target.resolve()
+    except OSError as exc:
+        raise PreUpdateBackupError(f"UPDATE_BACKUP_FAILED: unable to resolve path: {exc}") from exc
+    if not resolved_target.is_relative_to(resolved_base):
+        raise PreUpdateBackupError(f"UPDATE_BACKUP_FAILED: resolved target escapes backup root: '{rel.as_posix()}'")
+
+
+def _is_backup_excluded_file(rel_posix: str) -> bool:
+    return any(pattern.search(rel_posix) for pattern in BACKUP_EXCLUDED_FILE_PATTERNS)
+
+
+def _validate_backup_root_before_mkdir(data_dir: Path, backup_root: Path) -> None:
+    """Reject dangling symlinks and symlink/junction ancestors on `backup_root` BEFORE `mkdir`."""
+    data_abs = Path(os.path.abspath(str(data_dir)))
+    backup_abs = Path(os.path.abspath(str(backup_root)))
+
+    if _is_symlink_or_reparse(backup_abs):
+        raise PreUpdateBackupError(f"UPDATE_BACKUP_FAILED: backup root is a symlink or junction: {backup_abs.name}")
+
+    # If backup_root is nested inside data_dir, verify every segment from data_dir down to backup_root
+    # so mkdir(parents=True) can never traverse a junction/symlink into an outside directory.
+    if backup_abs.is_relative_to(data_abs):
+        cur = data_abs
+        resolved_data = data_abs.resolve()
+        for part in backup_abs.relative_to(data_abs).parts:
+            cur = cur / part
+            if _is_symlink_or_reparse(cur):
+                raise PreUpdateBackupError(
+                    f"UPDATE_BACKUP_FAILED: backup root ancestor is a symlink or junction: {part}"
+                )
+            if cur.exists() and not cur.resolve().is_relative_to(resolved_data):
+                raise PreUpdateBackupError(f"UPDATE_BACKUP_FAILED: backup root ancestor escapes data directory: {part}")
+        return
+
+    # Otherwise check every segment from the deepest common ancestor (same drive/root) down to backup_root.
+    try:
+        common = Path(os.path.commonpath([str(data_abs), str(backup_abs)]))
+    except ValueError:
+        common = backup_abs.parent
+
+    cur = common
+    for part in backup_abs.relative_to(common).parts:
+        cur = cur / part
+        if _is_symlink_or_reparse(cur):
+            raise PreUpdateBackupError(f"UPDATE_BACKUP_FAILED: backup root ancestor is a symlink or junction: {part}")
+
+
+def _copy_snapshot_file(src: Path, dst: Path) -> None:
+    """Copy a file into a backup snapshot, using SQLite online backup API for SQLite databases."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
+        try:
+            with src.open("rb") as fh:
+                header = fh.read(16)
+        except OSError:
+            header = b""
+        if header == b"SQLite format 3\x00":
+            encoded_uri = f"file:{url_quote(src.as_posix(), safe='/:')}?mode=ro"
+            src_conn = sqlite3.connect(encoded_uri, uri=True, timeout=5.0)
+            dst_conn = sqlite3.connect(str(dst), timeout=5.0)
+            try:
+                src_conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+                src_conn.close()
+            return
+    shutil.copyfile(src, dst)
+
+
+def create_pre_update_backup(
+    *,
+    data_dir: Path,
+    backup_root: Path,
+    channel: str,
+    old_version: str | None,
+    new_version: str,
+    now: datetime | None = None,
+) -> PreUpdateBackupResult:
+    """Create an atomic pre-update snapshot excluding secrets/credentials and rejecting links."""
+    staging_dir: Path | None = None
+    try:
+        if _is_symlink_or_reparse(data_dir):
+            raise PreUpdateBackupError(
+                f"UPDATE_BACKUP_FAILED: data directory is a symlink or junction: {data_dir.name}"
+            )
+        if not data_dir.is_dir():
+            raise PreUpdateBackupError(f"UPDATE_BACKUP_FAILED: data directory does not exist: {data_dir.name}")
+
+        _validate_backup_root_before_mkdir(data_dir, backup_root)
+        backup_root.mkdir(parents=True, exist_ok=True)
+        if _is_symlink_or_reparse(backup_root):
+            raise PreUpdateBackupError(
+                f"UPDATE_BACKUP_FAILED: backup root is a symlink or junction: {backup_root.name}"
+            )
+
+        dt = now if now is not None else datetime.now(UTC)
+        stamp = dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+        safe_old = re.sub(r"[^A-Za-z0-9._-]+", "-", (old_version or "unknown").strip())
+        final_dir = backup_root / f"pre-update-{channel}-{safe_old}-{stamp}-{uuid.uuid4().hex[:6]}"
+        staging_dir = backup_root / f".staging-{uuid.uuid4().hex[:12]}"
+        staging_files_root = staging_dir / "files"
+        staging_files_root.mkdir(parents=True, exist_ok=True)
+
+        manifest_files: list[dict[str, Any]] = []
+        excluded_count = 0
+        total_bytes = 0
+
+        for cur_dir_str, dirnames, filenames in os.walk(data_dir, followlinks=False):
+            cur_dir = Path(cur_dir_str)
+            _ensure_no_link_in_chain(data_dir, cur_dir)
+
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                child_dir = cur_dir / dname
+                if dname.lower() in BACKUP_EXCLUDED_DIRS:
+                    excluded_count += 1
+                    continue
+                _ensure_no_link_in_chain(data_dir, child_dir)
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in sorted(filenames):
+                src_file = cur_dir / fname
+                rel_posix = src_file.relative_to(data_dir).as_posix()
+                if _is_backup_excluded_file(rel_posix):
+                    excluded_count += 1
+                    continue
+                _ensure_no_link_in_chain(data_dir, src_file)
+                dst_file = staging_files_root / Path(rel_posix)
+                _copy_snapshot_file(src_file, dst_file)
+                size = dst_file.stat().st_size
+                digest = sha256_file(dst_file)
+                total_bytes += size
+                manifest_files.append({"path": rel_posix, "size": size, "sha256": digest})
+
+        manifest_payload = {
+            "schema": "wield.pre-update-backup.v1",
+            "channel": channel,
+            "oldVersion": old_version,
+            "newVersion": new_version,
+            "createdAt": utc_now_iso(dt),
+            "excludedDirs": sorted(BACKUP_EXCLUDED_DIRS),
+            "excludedCount": excluded_count,
+            "fileCount": len(manifest_files),
+            "totalBytes": total_bytes,
+            "files": manifest_files,
+        }
+        atomic_write_json(staging_dir / "backup-manifest.json", manifest_payload)
+        os.replace(staging_dir, final_dir)
+        staging_dir = None
+        return PreUpdateBackupResult(
+            backup_dir=final_dir,
+            manifest_path=final_dir / "backup-manifest.json",
+            channel=channel,
+            old_version=old_version,
+            new_version=new_version,
+            file_count=len(manifest_files),
+            total_bytes=total_bytes,
+            excluded_count=excluded_count,
+        )
+    except PreUpdateBackupError:
+        if staging_dir is not None:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+    except (OSError, sqlite3.Error) as exc:
+        if staging_dir is not None:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise PreUpdateBackupError(f"UPDATE_BACKUP_FAILED: {exc}") from exc
+    except BaseException:
+        if staging_dir is not None:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+
+def verify_backup_manifest(backup_dir: Path) -> tuple[bool, list[str]]:
+    """Verify every file recorded in `backup-manifest.json` against SHA-256 and link safety."""
+    errors: list[str] = []
+    if not backup_dir.is_dir() or _is_symlink_or_reparse(backup_dir):
+        return False, ["backup directory is missing or a symlink/junction"]
+    manifest_path = backup_dir / "backup-manifest.json"
+    if not manifest_path.is_file() or _is_symlink_or_reparse(manifest_path):
+        return False, ["backup-manifest.json is missing or invalid"]
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, [f"unreadable backup-manifest.json: {exc}"]
+
+    files_root = backup_dir / "files"
+    entries = manifest.get("files")
+    if not isinstance(entries, list):
+        return False, ["backup-manifest.json missing files list"]
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            errors.append("invalid file entry in backup manifest")
+            continue
+        rel = str(entry.get("path", "")).strip()
+        expected_sha = str(entry.get("sha256", "")).lower()
+        expected_size = entry.get("size")
+        if not rel or rel.startswith("/") or ".." in PurePosixPath(rel).parts:
+            errors.append(f"unsafe relative path in manifest: {rel!r}")
+            continue
+        candidate = files_root / Path(rel)
+        try:
+            _ensure_no_link_in_chain(files_root, candidate)
+        except PreUpdateBackupError as exc:
+            errors.append(str(exc))
+            continue
+        if not candidate.is_file():
+            errors.append(f"missing backed-up file: {rel}")
+            continue
+        actual_size = candidate.stat().st_size
+        if actual_size != expected_size:
+            errors.append(f"size mismatch for {rel}: expected {expected_size}, got {actual_size}")
+        actual_sha = sha256_file(candidate)
+        if actual_sha != expected_sha:
+            errors.append(f"sha256 mismatch for {rel}")
+
+    return (len(errors) == 0), errors
+
+
+def compute_source_fingerprint(
+    root: Path,
+    *,
+    roots: Sequence[str] = SOURCE_FINGERPRINT_ROOTS,
+) -> dict[str, Any]:
+    """Compute a deterministic SHA-256 tree fingerprint over packaging/source inputs."""
+    root = root.resolve()
+    files: list[Path] = []
+    for rel in roots:
+        target = root / rel
+        if target.is_file():
+            files.append(target)
+        elif target.is_dir():
+            for cur_str, dirnames, filenames in os.walk(target, followlinks=False):
+                dirnames[:] = sorted(d for d in dirnames if d not in SOURCE_FINGERPRINT_SKIP_DIRS)
+                cur = Path(cur_str)
+                for fname in sorted(filenames):
+                    if fname.endswith((".pyc", ".pyo")):
+                        continue
+                    candidate = cur / fname
+                    if candidate.is_file() and not candidate.is_symlink():
+                        files.append(candidate)
+
+    unique_sorted = sorted(set(files), key=lambda p: p.relative_to(root).as_posix())
+    tree_hash = hashlib.sha256()
+    for path in unique_sorted:
+        rel_posix = path.relative_to(root).as_posix()
+        tree_hash.update(f"{rel_posix}\0{sha256_file(path)}\n".encode())
+    return {
+        "algorithm": "sha256",
+        "fileCount": len(unique_sorted),
+        "digest": tree_hash.hexdigest().lower(),
+    }
+
+
+def verify_receipt_freshness(
+    receipt: Mapping[str, Any],
+    *,
+    root: Path,
+    current_head_sha: str | None = None,
+    current_fingerprint: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify a packaging/install receipt matches the current Git HEAD SHA and source fingerprint."""
+    errors: list[str] = []
+    expected_head = current_head_sha if current_head_sha is not None else collect_git_head_sha(root)
+    expected_fp = (
+        current_fingerprint if current_fingerprint is not None else str(compute_source_fingerprint(root)["digest"])
+    )
+
+    rec_head = str(receipt.get("gitHeadSha", "")).strip()
+    rec_fp = str(receipt.get("sourceFingerprint", "")).strip()
+
+    if not rec_head:
+        errors.append("receipt missing gitHeadSha")
+    elif expected_head and rec_head != expected_head:
+        errors.append(f"stale receipt gitHeadSha ({rec_head[:12]} != {expected_head[:12]})")
+
+    if not rec_fp:
+        errors.append("receipt missing sourceFingerprint")
+    elif expected_fp and rec_fp != expected_fp:
+        errors.append(f"stale receipt sourceFingerprint ({rec_fp[:12]} != {expected_fp[:12]})")
+
+    return (len(errors) == 0), errors
+
+
+# ---------------------------------------------------------------------------
 # Subprocess, Git, and Win32 runtime helpers
 # ---------------------------------------------------------------------------
 
@@ -563,6 +1227,15 @@ def collect_git_metadata(root: Path) -> tuple[str, str, bool]:
     git_sha = sha.stdout.strip() if sha.returncode == 0 else ""
     dirty = bool(st.stdout.strip()) if st.returncode == 0 else False
     return branch, git_sha, dirty
+
+
+def collect_git_head_sha(root: Path) -> str:
+    """Return the full 40-character `HEAD` commit SHA for `root`, or `""` if unavailable."""
+    git = shutil.which("git")
+    if not git:
+        return ""
+    res = _run_quiet([git, "rev-parse", "HEAD"], cwd=root, timeout=15)
+    return res.stdout.strip() if res.returncode == 0 else ""
 
 
 def read_hkcu_uninstall_entry(spec: ChannelSpec) -> dict[str, Any] | None:
@@ -983,7 +1656,7 @@ def launch_detached_background(
     child_env = _clean_user_app_env(extra_env)
 
     proc: subprocess.Popen[bytes] | None = None
-    for flags in (detached_flags | breakaway_flag, detached_flags):
+    for idx, flags in enumerate((detached_flags | breakaway_flag, detached_flags)):
         try:
             proc = subprocess.Popen(
                 [str(exe_path), "--background"],
@@ -996,7 +1669,11 @@ def launch_detached_background(
                 close_fds=True,
             )
             break
-        except OSError:
+        except OSError as exc:
+            # Restricted Job Objects deny CREATE_BREAKAWAY_FROM_JOB with ERROR_ACCESS_DENIED (5);
+            # fall back to plain detached launch flags on the second attempt.
+            if idx == 0 and getattr(exc, "winerror", None) == ERROR_ACCESS_DENIED:
+                continue
             continue
 
     if proc is None:
@@ -1419,7 +2096,7 @@ def _finalize_channel_overlay(
     for old_exe in staging_dir.glob("*.exe"):
         old_exe.unlink(missing_ok=True)
 
-    compile_launcher(
+    launcher_exe = compile_launcher(
         root=root,
         makensis=makensis,
         spec=spec,
@@ -1427,6 +2104,9 @@ def _finalize_channel_overlay(
         vi_version=vi_version,
         out_exe=staging_dir / spec.exe_name,
     )
+    pe_audit = audit_pe_imports(launcher_exe, forbid_dynamic_crt=True)
+    if pe_audit.violations:
+        raise PackageError("Launcher PE import audit failed: " + "; ".join(pe_audit.violations))
 
 
 def _publish_dist_atomically(
@@ -1565,6 +2245,9 @@ class DevInstallOps:
     sleep: Callable[[float], None]
     monotonic: Callable[[], float]
     now_iso: Callable[[], str]
+    git_head_sha: Callable[[Path], str] | None = None
+    source_fingerprint: Callable[[Path], str] | None = None
+    create_backup: Callable[[ChannelSpec, str | None, str], PreUpdateBackupResult | None] | None = None
 
 
 def _default_dev_install_ops() -> DevInstallOps:
@@ -1599,6 +2282,21 @@ def _default_dev_install_ops() -> DevInstallOps:
                 proc.wait(timeout=5.0)
             return 124
 
+    def _create_backup(spec: ChannelSpec, old_ver: str | None, new_ver: str) -> PreUpdateBackupResult | None:
+        local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+        if not local_appdata:
+            return None
+        data_dir = Path(local_appdata) / spec.channel
+        if not data_dir.is_dir():
+            return None
+        return create_pre_update_backup(
+            data_dir=data_dir,
+            backup_root=data_dir / "backups",
+            channel=spec.channel,
+            old_version=old_ver,
+            new_version=new_ver,
+        )
+
     return DevInstallOps(
         read_uninstall=read_hkcu_uninstall_entry,
         snapshot_release=lambda: snapshot_channel_state("wield"),
@@ -1612,6 +2310,9 @@ def _default_dev_install_ops() -> DevInstallOps:
         sleep=time.sleep,
         monotonic=time.monotonic,
         now_iso=utc_now_iso,
+        git_head_sha=collect_git_head_sha,
+        source_fingerprint=lambda r: str(compute_source_fingerprint(r)["digest"]),
+        create_backup=_create_backup,
     )
 
 
@@ -1648,6 +2349,12 @@ def run_dev_install(
     spec = get_channel_spec("wield-dev")
     t_start = io_ops.monotonic()
     branch, git_sha, dirty = io_ops.git_meta(root)
+    git_head_sha = io_ops.git_head_sha(root) if io_ops.git_head_sha is not None else git_sha
+    source_fp = (
+        io_ops.source_fingerprint(root)
+        if io_ops.source_fingerprint is not None
+        else str(compute_source_fingerprint(root)["digest"])
+    )
     target_receipt = receipt_path if receipt_path is not None else (root / "artifacts" / "package" / "install-dev.json")
 
     receipt = InstallDevReceipt(
@@ -1655,6 +2362,8 @@ def run_dev_install(
         newVersion=new_version,
         branch=branch,
         gitSha=git_sha,
+        gitHeadSha=git_head_sha,
+        sourceFingerprint=source_fp,
         dirty=dirty,
         installLocation=spec.default_install_rel,
     )
@@ -1778,6 +2487,23 @@ def run_dev_install(
                 _verify_release_untouched()
                 return _finish(1)
 
+        # 5.5. Pre-update atomic snapshot backup (blocks upgrade if symlink escape or I/O error occurs)
+        if io_ops.create_backup is not None:
+            try:
+                backup_res = io_ops.create_backup(spec, receipt.oldVersion, new_version)
+            except PreUpdateBackupError as exc:
+                receipt.reason = "update_backup_failed"
+                receipt.error = str(exc)
+                receipt.guidance = (
+                    "Inspect the channel data directory for symlinks/junctions or permissions errors and retry."
+                )
+                _verify_release_untouched()
+                return _finish(1)
+            if backup_res is not None:
+                receipt.backupManifest = sanitize_receipt_path(
+                    backup_res.manifest_path, env=effective_env, repo_root=root
+                )
+
     # 6. Run NSIS silent installer `/S` (10 min timeout)
     inst_rc = io_ops.run_installer(setup_exe, installer_timeout_seconds)
     if inst_rc != 0:
@@ -1874,10 +2600,14 @@ def run_rehearsal(*, root: Path) -> dict[str, Any]:
     if v2 == v1:
         v2 = f"0.1.0-dev.{now.strftime('%Y%m%d')}2359"
 
+    _branch, _short_sha, rehearsal_dirty = collect_git_metadata(root)
     summary: dict[str, Any] = {
         "channel": spec.channel,
         "v1": v1,
         "v2": v2,
+        "gitHeadSha": collect_git_head_sha(root),
+        "dirty": rehearsal_dirty,
+        "sourceFingerprint": str(compute_source_fingerprint(root)["digest"]),
         "status": "failed",
         "checks": {},
     }
