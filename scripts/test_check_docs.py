@@ -232,6 +232,13 @@ class HygieneTests(FixtureCase):
         self.write(".env.local", "", raw=b"KEY=\n")
         self.assertFlags("forbidden sensitive or database file", self.run_check())
 
+    def test_docs_reference_is_checked_while_root_reference_is_excluded(self) -> None:
+        self.write("reference/external.md", "# External\n\nPath " + "Q:" + "\\local\\ref\n")
+        self.assertEqual(self.run_check(), [])
+
+        self.write("docs/reference/cli.md", "# CLI\n\nBroken [link](missing.md).\n")
+        self.assertFlags("docs/reference/cli.md: broken relative link target", self.run_check())
+
 
 class ReferenceNameTests(FixtureCase):
     def test_distinctive_sibling_repository_name(self) -> None:
@@ -531,30 +538,60 @@ class SchemaAndManifestParityTests(FixtureCase):
         )
         self.assertEqual(self.run_check(), [])
 
+    def test_editorial_readme_without_raw_tool_ids_passes_while_specs_enforce_manifest(self) -> None:
+        self._write_db_and_manifest(2)
+        self.write(
+            "README.md",
+            "# Fixture\n\n[English](README.en.md)\n\n## 功能\n\n离线字幕工坊与术语库。\n",
+        )
+        self.write(
+            "README.en.md",
+            "# Fixture\n\n[简体中文](README.md)\n\n## Features\n\nOffline Subtitle Studio and Glossary Hub.\n",
+        )
+        self.write(
+            "docs/reference/cli-and-channels.md",
+            "# CLI Reference\n\n`subtitle_studio`, `glossary_hub`, `ai_gateway`, `snap_pin`.\n"
+            "Fixed 3 standalone `tool_id`s.\n",
+        )
+        self.write(
+            "docs/design/architecture.md",
+            "# Architecture\n\n2 区 Main Dock: `subtitle_studio`, `glossary_hub`, `ai_gateway`, `snap_pin`.\n",
+        )
+        self.assertEqual(self.run_check(), [])
+
     def test_schema_version_mismatch_fails(self) -> None:
         self._write_db_and_manifest(2)
         self.write(
             "README.md",
-            "# Fixture\n\n### Available Now\n\n`subtitle_studio` and `glossary_hub` (Schema v1).\n",
+            "# Fixture\n\n### Available Now\n\nUses Schema v1.\n",
         )
         self.assertFlags("schema version mismatch", self.run_check())
 
-    def test_missing_or_planned_tool_in_active_mvp1_section_fails(self) -> None:
+        self.write("README.md", "# Fixture\n\nClean README.\n")
+        self.write("docs/design/architecture.md", "# Architecture\n\nUses `user_version = 1`.\n")
+        self.assertFlags("docs/design/architecture.md:3: schema version mismatch", self.run_check())
+
+    def test_planned_tool_in_active_readme_and_missing_tool_in_spec_fail(self) -> None:
         self._write_db_and_manifest(2)
         self.write(
             "README.md",
-            "# Fixture\n\n### Available Now\n\nOnly `subtitle_studio` and premature `snap_pin`.\n",
+            "# Fixture\n\n### Available Now\n\nPremature `snap_pin`.\n",
+        )
+        self.write(
+            "docs/reference/cli-and-channels.md",
+            "# CLI Reference\n\nOnly `subtitle_studio`, `ai_gateway`, `snap_pin`.\n",
         )
         errors = self.run_check()
-        self.assertFlags("missing registered UI tool_id 'glossary_hub'", errors)
         self.assertFlags("lists non-MVP-1 tool_id 'snap_pin'", errors)
+        self.assertFlags(
+            "docs/reference/cli-and-channels.md: manifest spec missing registered tool_id 'glossary_hub'", errors
+        )
 
     def test_mismatched_dock_and_standalone_counts_fail(self) -> None:
         self._write_db_and_manifest(2)
         self.write(
             "README.md",
-            "# Fixture\n\n### Available Now\n\n"
-            "5-pane dock with `subtitle_studio`, `glossary_hub`, and 9 standalone `tool_id`s.\n",
+            "# Fixture\n\n### Available Now\n\n5-pane dock with 9 standalone `tool_id`s.\n",
         )
         errors = self.run_check()
         self.assertFlags("dock module count mismatch", errors)

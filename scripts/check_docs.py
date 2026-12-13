@@ -45,12 +45,13 @@ EXCLUDED = {
     "tmp",
     "coverage",
     "htmlcov",
-    "reference",
     ".idea",
     ".vscode",
     ".claude",
     ".codex",
 }
+# Excluded only at repository root so `docs/reference/` stays fully checked.
+ROOT_ONLY_EXCLUDED = {"reference"}
 
 REQUIRED_ROOT_FILES = (
     "LICENSE",
@@ -736,7 +737,8 @@ def check_git_index_snapshot(
 
         if mode not in {"100644", "100755"}:
             continue
-        if any(part in EXCLUDED for part in rel.split("/")[:-1]):
+        rel_dirs = rel.split("/")[:-1]
+        if any(part in EXCLUDED for part in rel_dirs) or (rel_dirs and rel_dirs[0] in ROOT_ONLY_EXCLUDED):
             continue
         if not _is_text_rel_path(rel):
             continue
@@ -812,7 +814,10 @@ def check(
     forbidden_terms, info_msg = load_forbidden_repo_terms(root, ref_dir_override)
 
     for directory, children, files in os.walk(root, followlinks=False):
-        children[:] = sorted(name for name in children if name not in EXCLUDED)
+        current = Path(directory)
+        children[:] = sorted(
+            name for name in children if name not in EXCLUDED and not (current == root and name in ROOT_ONLY_EXCLUDED)
+        )
         for filename in sorted(files):
             path = Path(directory) / filename
             rel = path.relative_to(root).as_posix()
@@ -1080,16 +1085,29 @@ def _extract_mvp1_section(text: str) -> str:
 
 
 def _check_schema_and_manifest_parity(root: Path, documents: dict[str, str]) -> list[str]:
-    """Verify README storage schema version and ToolManifest MVP-1 tool parity with live source."""
+    """Verify storage schema version and ToolManifest parity across READMEs and design/reference specs.
+
+    Positive presence of internal `tool_id` identifiers is enforced against
+    `docs/reference/cli-and-channels.md` and `docs/design/architecture.md` (where
+    manifest specs live), while user-facing `README.md` / `README.en.md` still
+    fail closed on wrong schema versions, premature non-MVP-1 `tool_id`s in
+    active sections, or mismatched module/standalone counts.
+    """
     errors: list[str] = []
     targets = _readme_targets(documents)
-    if not targets:
+    manifest_spec_rels = ("docs/reference/cli-and-channels.md", "docs/design/architecture.md")
+    present_manifest_specs = [(rel, documents[rel]) for rel in manifest_spec_rels if rel in documents]
+    design_and_ref_docs = [
+        (rel, text) for rel, text in sorted(documents.items()) if rel.startswith(("docs/design/", "docs/reference/"))
+    ]
+    if not targets and not design_and_ref_docs:
         return errors
 
     schema_ver = _extract_wield_schema_version(root)
     manifest_path = root / "packages" / "wield-sdk" / "src" / "wield" / "sdk" / "manifest.py"
     manifests = _parse_tool_manifests(manifest_path)
 
+    all_tool_ids = [m["tool_id"] for m in manifests]
     mvp1_dock_ids = [
         m["tool_id"]
         for m in manifests
@@ -1112,17 +1130,48 @@ def _check_schema_and_manifest_parity(root: Path, documents: dict[str, str]) -> 
 
         if manifests:
             mvp1_text = _extract_mvp1_section(text)
-            for tid in mvp1_dock_ids:
-                if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(tid)}(?![A-Za-z0-9_])", mvp1_text):
-                    errors.append(
-                        f"{rel}: active MVP-1 section missing registered UI tool_id '{tid}' (from manifest.py)"
-                    )
             for tid in planned_ids:
                 if re.search(rf"(?<![A-Za-z0-9_]){re.escape(tid)}(?![A-Za-z0-9_])", mvp1_text):
                     errors.append(
                         f"{rel}: active MVP-1 section lists non-MVP-1 tool_id '{tid}' (stage != MVP-1 in manifest.py)"
                     )
 
+            for line_no, line in enumerate(non_fenced.splitlines(), start=1):
+                if mvp1_dock_ids:
+                    for m in DOCK_ZONE_COUNT_RE.finditer(line):
+                        found_zones = int(m.group(1) or m.group(2))
+                        if found_zones != len(mvp1_dock_ids):
+                            errors.append(
+                                f"{rel}:{line_no}: dock module count mismatch — found {found_zones}, "
+                                f"but manifest.py registers {len(mvp1_dock_ids)} MVP-1 UI tool(s)"
+                            )
+                if standalone_count:
+                    for m in STANDALONE_TOOL_COUNT_RE.finditer(line):
+                        found_standalone = int(m.group(1))
+                        if found_standalone != standalone_count:
+                            errors.append(
+                                f"{rel}:{line_no}: standalone tool_id count mismatch — found {found_standalone}, "
+                                f"but manifest.py defines {standalone_count} standalone tool(s)"
+                            )
+
+    if schema_ver is not None:
+        for rel, text in design_and_ref_docs:
+            non_fenced = strip_fenced_code(text)
+            for line_no, line in enumerate(non_fenced.splitlines(), start=1):
+                for m in SCHEMA_VERSION_REF_RE.finditer(line):
+                    found = int(m.group(1) or m.group(2) or m.group(3))
+                    if found != schema_ver:
+                        errors.append(
+                            f"{rel}:{line_no}: schema version mismatch — found v{found}, "
+                            f"but live source LATEST_SCHEMA_VERSION is {schema_ver}"
+                        )
+
+    if manifests:
+        for rel, text in present_manifest_specs:
+            for tid in all_tool_ids:
+                if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(tid)}(?![A-Za-z0-9_])", text):
+                    errors.append(f"{rel}: manifest spec missing registered tool_id '{tid}' (from manifest.py)")
+            non_fenced = strip_fenced_code(text)
             for line_no, line in enumerate(non_fenced.splitlines(), start=1):
                 if mvp1_dock_ids:
                     for m in DOCK_ZONE_COUNT_RE.finditer(line):
