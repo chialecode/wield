@@ -284,6 +284,25 @@ def test_readonly_mount_hard_safety_fence_and_index_only_removal_preserves_all_f
     with pytest.raises(ReadOnlyAssetError):
         ro_dl.delete_asset(ro_spec)
 
+    # Bidirectional containment guard: deleting a parent managed directory that contains a nested
+    # read-only mount MUST also be refused so `shutil.rmtree` can never wipe the nested mount!
+    parent_target = ro_paths.models / "llm" / "parent-container"
+    nested_mount = parent_target / "nested_ro_dir"
+    nested_mount.mkdir(parents=True, exist_ok=True)
+    nested_gguf = nested_mount / "keep-me.gguf"
+    nested_gguf.write_bytes(b"PROTECTED-NESTED-MOUNT")
+    parent_spec = ManagedAssetSpec(
+        asset_id="test-parent-container",
+        kind=AssetKind.LLM_MODEL,
+        display_name="Parent Container",
+        relative_target="models/llm/parent-container",
+    )
+    nested_dl = AssetDownloader(ro_paths, readonly_mounts=[nested_mount], catalog=(parent_spec,))
+    assert nested_dl.is_readonly_path(parent_target) is True
+    with pytest.raises(ReadOnlyAssetError):
+        nested_dl.delete_asset(parent_spec)
+    assert nested_gguf.read_bytes() == b"PROTECTED-NESTED-MOUNT"
+
     # Fail-closed precedence: if a mount overlaps <models_dir>/llm, records stay readonly=True
     overlap_records, _ = scan_local_llm_models(
         user_dir,

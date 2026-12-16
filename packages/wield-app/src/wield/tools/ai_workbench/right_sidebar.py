@@ -12,7 +12,8 @@ Strictly zero `#RRGGBB` hex literals and zero `ctypes`/`winreg` imports.
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPaintEvent, QPen
 from PySide6.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
@@ -34,6 +35,109 @@ from wield.tools.ai_workbench.controller import ProviderOption
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
 from wield.ui_kit.widgets import repolish_widget
+
+
+class _RightSpinBox(QSpinBox):
+    """Borderless `QSpinBox` painting crisp theme-tinted up/down chevrons."""
+
+    def __init__(self, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = theme
+
+    def set_theme(self, theme: WieldTheme) -> None:
+        self._theme = theme
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(self._theme.tokens.text_secondary), 1.4)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        cx = float(self.width() - 13)
+        cy = float(self.height()) / 2.0
+        up_path = QPainterPath(QPointF(cx - 3.2, cy - 2.6))
+        up_path.lineTo(QPointF(cx, cy - 5.8))
+        up_path.lineTo(QPointF(cx + 3.2, cy - 2.6))
+        down_path = QPainterPath(QPointF(cx - 3.2, cy + 2.6))
+        down_path.lineTo(QPointF(cx, cy + 5.8))
+        down_path.lineTo(QPointF(cx + 3.2, cy + 2.6))
+        painter.drawPath(up_path)
+        painter.drawPath(down_path)
+        painter.end()
+
+
+class _RightDoubleSpinBox(QDoubleSpinBox):
+    """Borderless `QDoubleSpinBox` painting crisp theme-tinted up/down chevrons."""
+
+    def __init__(self, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = theme
+
+    def set_theme(self, theme: WieldTheme) -> None:
+        self._theme = theme
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(self._theme.tokens.text_secondary), 1.4)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        cx = float(self.width() - 13)
+        cy = float(self.height()) / 2.0
+        up_path = QPainterPath(QPointF(cx - 3.2, cy - 2.6))
+        up_path.lineTo(QPointF(cx, cy - 5.8))
+        up_path.lineTo(QPointF(cx + 3.2, cy - 2.6))
+        down_path = QPainterPath(QPointF(cx - 3.2, cy + 2.6))
+        down_path.lineTo(QPointF(cx, cy + 5.8))
+        down_path.lineTo(QPointF(cx + 3.2, cy + 2.6))
+        painter.drawPath(up_path)
+        painter.drawPath(down_path)
+        painter.end()
+
+
+class _RightCheckBox(QCheckBox):
+    """`QCheckBox` painting a clean rounded indicator strictly from `WieldTheme` tokens."""
+
+    def __init__(self, text: str, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self._theme = theme
+
+    def set_theme(self, theme: WieldTheme) -> None:
+        self._theme = theme
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        super().paintEvent(event)
+        t = self._theme.tokens
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        size = 18.0
+        y = (float(self.height()) - size) / 2.0
+        box = QRectF(1.0, y, size, size)
+        if self.isChecked():
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(t.accent_primary))
+            painter.drawRoundedRect(box, 5.0, 5.0)
+            check_pen = QPen(QColor(t.accent_text), 2.0)
+            check_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            check_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(check_pen)
+            check = QPainterPath(QPointF(box.left() + 4.5, box.top() + 9.2))
+            check.lineTo(QPointF(box.left() + 7.8, box.top() + 12.6))
+            check.lineTo(QPointF(box.left() + 13.8, box.top() + 5.8))
+            painter.drawPath(check)
+        else:
+            border_color = QColor(t.text_muted if self.isEnabled() else t.border_hairline)
+            painter.setPen(QPen(border_color, 1.5))
+            painter.setBrush(QColor(t.surface_elevated if self._theme.is_dark else t.surface_canvas))
+            painter.drawRoundedRect(box.adjusted(0.75, 0.75, -0.75, -0.75), 4.5, 4.5)
+        painter.end()
 
 
 def _compile_right_sidebar_qss(theme: WieldTheme) -> str:
@@ -120,7 +224,7 @@ QSpinBox#AiContextTurnsSpin {{
     color: {t.text_primary};
     border: 1px solid {t.border_hairline};
     border-radius: 6px;
-    padding: 4px 8px;
+    padding: 4px 26px 4px 8px;
     font-family: {MONO_FONT_FAMILY};
     font-size: 12px;
 }}
@@ -130,11 +234,37 @@ QSpinBox#AiContextTurnsSpin:focus {{
     border: 2px solid {t.accent_primary};
     outline: none;
 }}
+QDoubleSpinBox#AiTempSpin::up-button,
+QDoubleSpinBox#AiTempSpin::down-button,
+QSpinBox#AiMaxTokensSpin::up-button,
+QSpinBox#AiMaxTokensSpin::down-button,
+QSpinBox#AiContextTurnsSpin::up-button,
+QSpinBox#AiContextTurnsSpin::down-button {{
+    border: none;
+    background: transparent;
+    width: 22px;
+}}
+QDoubleSpinBox#AiTempSpin::up-arrow,
+QDoubleSpinBox#AiTempSpin::down-arrow,
+QSpinBox#AiMaxTokensSpin::up-arrow,
+QSpinBox#AiMaxTokensSpin::down-arrow,
+QSpinBox#AiContextTurnsSpin::up-arrow,
+QSpinBox#AiContextTurnsSpin::down-arrow {{
+    image: none;
+    width: 0px;
+    height: 0px;
+}}
 QCheckBox#AiStreamCheck {{
     color: {t.text_primary};
     font-size: 13px;
     spacing: 8px;
     background: transparent;
+}}
+QCheckBox#AiStreamCheck::indicator {{
+    width: 18px;
+    height: 18px;
+    background: transparent;
+    border: none;
 }}
 QCheckBox#AiStreamCheck:focus {{
     border: 2px solid {t.accent_primary};
@@ -276,13 +406,13 @@ class AiWorkbenchRightSidebar(QWidget):
         temp_lbl.setObjectName("AiParamSectionLabel")
         temp_hdr.addWidget(temp_lbl, 1)
 
-        self._temp_spin = QDoubleSpinBox(content)
+        self._temp_spin = _RightDoubleSpinBox(theme=self._theme, parent=content)
         self._temp_spin.setObjectName("AiTempSpin")
         self._temp_spin.setRange(0.0, 2.0)
         self._temp_spin.setSingleStep(0.05)
         self._temp_spin.setDecimals(2)
         self._temp_spin.setValue(0.70)
-        self._temp_spin.setFixedWidth(78)
+        self._temp_spin.setFixedWidth(84)
         self._temp_spin.setAccessibleName("温度数值输入")
         self._temp_spin.valueChanged.connect(self._on_temp_spin_changed)
         temp_hdr.addWidget(self._temp_spin)
@@ -307,7 +437,7 @@ class AiWorkbenchRightSidebar(QWidget):
         max_lbl.setObjectName("AiParamSectionLabel")
         max_row.addWidget(max_lbl, 1)
 
-        self._max_tokens_spin = QSpinBox(content)
+        self._max_tokens_spin = _RightSpinBox(theme=self._theme, parent=content)
         self._max_tokens_spin.setObjectName("AiMaxTokensSpin")
         self._max_tokens_spin.setRange(0, 131072)
         self._max_tokens_spin.setSingleStep(256)
@@ -326,7 +456,7 @@ class AiWorkbenchRightSidebar(QWidget):
         ctx_lbl.setObjectName("AiParamSectionLabel")
         ctx_row.addWidget(ctx_lbl, 1)
 
-        self._context_turns_spin = QSpinBox(content)
+        self._context_turns_spin = _RightSpinBox(theme=self._theme, parent=content)
         self._context_turns_spin.setObjectName("AiContextTurnsSpin")
         self._context_turns_spin.setRange(0, 200)
         self._context_turns_spin.setSingleStep(1)
@@ -343,8 +473,10 @@ class AiWorkbenchRightSidebar(QWidget):
         root.addWidget(ctx_hint)
 
         # Streaming Toggle
-        self._stream_check = QCheckBox("启用流式输出（实时逐字渲染）", content)
+        self._stream_check = _RightCheckBox("启用流式输出（实时逐字渲染）", theme=self._theme, parent=content)
         self._stream_check.setObjectName("AiStreamCheck")
+        self._stream_check.setMinimumHeight(26)
+        self._stream_check.setCursor(Qt.CursorShape.PointingHandCursor)
         self._stream_check.setChecked(True)
         self._stream_check.setAccessibleName("切换流式输出")
         self._stream_check.toggled.connect(self._on_stream_toggled)
@@ -387,6 +519,10 @@ class AiWorkbenchRightSidebar(QWidget):
     def apply_theme(self, theme: WieldTheme) -> None:
         self._theme = theme
         self.setStyleSheet(_compile_right_sidebar_qss(theme))
+        self._temp_spin.set_theme(theme)
+        self._max_tokens_spin.set_theme(theme)
+        self._context_turns_spin.set_theme(theme)
+        self._stream_check.set_theme(theme)
         repolish_widget(self._endpoint_badge)
 
     def current_params(self) -> ChatGenerationParams:

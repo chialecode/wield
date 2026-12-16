@@ -384,6 +384,71 @@ def _gui_case_markdown_blocks_e2e(_tmp_path: Path) -> None:
     QCoreApplication.processEvents()
     msg_w.cleanup()
 
+    # 6. Regression: QTextBrowser blocks link navigation & non-math:// loadResource,
+    #    inline-math sentinel resists HTML-entity forgery & href attribute breakout,
+    #    and deleting widgets mid-QThreadPool work never crashes.
+    from PySide6.QtCore import QUrl
+    from PySide6.QtGui import QTextDocument
+
+    from wield.ui_kit.markdown.blocks import (
+        _PYGMENTS_FORMAT_CACHE,
+        TableBlockWidget,
+        _compute_pygments_spans,
+    )
+
+    # Off-thread Pygments lexing must NOT touch GUI-only _PYGMENTS_FORMAT_CACHE
+    _PYGMENTS_FORMAT_CACHE.clear()
+    spans_check = _compute_pygments_spans("def f(x):\n    return x + 1\n", "python", True)
+    assert spans_check
+    assert _PYGMENTS_FORMAT_CACHE == {}, "Off-thread _compute_pygments_spans must not construct QTextCharFormat"
+
+    # Link navigation & local file loading blocked on ParagraphBlockWidget & TableBlockWidget
+    sec_para = ParagraphBlockWidget(light_theme, compiler=compiler)
+    assert sec_para.openLinks() is False
+    assert sec_para.openExternalLinks() is False
+    sec_para.seal_markdown(
+        "[click](https://example.com/$x^2$) and &#87;IELDINLINEMATH1END and $y^2$ and [doc](LICENSE)"
+    )
+    QThreadPool.globalInstance().waitForDone(3000)
+    for _ in range(4):
+        QCoreApplication.processEvents()
+
+    sec_html = sec_para.toHtml()
+    sec_plain = sec_para.toPlainText()
+    assert "click" in sec_plain
+    assert 'href="https://example.com/x^2"' in sec_html, f"href attribute breakout or mangling: {sec_html!r}"
+    assert "math://" in sec_html
+    assert sec_html.count("math://") == 1, f"Only $y^2$ prose math should render as math:// img, got: {sec_html!r}"
+    assert sec_para.loadResource(int(QTextDocument.ResourceType.HtmlResource), QUrl("LICENSE")) is None
+    assert sec_para.loadResource(int(QTextDocument.ResourceType.ImageResource), QUrl("file:///etc/passwd")) is None
+    assert (
+        sec_para.loadResource(int(QTextDocument.ResourceType.ImageResource), QUrl("https://example.com/a.png")) is None
+    )
+
+    tbl_w = TableBlockWidget(light_theme)
+    assert tbl_w._browser.openLinks() is False
+    assert tbl_w._browser.openExternalLinks() is False
+    assert tbl_w._browser.loadResource(int(QTextDocument.ResourceType.HtmlResource), QUrl("LICENSE")) is None
+
+    # Rapid mid-flight destruction safety for parentless QThreadPool signals
+    for _ in range(4):
+        ephemeral_code = CodeBlockWidget(dark_theme, language="python")
+        ephemeral_code.seal_code("for i in range(10):\n    print(i)\n", highlight_sync=False)
+        ephemeral_math = MathBlockWidget(dark_theme, compiler=compiler)
+        ephemeral_math.seal_math(r"\int_0^1 x^2\,dx", sync=False)
+        ephemeral_para = ParagraphBlockWidget(dark_theme, compiler=compiler)
+        ephemeral_para.seal_markdown(r"Inline $\alpha + \beta = \gamma$")
+        ephemeral_code.deleteLater()
+        ephemeral_math.deleteLater()
+        ephemeral_para.deleteLater()
+        QCoreApplication.processEvents()
+    QThreadPool.globalInstance().waitForDone(3000)
+    for _ in range(4):
+        QCoreApplication.processEvents()
+    sec_para.deleteLater()
+    tbl_w.deleteLater()
+    QCoreApplication.processEvents()
+
 
 @pytest.mark.gui
 def test_markdown_blocks_offscreen_gui_e2e(tmp_path: Path) -> None:

@@ -345,7 +345,7 @@ class AiWorkbenchModule(QWidget):
         self._bridge.stream_finished.connect(self._on_stream_finished)
         self._bridge.providers_changed.connect(self._sync_providers_view)
         self._bridge.models_loaded.connect(self._on_models_loaded)
-        self._bridge.privacy_lock_changed.connect(lambda _enabled: self._sync_providers_view())
+        self._bridge.privacy_lock_changed.connect(self._on_privacy_lock_changed)
         self._bridge.generating_changed.connect(self._on_generating_changed)
         self._bridge.notice_received.connect(self._on_notice_received)
         self._bridge.error_received.connect(self._on_error_received)
@@ -353,6 +353,9 @@ class AiWorkbenchModule(QWidget):
     def _emit_open_llm_settings(self) -> None:
         self.open_llm_settings_requested.emit()
         self.open_module_requested.emit("settings_center:llm")
+
+    def _on_privacy_lock_changed(self, _enabled: bool) -> None:
+        self._sync_providers_view()
 
     def _sync_all_views(self) -> None:
         self._sync_sessions_view()

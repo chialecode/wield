@@ -21,6 +21,8 @@ import html
 import math
 import os
 import re
+import secrets
+import threading
 import time
 from typing import Any
 
@@ -99,6 +101,8 @@ _RGBA_RE = re.compile(
 
 _MD_RENDERER = markdown_it.MarkdownIt("commonmark", {"html": False}).enable("table").enable("strikethrough")
 _PYGMENTS_FORMAT_CACHE: dict[bool, dict[Any, QTextCharFormat]] = {}
+_PYGMENTS_TOKEN_LOCK = threading.Lock()
+_PYGMENTS_TOKEN_KEYS_CACHE: dict[bool, frozenset[Any]] = {}
 
 
 def parse_theme_color(color_str: str) -> QColor:
@@ -156,7 +160,22 @@ def _make_mono_font(pt_size: int = 10) -> QFont:
     return font
 
 
+def _get_pygments_token_keys(is_dark: bool) -> frozenset[Any]:
+    """Thread-safe pure-Python lookup of Pygments style token keys (zero Qt GUI objects off-thread)."""
+    with _PYGMENTS_TOKEN_LOCK:
+        cached = _PYGMENTS_TOKEN_KEYS_CACHE.get(is_dark)
+        if cached is not None:
+            return cached
+    style_name = "monokai" if is_dark else "friendly"
+    pyg_style = get_style_by_name(style_name)
+    keys = frozenset(tok_type for tok_type, _style_dict in pyg_style)
+    with _PYGMENTS_TOKEN_LOCK:
+        _PYGMENTS_TOKEN_KEYS_CACHE[is_dark] = keys
+    return keys
+
+
 def _get_pygments_formats(is_dark: bool) -> dict[Any, QTextCharFormat]:
+    """Build and cache `QTextCharFormat` map for Pygments tokens (GUI thread only)."""
     cached = _PYGMENTS_FORMAT_CACHE.get(is_dark)
     if cached is not None:
         return cached
@@ -230,10 +249,10 @@ def render_math_svg_to_image(
 
 
 def _compute_pygments_spans(code: str, language: str, is_dark: bool) -> list[tuple[int, int, Any]]:
-    """Lex `code` via Pygments (thread-safe; returns `(start, end, token_type)` spans)."""
+    """Lex `code` via Pygments (thread-safe; pure-Python token keys only, zero Qt GUI objects)."""
     if not code:
         return []
-    formats = _get_pygments_formats(is_dark)
+    token_keys = _get_pygments_token_keys(is_dark)
     lang_clean = language.strip().lower()
     lexer: Any = None
     if lang_clean and lang_clean not in {"text", "plaintext", "txt"}:
@@ -258,10 +277,10 @@ def _compute_pygments_spans(code: str, language: str, is_dark: bool) -> list[tup
         if length <= 0:
             continue
         cur_type = tok_type
-        matched: Any = cur_type if cur_type in formats else None
+        matched: Any = cur_type if cur_type in token_keys else None
         while matched is None and cur_type.parent is not None:
             cur_type = cur_type.parent
-            if cur_type in formats:
+            if cur_type in token_keys:
                 matched = cur_type
         if matched is not None:
             spans.append((pos, min(pos + length, code_len), matched))
@@ -292,9 +311,11 @@ class _PygmentsRunnable(QRunnable):
         self._signals = signals
 
     def run(self) -> None:
-        spans = _compute_pygments_spans(self._code, self._language, self._is_dark)
-        if shiboken6.isValid(self._signals):
+        try:
+            spans = _compute_pygments_spans(self._code, self._language, self._is_dark)
             self._signals.finished.emit(self._generation, self._is_dark, spans)
+        finally:
+            self._signals.deleteLater()
 
 
 class _MathSignals(QObject):
@@ -326,14 +347,16 @@ class _MathRunnable(QRunnable):
         self._signals = signals
 
     def run(self) -> None:
-        res = self._compiler.compile_svg(self._tex, color=self._color, size=self._size, inline=self._inline)
-        img: QImage | None = None
-        if res.ok and res.svg:
-            rendered = render_math_svg_to_image(res.svg, res.width_pt, res.height_pt, self._dpr)
-            if not rendered.isNull():
-                img = rendered
-        if shiboken6.isValid(self._signals):
+        try:
+            res = self._compiler.compile_svg(self._tex, color=self._color, size=self._size, inline=self._inline)
+            img: QImage | None = None
+            if res.ok and res.svg:
+                rendered = render_math_svg_to_image(res.svg, res.width_pt, res.height_pt, self._dpr)
+                if not rendered.isNull():
+                    img = rendered
             self._signals.finished.emit(self._generation, res, img)
+        finally:
+            self._signals.deleteLater()
 
 
 class _InlineMathBatchSignals(QObject):
@@ -361,15 +384,17 @@ class _InlineMathBatchRunnable(QRunnable):
         self._signals = signals
 
     def run(self) -> None:
-        rendered_map: dict[str, QImage] = {}
-        for tex in self._formulas:
-            res = self._compiler.compile_svg(tex, color=self._color, size=15.0, inline=True)
-            if res.ok and res.svg:
-                img = render_math_svg_to_image(res.svg, res.width_pt, res.height_pt, self._dpr)
-                if not img.isNull():
-                    rendered_map[tex] = img
-        if shiboken6.isValid(self._signals):
+        try:
+            rendered_map: dict[str, QImage] = {}
+            for tex in self._formulas:
+                res = self._compiler.compile_svg(tex, color=self._color, size=15.0, inline=True)
+                if res.ok and res.svg:
+                    img = render_math_svg_to_image(res.svg, res.width_pt, res.height_pt, self._dpr)
+                    if not img.isNull():
+                        rendered_map[tex] = img
             self._signals.finished.emit(self._generation, rendered_map)
+        finally:
+            self._signals.deleteLater()
 
 
 class _RoundedCardFrame(QFrame):
@@ -705,9 +730,6 @@ class CodeBlockWidget(_RoundedCardFrame):
         self._copy_reset_timer.setInterval(1500)
         self._copy_reset_timer.timeout.connect(self._reset_copy_feedback)
 
-        self._pygments_signals = _PygmentsSignals(self)
-        self._pygments_signals.finished.connect(self._on_pygments_ready)
-
         self.apply_theme(theme)
         self._fit_height(1)
 
@@ -828,12 +850,14 @@ class CodeBlockWidget(_RoundedCardFrame):
     def _schedule_highlight(self) -> None:
         self._highlight_gen += 1
         gen = self._highlight_gen
+        signals = _PygmentsSignals()
+        signals.finished.connect(self._on_pygments_ready, Qt.ConnectionType.QueuedConnection)
         runnable = _PygmentsRunnable(
             gen,
             self._current_text,
             self._language,
             self._theme.is_dark,
-            self._pygments_signals,
+            signals,
         )
         QThreadPool.globalInstance().start(runnable)
 
@@ -926,9 +950,6 @@ class MathBlockWidget(_RoundedCardFrame):
         self._copy_btn.clicked.connect(self._copy_tex)
         layout.addWidget(self._copy_btn, 0, Qt.AlignmentFlag.AlignTop)
 
-        self._signals = _MathSignals(self)
-        self._signals.finished.connect(self._on_compiled)
-
         self.setMinimumHeight(46)
         self.apply_theme(theme)
 
@@ -990,6 +1011,8 @@ class MathBlockWidget(_RoundedCardFrame):
         self._compile_gen += 1
         gen = self._compile_gen
         color = to_svg11_color(self._theme.tokens.text_primary)
+        signals = _MathSignals()
+        signals.finished.connect(self._on_compiled, Qt.ConnectionType.QueuedConnection)
         runnable = _MathRunnable(
             gen,
             self._raw_tex,
@@ -998,7 +1021,7 @@ class MathBlockWidget(_RoundedCardFrame):
             False,
             self._effective_dpr(),
             self._compiler,
-            self._signals,
+            signals,
         )
         QThreadPool.globalInstance().start(runnable)
 
@@ -1059,7 +1082,24 @@ def _build_table_css(tokens: WieldColorTokens) -> str:
     )
 
 
-class ParagraphBlockWidget(QTextBrowser):
+class _SafeMarkdownBrowser(QTextBrowser):
+    """Read-only `QTextBrowser` blocking link navigation and all non-`math://` resource loads."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setReadOnly(True)
+        self.setUndoRedoEnabled(False)
+        self.setOpenExternalLinks(False)
+        self.setOpenLinks(False)
+
+    def loadResource(self, type: int, name: QUrl | str) -> Any:  # noqa: A002
+        url = name if isinstance(name, QUrl) else QUrl(str(name))
+        if url.scheme().lower() == "math":
+            return super().loadResource(type, url)
+        return None
+
+
+class ParagraphBlockWidget(_SafeMarkdownBrowser):
     """Prose / heading / list / blockquote widget rendered via `markdown-it-py` + inline math."""
 
     def __init__(
@@ -1082,9 +1122,6 @@ class ParagraphBlockWidget(QTextBrowser):
 
         self.setObjectName("WieldParagraphBlock")
         self.setFont(_make_ui_font(10))
-        self.setReadOnly(True)
-        self.setUndoRedoEnabled(False)
-        self.setOpenExternalLinks(False)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1093,9 +1130,6 @@ class ParagraphBlockWidget(QTextBrowser):
         self.viewport().setAttribute(Qt.WidgetAttribute.WA_StaticContents, True)
         self.viewport().setAutoFillBackground(False)
         self.document().setDocumentMargin(2.0)
-
-        self._inline_signals = _InlineMathBatchSignals(self)
-        self._inline_signals.finished.connect(self._on_inline_math_ready)
 
         self.apply_theme(theme)
         self.setFixedHeight(28)
@@ -1152,13 +1186,15 @@ class ParagraphBlockWidget(QTextBrowser):
         self._inline_gen += 1
         gen = self._inline_gen
         color = to_svg11_color(self._theme.tokens.text_primary)
+        signals = _InlineMathBatchSignals()
+        signals.finished.connect(self._on_inline_math_ready, Qt.ConnectionType.QueuedConnection)
         runnable = _InlineMathBatchRunnable(
             gen,
             formulas,
             color,
             self._effective_dpr(),
             self._compiler,
-            self._inline_signals,
+            signals,
         )
         QThreadPool.globalInstance().start(runnable)
 
@@ -1172,18 +1208,18 @@ class ParagraphBlockWidget(QTextBrowser):
     def _render_html(self) -> None:
         text = self._raw_markdown
         processed = text
-        placeholders: list[tuple[str, str]] = []
+        placeholders: list[tuple[str, str, str]] = []
         dpr = self._effective_dpr()
         if ("$" in text or r"\(" in text) and self._inline_math_images:
             segments = split_inline_math(text)
             parts: list[str] = []
             color_tag = to_svg11_color(self._theme.tokens.text_primary)
-            # Pick a benign ASCII sentinel prefix guaranteed absent from `text` so `markdown_it`
-            # keeps `html=False` (preventing untrusted HTML injection) while our safe math tags
-            # are substituted verbatim after Markdown rendering.
-            sentinel = "WIELDINLINEMATH"
+            # Per-render cryptographically random ASCII sentinel prevents untrusted LLM output
+            # (including HTML entities) from forging placeholders, while tag-aware substitution
+            # ensures `<img src="math://..."/>` is never injected inside HTML tag attributes.
+            sentinel = f"WLDMATH{secrets.token_hex(8).upper()}"
             while sentinel in text:
-                sentinel += "X"
+                sentinel = f"WLDMATH{secrets.token_hex(8).upper()}"
             for idx, (seg_kind, seg_val) in enumerate(segments):
                 if seg_kind == "text":
                     parts.append(seg_val)
@@ -1199,13 +1235,26 @@ class ParagraphBlockWidget(QTextBrowser):
                         tag = f'<img src="math://{digest}" width="{logical_w}" height="{logical_h}" />'
                     else:
                         tag = f"<code>{html.escape(seg_val)}</code>"
-                    placeholders.append((token, tag))
+                    placeholders.append((token, tag, html.escape(seg_val, quote=True)))
                     parts.append(token)
             processed = "".join(parts)
 
         rendered_body = _MD_RENDERER.render(processed)
-        for token, safe_tag in placeholders:
-            rendered_body = rendered_body.replace(token, safe_tag)
+        if placeholders:
+            chunks = re.split(r"(<[^>]+>)", rendered_body)
+            for idx_c, chunk in enumerate(chunks):
+                if not chunk:
+                    continue
+                if chunk.startswith("<") and chunk.endswith(">"):
+                    for token, _safe_tag, escaped_raw in placeholders:
+                        if token in chunk:
+                            chunk = chunk.replace(token, escaped_raw)
+                else:
+                    for token, safe_tag, _escaped_raw in placeholders:
+                        if token in chunk:
+                            chunk = chunk.replace(token, safe_tag)
+                chunks[idx_c] = chunk
+            rendered_body = "".join(chunks)
         full_html = _build_prose_css(self._theme.tokens) + rendered_body
         self.setHtml(full_html)
         self._fit_height()
@@ -1250,11 +1299,8 @@ class TableBlockWidget(_RoundedCardFrame):
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(0)
 
-        self._browser = QTextBrowser(self)
+        self._browser = _SafeMarkdownBrowser(self)
         self._browser.setFont(_make_ui_font(9))
-        self._browser.setReadOnly(True)
-        self._browser.setUndoRedoEnabled(False)
-        self._browser.setOpenExternalLinks(False)
         self._browser.setFrameShape(QFrame.Shape.NoFrame)
         self._browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)

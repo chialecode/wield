@@ -309,6 +309,18 @@ def _resolve_provider_and_model(
 
     # 2. Bare `<model>` matching configured `provider.model`.
     bare_matches = [p for p in eligible if p.model == cleaned]
+    if privacy_lock and len(bare_matches) > 1:
+        offline_matches = [
+            p
+            for p in bare_matches
+            if _is_provider_allowed_under_privacy_lock(
+                p,
+                allowed_lan_ips=allowed_lan_ips,
+                resolver=resolver,
+            )
+        ]
+        if offline_matches:
+            bare_matches = offline_matches
     if len(bare_matches) == 1:
         return bare_matches[0], cleaned
     if len(bare_matches) > 1:

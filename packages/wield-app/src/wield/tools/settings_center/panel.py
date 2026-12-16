@@ -70,7 +70,7 @@ from wield.core.config import (
 from wield.core.lifecycle import resolve_launcher_exe
 from wield.core.paths import WieldPaths
 from wield.core.vault import SecretVault
-from wield.media.asset_catalog import OFFICIAL_HUGGINGFACE_BASE
+from wield.media.asset_catalog import OFFICIAL_HUGGINGFACE_BASE, validate_http_url
 from wield.media.network import (
     OfflinePrivacyBlockedError,
     SystemProxyInfo,
@@ -2699,11 +2699,22 @@ class SettingsCenterPanel(QWidget):
             self._set_feedback(f"配置校验失败：{llm_err or 'LLM 配置无效'}", error=True)
             return False
 
+        gateway_config = self._llm_page.validate_and_build_gateway_config(
+            valid_provider_ids={entry.provider_id for entry in llm_config.providers},
+        )
+
+        # Validate non-secret config fields before committing secrets or touching `config.toml` so
+        # a validation failure (e.g., invalid `custom_hf_endpoint`) leaves both vault & disk clean.
+        cleaned_hf = self._hf_endpoint_input.text().strip().rstrip("/")
+        if cleaned_hf:
+            try:
+                validate_http_url(cleaned_hf)
+            except ValueError as exc:
+                self._set_feedback(f"配置校验失败：{exc}", error=True)
+                return False
+
         try:
-            llm_config = self._llm_page.commit_pending_secrets(
-                llm_config,
-                config_path=self._config_manager.path,
-            )
+            llm_config = self._llm_page.commit_pending_secrets(llm_config)
         except VaultError as exc:
             self._set_feedback(f"密钥保存失败：{redact_secrets_in_text(str(exc))}", error=True)
             return False
@@ -2726,6 +2737,7 @@ class SettingsCenterPanel(QWidget):
                 asr_use_forced_aligner=self._asr_forced_aligner_check.isChecked(),
                 asr_num_threads=self._asr_threads_spin.value(),
                 llm_config=llm_config,
+                gateway_config=gateway_config,
             )
         except ValueError as exc:
             self._set_feedback(f"配置校验失败：{exc}", error=True)

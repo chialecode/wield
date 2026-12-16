@@ -946,6 +946,30 @@ async def test_v1_openai_compat_auth_models_chat_stream_embeddings_and_privacy_l
             assert r_ambig.status_code == 400
             assert r_ambig.json()["error"]["code"] == "ambiguous_model"
 
+            # Under privacy_lock=True, bare `<model>` disambiguates among privacy-lock-allowed providers only
+            # (matching GET /v1/models instead of falsely returning 400 ambiguous_model).
+            cfg.llm.providers.append(
+                LlmProviderEntry(
+                    provider_id="cloud-dup",
+                    display_name="Cloud Dup",
+                    base_url="https://api.example.invalid/v1",
+                    model="qwen3:8b",
+                    enabled=True,
+                )
+            )
+            cfg.gateway.exposed_provider_ids = ["local", "cloud-dup"]
+            save_config(cfg, cfg_path)
+            r_priv_bare_models = await client.get(GATEWAY_V1_MODELS_PATH)
+            assert r_priv_bare_models.status_code == 200
+            assert "qwen3:8b" in [item["id"] for item in r_priv_bare_models.json()["data"]]
+            r_priv_bare_chat = await client.post(
+                GATEWAY_V1_CHAT_COMPLETIONS_PATH,
+                json={"model": "qwen3:8b", "messages": [{"role": "user", "content": "bare offline ok"}]},
+            )
+            assert r_priv_bare_chat.status_code == 200
+            cfg.gateway.exposed_provider_ids = ["local", "local-dup"]
+            save_config(cfg, cfg_path)
+
             # Corrupt vault.enc with require_api_key=True MUST fail closed (503, never 200)!
             cfg.gateway.require_api_key = True
             save_config(cfg, cfg_path)
@@ -1435,3 +1459,37 @@ def test_true_e2e_loopback_external_v1_and_ai_workbench_chat_store(tmp_path: Pat
                 client.close()
                 ctrl.close()
                 store.close(checkpoint=True)
+
+
+@pytest.mark.anyio
+async def test_stream_llm_chat_flushes_buffered_think_prefix_on_explicit_reasoning_transition() -> None:
+    """When an upstream emits partial `<th` content and then explicit `reasoning_content`, flush think_parser."""
+    from wield.gateway.llm_service import OpenedLlmChatStream
+
+    sse_payload = (
+        b'data: {"choices":[{"delta":{"content":"<th"}}]}\n\n'
+        b'data: {"choices":[{"delta":{"reasoning_content":"explicit step"}}]}\n\n'
+        b'data: {"choices":[{"delta":{"content":"final answer"},"finish_reason":"stop"}]}\n\n'
+        b"data: [DONE]\n\n"
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sse_payload, headers={"Content-Type": "text/event-stream"}, request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler), trust_env=False) as client:
+        async with client.stream("POST", "http://127.0.0.1:11434/v1/chat/completions") as response:
+            stream = OpenedLlmChatStream(
+                response=response,
+                endpoint_url="http://127.0.0.1:11434/v1/chat/completions",
+                request_model="qwen3:8b",
+                provider_id="local",
+                started_monotonic=time.monotonic(),
+                extra_secrets=(),
+            )
+            deltas = [d async for d in stream.iter_deltas()]
+
+    combined_content = "".join(d.content_delta for d in deltas)
+    combined_reasoning = "".join(d.reasoning_delta for d in deltas)
+    assert "<th" in combined_content
+    assert "final answer" in combined_content
+    assert "explicit step" in combined_reasoning

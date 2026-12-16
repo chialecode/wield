@@ -211,6 +211,7 @@ class AiWorkbenchController:
 
         self._generating: bool = False
         self._active_cancel_event: threading.Event | None = None
+        self._active_stream_is_loopback: bool = True
         self._gen_thread: threading.Thread | None = None
         self._model_threads: list[threading.Thread] = []
         self._model_cancel_event = threading.Event()
@@ -485,11 +486,17 @@ class AiWorkbenchController:
 
     def set_privacy_lock(self, enabled: bool) -> None:
         changed = False
+        cancel_cloud_ev: threading.Event | None = None
         with self._lock:
             flag = bool(enabled)
             if self._privacy_lock != flag:
                 self._privacy_lock = flag
                 changed = True
+            if flag and self._generating and not self._active_stream_is_loopback:
+                cancel_cloud_ev = self._active_cancel_event
+        if cancel_cloud_ev is not None:
+            cancel_cloud_ev.set()
+            self._emit_notice("已开启纯离线隐私锁，已立即终止云端对话流。")
         if changed:
             self._emit_privacy_lock_changed(flag)
             self._emit_providers_changed()
@@ -498,14 +505,20 @@ class AiWorkbenchController:
         """Reload `config.toml` (or apply `config`), updating providers, privacy lock, and defaults."""
         loaded = config.model_copy(deep=True) if config is not None else self._config_manager.load()
         privacy_changed = False
+        cancel_cloud_ev: threading.Event | None = None
         with self._lock:
             self._config = loaded
             new_privacy = bool(loaded.privacy_lock)
             if new_privacy != self._privacy_lock:
                 self._privacy_lock = new_privacy
                 privacy_changed = True
+            if new_privacy and self._generating and not self._active_stream_is_loopback:
+                cancel_cloud_ev = self._active_cancel_event
             self._draft_params = self._default_params_from_config(loaded)
             self._sync_default_provider_and_model()
+        if cancel_cloud_ev is not None:
+            cancel_cloud_ev.set()
+            self._emit_notice("已开启纯离线隐私锁，已立即终止云端对话流。")
         if privacy_changed:
             self._emit_privacy_lock_changed(new_privacy)
         self._emit_providers_changed()
@@ -977,9 +990,11 @@ class AiWorkbenchController:
         )
 
         cancel_event = threading.Event()
+        stream_is_loopback = is_provider_loopback(provider.base_url)
         with self._lock:
             self._generating = True
             self._active_cancel_event = cancel_event
+            self._active_stream_is_loopback = stream_is_loopback
             client = self._llm_client
             use_stream = bool(params.stream)
 
@@ -1152,6 +1167,7 @@ class AiWorkbenchController:
                 self._generating = False
                 if self._active_cancel_event is cancel_event:
                     self._active_cancel_event = None
+                    self._active_stream_is_loopback = True
 
             self._emit_stream_delta(
                 StreamingTurnUpdate(

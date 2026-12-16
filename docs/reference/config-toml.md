@@ -50,8 +50,8 @@ default_chat_model = ""                    # 大模型工作台默认对话模�
 default_llm_model_id = ""                  # 模型中心选定的默认本地 GGUF 模型 asset_id
 chat_system_prompt = ""                    # 大模型工作台新建会话的默认系统提示词
 chat_temperature = 0.7                     # 大模型工作台默认采样温度（0.0..2.0）
-chat_max_tokens = 0                        # 大模型工作台默认最大输出 Token（0 = 跟随服务端默认）
-chat_context_turns = 20                    # 大模型工作台附带的历史对话轮数上限（0..200）
+chat_max_tokens = 0                        # 大模型工作台默认最大输出 Token（0..1000000，0 = 跟随服务端默认）
+chat_context_turns = 20                    # 大模型工作台附带的历史对话轮数上限（0..500）
 batch_size = 20                            # 单批送入 LLM 的字幕句数（1..200）
 context_window = 3                         # 前后上下文参考句数（0..20）
 translation_mode = "polish_and_translate"  # "polish_only" | "polish_and_translate" | "translate_only"
@@ -178,8 +178,8 @@ prompt_style = "anime_radio"               # "anime_radio"（动画/声优电台
 | `default_llm_model_id` | 字符串 | `""` | 模型与组件中心选定的默认本地 GGUF 大模型 `asset_id` |
 | `chat_system_prompt` | 字符串 | `""` | 大模型工作台新建会话的默认系统提示词 |
 | `chat_temperature` | 浮点数 | `0.7` | 大模型工作台默认采样温度，有限浮点数范围 `0.0..2.0` |
-| `chat_max_tokens` | 整数 | `0` | 大模型工作台默认最大输出 Token 数，`0` 表示不显式截断（`0..262144`） |
-| `chat_context_turns` | 整数 | `20` | 大模型工作台每次请求附带的历史对话轮数上限，严格整数范围 `0..200` |
+| `chat_max_tokens` | 整数 | `0` | 大模型工作台默认最大输出 Token 数，`0` 表示不显式截断，严格整数范围 `0..1_000_000` |
+| `chat_context_turns` | 整数 | `20` | 大模型工作台每次请求附带的历史对话轮数上限，严格整数范围 `0..500` |
 | `batch_size` | 整数 | `20` | 每次送入 LLM 批处理的字幕条数，严格整数范围 `1..200` |
 | `context_window` | 整数 | `3` | 批处理前后附带的只读上下文句数，严格整数范围 `0..20` |
 | `translation_mode` | 字符串 | `"polish_and_translate"` | 可选 `"polish_and_translate"`（润色 + 翻译）、`"polish_only"`（仅润色原文）、`"translate_only"`（直接翻译） |

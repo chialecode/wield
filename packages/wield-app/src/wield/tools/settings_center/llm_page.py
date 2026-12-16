@@ -1429,10 +1429,12 @@ class LlmSettingsPage(QWidget):
     def commit_pending_secrets(
         self,
         llm_config: LlmConfig,
-        *,
-        config_path: Path | None = None,
     ) -> LlmConfig:
-        """Persist any unsaved draft API key / Bangumi token to `SecretVault` and update `secret_id`."""
+        """Persist any unsaved draft API key / Bangumi token to `SecretVault` and update `secret_id`.
+
+        Note: `[gateway]` settings are persisted atomically together with `[llm]` inside
+        `apply_settings_update(...)` so a validation failure elsewhere never leaves partial writes.
+        """
         updated_cfg = llm_config.model_copy(deep=True)
         changed = False
 
@@ -1481,10 +1483,6 @@ class LlmSettingsPage(QWidget):
         if changed:
             self.refresh_vault_state()
             self.vault_changed.emit()
-
-        # Persist `[gateway]` exposed API toggles & default provider before SettingsCenterPanel writes `[llm]`.
-        valid_ids = {entry.provider_id for entry in updated_cfg.providers}
-        self.save_gateway_config(config_path=config_path, valid_provider_ids=valid_ids)
 
         return updated_cfg
 

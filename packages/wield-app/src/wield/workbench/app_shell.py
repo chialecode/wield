@@ -471,7 +471,6 @@ class WieldDesktopShell(QObject):
         self._subtitle_studio.open_module_requested.connect(self._on_open_module_requested)
         self._ai_workbench.open_llm_settings_requested.connect(self._on_open_llm_settings)
         self._ai_workbench.open_module_requested.connect(self._on_open_module_requested)
-        self._theme.theme_changed.connect(self._on_shell_theme_changed)
 
         self._main_dock.privacy_lock_toggled.connect(self._on_privacy_lock_toggled)
         self._main_dock.panic_free_vram_requested.connect(self._on_panic_free_vram_requested)
@@ -810,11 +809,6 @@ class WieldDesktopShell(QObject):
     def _on_open_llm_settings(self) -> None:
         self._on_open_module_requested("settings_center:llm")
 
-    def _on_shell_theme_changed(self, _resolved: str) -> None:
-        if self._closed:
-            return
-        self._ai_workbench.apply_theme(self._theme)
-
     def _on_model_hub_asset_changed(self, _asset_id: str) -> None:
         if self._closed:
             return
@@ -856,7 +850,6 @@ class WieldDesktopShell(QObject):
         app_inst = QApplication.instance()
         if isinstance(app_inst, QApplication):
             self._theme.apply_to_application(app_inst)
-        self._ai_workbench.apply_theme(self._theme)
 
     def _on_left_sidebar_toggled(self, visible: bool) -> None:
         self._saved_left_visible = bool(visible)

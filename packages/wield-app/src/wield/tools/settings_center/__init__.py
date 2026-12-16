@@ -18,6 +18,7 @@ from wield.core.config import (
     AsrEngineName,
     ConfigManager,
     CustomAsrModelEntry,
+    GatewayApiConfig,
     LlmConfig,
     LlmPromptStyle,
     LlmProviderEntry,
@@ -678,6 +679,7 @@ def apply_settings_update(
     asr_use_forced_aligner: bool | None = None,
     asr_num_threads: int | None = None,
     llm_config: LlmConfig | None = None,
+    gateway_config: GatewayApiConfig | None = None,
 ) -> WieldConfig:
     """Validate and atomically persist updated settings into `config.toml`."""
     validated_hf: str | None = None
@@ -783,6 +785,8 @@ def apply_settings_update(
             cfg.asr.num_threads = max(1, min(64, int(asr_num_threads)))
         if llm_config is not None:
             cfg.llm = LlmConfig.model_validate(llm_config.model_dump(mode="python"))
+        if gateway_config is not None:
+            cfg.gateway = GatewayApiConfig.model_validate(gateway_config.model_dump(mode="python"))
         return cfg
 
     return config_manager.update(_apply)

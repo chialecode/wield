@@ -370,6 +370,23 @@ def _gui_case_gateway_api_section_key_lifecycle_copy_and_config_persistence(tmp_
     assert key_2 not in raw_toml
     assert GATEWAY_API_KEY_PREFIX not in raw_toml
 
+    # 4b. Regression (atomic save): if another field fails validation (e.g. bad custom_hf_endpoint),
+    #     `save_settings()` MUST return False and MUST NOT partially persist `[gateway]` to `config.toml`!
+    section.expose_api_check.setChecked(True)
+    section.require_api_key_check.setChecked(True)
+    settings.panel._hf_endpoint_input.setText("ftp://invalid-endpoint.example")
+    qapp.processEvents()
+    assert settings.panel.save_settings() is False
+    after_failed_save = load_config(cfg_path)
+    assert after_failed_save.gateway.expose_openai_api is False
+    assert after_failed_save.gateway.require_api_key is False
+    # Revert draft cleanly and confirm UI matches disk
+    settings.panel._hf_endpoint_input.setText("")
+    settings.panel.load_from_config(after_failed_save)
+    qapp.processEvents()
+    assert section.expose_api_check.isChecked() is False
+    assert section.require_api_key_check.isChecked() is False
+
     # 5. Live gateway URL update updates field & snippet cleanly
     settings.set_gateway_base_url("http://127.0.0.1:19999")
     qapp.processEvents()

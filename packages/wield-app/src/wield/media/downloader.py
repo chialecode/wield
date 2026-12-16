@@ -851,7 +851,13 @@ class AssetDownloader:
         expanded = path.expanduser()
         resolved = expanded.resolve()
         lexical = Path(os.path.abspath(str(expanded)))
-        return any(resolved.is_relative_to(mount) or lexical.is_relative_to(mount) for mount in self._readonly_mounts)
+        return any(
+            resolved.is_relative_to(mount)
+            or lexical.is_relative_to(mount)
+            or mount.is_relative_to(resolved)
+            or mount.is_relative_to(lexical)
+            for mount in self._readonly_mounts
+        )
 
     def target_path_for(self, asset_or_id: ManagedAssetSpec | str) -> Path:
         spec = self.get_spec(asset_or_id)
@@ -2375,7 +2381,7 @@ class AssetDownloader:
         part_path = self.part_path_for(spec)
         staging_dir = self.staging_dir_for(spec)
 
-        if self.is_readonly_path(target_path):
+        if self.is_readonly_path(target_path) or self.is_readonly_path(staging_dir):
             raise ReadOnlyAssetError(f"Refusing to delete asset inside read-only external directory: {target_path}")
         if not any(target_path.resolve().is_relative_to(root) for root in self._managed_roots()):
             raise ReadOnlyAssetError(f"Refusing to delete path outside managed Wield directories: {target_path}")

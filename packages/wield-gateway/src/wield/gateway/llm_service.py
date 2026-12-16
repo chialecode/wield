@@ -559,9 +559,13 @@ class OpenedLlmChatStream:
                         explicit_r = _extract_reasoning_from_mapping(delta_obj)
                         raw_c = _extract_text_from_content_field(delta_obj.get("content")) or ""
                         if explicit_r:
-                            saw_explicit_reasoning = True
-                            reasoning_piece = explicit_r
-                            content_piece = raw_c
+                            flushed_c = ""
+                            flushed_r = ""
+                            if not saw_explicit_reasoning:
+                                flushed_c, flushed_r = think_parser.flush()
+                                saw_explicit_reasoning = True
+                            reasoning_piece = flushed_r + explicit_r
+                            content_piece = flushed_c + raw_c
                         elif raw_c:
                             if saw_explicit_reasoning:
                                 content_piece = raw_c
@@ -580,9 +584,13 @@ class OpenedLlmChatStream:
                     explicit_r = _extract_reasoning_from_mapping(top_message)
                     raw_c = _extract_text_from_content_field(top_message.get("content")) or ""
                     if explicit_r:
-                        saw_explicit_reasoning = True
-                        reasoning_piece = explicit_r
-                        content_piece = raw_c
+                        flushed_c = ""
+                        flushed_r = ""
+                        if not saw_explicit_reasoning:
+                            flushed_c, flushed_r = think_parser.flush()
+                            saw_explicit_reasoning = True
+                        reasoning_piece = flushed_r + explicit_r
+                        content_piece = flushed_c + raw_c
                     elif raw_c:
                         if saw_explicit_reasoning:
                             content_piece = raw_c

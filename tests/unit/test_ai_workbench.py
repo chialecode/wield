@@ -353,6 +353,34 @@ def test_controller_stop_generation_privacy_lock_empty_providers_and_close_order
         assert ctrl.send_message("离线回环问答") is not None
         assert ctrl.wait_for_idle(timeout=3.0) is True
         assert ctrl.list_messages()[-1].content == "本机回环离线回答。"
+
+        # 2b. Toggling privacy_lock(True) mid-flight cancels cloud stream immediately, keeps loopback alive!
+        ctrl.set_privacy_lock(False)
+        ctrl.set_active_provider("cloud-ds")
+        slow_client.stream_started.clear()
+        slow_client.chunks = [LlmStreamDelta(content_delta=f"cloud-{i} ") for i in range(60)]
+        slow_client.delay_per_chunk_s = 0.03
+        assert ctrl.send_message("云端流中途开隐私锁") is not None
+        assert slow_client.stream_started.wait(timeout=3.0)
+        ctrl.set_privacy_lock(True)
+        assert ctrl.wait_for_idle(timeout=3.0) is True
+        assert ctrl.list_messages()[-1].status == "stopped"
+
+        ctrl.set_privacy_lock(False)
+        ctrl.set_active_provider("local-ollama")
+        slow_client.stream_started.clear()
+        slow_client.chunks = [
+            LlmStreamDelta(content_delta="local-1 "),
+            LlmStreamDelta(content_delta="local-2", done=True, finish_reason="stop"),
+        ]
+        slow_client.delay_per_chunk_s = 0.04
+        assert ctrl.send_message("回环流中途开隐私锁应继续") is not None
+        assert slow_client.stream_started.wait(timeout=3.0)
+        ctrl.set_privacy_lock(True)
+        assert ctrl.wait_for_idle(timeout=3.0) is True
+        last_local = ctrl.list_messages()[-1]
+        assert last_local.status == "completed"
+        assert "local-1 local-2" in last_local.content
     finally:
         ctrl.close()
         store.close(checkpoint=True)
