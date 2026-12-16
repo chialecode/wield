@@ -484,7 +484,7 @@ class MainDockWindow(WieldFramelessChrome):
 
     def _refresh_chrome_icons(self) -> None:
         tokens = self._theme.tokens
-        brand_icon = make_tinted_icon("wield_brand", tokens.accent_primary)
+        brand_icon = make_tinted_icon("wield_brand", tokens.text_primary)
         self._brand_icon_label.setPixmap(brand_icon.pixmap(QSize(18, 18)))
 
         text_resolver = make_theme_icon_resolver(self._theme, normal_attr="text_primary", active_attr="text_primary")

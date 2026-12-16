@@ -6,7 +6,7 @@
 
 - **绝对零 WebView（Zero WebView）**：全站 100% 采用 `PySide6-Essentials`（Qt Widgets）纯原生控件渲染，物理禁止 `QtWebEngine`、`WebView2` 或 HTML 混合壳（[DEC-009](decisions.md#dec-009)）。
 - **效率坞心智、非启动器**：界面重心是**主工作台效率坞（Main Dock）+ 系统托盘 Quick Access 浮层 + 模块专属全局热键 + 剪贴板数据总线**，不做 uTools / Raycast 式全局搜索启动器或鼠标超级面板（[DEC-008](decisions.md#dec-008)）。
-- **通透、分层、少描边的现代桌面层次**：以清晰明度与冷瓷/曜石多层平面（Layer 0 顶栏/活动栏/状态栏 → 柔雾侧边栏 → Layer 1 纯白/深岩主画布与浮起卡片 → Layer 2 交互控件与输入面）替代层叠 `1px` 线框与灰蒙蒙底色；活动栏采用柔和强调色胶囊配细竖条指示；按钮统一收口至 4 级（`primary` 主操作、`secondary` 浮起次操作、`tonal` 柔彩强调胶囊、`ghost` 轻动作，辅以 `danger` / `danger-ghost`），非必要解释收拢为 `WieldInfoTip` 轻悬停提示，保持界面克制、通透、低噪音。
+- **苹果式克制中性、多层平面、少描边的现代桌面层次**：以纯中性雪花白/石墨黑多层平面（浅色 `#F5F5F7` 顶栏与状态栏、`#F2F2F4` 活动栏、`#F6F6F8` 侧边栏与 `#FFFFFF` 主画布/卡片；深色 `#1C1C1E` 壳层、`#1F1F22` 侧边栏、`#161618` 主画布与 `#242426` 浮起卡片，彻底告别偏蓝冷灰）替代层叠 `1px` 线框与蓝白模板感；活动栏激活项采用纯白/石墨微浮圆角胶囊（无蓝色竖条）；按钮统一收口至 4 级（`primary` 黑白高对比主操作胶囊、`secondary` macOS 轻倒角次操作、`tonal` 中性石墨柔底胶囊、`ghost` 轻动作，辅以 `danger` / `danger-ghost`），苹果系统蓝仅如珠宝般克制用于聚焦环、勾选复选框、进度滑块与微链接；非必要解释收拢为 `WieldInfoTip` 轻悬停提示，保持界面安静、通透、低噪音。
 - **状态诚实显式、零静默假死**：纯离线隐私锁、GPU 显存水位（绿/黄/红护栏与 Sysmem 溢出预警）、本地模型 JIT 加载、热键冲突标红、缺字体告警与降级回退均以清晰的图标 + 文本 + 无障碍名称呈现，严禁用无提示转圈或空白掩盖错误。
 
 <a id="tokens"></a>
@@ -18,28 +18,30 @@
 
 - **系统样式**：Windows 11 默认启用 Qt 6.12 原生 `windows11` 样式；Windows 10 自动降级为 `Fusion` + 自定义高对比调色板（外观保持克制一致）。
 - **主题模式**：提供 `跟随系统`（默认）/ `浅色（Light）` / `深色（Dark）` 三档，通过 Qt 6.8+ `QGuiApplication.styleHints().setColorScheme(...)` 无闪烁热切换，并同步刷新 `DWMWA_USE_IMMERSIVE_DARK_MODE (20)` 与图标缓存。
-- **强调色策略（现代钴蓝默认，系统强调色可选开启）**：`follow_system_accent` 默认关闭（`false`），采用通透现代钴蓝（浅色 `#2563EB` / 深色前景 `#60A5FA` + 主操作按钮底色 `#2563EB` 配纯白字），辅以柔和淡蓝胶囊（`accent.soft`）用于活动栏激活态与 `tonal` 次强调按钮；用户在配置中显式开启 `follow_system_accent = true` 时才读取 `HKCU\Software\Microsoft\Windows\DWM\AccentColor`，并在暗/亮模式下执行色度限幅（`temper_system_accent`）与 WCAG AA（`>= 4.5:1`）对比度校正。
+- **强调色策略（克制黑白主操作 + 极少量苹果系统蓝微点缀，系统强调色可选开启）**：`follow_system_accent` 默认关闭（`false`），主操作 CTA（`accent.ctaBg`）采用苹果专业级黑白单色高对比胶囊（浅色 `#1D1D1F` 配 `#FFFFFF` 字 / 深色 `#F5F5F7` 配 `#1D1D1F` 字），选中态与 `tonal` 按钮采用纯中性石墨柔底（`accent.soft`：`#ECECEF` / `#2C2C2E`）；苹果系统蓝（浅色 `#0066CC` / 深色高对比 `#409CFF`）仅克制用于键盘聚焦环、已勾选 `WieldCheckBox`、进度滑块与细微文字链接；用户在配置中显式开启 `follow_system_accent = true` 时才读取 `HKCU\Software\Microsoft\Windows\DWM\AccentColor`，并在暗/亮模式下执行色度限幅（`temper_system_accent`）与 WCAG AA（`>= 4.5:1`）对比度校正。
 
 ### 1.2 核心语义视觉令牌
 
-| 令牌分组 | 语义令牌名 | 浅色基准（Airy Porcelain） | 深色基准（Luminous Obsidian） | 适用范围 |
+| 令牌分组 | 语义令牌名 | 浅色基准（Apple Alabaster） | 深色基准（Apple Dark Graphite） | 适用范围 |
 | :--- | :--- | :--- | :--- | :--- |
-| **背景与材质** | `surface.backdrop` | 透明（Win10/离屏退回 `#F1F5FA`） | 透明（Win10/离屏退回 `#0D1017`） | 主窗口底层壳体（承接 Mica Alt / Mica） |
-| **背景与材质** | `surface.rail` | `#F1F5FA` | `#0D1017` | Layer 0 外壳：左侧图标活动栏、顶栏与状态栏 |
-| **背景与材质** | `surface.sidebar` | `#F7F9FC` | `#11151E` | 左右可折叠侧边栏（冷瓷/深岩过渡面） |
-| **背景与材质** | `surface.canvas` | `#FFFFFF` | `#151A24` | Layer 1 主工作区画布、控制栏底面 |
-| **背景与材质** | `surface.card` / `elevated` | `#FFFFFF` | `#1C222E` | Layer 1 浮起卡片、下拉列表、浮层与菜单 |
-| **背景与材质** | `surface.input` / `control` | `#F1F5F9` / `#FFFFFF` | `#222938` / `#222938` | Layer 2 输入框与 `secondary` 浮起按钮底色 |
-| **背景与材质** | `surface.subtle` | `rgba(15, 23, 42, 0.035)` | `rgba(255, 255, 255, 0.04)` | 轻底面容器、字幕条与次级面板 |
-| **背景与材质** | `surface.hover` | `rgba(15, 23, 42, 0.055)` | `rgba(255, 255, 255, 0.07)` | 列表项、`ghost` 按钮与图标按钮悬停态 |
-| **背景与材质** | `surface.selected` | `rgba(15, 23, 42, 0.085)` | `rgba(255, 255, 255, 0.11)` | 中性列表与字幕行选中态 |
-| **文字与线条** | `text.primary` | `#0F172A` | `#F1F5F9` | 正文、标题与选中项文字（对比度 `>= 14:1`） |
-| **文字与线条** | `text.secondary` | `#475569` | `#94A3B8` | 元信息、时间戳、副标题与次级标签（对比度 `>= 6:1`） |
-| **文字与线条** | `text.muted` | `#64748B` | `#8290A5` | 占位符、轻提示与禁用态（对比度 `>= 4.5:1`） |
-| **文字与线条** | `border.hairline` / `control` | `rgba(15, 23, 42, 0.07)` / `0.10` | `rgba(255, 255, 255, 0.07)` / `0.10` | 极轻卡片细边与控件底边倒角（窗口区域以明度分层，不画硬竖线） |
-| **强调与状态** | `accent.primary` / `ctaBg` | `#2563EB` / `#2563EB` | `#60A5FA` / `#2563EB` | 主操作按钮（纯白字）、活动栏激活条、聚焦环与 `tonal` 按钮文字 |
-| **强调与状态** | `accent.soft` / `softHover` | `#EFF6FF` / `#DBEAFE` | `rgba(59, 130, 246, 0.16)` / `0.24` | 活动栏激活胶囊、`tonal` 柔彩按钮与菜单选中底色 |
-| **强调与状态** | `status.ok / warn / err` | `#047857` / `#B45309` / `#DC2626` | `#34D399` / `#FBBF24` / `#F87171` | 显存护栏、网关连通态与危险态（全部满足 WCAG AA `>= 4.5:1`） |
+| **背景与材质** | `surface.backdrop` | 透明（Win10/离屏退回 `#F5F5F7`） | 透明（Win10/离屏退回 `#1C1C1E`） | 主窗口底层壳体（承接 Mica Alt / Mica） |
+| **背景与材质** | `surface.titlebar` / `statusbar` | `#F5F5F7` | `#1C1C1E` | Layer 0 顶栏与全局状态栏（纯中性雪花白 / 石墨黑） |
+| **背景与材质** | `surface.rail` / `railActive` | `#F2F2F4` / `#FFFFFF` | `#1C1C1E` / `#2E2E32` | 左侧图标活动栏与纯白/石墨浮起激活胶囊 |
+| **背景与材质** | `surface.sidebar` | `#F6F6F8` | `#1F1F22` | 左右可折叠侧边栏（纯中性微灰过渡面） |
+| **背景与材质** | `surface.canvas` | `#FFFFFF` | `#161618` | Layer 1 主工作区画布、控制栏底面 |
+| **背景与材质** | `surface.card` / `elevated` | `#FFFFFF` | `#242426` | Layer 1 浮起卡片、下拉列表、浮层与菜单 |
+| **背景与材质** | `surface.input` / `control` | `#EFEFF2` / `#FFFFFF` | `#2C2C2E` / `#2C2C2E` | Layer 2 输入框与 `secondary` 轻倒角按钮底色 |
+| **背景与材质** | `surface.subtle` | `rgba(0, 0, 0, 0.032)` | `rgba(255, 255, 255, 0.04)` | 轻底面容器、字幕条与次级面板 |
+| **背景与材质** | `surface.hover` | `rgba(0, 0, 0, 0.042)` | `rgba(255, 255, 255, 0.06)` | 列表项、`ghost` 按钮与图标按钮悬停态 |
+| **背景与材质** | `surface.selected` | `rgba(0, 0, 0, 0.065)` | `rgba(255, 255, 255, 0.10)` | 中性列表与字幕行选中态 |
+| **文字与线条** | `text.primary` | `#1D1D1F` | `#F5F5F7` | 正文、标题与选中项文字（对比度 `>= 14:1`） |
+| **文字与线条** | `text.secondary` | `#515156` | `#AEAEB2` | 元信息、时间戳、副标题与次级标签（对比度 `>= 7:1`） |
+| **文字与线条** | `text.muted` | `#66666B` | `#98989D` | 占位符、轻提示与禁用态（对比度 `>= 4.8:1`） |
+| **文字与线条** | `border.hairline` / `subtle` / `control` | `rgba(0, 0, 0, 0.06)` / `0.08` / `0.11` | `rgba(255, 255, 255, 0.07)` / `0.08` / `0.10` | 极轻中性卡片细边、活动栏激活边与控件底边微阴影（窗口区域以明度分层，不画硬竖线） |
+| **强调与状态** | `accent.ctaBg` / `ctaText` | `#1D1D1F` / `#FFFFFF` | `#F5F5F7` / `#1D1D1F` | Apple 专业黑白高对比主操作胶囊（对比度 `>= 15:1`） |
+| **强调与状态** | `accent.primary` | `#0066CC` | `#409CFF` | 极少量苹果系统蓝微点缀：聚焦环、已勾选复选框、进度滑块与微链接 |
+| **强调与状态** | `accent.soft` / `softHover` | `#ECECEF` / `#E4E4E8` | `#2C2C2E` / `#363639` | 中性石墨柔底：`tonal` 按钮、后台任务活跃胶囊与列表/菜单选中态 |
+| **强调与状态** | `status.ok / warn / err` | `#1E7E34` / `#B25000` / `#D70015` | `#30D158` / `#FF9F0A` / `#FF453A` | 苹果语义绿/琥珀/红：显存护栏、网关连通态与危险态（全部满足 WCAG AA `>= 4.5:1`） |
 | **强调与状态** | `status.offlineLock` | `#0F766E`（深青锁标） | `#2DD4BF`（亮青锁标） | 全局一键纯离线隐私锁激活态（顶栏/状态栏柔和青底联动） |
 
 ### 1.3 排版、图标与工作台流式富文本视觉规范

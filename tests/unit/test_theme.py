@@ -89,63 +89,82 @@ def test_color_tokens_cover_every_required_doc_token_in_light_and_dark() -> None
         for key in REQUIRED_SEMANTIC_TOKEN_KEYS:
             assert key in mapping and mapping[key], f"Missing semantic token {key!r}"
 
-    # Verify exact Airy Porcelain (Light) & Luminous Obsidian Slate (Dark) docs/ui.md#tokens values
-    assert light_solid.surface_backdrop == "#F1F5FA"
+    # Verify exact Apple macOS Sequoia Neutral Alabaster (Light) & Dark Graphite (Dark) docs/ui.md#tokens values
+    assert light_solid.surface_backdrop == "#F5F5F7"
     assert light_mica.surface_backdrop == "transparent"
-    assert light_solid.surface_rail == "#F1F5FA"
-    assert light_solid.surface_sidebar == "#F7F9FC"
+    assert light_solid.surface_titlebar == "#F5F5F7"
+    assert light_solid.surface_statusbar == "#F5F5F7"
+    assert light_solid.surface_rail == "#F2F2F4"
+    assert light_solid.surface_rail_active == "#FFFFFF"
+    assert light_solid.surface_sidebar == "#F6F6F8"
     assert light_solid.surface_canvas == "#FFFFFF"
     assert light_solid.surface_elevated == "#FFFFFF"
     assert light_solid.surface_card == "#FFFFFF"
-    assert light_solid.surface_input == "#F1F5F9"
+    assert light_solid.surface_input == "#EFEFF2"
+    assert light_solid.surface_input_hover == "#E8E8EC"
+    assert light_solid.surface_input_focus == "#FFFFFF"
     assert light_solid.surface_control == "#FFFFFF"
-    assert light_solid.surface_subtle == "rgba(15, 23, 42, 0.035)"
-    assert light_solid.surface_hover == "rgba(15, 23, 42, 0.055)"
-    assert light_solid.surface_selected == "rgba(15, 23, 42, 0.085)"
-    assert light_solid.text_primary == "#0F172A"
-    assert light_solid.text_secondary == "#475569"
-    assert light_solid.text_muted == "#64748B"
-    assert light_solid.border_hairline == "rgba(15, 23, 42, 0.07)"
-    assert light_solid.border_hairline_solid == "#E6ECF4"
-    assert light_solid.border_strong_solid == "#CBD5E1"
-    assert light_solid.accent_soft == "#EFF6FF"
-    assert light_solid.accent_soft_hover == "#DBEAFE"
-    assert light_solid.accent_cta_bg == "#2563EB"
+    assert light_solid.surface_subtle == "rgba(0, 0, 0, 0.032)"
+    assert light_solid.surface_hover == "rgba(0, 0, 0, 0.042)"
+    assert light_solid.surface_selected == "rgba(0, 0, 0, 0.065)"
+    assert light_solid.text_primary == "#1D1D1F"
+    assert light_solid.text_secondary == "#515156"
+    assert light_solid.text_muted == "#66666B"
+    assert light_solid.border_hairline == "rgba(0, 0, 0, 0.06)"
+    assert light_solid.border_subtle == "rgba(0, 0, 0, 0.08)"
+    assert light_solid.border_control == "rgba(0, 0, 0, 0.11)"
+    assert light_solid.border_control_bottom == "rgba(0, 0, 0, 0.17)"
+    assert light_solid.border_hairline_solid == "#E5E5EA"
+    assert light_solid.border_strong_solid == "#D1D1D6"
+    assert light_solid.accent_soft == "#ECECEF"
+    assert light_solid.accent_soft_hover == "#E4E4E8"
+    assert light_solid.accent_cta_bg == "#1D1D1F"
     assert light_solid.accent_cta_text == "#FFFFFF"
-    assert light_solid.status_ok == "#047857"
-    assert light_solid.status_warn == "#B45309"
-    assert light_solid.status_err == "#DC2626"
-    assert light_solid.status_err_muted == "#DC2626"
+    assert light_solid.status_ok == "#1E7E34"
+    assert light_solid.status_ok_bg == "#EAF7EE"
+    assert light_solid.status_warn == "#B25000"
+    assert light_solid.status_warn_bg == "#FFF4E8"
+    assert light_solid.status_err == "#D70015"
+    assert light_solid.status_err_bg == "#FDECEC"
+    assert light_solid.status_err_muted == "#D70015"
     assert light_solid.status_offline_lock == "#0F766E"
-    assert light_solid.close_hover_bg == "#DC2626"
+    assert light_solid.close_hover_bg == "#D70015"
 
-    assert dark_solid.surface_backdrop == "#0D1017"
+    assert dark_solid.surface_backdrop == "#1C1C1E"
     assert dark_mica.surface_backdrop == "transparent"
-    assert dark_solid.surface_rail == "#0D1017"
-    assert dark_solid.surface_sidebar == "#11151E"
-    assert dark_solid.surface_canvas == "#151A24"
-    assert dark_solid.surface_elevated == "#1C222E"
-    assert dark_solid.surface_card == "#1C222E"
-    assert dark_solid.surface_input == "#222938"
-    assert dark_solid.surface_control == "#222938"
+    assert dark_solid.surface_titlebar == "#1C1C1E"
+    assert dark_solid.surface_statusbar == "#1C1C1E"
+    assert dark_solid.surface_rail == "#1C1C1E"
+    assert dark_solid.surface_rail_active == "#2E2E32"
+    assert dark_solid.surface_sidebar == "#1F1F22"
+    assert dark_solid.surface_canvas == "#161618"
+    assert dark_solid.surface_elevated == "#242426"
+    assert dark_solid.surface_card == "#242426"
+    assert dark_solid.surface_input == "#2C2C2E"
+    assert dark_solid.surface_input_hover == "#363639"
+    assert dark_solid.surface_control == "#2C2C2E"
+    assert dark_solid.surface_control_hover == "#363639"
+    assert dark_solid.surface_control_pressed == "#3F3F42"
     assert dark_solid.surface_subtle == "rgba(255, 255, 255, 0.04)"
-    assert dark_solid.surface_hover == "rgba(255, 255, 255, 0.07)"
-    assert dark_solid.surface_selected == "rgba(255, 255, 255, 0.11)"
-    assert dark_solid.text_primary == "#F1F5F9"
-    assert dark_solid.text_secondary == "#94A3B8"
-    assert dark_solid.text_muted == "#8290A5"
+    assert dark_solid.surface_hover == "rgba(255, 255, 255, 0.06)"
+    assert dark_solid.surface_selected == "rgba(255, 255, 255, 0.10)"
+    assert dark_solid.text_primary == "#F5F5F7"
+    assert dark_solid.text_secondary == "#AEAEB2"
+    assert dark_solid.text_muted == "#98989D"
     assert dark_solid.border_hairline == "rgba(255, 255, 255, 0.07)"
-    assert dark_solid.border_hairline_solid == "#232A38"
-    assert dark_solid.border_strong_solid == "#333D52"
-    assert dark_solid.accent_soft == "rgba(59, 130, 246, 0.16)"
-    assert dark_solid.accent_cta_bg == "#2563EB"
-    assert dark_solid.accent_cta_text == "#FFFFFF"
-    assert dark_solid.status_ok == "#34D399"
-    assert dark_solid.status_warn == "#FBBF24"
-    assert dark_solid.status_err == "#F87171"
-    assert dark_solid.status_err_muted == "#F87171"
+    assert dark_solid.border_subtle == "rgba(255, 255, 255, 0.08)"
+    assert dark_solid.border_hairline_solid == "#2C2C2E"
+    assert dark_solid.border_strong_solid == "#3A3A3C"
+    assert dark_solid.accent_soft == "#2C2C2E"
+    assert dark_solid.accent_soft_hover == "#363639"
+    assert dark_solid.accent_cta_bg == "#F5F5F7"
+    assert dark_solid.accent_cta_text == "#1D1D1F"
+    assert dark_solid.status_ok == "#30D158"
+    assert dark_solid.status_warn == "#FF9F0A"
+    assert dark_solid.status_err == "#FF453A"
+    assert dark_solid.status_err_muted == "#FF453A"
     assert dark_solid.status_offline_lock == "#2DD4BF"
-    assert dark_solid.close_hover_bg == "#DC2626"
+    assert dark_solid.close_hover_bg == "#D70015"
 
     # High contrast solid hairlines stay sharp opaque monochrome
     light_hc = build_color_tokens("light", high_contrast=True)
@@ -173,8 +192,10 @@ def test_text_and_calibrated_accent_meet_wcag_aa_and_aaa_targets() -> None:
 
     # docs/ui.md#tokens: primary text >= 7:1, secondary & muted & semantic statuses >= 4.5:1
     assert contrast_ratio(light.text_primary, light.surface_canvas) >= 7.0
+    assert contrast_ratio(light.text_primary, light.surface_titlebar) >= 7.0
     assert contrast_ratio(light.text_secondary, light.surface_canvas) >= 4.5
     assert contrast_ratio(light.text_muted, light.surface_canvas) >= 4.5
+    assert contrast_ratio(light.text_muted, light.surface_titlebar) >= 4.5
     assert contrast_ratio(dark.text_primary, dark.surface_canvas) >= 7.0
     assert contrast_ratio(dark.text_primary, dark.surface_card) >= 7.0
     assert contrast_ratio(dark.text_secondary, dark.surface_canvas) >= 4.5
@@ -189,6 +210,8 @@ def test_text_and_calibrated_accent_meet_wcag_aa_and_aaa_targets() -> None:
     assert contrast_ratio(light.accent_cta_text, light.accent_cta_bg) >= 4.5
     assert contrast_ratio(dark.accent_cta_text, dark.accent_cta_bg) >= 4.5
     assert contrast_ratio(light.accent_primary, light.accent_soft) >= 4.5
+    assert contrast_ratio(light.text_primary, light.accent_soft) >= 7.0
+    assert contrast_ratio(dark.text_primary, dark.accent_soft) >= 7.0
 
     # Extreme Windows DWM accents are tempered and calibrated to >= 4.5:1 in both Light & Dark
     for sample in ("#0078D4", "#FFFF99", "#0D1117", "#E81123", "#107C10", "#FFB900"):
@@ -205,9 +228,9 @@ def test_text_and_calibrated_accent_meet_wcag_aa_and_aaa_targets() -> None:
     _, _, sat = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
     assert sat <= 0.48, f"Expected tempered red saturation <= 0.48, got {sat:.2f}"
 
-    # Modern cobalt defaults when no system accent exists
-    assert light.accent_primary == DEFAULT_ACCENT_LIGHT == "#2563EB"
-    assert dark.accent_primary == DEFAULT_ACCENT_DARK == "#60A5FA"
+    # Sparing Apple System Blue defaults when no system accent exists
+    assert light.accent_primary == DEFAULT_ACCENT_LIGHT == "#0066CC"
+    assert dark.accent_primary == DEFAULT_ACCENT_DARK == "#409CFF"
     assert parse_dwm_accent_abgr(0xFFD47800) == "#0078D4"
 
 
@@ -386,13 +409,13 @@ def test_wield_theme_switches_modes_and_reads_system_accent(qapp, monkeypatch: p
     assert theme.resolved_theme == "dark"
     assert theme.is_dark is True
     assert contrast_ratio(theme.tokens.accent_primary, "#202020") >= 4.5
-    assert theme.tokens.text_primary == "#F1F5F9"
+    assert theme.tokens.text_primary == "#F5F5F7"
     assert qapp.styleSheet() == qss_dark
 
     resolved = theme.set_mode("light", app=qapp)
     assert resolved == "light"
     assert theme.is_dark is False
-    assert theme.tokens.text_primary == "#0F172A"
+    assert theme.tokens.text_primary == "#1D1D1F"
     assert observed[-1] == "light"
     if hints is not None and hasattr(hints, "setColorScheme"):
         assert Qt.ColorScheme.Light in recorded_schemes

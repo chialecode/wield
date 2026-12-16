@@ -1,8 +1,8 @@
 """Qt runtime theme engine (`WieldTheme`) backed by pure-Python `wield.ui_kit.tokens`.
 
 Implements Light / Dark / System switching via Qt 6.8+ `QGuiApplication.styleHints().setColorScheme(...)`,
-reads Windows DWM `AccentColor` with cobalt-blue fallback, and compiles clean QSS so zero
-hardcoded color hexes scatter into workbench or tool widgets.
+reads optional Windows DWM `AccentColor` with Apple macOS Sequoia neutral palette + sparing Apple System Blue
+micro-accent fallback, and compiles clean QSS so zero hardcoded color hexes scatter into workbench or tool widgets.
 """
 
 from __future__ import annotations
@@ -87,8 +87,8 @@ def _build_qt_palette(tokens: WieldColorTokens) -> QPalette:
     base = QColor(tokens.surface_elevated)
     text = QColor(tokens.text_primary)
     muted = QColor(tokens.text_muted)
-    accent = QColor(tokens.accent_cta_bg)
-    accent_text = QColor(tokens.accent_cta_text)
+    accent = QColor(tokens.accent_primary)
+    accent_text = QColor(tokens.accent_text)
 
     palette.setColor(QPalette.ColorRole.Window, bg)
     palette.setColor(QPalette.ColorRole.WindowText, text)
@@ -264,7 +264,7 @@ class WieldTheme(QObject):
         accent_override: str | None = None,
         app: QApplication | None = None,
     ) -> None:
-        """Configure whether `accent.primary` follows Windows DWM AccentColor or Wield cobalt blue."""
+        """Configure whether `accent.primary` follows Windows DWM AccentColor or Wield Apple System Blue."""
         self._use_system_accent = enabled
         self._accent_override = accent_override
         target_app = app

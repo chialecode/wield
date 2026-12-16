@@ -5,16 +5,18 @@ compilation can be imported and unit-tested on minimal headless Linux CI runners
 `libEGL.so.1` or any Qt GUI dependency.
 
 Visual direction (`docs/ui.md#tokens`):
-- Airy, luminous, layered, border-light native desktop workbench.
-- Light ("Airy Porcelain & Crisp White"): cool porcelain Layer 0 chrome (`#F1F5FA`) and
-  frosted sidebar (`#F7F9FC`) framing pure crisp white (`#FFFFFF`) content planes and cards.
-- Dark ("Luminous Obsidian Slate"): deep obsidian Layer 0 chrome (`#0D1017`) and cool
-  sidebar (`#11151E`) framing luminous slate (`#151A24`) canvas and elevated cards (`#1C222E`).
-- Crafted 4-tier button hierarchy (`primary`, `secondary`, `tonal`, `ghost`, plus `danger` /
-  `danger-ghost`) with Fluent 2 tactile bottom bevels and unified token-driven controls.
-- Modern cobalt accent (`#2563EB` light / `#60A5FA` dark foreground + `#2563EB` dark CTA);
-  Windows DWM accent following is opt-in (`follow_system_accent=False` by default) and
-  chroma-clamped + WCAG AA calibrated when enabled.
+- Authentic Apple macOS Sequoia / Apple HIG calm, neutral, border-light desktop workbench.
+- Light ("Apple Neutral Alabaster & Pure White"): true-neutral alabaster chrome (`#F5F5F7`),
+  recessed activity rail (`#F2F2F4`) with crisp lifted `#FFFFFF` active pill, neutral sidebar
+  (`#F6F6F8`), and pure crisp `#FFFFFF` content canvas & cards — zero Tailwind blue-slate cast.
+- Dark ("Apple Dark Graphite"): true-neutral dark graphite chrome (`#1C1C1E`) with lifted
+  `#2E2E32` active rail pill, `#1F1F22` sidebar, `#161618` canvas, and `#242426` floating cards
+  with whisper-light `rgba(255, 255, 255, 0.08)` highlights — zero navy/obsidian blue tint.
+- Crafted 4-tier button hierarchy (`primary` monochrome Apple ink pill, `secondary` NSButton bezel,
+  `tonal` neutral graphite smoke pill, `ghost`, plus `danger` / `danger-ghost`).
+- Sparing Apple System Blue (`#0066CC` light / `#409CFF` dark) reserved like jewelry for focus
+  rings, checked checkboxes, scrubbers, and subtle links; Windows DWM accent following is opt-in
+  (`follow_system_accent=False` by default) and chroma-clamped + WCAG AA calibrated when enabled.
 """
 
 from __future__ import annotations
@@ -26,9 +28,9 @@ from typing import Literal
 ThemeMode = Literal["system", "light", "dark"]
 ResolvedTheme = Literal["light", "dark"]
 
-DEFAULT_ACCENT_LIGHT = "#2563EB"  # Modern luminous cobalt (5.17:1 on #FFFFFF; #FFFFFF on #2563EB is 5.17:1)
-DEFAULT_ACCENT_DARK = "#60A5FA"  # Luminous sky-cobalt on dark slate (6.85:1 on #151A24; 6.27:1 on #1C222E)
-DEFAULT_ACCENT_DARK_CTA = "#2563EB"  # Crisp cobalt primary CTA fill in dark mode (5.17:1 with #FFFFFF)
+DEFAULT_ACCENT_LIGHT = "#0066CC"  # Apple System Blue (5.57:1 on #FFFFFF; 5.11:1 on #F5F5F7)
+DEFAULT_ACCENT_DARK = "#409CFF"  # Apple HIG Accessible Dark Blue (6.38:1 on #161618; 5.47:1 on #242426)
+DEFAULT_ACCENT_DARK_CTA = "#F5F5F7"  # Apple Pro Monochrome Alabaster CTA fill in dark mode (15.46:1 with #1D1D1F)
 
 UI_FONT_FAMILY = '"Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif'
 MONO_FONT_FAMILY = '"Cascadia Code", "Consolas", monospace'
@@ -103,7 +105,7 @@ def calibrate_accent_for_wcag_aa(
     min_ratio: float = 4.5,
 ) -> str:
     """Adjust `accent_hex` luminance until it meets WCAG AA (`>= 4.5:1`) against elevated surface."""
-    surface_bg = "#1C222E" if dark else "#FFFFFF"
+    surface_bg = "#242426" if dark else "#FFFFFF"
     try:
         rgb = _parse_hex_rgb(accent_hex)
     except ValueError:
@@ -132,7 +134,7 @@ def _calibrate_white_on_fill(hex_color: str, *, min_ratio: float = 4.5) -> str:
     if contrast_ratio("#FFFFFF", _format_hex_rgb(*rgb)) >= min_ratio:
         return _format_hex_rgb(*rgb)
     lo, hi = 0.0, 1.0
-    best = "#1E3A8A"
+    best = "#1D1D1F"
     for _ in range(18):
         mid = (lo + hi) / 2.0
         candidate = _format_hex_rgb(*_blend_rgb(rgb, (0, 0, 0), mid))
@@ -173,6 +175,7 @@ class WieldColorTokens:
     surface_hover: str
     surface_selected: str
     surface_rail: str
+    surface_rail_active: str
     surface_sidebar: str
     surface_titlebar: str
     surface_statusbar: str
@@ -181,6 +184,7 @@ class WieldColorTokens:
     text_secondary: str
     text_muted: str
     border_hairline: str
+    border_subtle: str
     border_strong: str
     border_hairline_solid: str
     border_strong_solid: str
@@ -239,6 +243,7 @@ class WieldColorTokens:
             "surface.hover": self.surface_hover,
             "surface.selected": self.surface_selected,
             "surface.rail": self.surface_rail,
+            "surface.railActive": self.surface_rail_active,
             "surface.sidebar": self.surface_sidebar,
             "surface.titlebar": self.surface_titlebar,
             "surface.statusbar": self.surface_statusbar,
@@ -247,6 +252,7 @@ class WieldColorTokens:
             "text.secondary": self.text_secondary,
             "text.muted": self.text_muted,
             "border.hairline": self.border_hairline,
+            "border.subtle": self.border_subtle,
             "border.strong": self.border_strong,
             "border.control": self.border_control,
             "border.controlBottom": self.border_control_bottom,
@@ -313,7 +319,7 @@ def build_color_tokens(
     backdrop_enabled: bool = False,
     high_contrast: bool = False,
 ) -> WieldColorTokens:
-    """Build calibrated airy layered `WieldColorTokens` for Light or Dark mode."""
+    """Build calibrated Apple macOS Sequoia neutral `WieldColorTokens` for Light or Dark mode."""
     dark = resolved == "dark"
     is_custom_accent = bool(accent_hex)
     if accent_hex:
@@ -325,16 +331,19 @@ def build_color_tokens(
         accent_primary = calibrate_accent_for_wcag_aa(default_raw, dark=dark)
 
     if dark:
+        # Dark mode: Apple macOS Dark Graphite (true neutral graphite, zero navy cast)
+        accent_soft = "#2C2C2E"
+        accent_soft_hover = "#363639"
+        accent_soft_pressed = "#404044"
+
         if not is_custom_accent:
-            accent_hover = "#93C5FD"
-            accent_pressed = "#3B82F6"
+            accent_hover = "#6BB3FF"
+            accent_pressed = "#0A84FF"
             accent_cta_bg = DEFAULT_ACCENT_DARK_CTA
-            accent_cta_hover = "#3B82F6"
-            accent_cta_pressed = "#1D4ED8"
-            accent_cta_border_bottom = "#1E3A8A"
-            accent_soft = "rgba(59, 130, 246, 0.16)"
-            accent_soft_hover = "rgba(59, 130, 246, 0.24)"
-            accent_soft_pressed = "rgba(59, 130, 246, 0.30)"
+            accent_cta_hover = "#FFFFFF"
+            accent_cta_pressed = "#E2E2E6"
+            accent_cta_border_bottom = "#D1D1D6"
+            accent_cta_text = "#1D1D1F"
         else:
             accent_hover, accent_pressed = _derive_hover_pressed(accent_primary, dark=True)
             accent_cta_bg = _calibrate_white_on_fill(tempered)
@@ -342,40 +351,39 @@ def build_color_tokens(
             accent_cta_hover = _format_hex_rgb(*_blend_rgb(cta_rgb, (255, 255, 255), 0.12))
             accent_cta_pressed = _format_hex_rgb(*_blend_rgb(cta_rgb, (0, 0, 0), 0.16))
             accent_cta_border_bottom = _format_hex_rgb(*_blend_rgb(cta_rgb, (0, 0, 0), 0.28))
-            accent_soft = _rgba_from_hex(accent_primary, 0.16)
-            accent_soft_hover = _rgba_from_hex(accent_primary, 0.24)
-            accent_soft_pressed = _rgba_from_hex(accent_primary, 0.30)
+            accent_cta_text = "#FFFFFF" if contrast_ratio("#FFFFFF", accent_cta_bg) >= 4.5 else "#111113"
 
-        accent_text = "#FFFFFF" if contrast_ratio("#FFFFFF", accent_primary) >= 4.5 else "#0B1120"
-        accent_cta_text = "#FFFFFF" if contrast_ratio("#FFFFFF", accent_cta_bg) >= 4.5 else "#0B1120"
+        accent_text = "#FFFFFF" if contrast_ratio("#FFFFFF", accent_primary) >= 4.5 else "#111113"
 
-        solid_backdrop = "#0A0D13" if high_contrast else "#0D1017"
+        solid_backdrop = "#121214" if high_contrast else "#1C1C1E"
         surface_backdrop = "transparent" if (backdrop_enabled and not high_contrast) else solid_backdrop
-        surface_rail = "#0A0D13" if high_contrast else "#0D1017"
-        surface_sidebar = "#0E121A" if high_contrast else "#11151E"
-        surface_canvas = "#10141D" if high_contrast else "#151A24"
-        surface_elevated = "#1C222E"
-        surface_card = "#1C222E"
-        surface_input = "#222938"
-        surface_input_hover = "#283144"
-        surface_input_focus = "#1E2534"
-        surface_control = "#222938"
-        surface_control_hover = "#2A3244"
-        surface_control_pressed = "#1A202D"
-        surface_titlebar = "#0A0D13" if high_contrast else "#0D1017"
-        surface_statusbar = "#0A0D13" if high_contrast else "#0D1017"
+        surface_rail = "#121214" if high_contrast else "#1C1C1E"
+        surface_rail_active = "#323236" if high_contrast else "#2E2E32"
+        surface_sidebar = "#161618" if high_contrast else "#1F1F22"
+        surface_canvas = "#101012" if high_contrast else "#161618"
+        surface_elevated = "#242426"
+        surface_card = "#242426"
+        surface_input = "#2C2C2E"
+        surface_input_hover = "#363639"
+        surface_input_focus = "#222225"
+        surface_control = "#2C2C2E"
+        surface_control_hover = "#363639"
+        surface_control_pressed = "#3F3F42"
+        surface_titlebar = "#121214" if high_contrast else "#1C1C1E"
+        surface_statusbar = "#121214" if high_contrast else "#1C1C1E"
         surface_subtle = "rgba(255, 255, 255, 0.04)"
-        surface_hover = "rgba(255, 255, 255, 0.07)"
-        surface_selected = "rgba(255, 255, 255, 0.11)"
+        surface_hover = "rgba(255, 255, 255, 0.06)"
+        surface_selected = "rgba(255, 255, 255, 0.10)"
         border_hairline = "#FFFFFF" if high_contrast else "rgba(255, 255, 255, 0.07)"
+        border_subtle = "#FFFFFF" if high_contrast else "rgba(255, 255, 255, 0.08)"
         border_strong = "#FFFFFF" if high_contrast else "rgba(255, 255, 255, 0.14)"
         border_control = "#FFFFFF" if high_contrast else "rgba(255, 255, 255, 0.10)"
         border_control_bottom = "#FFFFFF" if high_contrast else "rgba(0, 0, 0, 0.42)"
-        border_hairline_solid = "#FFFFFF" if high_contrast else "#232A38"
-        border_strong_solid = "#FFFFFF" if high_contrast else "#333D52"
-        status_ok = "#34D399"
-        status_warn = "#FBBF24"
-        status_err = "#F87171"
+        border_hairline_solid = "#FFFFFF" if high_contrast else "#2C2C2E"
+        border_strong_solid = "#FFFFFF" if high_contrast else "#3A3A3C"
+        status_ok = "#30D158"
+        status_warn = "#FF9F0A"
+        status_err = "#FF453A"
         offline_lock = "#2DD4BF"
         return WieldColorTokens(
             resolved_theme="dark",
@@ -387,14 +395,16 @@ def build_color_tokens(
             surface_hover=surface_hover,
             surface_selected=surface_selected,
             surface_rail=surface_rail,
+            surface_rail_active=surface_rail_active,
             surface_sidebar=surface_sidebar,
             surface_titlebar=surface_titlebar,
             surface_statusbar=surface_statusbar,
-            surface_video_stage="#0B0E14",
-            text_primary="#F1F5F9",
-            text_secondary="#94A3B8",
-            text_muted="#8290A5",
+            surface_video_stage="#0C0C0E",
+            text_primary="#F5F5F7",
+            text_secondary="#AEAEB2",
+            text_muted="#98989D",
             border_hairline=border_hairline,
+            border_subtle=border_subtle,
             border_strong=border_strong,
             border_hairline_solid=border_hairline_solid,
             border_strong_solid=border_strong_solid,
@@ -402,16 +412,16 @@ def build_color_tokens(
             status_warn=status_warn,
             status_err=status_err,
             status_err_muted=status_err,
-            status_err_hover_bg=_rgba_from_hex(status_err, 0.15),
+            status_err_hover_bg=_rgba_from_hex(status_err, 0.16),
             status_offline_lock=offline_lock,
             status_offline_lock_bg=_rgba_from_hex(offline_lock, 0.14),
             status_offline_lock_border=_rgba_from_hex(offline_lock, 0.34),
             accent_primary=accent_primary,
             accent_hover=accent_hover,
             accent_pressed=accent_pressed,
-            accent_subtle=_rgba_from_hex(accent_primary, 0.16),
+            accent_subtle=_rgba_from_hex(accent_primary, 0.14),
             accent_text=accent_text,
-            close_hover_bg="#DC2626",
+            close_hover_bg="#D70015",
             close_hover_text="#FFFFFF",
             surface_card=surface_card,
             surface_input=surface_input,
@@ -430,59 +440,62 @@ def build_color_tokens(
             accent_cta_pressed=accent_cta_pressed,
             accent_cta_text=accent_cta_text,
             accent_cta_border_bottom=accent_cta_border_bottom,
-            status_ok_bg=_rgba_from_hex(status_ok, 0.13),
+            status_ok_bg=_rgba_from_hex(status_ok, 0.14),
             status_warn_bg=_rgba_from_hex(status_warn, 0.14),
-            status_err_bg=_rgba_from_hex(status_err, 0.12),
+            status_err_bg=_rgba_from_hex(status_err, 0.15),
         )
 
-    # Light mode: "Airy Porcelain & Crisp White"
+    # Light mode: Apple macOS Sequoia Neutral Alabaster & Pure White (zero blue-slate cast)
+    accent_soft = "#ECECEF"
+    accent_soft_hover = "#E4E4E8"
+    accent_soft_pressed = "#DADAE0"
+    accent_text = "#FFFFFF" if contrast_ratio("#FFFFFF", accent_primary) >= 4.5 else "#1D1D1F"
+
     if not is_custom_accent:
-        accent_hover = "#1D4ED8"
-        accent_pressed = "#1E40AF"
-        accent_soft = "#EFF6FF"
-        accent_soft_hover = "#DBEAFE"
-        accent_soft_pressed = "#BFDBFE"
+        accent_hover = "#0055B3"
+        accent_pressed = "#004499"
+        accent_cta_bg = "#1D1D1F"
+        accent_cta_hover = "#333336"
+        accent_cta_pressed = "#000000"
+        accent_cta_text = "#FFFFFF"
+        accent_cta_border_bottom = "#000000"
     else:
         accent_hover, accent_pressed = _derive_hover_pressed(accent_primary, dark=False)
-        acc_rgb = _parse_hex_rgb(accent_primary)
-        accent_soft = _format_hex_rgb(*_blend_rgb(acc_rgb, (255, 255, 255), 0.90))
-        accent_soft_hover = _format_hex_rgb(*_blend_rgb(acc_rgb, (255, 255, 255), 0.82))
-        accent_soft_pressed = _format_hex_rgb(*_blend_rgb(acc_rgb, (255, 255, 255), 0.74))
+        accent_cta_bg = accent_primary
+        accent_cta_hover = accent_hover
+        accent_cta_pressed = accent_pressed
+        accent_cta_text = accent_text
+        accent_cta_border_bottom = accent_pressed
 
-    accent_text = "#FFFFFF" if contrast_ratio("#FFFFFF", accent_primary) >= 4.5 else "#0F172A"
-    accent_cta_bg = accent_primary
-    accent_cta_hover = accent_hover
-    accent_cta_pressed = accent_pressed
-    accent_cta_text = accent_text
-    accent_cta_border_bottom = accent_pressed
-
-    solid_backdrop = "#FFFFFF" if high_contrast else "#F1F5FA"
+    solid_backdrop = "#FFFFFF" if high_contrast else "#F5F5F7"
     surface_backdrop = "transparent" if (backdrop_enabled and not high_contrast) else solid_backdrop
-    surface_rail = "#FFFFFF" if high_contrast else "#F1F5FA"
-    surface_sidebar = "#FFFFFF" if high_contrast else "#F7F9FC"
+    surface_rail = "#FFFFFF" if high_contrast else "#F2F2F4"
+    surface_rail_active = "#FFFFFF"
+    surface_sidebar = "#FFFFFF" if high_contrast else "#F6F6F8"
     surface_canvas = "#FFFFFF"
     surface_elevated = "#FFFFFF"
     surface_card = "#FFFFFF"
-    surface_input = "#F1F5F9"
-    surface_input_hover = "#E8EEF6"
+    surface_input = "#EFEFF2"
+    surface_input_hover = "#E8E8EC"
     surface_input_focus = "#FFFFFF"
     surface_control = "#FFFFFF"
-    surface_control_hover = "#F8FAFC"
-    surface_control_pressed = "#EEF2F7"
-    surface_titlebar = "#FFFFFF" if high_contrast else "#F1F5FA"
-    surface_statusbar = "#FFFFFF" if high_contrast else "#F1F5FA"
-    surface_subtle = "rgba(15, 23, 42, 0.035)"
-    surface_hover = "rgba(15, 23, 42, 0.055)"
-    surface_selected = "rgba(15, 23, 42, 0.085)"
-    border_hairline = "#111111" if high_contrast else "rgba(15, 23, 42, 0.07)"
-    border_strong = "#111111" if high_contrast else "rgba(15, 23, 42, 0.14)"
-    border_control = "#111111" if high_contrast else "rgba(15, 23, 42, 0.10)"
-    border_control_bottom = "#111111" if high_contrast else "rgba(15, 23, 42, 0.20)"
-    border_hairline_solid = "#111111" if high_contrast else "#E6ECF4"
-    border_strong_solid = "#111111" if high_contrast else "#CBD5E1"
-    status_ok = "#047857"
-    status_warn = "#B45309"
-    status_err = "#DC2626"
+    surface_control_hover = "#F8F8FA"
+    surface_control_pressed = "#ECECF0"
+    surface_titlebar = "#FFFFFF" if high_contrast else "#F5F5F7"
+    surface_statusbar = "#FFFFFF" if high_contrast else "#F5F5F7"
+    surface_subtle = "rgba(0, 0, 0, 0.032)"
+    surface_hover = "rgba(0, 0, 0, 0.042)"
+    surface_selected = "rgba(0, 0, 0, 0.065)"
+    border_hairline = "#111111" if high_contrast else "rgba(0, 0, 0, 0.06)"
+    border_subtle = "#111111" if high_contrast else "rgba(0, 0, 0, 0.08)"
+    border_strong = "#111111" if high_contrast else "rgba(0, 0, 0, 0.14)"
+    border_control = "#111111" if high_contrast else "rgba(0, 0, 0, 0.11)"
+    border_control_bottom = "#111111" if high_contrast else "rgba(0, 0, 0, 0.17)"
+    border_hairline_solid = "#111111" if high_contrast else "#E5E5EA"
+    border_strong_solid = "#111111" if high_contrast else "#D1D1D6"
+    status_ok = "#1E7E34"
+    status_warn = "#B25000"
+    status_err = "#D70015"
     offline_lock = "#0F766E"
     return WieldColorTokens(
         resolved_theme="light",
@@ -494,14 +507,16 @@ def build_color_tokens(
         surface_hover=surface_hover,
         surface_selected=surface_selected,
         surface_rail=surface_rail,
+        surface_rail_active=surface_rail_active,
         surface_sidebar=surface_sidebar,
         surface_titlebar=surface_titlebar,
         surface_statusbar=surface_statusbar,
-        surface_video_stage="#0F141C",
-        text_primary="#0F172A",
-        text_secondary="#475569",
-        text_muted="#64748B",
+        surface_video_stage="#111113",
+        text_primary="#1D1D1F",
+        text_secondary="#515156",
+        text_muted="#66666B",
         border_hairline=border_hairline,
+        border_subtle=border_subtle,
         border_strong=border_strong,
         border_hairline_solid=border_hairline_solid,
         border_strong_solid=border_strong_solid,
@@ -516,9 +531,9 @@ def build_color_tokens(
         accent_primary=accent_primary,
         accent_hover=accent_hover,
         accent_pressed=accent_pressed,
-        accent_subtle=_rgba_from_hex(accent_primary, 0.12),
+        accent_subtle=_rgba_from_hex(accent_primary, 0.10),
         accent_text=accent_text,
-        close_hover_bg="#DC2626",
+        close_hover_bg="#D70015",
         close_hover_text="#FFFFFF",
         surface_card=surface_card,
         surface_input=surface_input,
@@ -537,9 +552,9 @@ def build_color_tokens(
         accent_cta_pressed=accent_cta_pressed,
         accent_cta_text=accent_cta_text,
         accent_cta_border_bottom=accent_cta_border_bottom,
-        status_ok_bg=_rgba_from_hex(status_ok, 0.09),
-        status_warn_bg=_rgba_from_hex(status_warn, 0.10),
-        status_err_bg=_rgba_from_hex(status_err, 0.08),
+        status_ok_bg="#EAF7EE",
+        status_warn_bg="#FFF4E8",
+        status_err_bg="#FDECEC",
     )
 
 
@@ -551,7 +566,7 @@ def compile_wield_qss(tokens: WieldColorTokens) -> str:
     """
     t = tokens
     return f"""
-/* Wield Native Zero-WebView Airy Layered Theme ({t.resolved_theme}) */
+/* Wield Native Zero-WebView Apple macOS Sequoia Neutral Theme ({t.resolved_theme}) */
 
 QWidget {{
     font-family: {UI_FONT_FAMILY};
@@ -655,8 +670,8 @@ QToolButton#WieldInfoTip {{
 }}
 
 QToolButton#WieldInfoTip:hover {{
-    background-color: {t.accent_soft};
-    color: {t.accent_primary};
+    background-color: {t.surface_hover};
+    color: {t.text_primary};
 }}
 
 QToolButton#WieldInfoTip:focus {{
@@ -705,7 +720,7 @@ QPushButton#WieldCloseButton:hover {{
     color: {t.close_hover_text};
 }}
 
-/* ---- Region 1: 52px Left Icon Activity Rail (seamless porcelain/obsidian chrome + soft-accent pill) ---- */
+/* ---- Region 1: 52px Left Icon Activity Rail (Apple neutral chrome + crisp lifted active pill) ---- */
 QFrame#WieldActivityRail {{
     background-color: {t.surface_rail};
     border: none;
@@ -720,7 +735,7 @@ QFrame#WieldRailDivider {{
 QPushButton#WieldRailButton {{
     background: transparent;
     border: 1px solid transparent;
-    border-radius: 10px;
+    border-radius: 8px;
     padding: 0px;
 }}
 
@@ -728,9 +743,10 @@ QPushButton#WieldRailButton:hover {{
     background-color: {t.surface_hover};
 }}
 
-QPushButton#WieldRailButton:checked {{
-    background-color: {t.accent_soft};
-    border: 1px solid transparent;
+QPushButton#WieldRailButton:checked,
+QPushButton#WieldRailButton:checked:hover {{
+    background-color: {t.surface_rail_active};
+    border: 1px solid {t.border_subtle};
 }}
 
 /* ---- Regions 2, 3, 4, 5: Tonal Plane Separation (zero harsh wireframe dividers) ---- */
@@ -792,7 +808,7 @@ QLabel#WieldPaneHeaderTitle {{
 /* ---- Surfaces, Typography & Cards ---- */
 QFrame#WieldCard {{
     background-color: {t.surface_card};
-    border: 1px solid {t.border_hairline};
+    border: 1px solid {t.border_subtle};
     border-radius: 12px;
 }}
 
@@ -830,7 +846,7 @@ QLabel#WieldMonoText {{
 
 /* ---- Crafted 4-Tier (+ Danger) Button System (dynamic `btnVariant` + `btnSize`) ---- */
 
-/* Tier 1: Primary CTA (luminous cobalt fill + Fluent 2 tactile bottom bevel) */
+/* Tier 1: Primary CTA (Apple Pro Monochrome ink pill + subtle tactile bevel) */
 QPushButton#WieldPrimaryButton,
 QPushButton[btnVariant="primary"],
 QToolButton[btnVariant="primary"] {{
@@ -868,7 +884,7 @@ QToolButton[btnVariant="primary"]:disabled {{
     border: 1px solid {t.border_hairline};
 }}
 
-/* Tier 2: Secondary Elevated (crisp white/slate card surface + tactile bottom depth) */
+/* Tier 2: Secondary Elevated (authentic macOS NSButton bezel + micro-depth) */
 QPushButton#WieldSubtleButton,
 QPushButton[btnVariant="secondary"],
 QToolButton[btnVariant="secondary"] {{
@@ -901,8 +917,8 @@ QToolButton[btnVariant="secondary"]:pressed {{
 QPushButton[btnVariant="secondary"]:checked,
 QToolButton[btnVariant="secondary"]:checked {{
     background-color: {t.accent_soft};
-    color: {t.accent_primary};
-    border: 1px solid {t.accent_subtle};
+    color: {t.text_primary};
+    border: 1px solid {t.border_control};
     font-weight: 600;
 }}
 
@@ -914,11 +930,11 @@ QToolButton[btnVariant="secondary"]:disabled {{
     border: 1px solid {t.border_hairline};
 }}
 
-/* Tier 3: Tonal Soft Accent Pill (borderless highlight for secondary AI/add actions) */
+/* Tier 3: Tonal Neutral Graphite Pill (borderless calm highlight for secondary actions) */
 QPushButton[btnVariant="tonal"],
 QToolButton[btnVariant="tonal"] {{
     background-color: {t.accent_soft};
-    color: {t.accent_primary};
+    color: {t.text_primary};
     border: 1px solid transparent;
     border-radius: 8px;
     padding: 6px 13px;
@@ -971,7 +987,7 @@ QToolButton[btnVariant="ghost"]:pressed {{
 QPushButton[btnVariant="ghost"]:checked,
 QToolButton[btnVariant="ghost"]:checked {{
     background-color: {t.accent_soft};
-    color: {t.accent_primary};
+    color: {t.text_primary};
     font-weight: 600;
 }}
 
@@ -1153,7 +1169,7 @@ QComboBox[wieldControl="true"] QAbstractItemView {{
     border-radius: 10px;
     padding: 4px;
     selection-background-color: {t.accent_soft};
-    selection-color: {t.accent_primary};
+    selection-color: {t.text_primary};
     outline: none;
 }}
 
@@ -1326,8 +1342,8 @@ QPushButton#WieldStatusJobsButton:hover {{
 
 QPushButton#WieldStatusJobsButton[hasActiveJobs="true"] {{
     background-color: {t.accent_soft};
-    color: {t.accent_primary};
-    border: 1px solid transparent;
+    color: {t.text_primary};
+    border: 1px solid {t.border_hairline};
     font-weight: 600;
 }}
 
@@ -1396,7 +1412,7 @@ QMenu::item {{
 
 QMenu::item:selected {{
     background-color: {t.accent_soft};
-    color: {t.accent_primary};
+    color: {t.text_primary};
 }}
 
 QMenu::separator {{

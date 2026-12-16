@@ -105,14 +105,14 @@ def _variant_icon_attrs(variant: ButtonVariant) -> tuple[str, str, str]:
     if variant == "primary":
         return ("accent_cta_text", "accent_cta_text", "accent_cta_text")
     if variant == "tonal":
-        return ("accent_primary", "accent_primary", "accent_primary")
+        return ("text_primary", "text_primary", "text_primary")
     if variant == "secondary":
-        return ("text_primary", "text_primary", "accent_primary")
+        return ("text_primary", "text_primary", "text_primary")
     if variant == "danger":
         return ("status_err", "close_hover_text", "close_hover_text")
     if variant == "danger-ghost":
         return ("text_secondary", "status_err", "status_err")
-    return ("text_secondary", "text_primary", "accent_primary")
+    return ("text_secondary", "text_primary", "text_primary")
 
 
 class WieldButton(QPushButton):
@@ -261,8 +261,8 @@ class WieldInfoTip(QToolButton):
         resolver = make_theme_icon_resolver(
             self._theme,
             normal_attr="text_muted",
-            active_attr="accent_primary",
-            checked_attr="accent_primary",
+            active_attr="text_primary",
+            checked_attr="text_primary",
             disabled_attr="text_muted",
         )
         self.setIcon(make_tinted_icon("info", resolver))
@@ -422,8 +422,8 @@ class WieldCheckBox(QCheckBox):
         y = (float(self.height()) - size) / 2.0
         box = QRectF(1.0, y, size, size)
         if self.isChecked():
-            fill = parse_token_color(t.accent_cta_bg if self.isEnabled() else t.surface_selected)
-            fg = parse_token_color(t.accent_cta_text if self.isEnabled() else t.text_muted)
+            fill = parse_token_color(t.accent_primary if self.isEnabled() else t.surface_selected)
+            fg = parse_token_color(t.accent_text if self.isEnabled() else t.text_muted)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(fill)
             painter.drawRoundedRect(box, 5.0, 5.0)
@@ -520,7 +520,7 @@ class WieldIconButton(QToolButton):
 
 
 class WieldActivityRailButton(QPushButton):
-    """52px activity rail module switch button with soft-accent pill & vertical accent indicator bar."""
+    """52px activity rail module switch button with Apple macOS lifted neutral active pill."""
 
     def __init__(
         self,
@@ -563,7 +563,7 @@ class WieldActivityRailButton(QPushButton):
             self._theme,
             normal_attr="text_secondary",
             active_attr="text_primary",
-            checked_attr="accent_primary",
+            checked_attr="text_primary",
             disabled_attr="text_muted",
             checked_getter=self.isChecked,
         )
@@ -575,20 +575,6 @@ class WieldActivityRailButton(QPushButton):
 
     def _on_toggled(self, _checked: bool) -> None:
         self.update()
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        super().paintEvent(event)
-        if not self.isChecked():
-            return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(parse_token_color(self._theme.tokens.accent_primary))
-        bar_w = 3.0
-        bar_h = 16.0
-        bar_y = (float(self.height()) - bar_h) / 2.0
-        painter.drawRoundedRect(QRectF(1.0, bar_y, bar_w, bar_h), 1.5, 1.5)
-        painter.end()
 
 
 class WieldPaneHeader(QFrame):
