@@ -56,6 +56,7 @@ from wield.media.asset_catalog import (
     resolve_asset_target_path,
     resolve_download_url,
     validate_http_url,
+    validate_llm_model_dir,
 )
 from wield.media.network import (
     AssetDownloadError,
@@ -69,6 +70,7 @@ from wield.sdk.model_types import (
     AssetDownloadProgress,
     AssetInstallStatus,
     AssetKind,
+    GgufQuantVariant,
     HfRepoFileEntry,
     ManagedAssetSpec,
 )
@@ -711,6 +713,7 @@ def _write_asset_marker(
     source_url: str,
     sha256: str = "",
     hf_repo_id: str = "",
+    license_spdx: str = "",
     file_hashes: Mapping[str, str] | None = None,
     disk_bytes: int | None = None,
 ) -> None:
@@ -724,6 +727,8 @@ def _write_asset_marker(
     }
     if hf_repo_id:
         payload["hf_repo_id"] = hf_repo_id
+    if license_spdx:
+        payload["license_spdx"] = license_spdx
     if file_hashes:
         payload["files"] = dict(file_hashes)
     if disk_bytes is not None and disk_bytes > 0:
@@ -761,6 +766,7 @@ class AssetDownloader:
         tool_paths: Mapping[str, str | Path] | None = None,
         readonly_mounts: Sequence[Path] = (),
         catalog: Sequence[ManagedAssetSpec] = MANAGED_ASSETS,
+        extra_recipes: Mapping[str, AssetInstallRecipe] | None = None,
         allowed_lan_hosts: Collection[str] = (),
         network_config_getter: Callable[[], NetworkConfig] | None = None,
         trust_env: bool = False,
@@ -780,6 +786,7 @@ class AssetDownloader:
                     self._tool_paths[key.strip().lower()] = Path(val).expanduser()
         self._readonly_mounts: list[Path] = [Path(p).expanduser().resolve() for p in readonly_mounts]
         self._catalog: dict[str, ManagedAssetSpec] = {spec.asset_id: spec for spec in catalog}
+        self._extra_recipes: dict[str, AssetInstallRecipe] = dict(extra_recipes or {})
         self._allowed_lan_hosts = frozenset(item.strip().lower() for item in allowed_lan_hosts if item.strip())
         self._network_config_getter = network_config_getter
         self._timeout_sec = float(timeout_sec)
@@ -807,11 +814,19 @@ class AssetDownloader:
         except KeyError as exc:
             raise KeyError(f"Unknown asset_id: {asset_or_id!r}") from exc
 
+    def _recipe_for(self, spec: ManagedAssetSpec) -> AssetInstallRecipe:
+        custom = self._extra_recipes.get(spec.asset_id)
+        if custom is not None:
+            return custom
+        return get_install_recipe(spec)
+
     def set_manual_tool_path(self, tool_name: str, path: Path | str | None) -> None:
-        """Configure or clear a manual user-provided binary path (`ffmpeg`, `ffprobe`, `mpv`)."""
+        """Configure or clear a manual user-provided binary path (`ffmpeg`, `ffprobe`, `mpv`, `llama_server`)."""
         key = tool_name.strip().lower()
-        if key not in {"ffmpeg", "ffprobe", "mpv"}:
-            raise ValueError(f"Unsupported manual tool key: {tool_name!r}; expected ffmpeg, ffprobe, or mpv")
+        if key not in {"ffmpeg", "ffprobe", "mpv", "llama_server"}:
+            raise ValueError(
+                f"Unsupported manual tool key: {tool_name!r}; expected ffmpeg, ffprobe, mpv, or llama_server"
+            )
         if path is None or not str(path).strip():
             self._tool_paths.pop(key, None)
             return
@@ -827,9 +842,16 @@ class AssetDownloader:
         if resolved not in self._readonly_mounts:
             self._readonly_mounts.append(resolved)
 
-    def is_readonly_path(self, path: Path) -> bool:
+    def remove_readonly_mount(self, path: Path) -> None:
+        """Unregister a read-only mount path in memory (NEVER touches any files on disk)."""
         resolved = path.expanduser().resolve()
-        return any(resolved.is_relative_to(mount) for mount in self._readonly_mounts)
+        self._readonly_mounts = [m for m in self._readonly_mounts if m != resolved]
+
+    def is_readonly_path(self, path: Path) -> bool:
+        expanded = path.expanduser()
+        resolved = expanded.resolve()
+        lexical = Path(os.path.abspath(str(expanded)))
+        return any(resolved.is_relative_to(mount) or lexical.is_relative_to(mount) for mount in self._readonly_mounts)
 
     def target_path_for(self, asset_or_id: ManagedAssetSpec | str) -> Path:
         spec = self.get_spec(asset_or_id)
@@ -903,7 +925,7 @@ class AssetDownloader:
     ) -> AssetDownloadProgress:
         """Download, verify SHA-256, and atomically install a managed asset."""
         spec = self.get_spec(asset_or_id)
-        recipe = get_install_recipe(spec)
+        recipe = self._recipe_for(spec)
 
         def _lock_getter() -> bool:
             if privacy_lock is None:
@@ -978,6 +1000,7 @@ class AssetDownloader:
                     base_override_url=url,
                     engine=spec.engine,
                     version=spec.version,
+                    license_spdx=spec.license_spdx,
                     required_rel_paths=recipe.required_rel_paths,
                     progress_cb=progress_callback,
                     cancel_event=cancel_event,
@@ -1121,6 +1144,7 @@ class AssetDownloader:
         base_override_url: str = "",
         engine: str = "",
         version: str = "hf",
+        license_spdx: str = "",
         required_rel_paths: Sequence[str] = (),
         progress_cb: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
@@ -1337,7 +1361,9 @@ class AssetDownloader:
             engine=engine,
             source_url=source_url,
             hf_repo_id=repo_id,
+            license_spdx=license_spdx,
             file_hashes=verified_hashes,
+            disk_bytes=completed_bytes,
         )
         _atomic_swap_directory(staging_resolved, target_resolved)
 
@@ -1352,6 +1378,46 @@ class AssetDownloader:
                 message="Installed and verified",
                 local_path=str(target_resolved),
             ),
+        )
+
+    def download_gguf_variant(
+        self,
+        repo_id: str,
+        variant: GgufQuantVariant,
+        target_dir: Path,
+        *,
+        asset_id: str,
+        hf_endpoint: str = "",
+        base_override_url: str = "",
+        license_spdx: str = "",
+        progress_cb: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+        privacy_lock: bool | None = None,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+    ) -> AssetDownloadProgress:
+        """Download a single or split-shard `GgufQuantVariant` into `<models_dir>/llm/<slug>/`."""
+        if not variant.files:
+            err = AssetDownloadError(f"GGUF variant {variant.quant_label!r} in {repo_id!r} has no files to download")
+            self._emit_progress(
+                progress_cb,
+                AssetDownloadProgress(asset_id=asset_id, status=AssetInstallStatus.ERROR, message=str(err)),
+            )
+            raise err
+        return self.download_hf_repo_files(
+            repo_id,
+            variant.files,
+            target_dir,
+            asset_id=asset_id,
+            hf_endpoint=hf_endpoint,
+            base_override_url=base_override_url,
+            engine="gguf",
+            version=variant.quant_label or "hf",
+            license_spdx=license_spdx,
+            required_rel_paths=tuple(entry.path for entry in variant.files),
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            privacy_lock=privacy_lock,
+            chunk_size=chunk_size,
         )
 
     def _stream_to_part(
@@ -2061,7 +2127,7 @@ class AssetDownloader:
     ) -> AssetDownloadProgress:
         """Inspect whether an asset is `not_installed`, `installed`, or `corrupted`."""
         spec = self.get_spec(asset_or_id)
-        recipe = get_install_recipe(spec)
+        recipe = self._recipe_for(spec)
 
         # Manual override for binary tools takes precedence if valid on disk.
         if spec.kind == AssetKind.BINARY_TOOL:
@@ -2210,6 +2276,44 @@ class AssetDownloader:
                             local_path=str(target_path),
                         )
 
+        if verify_integrity and recipe.archive_format == "hf_repo" and not recipe.hf_files:
+            marker_path = target_path / ASSET_MARKER_FILENAME
+            if marker_path.is_file():
+                try:
+                    marker_data = json.loads(marker_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    marker_data = None
+                marker_files = marker_data.get("files") if isinstance(marker_data, dict) else None
+                if isinstance(marker_files, dict):
+                    for rel_name, expected_digest in marker_files.items():
+                        if not isinstance(rel_name, str) or not isinstance(expected_digest, str) or not expected_digest:
+                            continue
+                        candidate = (target_path / rel_name).resolve()
+                        if not candidate.is_relative_to(target_path.resolve()) or not candidate.is_file():
+                            return AssetDownloadProgress(
+                                asset_id=spec.asset_id,
+                                status=AssetInstallStatus.CORRUPTED,
+                                message=f"Missing Hugging Face model file: {rel_name}",
+                                local_path=str(target_path),
+                            )
+                        actual = compute_file_sha256(candidate)
+                        if not hmac.compare_digest(actual, expected_digest.lower()):
+                            return AssetDownloadProgress(
+                                asset_id=spec.asset_id,
+                                status=AssetInstallStatus.CORRUPTED,
+                                message=f"SHA-256 verification failed for {rel_name}",
+                                local_path=str(target_path),
+                            )
+
+        if spec.kind == AssetKind.LLM_MODEL and not recipe.required_rel_paths:
+            if not validate_llm_model_dir(target_path):
+                return AssetDownloadProgress(
+                    asset_id=spec.asset_id,
+                    status=AssetInstallStatus.CORRUPTED,
+                    message="LLM model directory contains no non-empty .gguf weight file",
+                    local_path=str(target_path),
+                )
+
         if not recipe.required_rel_paths and not any(target_path.iterdir()):
             return AssetDownloadProgress(
                 asset_id=spec.asset_id,
@@ -2350,6 +2454,20 @@ class AssetDownloader:
                 return Path(found)
         return None
 
+    def resolve_llama_server_path(self, *, search_system_path: bool = False) -> Path | None:
+        manual = self._tool_paths.get("llama_server")
+        if manual is not None and manual.is_file():
+            return manual
+        for name in (self._exe_name("llama-server"), "llama-server.exe", "llama-server"):
+            candidate = self._paths.bin / "llama-server" / name
+            if candidate.is_file():
+                return candidate
+        if search_system_path:
+            found = shutil.which("llama-server")
+            if found:
+                return Path(found)
+        return None
+
     def resolve_vad_model_path(self, asset_id: str = "silero-vad-v5") -> Path | None:
         target = self.target_path_for(asset_id)
         if target.is_file() and target.stat().st_size > 0:
@@ -2357,6 +2475,12 @@ class AssetDownloader:
         return None
 
     def resolve_asr_model_dir(self, asset_id: str = "sensevoice-small-int8") -> Path | None:
+        progress = self.inspect_asset(asset_id)
+        if progress.status == AssetInstallStatus.INSTALLED and progress.local_path:
+            return Path(progress.local_path)
+        return None
+
+    def resolve_llm_model_dir(self, asset_id: str = "qwen3-4b-gguf-q4km") -> Path | None:
         progress = self.inspect_asset(asset_id)
         if progress.status == AssetInstallStatus.INSTALLED and progress.local_path:
             return Path(progress.local_path)

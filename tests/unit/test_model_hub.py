@@ -583,7 +583,7 @@ def test_catalog_app_filter_cross_filtering_dynamic_bundles_and_synthetic_extens
     assert custom_spec.used_by_apps == ("subtitle_studio",)
 
     # 2. Declarative APP_BUNDLES registry & localization helpers.
-    assert len(APP_BUNDLES) == 3
+    assert len(APP_BUNDLES) == 4
     sub_bundles = get_app_bundles("subtitle_studio")
     assert [b.bundle_id for b in sub_bundles] == [
         "subtitle-studio-cpu",
@@ -618,19 +618,32 @@ def test_catalog_app_filter_cross_filtering_dynamic_bundles_and_synthetic_extens
     assert format_used_by_apps_zh(()) == ""
     assert "中文" in format_scene_tags_zh(("zh", "gpu"))
     assert "GPU" in format_scene_tags_zh(("zh", "gpu"))
-    assert [k for k, _ in KIND_FILTER_ENTRIES] == ["all", "asr_model", "vad_model", "binary_tool", "component_env"]
+    assert [k for k, _ in KIND_FILTER_ENTRIES] == [
+        "all",
+        "llm_model",
+        "asr_model",
+        "vad_model",
+        "binary_tool",
+        "component_env",
+    ]
 
     # 3. Controller app discovery, app × kind cross-filtering, and per-bundle readiness sharing.
     controller = ModelHubController(paths)
-    assert controller.discovered_app_ids() == ("subtitle_studio", "media_forge")
+    assert controller.discovered_app_ids() == ("subtitle_studio", "ai_workbench", "media_forge")
     snap = controller.summary()
-    assert snap.discovered_apps == ("subtitle_studio", "media_forge")
-    assert snap.app_counts == {"all": len(MANAGED_ASSETS), "subtitle_studio": len(MANAGED_ASSETS), "media_forge": 1}
+    assert snap.discovered_apps == ("subtitle_studio", "ai_workbench", "media_forge")
+    assert snap.app_counts == {
+        "all": len(MANAGED_ASSETS),
+        "subtitle_studio": len(MANAGED_ASSETS),
+        "ai_workbench": 4,
+        "media_forge": 1,
+    }
     assert snap.active_bundle_id is None
     assert set(snap.bundle_readiness.keys()) == {
         "subtitle-studio-cpu",
         "subtitle-studio-gpu",
         "subtitle-studio-ja-anime",
+        "ai-workbench-local-gguf",
     }
     assert snap.bundle_readiness["subtitle-studio-cpu"].ready_count == 0
     assert snap.bundle_readiness["subtitle-studio-cpu"].total_count == 5
@@ -1621,7 +1634,7 @@ def _gui_case_cards_categories_accessibility_and_privacy_lock_banner(tmp_path: P
     assert not hasattr(hub.left_sidebar, "bundle_button")
     left_button_texts = [btn.text() for btn in hub.left_sidebar.findChildren(QPushButton)]
     assert all("一键安装" not in text for text in left_button_texts)
-    assert hub.left_sidebar.app_nav_keys() == ("all", "subtitle_studio", "media_forge")
+    assert hub.left_sidebar.app_nav_keys() == ("all", "subtitle_studio", "ai_workbench", "media_forge")
     assert f"全部资产 ({len(MANAGED_ASSETS)})" in hub.left_sidebar.app_button("all").text()
     assert f"字幕工坊 ({len(MANAGED_ASSETS)})" in hub.left_sidebar.app_button("subtitle_studio").text()
     assert "媒体工坊 (1)" in hub.left_sidebar.app_button("media_forge").text()

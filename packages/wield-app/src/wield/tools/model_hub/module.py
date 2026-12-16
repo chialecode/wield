@@ -20,7 +20,7 @@ from wield.core.config import ConfigManager, WieldConfig
 from wield.core.paths import WieldPaths
 from wield.media.downloader import AssetDownloadError, ReadOnlyAssetError
 from wield.sdk.events import GatewayEvent
-from wield.sdk.model_types import AssetDownloadProgress
+from wield.sdk.model_types import AssetDownloadProgress, AssetKind
 from wield.tools.model_hub.controller import (
     AssetKindFilter,
     HfRepoInspectState,
@@ -136,6 +136,7 @@ class ModelHubModule(QObject):
         directory_opener: DirectoryOpener | None = None,
         file_picker: FilePicker | None = None,
         dir_picker: DirPicker | None = None,
+        mount_dir_picker: DirPicker | None = None,
         delete_confirmer: DeleteConfirmer | None = None,
         parent: QObject | None = None,
     ) -> None:
@@ -147,6 +148,7 @@ class ModelHubModule(QObject):
         self._directory_opener = directory_opener if directory_opener is not None else _default_open_directory
         self._file_picker = file_picker
         self._dir_picker = dir_picker
+        self._mount_dir_picker = mount_dir_picker
         self._delete_confirmer = delete_confirmer
         self._active_nav: str = "all"
         self._active_kind_filter: AssetKindFilter = "all"
@@ -253,12 +255,15 @@ class ModelHubModule(QObject):
         self._main_panel.delete_requested.connect(self._on_delete_requested)
         self._main_panel.refresh_requested.connect(self._on_refresh_requested)
 
-        # Main panel (Hugging Face search)
+        # Main panel (Hugging Face search & read-only mounts)
         self._main_panel.hf_search_requested.connect(self._on_hf_search_requested)
+        self._main_panel.hf_gguf_search_requested.connect(self._on_hf_gguf_search_cta)
         self._main_panel.hf_repo_selected.connect(self._on_hf_repo_selected)
         self._main_panel.hf_repo_inspect_requested.connect(self._on_hf_repo_inspect_requested)
         self._main_panel.hf_repo_download_requested.connect(self._on_hf_repo_download_requested)
         self._main_panel.hf_repo_cancel_requested.connect(self._on_hf_repo_cancel_requested)
+        self._main_panel.open_local_path_requested.connect(self._on_open_local_path)
+        self._main_panel.remove_readonly_mount_requested.connect(self._on_remove_readonly_mount)
 
         # Right sidebar
         self._right_sidebar.custom_url_saved.connect(self._on_custom_url_saved)
@@ -267,6 +272,8 @@ class ModelHubModule(QObject):
         self._right_sidebar.change_models_dir_requested.connect(self._on_change_models_dir)
         self._right_sidebar.reset_models_dir_requested.connect(self._on_reset_models_dir)
         self._right_sidebar.open_models_dir_requested.connect(self._on_open_models_dir)
+        self._right_sidebar.add_readonly_mount_requested.connect(self._on_add_readonly_mount)
+        self._right_sidebar.remove_readonly_mount_requested.connect(self._on_remove_readonly_mount)
         self._right_sidebar.hf_download_requested.connect(self._on_hf_repo_download_requested)
         self._right_sidebar.hf_cancel_requested.connect(self._on_hf_repo_cancel_requested)
 
@@ -288,6 +295,7 @@ class ModelHubModule(QObject):
             self._controller.effective_paths.models,
             has_custom_override=bool(self._controller.config.models_dir.strip()),
         )
+        self._right_sidebar.set_readonly_mounts(self._controller.list_readonly_mounts())
 
         if self._active_nav == "hf_search":
             self._main_panel.set_view_mode("hf_search")
@@ -335,6 +343,14 @@ class ModelHubModule(QObject):
             self._selected_asset_id = states[0].spec.asset_id if states else None
 
         self._main_panel.set_assets(states, selected_asset_id=self._selected_asset_id)
+        show_mounted = app_id in ("all", "ai_workbench", "subtitle_studio") and self._active_kind_filter in (
+            "all",
+            "llm_model",
+        )
+        self._main_panel.set_mounted_llm_models(
+            self._controller.list_local_llm_models(readonly_only=True),
+            show=show_mounted,
+        )
 
         selected_state = None
         if self._selected_asset_id is not None:
@@ -461,7 +477,7 @@ class ModelHubModule(QObject):
         self._sync_all_views()
 
     def _on_kind_filter_changed(self, kind: str) -> None:
-        if kind in ("all", "asr_model", "vad_model", "binary_tool", "component_env"):
+        if kind in ("all", "llm_model", "asr_model", "vad_model", "binary_tool", "component_env"):
             self._active_kind_filter = kind
         else:
             self._active_kind_filter = "all"
@@ -485,7 +501,14 @@ class ModelHubModule(QObject):
             self._right_sidebar.set_asset(None)
 
     def _on_hf_search_requested(self, query: str, sort: str) -> None:
-        self._controller.start_hf_search(query, sort=sort)
+        gguf_only = self._main_panel.hf_search_mode == "gguf"
+        self._controller.start_hf_search(query, sort=sort, gguf_only=gguf_only)
+
+    def _on_hf_gguf_search_cta(self) -> None:
+        self._active_nav = "hf_search"
+        self._left_sidebar.set_active_nav("hf_search", emit_signal=False)
+        self._main_panel.set_hf_search_mode("gguf", emit_signal=False)
+        self._sync_all_views()
 
     def _on_hf_repo_selected(self, repo_id: str) -> None:
         self._selected_hf_repo_id = repo_id
@@ -499,7 +522,12 @@ class ModelHubModule(QObject):
 
     def _on_hf_repo_download_requested(self, repo_id: str) -> None:
         self._selected_hf_repo_id = repo_id
-        self._controller.start_hf_repo_download(repo_id)
+        selected_quant = (
+            self._right_sidebar.selected_hf_quant_label
+            if self._right_sidebar.selected_hf_quant_label and self._right_sidebar.hf_repo_title_label.text() == repo_id
+            else ""
+        )
+        self._controller.start_hf_repo_download(repo_id, quant_label=selected_quant)
 
     def _on_hf_repo_cancel_requested(self, repo_id: str) -> None:
         self._controller.cancel_hf_repo_download(repo_id)
@@ -516,8 +544,12 @@ class ModelHubModule(QObject):
 
     def _on_set_default_requested(self, asset_id: str) -> None:
         try:
-            self._controller.set_default_asr_model(asset_id)
-        except ValueError as exc:
+            state = self._controller.get_state(asset_id)
+            if state.spec.kind == AssetKind.LLM_MODEL:
+                self._controller.set_default_llm_model(asset_id)
+            else:
+                self._controller.set_default_asr_model(asset_id)
+        except (KeyError, ValueError) as exc:
             self._right_sidebar.show_url_feedback(str(exc), error=True)
 
     def _on_locate_local_requested(self, asset_id: str) -> None:
@@ -600,6 +632,38 @@ class ModelHubModule(QObject):
 
     def _on_open_models_dir(self) -> None:
         self._directory_opener(self._controller.effective_paths.models)
+
+    def _on_open_local_path(self, raw_path: str) -> None:
+        cleaned = raw_path.strip()
+        if cleaned:
+            self._directory_opener(Path(cleaned))
+
+    def _on_add_readonly_mount(self) -> None:
+        start_dir = str(self._controller.effective_paths.models)
+        title = "选择要只读挂载的本地模型目录（Ollama / LM Studio / GGUF）"
+        picker = self._mount_dir_picker if self._mount_dir_picker is not None else self._dir_picker
+        if picker is not None:
+            chosen = picker(title, start_dir)
+        else:
+            chosen = QFileDialog.getExistingDirectory(self._right_sidebar, title, start_dir)
+        if not chosen or not chosen.strip():
+            return
+        try:
+            mount = self._controller.add_readonly_model_mount(chosen.strip())
+        except ValueError as exc:
+            self._right_sidebar.show_mount_feedback(str(exc), error=True)
+            return
+        self._right_sidebar.show_mount_feedback(
+            f"已只读挂载「{mount.label}」，发现 {mount.discovered_count} 个本地 GGUF 模型。",
+            error=False,
+        )
+
+    def _on_remove_readonly_mount(self, mount_id: str) -> None:
+        if self._controller.remove_readonly_model_mount(mount_id):
+            self._right_sidebar.show_mount_feedback(
+                "已移除只读挂载索引（磁盘上的原始 GGUF 文件完全保留）。",
+                error=False,
+            )
 
 
 __all__ = [

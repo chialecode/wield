@@ -15,6 +15,7 @@ Renders:
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Literal
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
@@ -38,21 +39,26 @@ from PySide6.QtWidgets import (
 )
 
 from wield.media.asset_catalog import app_display_name_zh
+from wield.media.llm_catalog import is_permissive_llm_license
 from wield.sdk.model_types import (
     AssetDownloadProgress,
     AssetInstallStatus,
     AssetKind,
     HfSearchModelSummary,
+    LocalLlmModelRecord,
 )
 from wield.tools.model_hub.controller import (
     COMPANION_ALIGNER_HINT_ZH,
+    HF_GGUF_SEARCH_PRESETS,
     HF_PRIVACY_LOCK_NOTICE,
     HF_SEARCH_PRESETS,
     KIND_FILTER_ENTRIES,
+    LLM_READY_STATUS_HINT_ZH,
     PRIVACY_LOCK_BANNER_TEXT,
     AssetItemState,
     AssetKindFilter,
     BundleReadiness,
+    HfSearchMode,
     HfSearchState,
     asset_capability_zh,
     asset_display_title,
@@ -420,6 +426,24 @@ QLabel#ModelHubCardMessage[tone="err"] {{
 }}
 QLabel#ModelHubCardMessage[tone="warn"] {{
     color: {t.status_warn};
+}}
+QLabel#ModelHubCardMessage[tone="ok"] {{
+    color: {t.status_ok};
+}}
+QLabel#ModelHubMountedSectionTitle {{
+    font-size: 13px;
+    font-weight: 600;
+    color: {t.text_primary};
+    background: transparent;
+    padding: 8px 2px 2px 2px;
+}}
+QFrame#ModelHubMountedCard {{
+    background-color: {t.surface_subtle};
+    border: {hc_border};
+    border-radius: 10px;
+}}
+QFrame#ModelHubMountedCard:hover {{
+    background-color: {hover_bg};
 }}
 QLabel#ModelHubCompanionHint {{
     font-size: 11px;
@@ -937,6 +961,8 @@ class AssetCardWidget(QFrame):
             meta_parts.append("配套对齐")
         if state.is_default_asr and not is_companion:
             meta_parts.append("当前默认")
+        if state.is_default_llm:
+            meta_parts.append("当前默认 LLM")
         if state.is_readonly:
             meta_parts.append("只读挂载")
         elif state.is_manual_override:
@@ -989,6 +1015,9 @@ class AssetCardWidget(QFrame):
             detail = prog.message.strip() or "已取消下载"
             self._desc_label.setText(f"{detail} — {cap_desc}")
             self._desc_label.setProperty("tone", "warn")
+        elif spec.kind == AssetKind.LLM_MODEL and status == AssetInstallStatus.INSTALLED:
+            self._desc_label.setText(f"{LLM_READY_STATUS_HINT_ZH}\n{cap_desc}")
+            self._desc_label.setProperty("tone", "ok")
         else:
             self._desc_label.setText(cap_desc)
             self._desc_label.setProperty("tone", "normal")
@@ -1060,6 +1089,7 @@ class AssetCardWidget(QFrame):
         is_installed = status == AssetInstallStatus.INSTALLED
         is_binary_tool = spec.kind == AssetKind.BINARY_TOOL
         is_asr_model = spec.kind == AssetKind.ASR_MODEL
+        is_llm_model = spec.kind == AssetKind.LLM_MODEL
 
         show_download = not is_installed and not state.is_active_download
         self._download_btn.setVisible(show_download)
@@ -1080,17 +1110,24 @@ class AssetCardWidget(QFrame):
         self._cancel_btn.setEnabled(status == AssetInstallStatus.DOWNLOADING)
         self._cancel_btn.setAccessibleName(f"取消下载 {display_title}")
 
-        can_set_default = is_installed and is_asr_model and not is_companion
+        can_set_default = is_installed and ((is_asr_model and not is_companion) or is_llm_model)
         self._set_default_btn.setVisible(can_set_default)
         if can_set_default:
-            if state.is_default_asr:
+            is_cur_default = state.is_default_llm if is_llm_model else state.is_default_asr
+            if is_cur_default:
                 self._set_default_btn.setText("已设为默认")
                 self._set_default_btn.setEnabled(False)
-                self._set_default_btn.setToolTip("当前已是字幕工坊默认离线 ASR 模型")
+                self._set_default_btn.setToolTip(
+                    "当前已是默认本地 GGUF 大语言模型" if is_llm_model else "当前已是字幕工坊默认离线 ASR 模型"
+                )
             else:
                 self._set_default_btn.setText("设为默认")
                 self._set_default_btn.setEnabled(True)
-                self._set_default_btn.setToolTip(f"将 {display_title} 设为默认 ASR 模型")
+                self._set_default_btn.setToolTip(
+                    f"将 {display_title} 设为默认本地 GGUF 大语言模型"
+                    if is_llm_model
+                    else f"将 {display_title} 设为默认 ASR 模型"
+                )
 
         self._companion_hint_label.setVisible(is_companion)
         if is_companion:
@@ -1115,6 +1152,147 @@ class AssetCardWidget(QFrame):
             else:
                 self._delete_btn.setToolTip(f"删除 Wield 托管的 {display_title} 本地文件")
             self._delete_btn.setAccessibleName(f"删除 {display_title}")
+
+
+class MountedLlmCardWidget(QFrame):
+    """Flat tonal card for a zero-copy read-only external local GGUF model (never deletable on disk)."""
+
+    open_dir_requested = Signal(str)
+    remove_mount_requested = Signal(str)
+
+    def __init__(self, record: LocalLlmModelRecord, *, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._record = record
+        self.setObjectName("ModelHubMountedCard")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._build_ui()
+        self.update_record(record)
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setSpacing(5)
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(10)
+
+        self._title_label = QLabel(self)
+        self._title_label.setObjectName("ModelHubCardTitle")
+        self._title_label.setWordWrap(True)
+        self._title_label.setMinimumWidth(0)
+        self._title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        top_row.addWidget(self._title_label, 1)
+
+        self._badge_label = QLabel("● 只读外部目录", self)
+        self._badge_label.setObjectName("ModelHubStatusText")
+        self._badge_label.setProperty("tone", "ok")
+        top_row.addWidget(self._badge_label, 0, Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(top_row)
+
+        self._meta_label = QLabel(self)
+        self._meta_label.setObjectName("ModelHubMetaLine")
+        self._meta_label.setWordWrap(True)
+        self._meta_label.setMinimumWidth(0)
+        layout.addWidget(self._meta_label)
+
+        self._path_label = QLabel(self)
+        self._path_label.setObjectName("ModelHubSourceTag")
+        self._path_label.setWordWrap(True)
+        self._path_label.setMinimumWidth(0)
+        layout.addWidget(self._path_label)
+
+        self._status_hint_label = QLabel(LLM_READY_STATUS_HINT_ZH, self)
+        self._status_hint_label.setObjectName("ModelHubCardMessage")
+        self._status_hint_label.setProperty("tone", "ok")
+        self._status_hint_label.setWordWrap(True)
+        self._status_hint_label.setMinimumWidth(0)
+        layout.addWidget(self._status_hint_label)
+
+        actions_row = QHBoxLayout()
+        actions_row.setContentsMargins(0, 4, 0, 0)
+        actions_row.setSpacing(6)
+
+        self._open_dir_btn = _make_action_button(
+            "打开目录",
+            object_name="ModelHubActionGhost",
+            accessible_name="打开外部只读 GGUF 所在目录",
+            tooltip="在系统文件管理器中打开该外部只读 GGUF 权重所在目录",
+            parent=self,
+        )
+        self._open_dir_btn.clicked.connect(
+            lambda _checked=False: self.open_dir_requested.emit(str(Path(self._record.primary_path).parent))
+        )
+        actions_row.addWidget(self._open_dir_btn)
+
+        actions_row.addStretch(1)
+
+        self._remove_mount_btn = _make_action_button(
+            "移除挂载",
+            object_name="ModelHubActionDanger",
+            accessible_name="移除只读外部模型目录挂载",
+            tooltip="仅从 Wield 配置移除挂载索引，绝不删除磁盘上的原始 GGUF 文件",
+            parent=self,
+        )
+        self._remove_mount_btn.clicked.connect(
+            lambda _checked=False: self.remove_mount_requested.emit(self._record.mount_id)
+        )
+        actions_row.addWidget(self._remove_mount_btn)
+        layout.addLayout(actions_row)
+
+    @property
+    def record(self) -> LocalLlmModelRecord:
+        return self._record
+
+    @property
+    def title_label(self) -> QLabel:
+        return self._title_label
+
+    @property
+    def badge_label(self) -> QLabel:
+        return self._badge_label
+
+    @property
+    def meta_label(self) -> QLabel:
+        return self._meta_label
+
+    @property
+    def status_hint_label(self) -> QLabel:
+        return self._status_hint_label
+
+    @property
+    def remove_mount_button(self) -> QPushButton:
+        return self._remove_mount_btn
+
+    def update_record(self, record: LocalLlmModelRecord) -> None:
+        self._record = record
+        self._title_label.setText(record.display_name)
+        self._badge_label.setText("● 只读外部目录")
+        self._badge_label.setAccessibleName(f"{record.display_name} 状态：只读外部目录")
+
+        parts: list[str] = ["GGUF"]
+        if record.quant_label:
+            parts.append(record.quant_label)
+        if record.architecture:
+            parts.append(record.architecture)
+        if record.parameter_label:
+            parts.append(record.parameter_label)
+        if record.context_length > 0:
+            ctx_k = record.context_length // 1024
+            parts.append(f"{ctx_k}K 上下文" if ctx_k >= 1 else f"{record.context_length} 上下文")
+        if len(record.shard_paths) > 1:
+            parts.append(f"{len(record.shard_paths)} 分片")
+        if record.size_bytes > 0:
+            parts.append(format_bytes(record.size_bytes))
+        self._meta_label.setText(" · ".join(parts))
+
+        self._path_label.setText(record.primary_path)
+        self._path_label.setToolTip(record.primary_path)
+        self._open_dir_btn.setAccessibleName(f"打开 {record.display_name} 所在目录")
+        self._remove_mount_btn.setAccessibleName(f"移除 {record.display_name} 所在只读挂载")
+        self._remove_mount_btn.setVisible(bool(record.mount_id))
 
 
 class HfSearchResultCard(QFrame):
@@ -1299,7 +1477,10 @@ class HfSearchResultCard(QFrame):
         self._repo_id = summary.repo_id
         self._repo_label.setText(summary.repo_id)
 
-        if summary.detected_engine:
+        if summary.detected_engine == "gguf":
+            badge_text = "● GGUF 大语言模型" + (" · 已安装" if is_installed else "")
+            badge_tone = "ok"
+        elif summary.detected_engine:
             eng_name = engine_display_name(summary.detected_engine)
             badge_text = f"● 兼容 · {eng_name}" + (" · 已安装" if is_installed else "")
             badge_tone = "ok"
@@ -1311,10 +1492,13 @@ class HfSearchResultCard(QFrame):
         self._compat_badge.setAccessibleName(f"{summary.repo_id} 兼容性：{badge_text}")
         repolish_widget(self._compat_badge)
 
+        lic_display = summary.license_spdx or "未标注许可"
+        if summary.detected_engine == "gguf" and not is_permissive_llm_license(summary.license_spdx):
+            lic_display = f"⚠ {lic_display}"
         meta_parts: list[str] = [
             f"下载 {format_count(summary.downloads)}",
             f"点赞 {format_count(summary.likes)}",
-            summary.license_spdx or "未标注许可",
+            lic_display,
         ]
         if summary.estimated_size_bytes > 0:
             meta_parts.append(f"约 {format_bytes(summary.estimated_size_bytes)}")
@@ -1323,6 +1507,7 @@ class HfSearchResultCard(QFrame):
             meta_parts.append(f"更新 {date_str}")
         self._meta_label.setText(" · ".join(meta_parts))
 
+        self._inspect_btn.setText("选择量化" if summary.detected_engine == "gguf" else "查看文件")
         self._inspect_btn.setAccessibleName(f"查看 {summary.repo_id} 运行时文件树")
         self._download_btn.setAccessibleName(f"下载 {summary.repo_id}")
         self._cancel_btn.setAccessibleName(f"取消下载 {summary.repo_id}")
@@ -1415,10 +1600,16 @@ class ModelHubMainPanel(QWidget):
 
     # Hugging Face Search view signals
     hf_search_requested = Signal(str, str)  # (query, sort)
+    hf_search_mode_changed = Signal(str)
+    hf_gguf_search_requested = Signal()
     hf_repo_selected = Signal(str)
     hf_repo_inspect_requested = Signal(str)
     hf_repo_download_requested = Signal(str)
     hf_repo_cancel_requested = Signal(str)
+
+    # Read-only external GGUF mount signals
+    open_local_path_requested = Signal(str)
+    remove_readonly_mount_requested = Signal(str)
 
     def __init__(self, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1433,12 +1624,16 @@ class ModelHubMainPanel(QWidget):
         self._bundle_running_for_selected = False
         self._any_bundle_running = False
         self._cards: dict[str, AssetCardWidget] = {}
+        self._mounted_cards: dict[str, MountedLlmCardWidget] = {}
+        self._mounted_records: tuple[LocalLlmModelRecord, ...] = ()
         self._selected_asset_id: str | None = None
         self._privacy_lock_active = False
 
         # HF search view state
+        self._hf_search_mode: HfSearchMode = "all"
         self._hf_cards: dict[str, HfSearchResultCard] = {}
         self._hf_preset_buttons: list[QPushButton] = []
+        self._hf_gguf_preset_buttons: list[QPushButton] = []
         self._selected_hf_repo_id: str | None = None
         self._last_hf_state = HfSearchState()
         self._installed_hf_repos: dict[str, str] = {}
@@ -1572,6 +1767,18 @@ class ModelHubMainPanel(QWidget):
         self._kind_buttons["all"].setChecked(True)
         controls_layout.addWidget(kind_wrap)
 
+        # Optional quick CTA to jump directly into Hugging Face GGUF search when viewing LLM/ai_workbench
+        self._gguf_search_cta_btn = _make_action_button(
+            "从 Hugging Face 搜索 GGUF 模型",
+            object_name="ModelHubActionGhost",
+            accessible_name="从 Hugging Face 搜索 GGUF 模型",
+            tooltip="打开 Hugging Face GGUF 在线检索与量化版本选择器（纯离线隐私锁开启时自动阻断）",
+            parent=controls,
+        )
+        self._gguf_search_cta_btn.clicked.connect(self.hf_gguf_search_requested.emit)
+        self._gguf_search_cta_btn.setVisible(False)
+        controls_layout.addWidget(self._gguf_search_cta_btn, 0, Qt.AlignmentFlag.AlignLeft)
+
         # (b) Contextual App Bundle Readiness Strip (shown only for specific apps with APP_BUNDLES)
         self._bundle_strip_wrap = QWidget(controls)
         bundle_wrap_layout = QVBoxLayout(self._bundle_strip_wrap)
@@ -1698,6 +1905,27 @@ class ModelHubMainPanel(QWidget):
         empty_layout.addWidget(self._catalog_empty_reset_btn, 0, Qt.AlignmentFlag.AlignLeft)
         self._catalog_empty_card.setVisible(False)
         self._cards_layout.addWidget(self._catalog_empty_card)
+
+        self._mounted_section = QWidget(self._cards_body)
+        self._mounted_section.setObjectName("ModelHubMountedSection")
+        self._mounted_section_layout = QVBoxLayout(self._mounted_section)
+        self._mounted_section_layout.setContentsMargins(0, 6, 0, 0)
+        self._mounted_section_layout.setSpacing(8)
+
+        self._mounted_section_title = QLabel(
+            "已挂载外部只读 GGUF 模型（零拷贝 · 永不删除原文件）", self._mounted_section
+        )
+        self._mounted_section_title.setObjectName("ModelHubMountedSectionTitle")
+        self._mounted_section_title.setWordWrap(True)
+        self._mounted_section_layout.addWidget(self._mounted_section_title)
+
+        self._mounted_cards_layout = QVBoxLayout()
+        self._mounted_cards_layout.setContentsMargins(0, 0, 0, 0)
+        self._mounted_cards_layout.setSpacing(8)
+        self._mounted_section_layout.addLayout(self._mounted_cards_layout)
+        self._mounted_section.setVisible(False)
+        self._cards_layout.addWidget(self._mounted_section)
+
         self._cards_layout.addStretch(1)
 
         scroll.setWidget(self._cards_body)
@@ -1752,13 +1980,47 @@ class ModelHubMainPanel(QWidget):
 
         controls_layout.addLayout(search_row)
 
+        # Search mode switcher: 全部 / 语音模型 vs 大语言模型 (GGUF)
+        self._hf_mode_group = QButtonGroup(self)
+        self._hf_mode_group.setExclusive(True)
+        mode_row = QHBoxLayout()
+        mode_row.setContentsMargins(0, 0, 0, 0)
+        mode_row.setSpacing(6)
+
+        self._hf_mode_all_btn = QPushButton("全部 / 语音模型", controls)
+        self._hf_mode_all_btn.setObjectName("ModelHubKindChip")
+        self._hf_mode_all_btn.setCheckable(True)
+        self._hf_mode_all_btn.setChecked(True)
+        self._hf_mode_all_btn.setMinimumSize(32, 32)
+        self._hf_mode_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._hf_mode_all_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self._hf_mode_all_btn.setAccessibleName("搜索模式：全部与语音模型")
+        self._hf_mode_all_btn.setToolTip("搜索 Hugging Face 语音识别与通用仓库")
+        self._hf_mode_all_btn.clicked.connect(lambda _checked=False: self.set_hf_search_mode("all"))
+        self._hf_mode_group.addButton(self._hf_mode_all_btn)
+        mode_row.addWidget(self._hf_mode_all_btn)
+
+        self._hf_mode_gguf_btn = QPushButton("大语言模型（GGUF）", controls)
+        self._hf_mode_gguf_btn.setObjectName("ModelHubKindChip")
+        self._hf_mode_gguf_btn.setCheckable(True)
+        self._hf_mode_gguf_btn.setMinimumSize(32, 32)
+        self._hf_mode_gguf_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._hf_mode_gguf_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self._hf_mode_gguf_btn.setAccessibleName("搜索模式：Hugging Face GGUF 大语言模型")
+        self._hf_mode_gguf_btn.setToolTip("仅检索含 GGUF 权重的大语言模型并支持量化版本选择（Q4_K_M / Q5_K_M / Q8_0）")
+        self._hf_mode_gguf_btn.clicked.connect(lambda _checked=False: self.set_hf_search_mode("gguf"))
+        self._hf_mode_group.addButton(self._hf_mode_gguf_btn)
+        mode_row.addWidget(self._hf_mode_gguf_btn)
+        mode_row.addStretch(1)
+        controls_layout.addLayout(mode_row)
+
         # Quick preset filter chips (wrapping cleanly across narrow and wide widths)
-        chips_wrap = QWidget(controls)
-        chips_layout = _FlowLayout(chips_wrap, h_spacing=6, v_spacing=6)
+        self._hf_asr_chips_wrap = QWidget(controls)
+        chips_layout = _FlowLayout(self._hf_asr_chips_wrap, h_spacing=6, v_spacing=6)
         chips_layout.setContentsMargins(0, 0, 0, 0)
         self._hf_preset_buttons.clear()
         for chip_label, chip_query in HF_SEARCH_PRESETS:
-            chip = QPushButton(chip_label, chips_wrap)
+            chip = QPushButton(chip_label, self._hf_asr_chips_wrap)
             chip.setObjectName("ModelHubPresetChip")
             chip.setMinimumSize(32, 32)
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1768,7 +2030,25 @@ class ModelHubMainPanel(QWidget):
             chip.clicked.connect(lambda _checked=False, q=chip_query: self._trigger_preset_search(q))
             chips_layout.addWidget(chip)
             self._hf_preset_buttons.append(chip)
-        controls_layout.addWidget(chips_wrap)
+        controls_layout.addWidget(self._hf_asr_chips_wrap)
+
+        self._hf_gguf_chips_wrap = QWidget(controls)
+        gguf_chips_layout = _FlowLayout(self._hf_gguf_chips_wrap, h_spacing=6, v_spacing=6)
+        gguf_chips_layout.setContentsMargins(0, 0, 0, 0)
+        self._hf_gguf_preset_buttons.clear()
+        for chip_label, chip_query in HF_GGUF_SEARCH_PRESETS:
+            chip = QPushButton(chip_label, self._hf_gguf_chips_wrap)
+            chip.setObjectName("ModelHubPresetChip")
+            chip.setMinimumSize(32, 32)
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            chip.setAccessibleName(f"快捷搜索 GGUF：{chip_label}")
+            chip.setToolTip(f"快速搜索 GGUF 仓库「{chip_query}」")
+            chip.clicked.connect(lambda _checked=False, q=chip_query: self._trigger_preset_search(q))
+            gguf_chips_layout.addWidget(chip)
+            self._hf_gguf_preset_buttons.append(chip)
+        self._hf_gguf_chips_wrap.setVisible(False)
+        controls_layout.addWidget(self._hf_gguf_chips_wrap)
 
         self._hf_status_label = QLabel(
             "输入关键词、粘贴 owner/repo 仓库名，或点击上方快捷标签探索兼容 sherpa-onnx 与 "
@@ -1862,6 +2142,45 @@ class ModelHubMainPanel(QWidget):
         return tuple(self._hf_preset_buttons)
 
     @property
+    def hf_gguf_preset_buttons(self) -> tuple[QPushButton, ...]:
+        return tuple(self._hf_gguf_preset_buttons)
+
+    @property
+    def hf_mode_gguf_button(self) -> QPushButton:
+        return self._hf_mode_gguf_btn
+
+    @property
+    def hf_mode_all_button(self) -> QPushButton:
+        return self._hf_mode_all_btn
+
+    @property
+    def hf_search_mode(self) -> HfSearchMode:
+        return self._hf_search_mode
+
+    @property
+    def hf_gguf_search_cta_button(self) -> QPushButton:
+        return self._gguf_search_cta_btn
+
+    def set_hf_search_mode(self, mode: HfSearchMode, *, emit_signal: bool = True) -> None:
+        normalized: HfSearchMode = "gguf" if mode == "gguf" else "all"
+        changed = self._hf_search_mode != normalized
+        self._hf_search_mode = normalized
+        self._hf_mode_all_btn.blockSignals(True)
+        self._hf_mode_gguf_btn.blockSignals(True)
+        self._hf_mode_all_btn.setChecked(normalized == "all")
+        self._hf_mode_gguf_btn.setChecked(normalized == "gguf")
+        self._hf_mode_all_btn.blockSignals(False)
+        self._hf_mode_gguf_btn.blockSignals(False)
+        self._hf_asr_chips_wrap.setVisible(normalized == "all")
+        self._hf_gguf_chips_wrap.setVisible(normalized == "gguf")
+        if normalized == "gguf":
+            self._hf_search_input.setPlaceholderText("搜索 Hugging Face GGUF 大模型，或粘贴 owner/repo / 链接...")
+        else:
+            self._hf_search_input.setPlaceholderText("搜索 Hugging Face 模型，或粘贴 owner/repo / 链接...")
+        if changed and emit_signal:
+            self.hf_search_mode_changed.emit(normalized)
+
+    @property
     def hf_status_label(self) -> QLabel:
         return self._hf_status_label
 
@@ -1919,8 +2238,15 @@ class ModelHubMainPanel(QWidget):
         btn.blockSignals(False)
         changed = self._active_kind_filter != kind
         self._active_kind_filter = kind
+        self._sync_gguf_search_cta_visibility()
         if changed and emit_signal:
             self.kind_filter_changed.emit(kind)
+
+    def _sync_gguf_search_cta_visibility(self) -> None:
+        show_cta = self._view_mode == "catalog" and (
+            self._active_app_id == "ai_workbench" or self._active_kind_filter == "llm_model"
+        )
+        self._gguf_search_cta_btn.setVisible(show_cta)
 
     def update_kind_counts(self, counts: Mapping[str, int]) -> None:
         """Update asset kind filter pill labels with counts scoped to the active app filter."""
@@ -2075,6 +2401,7 @@ class ModelHubMainPanel(QWidget):
             self._header_subtitle.setText(
                 "默认直连官方 Hugging Face 与发布源（DEC-019），支持多文件断点续传、SHA-256 强制校验与独立进程隔离"
             )
+        self._sync_gguf_search_cta_visibility()
 
     def is_privacy_banner_visible(self) -> bool:
         return self._privacy_banner_wrap.isVisibleTo(self)
@@ -2099,6 +2426,8 @@ class ModelHubMainPanel(QWidget):
         self._hf_search_btn.setText("搜索中..." if loading else "搜索")
         for chip in self._hf_preset_buttons:
             chip.setEnabled((not blocked) and (not loading))
+        for chip in self._hf_gguf_preset_buttons:
+            chip.setEnabled((not blocked) and (not loading))
 
     # ------------------------------------------------------------------
     # Managed Catalog Cards
@@ -2116,6 +2445,38 @@ class ModelHubMainPanel(QWidget):
         self._selected_asset_id = asset_id
         for aid, card in self._cards.items():
             card.set_selected(aid == asset_id)
+
+    def mounted_llm_card_for(self, model_id: str) -> MountedLlmCardWidget | None:
+        return self._mounted_cards.get(model_id)
+
+    def visible_mounted_llm_ids(self) -> list[str]:
+        if self._view_mode != "catalog" or self._mounted_section.isHidden():
+            return []
+        return [mid for mid, card in self._mounted_cards.items() if not card.isHidden()]
+
+    def set_mounted_llm_models(self, records: Sequence[LocalLlmModelRecord], *, show: bool = True) -> None:
+        """Render read-only external mounted local GGUF model cards below the managed catalog."""
+        readonly_records = tuple(rec for rec in records if rec.readonly)
+        self._mounted_records = readonly_records
+
+        for card in self._mounted_cards.values():
+            self._mounted_cards_layout.removeWidget(card)
+            card.hide()
+            card.setParent(None)
+            card.deleteLater()
+        self._mounted_cards.clear()
+
+        if not show or not readonly_records:
+            self._mounted_section.setVisible(False)
+            return
+
+        for rec in readonly_records:
+            card = MountedLlmCardWidget(rec, parent=self._mounted_section)
+            card.open_dir_requested.connect(self.open_local_path_requested.emit)
+            card.remove_mount_requested.connect(self.remove_readonly_mount_requested.emit)
+            self._mounted_cards[rec.model_id] = card
+            self._mounted_cards_layout.addWidget(card)
+        self._mounted_section.setVisible(True)
 
     def set_assets(self, states: Sequence[AssetItemState], *, selected_asset_id: str | None = None) -> None:
         """Render or update cards for `states` in canonical order."""
@@ -2138,7 +2499,7 @@ class ModelHubMainPanel(QWidget):
                 item = self._cards_layout.takeAt(0)
                 if item is not None:
                     w = item.widget()
-                    if w is not None and w is not self._catalog_empty_card:
+                    if w is not None and w not in (self._catalog_empty_card, self._mounted_section):
                         w.hide()
                         w.setParent(None)
                         w.deleteLater()
@@ -2161,6 +2522,7 @@ class ModelHubMainPanel(QWidget):
             else:
                 self._catalog_empty_card.setVisible(True)
 
+            self._cards_layout.addWidget(self._mounted_section)
             self._cards_layout.addStretch(1)
 
         if selected_asset_id is not None:
@@ -2361,4 +2723,4 @@ class ModelHubMainPanel(QWidget):
         self._apply_theme_qss()
 
 
-__all__ = ["AssetCardWidget", "HfSearchResultCard", "MainViewMode", "ModelHubMainPanel"]
+__all__ = ["AssetCardWidget", "HfSearchResultCard", "MainViewMode", "ModelHubMainPanel", "MountedLlmCardWidget"]

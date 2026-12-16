@@ -15,8 +15,15 @@ import re
 from typing import Literal
 from urllib.parse import quote, urlsplit
 
-from wield.core.config import CustomAsrModelEntry
+from wield.core.config import CustomAsrModelEntry, CustomLlmModelEntry
 from wield.core.paths import WieldPaths
+from wield.media.llm_catalog import (
+    CURATED_LLM_ASSETS,
+    CURATED_LLM_BUNDLES,
+    CURATED_LLM_FILES,
+    custom_llm_asset_id,
+    make_custom_llm_asset_spec,
+)
 from wield.sdk.manifest import TOOL_MANIFESTS
 from wield.sdk.media_types import AsrEngineKind
 from wield.sdk.model_types import AppBundleSpec, AssetKind, HfRepoFileEntry, ManagedAssetSpec
@@ -373,6 +380,7 @@ MANAGED_ASSETS: tuple[ManagedAssetSpec, ...] = (
         used_by_apps=("subtitle_studio",),
         scene_tags=("gpu", "cuda", "runtime"),
     ),
+    *CURATED_LLM_ASSETS,
 )
 
 APP_BUNDLES: tuple[AppBundleSpec, ...] = (
@@ -426,6 +434,7 @@ APP_BUNDLES: tuple[AppBundleSpec, ...] = (
         ),
         default_preset=False,
     ),
+    *CURATED_LLM_BUNDLES,
 )
 
 _APP_DISPLAY_NAMES_ZH: Mapping[str, str] = {
@@ -678,6 +687,22 @@ ASSET_INSTALL_RECIPES: Mapping[str, AssetInstallRecipe] = {
             "numpy>=2.0",
         ),
     ),
+    **{
+        asset_id: AssetInstallRecipe(
+            asset_id=asset_id,
+            archive_format="hf_repo",
+            required_rel_paths=tuple(entry.rel_path for entry in file_specs),
+            hf_files=tuple(
+                AssetFileEntry(
+                    rel_path=entry.rel_path,
+                    size_bytes=entry.size_bytes,
+                    sha256=entry.sha256,
+                )
+                for entry in file_specs
+            ),
+        )
+        for asset_id, file_specs in CURATED_LLM_FILES.items()
+    },
 }
 
 
@@ -1030,6 +1055,70 @@ def select_runtime_hf_files(
     return tuple(selected)
 
 
+def select_gguf_hf_files(
+    files: Sequence[HfRepoFileEntry],
+    *,
+    include_mmproj: bool = False,
+) -> tuple[HfRepoFileEntry, ...]:
+    """Filter a Hugging Face repository file tree down to valid `.gguf` LLM weight files."""
+    candidates: list[HfRepoFileEntry] = []
+    mmproj_entries: list[HfRepoFileEntry] = []
+
+    for entry in files:
+        cleaned = entry.path.replace("\\", "/").strip()
+        if not cleaned or "\x00" in cleaned:
+            continue
+        rel = PurePosixPath(cleaned)
+        if rel.is_absolute() or any(part in ("", ".", "..") or ":" in part for part in rel.parts):
+            continue
+        if rel.parts[0].lower() in _IGNORED_HF_TOP_DIRS:
+            continue
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        name_lower = rel.name.lower()
+        if not name_lower.endswith(".gguf"):
+            continue
+        if "mmproj" in name_lower:
+            mmproj_entries.append(entry)
+            if include_mmproj:
+                candidates.append(entry)
+            continue
+        candidates.append(entry)
+
+    selected = candidates if candidates else mmproj_entries
+    selected.sort(key=lambda item: item.path.lower())
+    return tuple(selected)
+
+
+def make_custom_llm_install_recipe(entry: CustomLlmModelEntry) -> AssetInstallRecipe:
+    """Build an `AssetInstallRecipe` for a persisted custom Hugging Face GGUF LLM entry."""
+    return AssetInstallRecipe(
+        asset_id=entry.asset_id,
+        archive_format="hf_repo",
+        required_rel_paths=tuple(entry.filenames),
+    )
+
+
+def validate_llm_model_dir(model_dir: Path, required_filenames: Sequence[str] = ()) -> bool:
+    """Validate that `model_dir` contains expected (or at least one non-empty) `.gguf` weight files."""
+    if not model_dir.is_dir():
+        return False
+    if required_filenames:
+        root_resolved = model_dir.resolve()
+        for rel_name in required_filenames:
+            cleaned = rel_name.replace("\\", "/").strip()
+            if not cleaned:
+                continue
+            candidate = (model_dir / cleaned).resolve()
+            if not candidate.is_relative_to(root_resolved) or not _is_nonempty_file(candidate):
+                return False
+        return True
+    for candidate in model_dir.rglob("*.gguf"):
+        if not candidate.is_symlink() and _is_nonempty_file(candidate):
+            return True
+    return False
+
+
 def make_custom_hf_asset_spec(entry: CustomAsrModelEntry) -> ManagedAssetSpec:
     """Convert a persisted `CustomAsrModelEntry` into a `ManagedAssetSpec` for Model Hub & Settings."""
     validated_repo = validate_hf_repo_id(entry.hf_repo_id)
@@ -1241,11 +1330,14 @@ __all__ = [
     "AssetArchiveFormat",
     "AssetFileEntry",
     "AssetInstallRecipe",
+    "CURATED_LLM_ASSETS",
+    "CURATED_LLM_BUNDLES",
     "FORBIDDEN_COMPONENT_PACKAGES",
     "MANAGED_ASSETS",
     "OFFICIAL_HUGGINGFACE_BASE",
     "app_display_name_zh",
     "build_hf_file_url",
+    "custom_llm_asset_id",
     "detect_sherpa_engine_from_files",
     "get_app_bundles",
     "get_asset_spec",
@@ -1254,11 +1346,15 @@ __all__ = [
     "infer_archive_format_from_url",
     "list_assets",
     "make_custom_hf_asset_spec",
+    "make_custom_llm_asset_spec",
+    "make_custom_llm_install_recipe",
     "resolve_asset_target_path",
     "resolve_download_url",
     "sanitize_hf_repo_slug",
+    "select_gguf_hf_files",
     "select_runtime_hf_files",
     "validate_asr_model_dir",
     "validate_hf_repo_id",
     "validate_http_url",
+    "validate_llm_model_dir",
 ]

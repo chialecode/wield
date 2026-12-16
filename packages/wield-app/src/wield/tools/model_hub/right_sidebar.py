@@ -12,6 +12,7 @@ Clean flat layout separated by gentle whitespace & typography rather than nested
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -19,6 +20,7 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -35,8 +37,16 @@ from PySide6.QtWidgets import (
 )
 
 from wield.media.asset_catalog import get_install_recipe
-from wield.sdk.model_types import AssetDownloadProgress, AssetInstallStatus, HfRepoFileEntry
+from wield.sdk.model_types import (
+    AssetDownloadProgress,
+    AssetInstallStatus,
+    AssetKind,
+    ExternalModelMount,
+    GgufQuantVariant,
+    HfRepoFileEntry,
+)
 from wield.tools.model_hub.controller import (
+    LLM_READY_STATUS_HINT_ZH,
     AssetItemState,
     HfRepoInspectState,
     asset_capability_zh,
@@ -155,6 +165,68 @@ QLabel#ModelHubHfEngineReadout[tone="ok"] {{
 }}
 QLabel#ModelHubHfEngineReadout[tone="muted"] {{
     color: {t.text_muted};
+}}
+QLabel#ModelHubHfLicenseNotice {{
+    font-size: 11px;
+    font-weight: 600;
+    color: {t.text_secondary};
+    background: transparent;
+}}
+QLabel#ModelHubHfLicenseNotice[tone="ok"] {{
+    color: {t.status_ok};
+}}
+QLabel#ModelHubHfLicenseNotice[tone="warn"] {{
+    color: {t.status_warn};
+}}
+QComboBox#ModelHubQuantCombo {{
+    background-color: {t.surface_subtle};
+    color: {t.text_primary};
+    border: {input_rest_border};
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QComboBox#ModelHubQuantCombo:hover {{
+    background-color: {hover_bg};
+}}
+QComboBox#ModelHubQuantCombo:focus {{
+    border: 2px solid {t.accent_primary};
+}}
+QComboBox#ModelHubQuantCombo::drop-down {{
+    border: none;
+    width: 18px;
+}}
+QComboBox#ModelHubQuantCombo QAbstractItemView {{
+    background-color: {t.surface_elevated};
+    color: {t.text_primary};
+    border: 1px solid {t.border_hairline};
+    border-radius: 8px;
+    selection-background-color: {selected_bg};
+    selection-color: {t.text_primary};
+}}
+QFrame#ModelHubMountRow {{
+    background-color: {t.surface_subtle};
+    border: {hc_border};
+    border-radius: 8px;
+}}
+QLabel#ModelHubMountTitle {{
+    font-size: 12px;
+    font-weight: 600;
+    color: {t.text_primary};
+    background: transparent;
+}}
+QLabel#ModelHubMountBadge {{
+    font-size: 11px;
+    font-weight: 500;
+    color: {t.status_ok};
+    background: transparent;
+}}
+QLabel#ModelHubMountPath {{
+    font-family: {MONO_FONT_FAMILY};
+    font-size: 10px;
+    color: {t.text_muted};
+    background: transparent;
 }}
 QLineEdit#ModelHubReadOnlyInput {{
     font-family: {MONO_FONT_FAMILY};
@@ -409,8 +481,63 @@ class _HfFileRowWidget(QWidget):
         layout.addLayout(meta_row)
 
 
+class _ReadonlyMountRowWidget(QFrame):
+    """Compact row representing one read-only external GGUF directory mount."""
+
+    remove_requested = Signal(str)
+
+    def __init__(self, mount: ExternalModelMount, *, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._mount = mount
+        self.setObjectName("ModelHubMountRow")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(4)
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(6)
+
+        title = QLabel(mount.label or mount.mount_id, self)
+        title.setObjectName("ModelHubMountTitle")
+        title.setWordWrap(True)
+        title.setMinimumWidth(0)
+        top_row.addWidget(title, 1)
+
+        self._remove_btn = _make_btn(
+            "移除挂载",
+            object_name="ModelHubInspectorDanger",
+            accessible_name=f"移除只读挂载 {mount.label or mount.mount_id}",
+            tooltip="仅从 Wield 配置移除索引，绝不删除磁盘上的原始 GGUF 文件",
+            parent=self,
+        )
+        self._remove_btn.clicked.connect(lambda _checked=False: self.remove_requested.emit(self._mount.mount_id))
+        top_row.addWidget(self._remove_btn, 0)
+        layout.addLayout(top_row)
+
+        badge_text = f"只读外部目录 · 发现 {mount.discovered_count} 个 GGUF"
+        if mount.total_size_bytes > 0:
+            badge_text = f"{badge_text} · {format_bytes(mount.total_size_bytes)}"
+        badge = QLabel(badge_text, self)
+        badge.setObjectName("ModelHubMountBadge")
+        badge.setWordWrap(True)
+        layout.addWidget(badge)
+
+        path_lbl = QLabel(mount.path, self)
+        path_lbl.setObjectName("ModelHubMountPath")
+        path_lbl.setWordWrap(True)
+        path_lbl.setToolTip(mount.path)
+        layout.addWidget(path_lbl)
+
+    @property
+    def remove_button(self) -> QPushButton:
+        return self._remove_btn
+
+
 class ModelHubRightSidebar(QWidget):
-    """Flat asset detail inspector, HF file-tree inspector, and `<WIELD_MODELS_DIR>` selector."""
+    """Flat asset detail inspector, HF file-tree & GGUF quant inspector, storage root & readonly mounts."""
 
     custom_url_saved = Signal(str, str)
     custom_url_reset = Signal(str)
@@ -419,8 +546,12 @@ class ModelHubRightSidebar(QWidget):
     reset_models_dir_requested = Signal()
     open_models_dir_requested = Signal()
 
+    add_readonly_mount_requested = Signal()
+    remove_readonly_mount_requested = Signal(str)
+
     hf_download_requested = Signal(str)
     hf_cancel_requested = Signal(str)
+    hf_quant_selected = Signal(str, str)
 
     def __init__(self, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -429,6 +560,12 @@ class ModelHubRightSidebar(QWidget):
         self._current_asset_id: str | None = None
         self._current_hf_repo_id: str | None = None
         self._current_hf_state: HfRepoInspectState | None = None
+        self._current_gguf_variants: tuple[GgufQuantVariant, ...] = ()
+        self._selected_quant_label: str = ""
+        self._last_hf_download_progress: AssetDownloadProgress | None = None
+        self._last_hf_is_installed: bool = False
+        self._last_hf_privacy_lock: bool = False
+        self._mount_rows: dict[str, _ReadonlyMountRowWidget] = {}
 
         self.setObjectName("ModelHubRightSidebar")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -541,6 +678,59 @@ class ModelHubRightSidebar(QWidget):
         stor_section.addLayout(stor_sub_row)
 
         body_layout.addLayout(stor_section)
+
+        # ---- Flat Section 3: Read-Only External Local Model Mounts (DEC-011 / DEC-028) ----
+        mount_divider = QFrame(body)
+        mount_divider.setObjectName("ModelHubInspectorDivider")
+        body_layout.addWidget(mount_divider)
+
+        mount_section = QVBoxLayout()
+        mount_section.setContentsMargins(0, 0, 0, 0)
+        mount_section.setSpacing(8)
+
+        mount_title = QLabel("只读挂载本地模型目录", body)
+        mount_title.setObjectName("ModelHubSectionHeading")
+        mount_title.setWordWrap(True)
+        mount_title.setMinimumWidth(0)
+        mount_section.addWidget(mount_title)
+
+        mount_note = QLabel(
+            "零拷贝扫描 Ollama / LM Studio / 自定义目录中的 .gguf 权重（只读外部目录）；"
+            "移除挂载仅删除索引，绝不触碰磁盘原文件。",
+            body,
+        )
+        mount_note.setObjectName("WieldMutedText")
+        mount_note.setWordWrap(True)
+        mount_section.addWidget(mount_note)
+
+        self._add_mount_btn = _make_btn(
+            "挂载本地 GGUF 目录...",
+            object_name="ModelHubInspectorTonal",
+            accessible_name="只读挂载本地 GGUF 模型目录",
+            tooltip="选择本机已有 Ollama / LM Studio / GGUF 目录进行只读扫描挂载（绝不修改或删除原文件）",
+            parent=body,
+        )
+        self._add_mount_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._add_mount_btn.clicked.connect(self.add_readonly_mount_requested.emit)
+        mount_section.addWidget(self._add_mount_btn)
+
+        self._mount_feedback_label = QLabel("", body)
+        self._mount_feedback_label.setObjectName("ModelHubFeedback")
+        self._mount_feedback_label.setWordWrap(True)
+        self._mount_feedback_label.setVisible(False)
+        mount_section.addWidget(self._mount_feedback_label)
+
+        self._mounts_empty_label = QLabel("尚未挂载外部本地模型目录。", body)
+        self._mounts_empty_label.setObjectName("ModelHubFieldLabel")
+        self._mounts_empty_label.setWordWrap(True)
+        mount_section.addWidget(self._mounts_empty_label)
+
+        self._mounts_list_layout = QVBoxLayout()
+        self._mounts_list_layout.setContentsMargins(0, 0, 0, 0)
+        self._mounts_list_layout.setSpacing(6)
+        mount_section.addLayout(self._mounts_list_layout)
+
+        body_layout.addLayout(mount_section)
         body_layout.addStretch(1)
 
         scroll.setWidget(body)
@@ -685,13 +875,47 @@ class ModelHubRightSidebar(QWidget):
         self._hf_engine_label.setVisible(False)
         layout.addWidget(self._hf_engine_label)
 
+        # GGUF quantization variant picker & license notice (visible only for GGUF repos)
+        self._hf_gguf_picker_box = QWidget(page)
+        picker_layout = QVBoxLayout(self._hf_gguf_picker_box)
+        picker_layout.setContentsMargins(0, 2, 0, 2)
+        picker_layout.setSpacing(6)
+
+        self._hf_license_notice_label = QLabel("", self._hf_gguf_picker_box)
+        self._hf_license_notice_label.setObjectName("ModelHubHfLicenseNotice")
+        self._hf_license_notice_label.setWordWrap(True)
+        picker_layout.addWidget(self._hf_license_notice_label)
+
+        picker_layout.addWidget(
+            self._field_label("选择量化版本（优先推荐 Q4_K_M / Q5_K_M / Q8_0）", self._hf_gguf_picker_box)
+        )
+
+        self._hf_quant_combo = QComboBox(self._hf_gguf_picker_box)
+        self._hf_quant_combo.setObjectName("ModelHubQuantCombo")
+        self._hf_quant_combo.setMinimumSize(64, 34)
+        self._hf_quant_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._hf_quant_combo.setMinimumContentsLength(6)
+        self._hf_quant_combo.setAccessibleName("选择 GGUF 量化版本")
+        self._hf_quant_combo.setToolTip("选择需要下载的 GGUF 量化版本（分片模型将自动成组下载与校验）")
+        self._hf_quant_combo.currentIndexChanged.connect(self._on_hf_quant_combo_changed)
+        picker_layout.addWidget(self._hf_quant_combo)
+
+        self._hf_quant_detail_label = QLabel("", self._hf_gguf_picker_box)
+        self._hf_quant_detail_label.setObjectName("ModelHubFieldLabel")
+        self._hf_quant_detail_label.setWordWrap(True)
+        picker_layout.addWidget(self._hf_quant_detail_label)
+
+        self._hf_gguf_picker_box.setVisible(False)
+        layout.addWidget(self._hf_gguf_picker_box)
+
         self._hf_size_label = QLabel("", page)
         self._hf_size_label.setObjectName("ModelHubFieldLabel")
         self._hf_size_label.setWordWrap(True)
         self._hf_size_label.setVisible(False)
         layout.addWidget(self._hf_size_label)
 
-        layout.addWidget(self._field_label("运行时文件树（已自动过滤 FP32 与示例音频）", page))
+        self._hf_files_heading = self._field_label("运行时文件树（已自动过滤 FP32 与示例音频）", page)
+        layout.addWidget(self._hf_files_heading)
 
         self._hf_file_list = QListWidget(page)
         self._hf_file_list.setObjectName("ModelHubHfFileList")
@@ -860,6 +1084,34 @@ class ModelHubRightSidebar(QWidget):
     def hf_progress_bar(self) -> QProgressBar:
         return self._hf_progress_bar
 
+    @property
+    def hf_quant_combo(self) -> QComboBox:
+        return self._hf_quant_combo
+
+    @property
+    def hf_license_notice_label(self) -> QLabel:
+        return self._hf_license_notice_label
+
+    @property
+    def hf_quant_detail_label(self) -> QLabel:
+        return self._hf_quant_detail_label
+
+    @property
+    def selected_hf_quant_label(self) -> str:
+        return self._selected_quant_label
+
+    @property
+    def add_readonly_mount_button(self) -> QPushButton:
+        return self._add_mount_btn
+
+    @property
+    def mount_feedback_label(self) -> QLabel:
+        return self._mount_feedback_label
+
+    def readonly_mount_remove_button(self, mount_id: str) -> QPushButton | None:
+        row = self._mount_rows.get(mount_id)
+        return row.remove_button if row is not None else None
+
     # ------------------------------------------------------------------
     # Mode & State Binding
     # ------------------------------------------------------------------
@@ -899,7 +1151,10 @@ class ModelHubRightSidebar(QWidget):
         self._asset_id_label.setText(
             f"{spec.asset_id} · {status_pill_text(state.progress.status)} · {license_pill_text(spec)}"
         )
-        self._asset_desc_label.setText(asset_capability_zh(spec, is_custom_hf=state.is_custom_hf))
+        desc_text = asset_capability_zh(spec, is_custom_hf=state.is_custom_hf)
+        if spec.kind == AssetKind.LLM_MODEL and state.progress.status == AssetInstallStatus.INSTALLED:
+            desc_text = f"{LLM_READY_STATUS_HINT_ZH}\n{desc_text}"
+        self._asset_desc_label.setText(desc_text)
 
         apps_text = format_used_by_apps_zh(spec.used_by_apps) or "通用资产"
         self._used_by_apps_field.setText(apps_text)
@@ -975,13 +1230,20 @@ class ModelHubRightSidebar(QWidget):
         privacy_lock: bool = False,
     ) -> None:
         self._current_hf_state = state
+        self._last_hf_download_progress = download_progress
+        self._last_hf_is_installed = is_installed
+        self._last_hf_privacy_lock = privacy_lock
+
         if state is None or not state.repo_id:
             self._current_hf_repo_id = None
+            self._current_gguf_variants = ()
+            self._selected_quant_label = ""
             self._hf_repo_title_label.setText("未选择 Hugging Face 模型")
             self._hf_meta_label.setText(
-                "在中间搜索结果中点击任意模型卡片，以查看运行时文件清单、总大小、许可与兼容引擎。"
+                "在中间搜索结果中点击任意模型卡片，以查看运行时文件清单、量化版本、总大小与开源许可。"
             )
             self._hf_engine_label.setVisible(False)
+            self._hf_gguf_picker_box.setVisible(False)
             self._hf_size_label.setVisible(False)
             self._hf_file_list.clear()
             self._hf_progress_box.setVisible(False)
@@ -991,6 +1253,7 @@ class ModelHubRightSidebar(QWidget):
             self._hf_cancel_btn.setVisible(False)
             return
 
+        repo_changed = self._current_hf_repo_id != state.repo_id
         self._current_hf_repo_id = state.repo_id
         self._hf_repo_title_label.setText(state.repo_id)
 
@@ -1002,7 +1265,11 @@ class ModelHubRightSidebar(QWidget):
             meta_parts.append(f"下载 {format_count(summary.downloads)} · 点赞 {format_count(summary.likes)}")
         self._hf_meta_label.setText(" · ".join(meta_parts))
 
-        if state.detected_engine:
+        is_gguf = bool(state.gguf_variants) or state.detected_engine == "gguf"
+        if is_gguf:
+            self._hf_engine_label.setText("● GGUF 大语言模型（下载至 models/llm/ · 可配合本机兼容服务使用）")
+            self._hf_engine_label.setProperty("tone", "ok")
+        elif state.detected_engine:
             eng_name = engine_display_name(state.detected_engine)
             if is_companion_aligner_engine(state.detected_engine):
                 self._hf_engine_label.setText(f"● 兼容 · {eng_name}（配套对齐模型 · 自动协同 Qwen3-ASR-1.7B）")
@@ -1012,33 +1279,65 @@ class ModelHubRightSidebar(QWidget):
                 self._hf_engine_label.setText(f"● 兼容 · {eng_name}（下载后自动加入 ASR 模型）")
             self._hf_engine_label.setProperty("tone", "ok")
         else:
-            self._hf_engine_label.setText("○ 未识别为已支持的离线 ASR 引擎（将下载至 models/hf/）")
+            self._hf_engine_label.setText("○ 未识别为已支持的离线引擎（将下载至 models/hf/）")
             self._hf_engine_label.setProperty("tone", "muted")
         self._hf_engine_label.setVisible(True)
         repolish_widget(self._hf_engine_label)
 
-        self._hf_file_list.clear()
-        if state.loading:
-            self._hf_size_label.setText("正在读取仓库文件树与 LFS 大小...")
-            self._hf_size_label.setVisible(True)
-        elif state.files:
-            sha_count = sum(1 for f in state.files if f.sha256)
-            self._hf_size_label.setText(
-                f"共 {len(state.files)} 个运行时文件 · 总计 {format_bytes(state.total_size_bytes)}"
-                + (f" · {sha_count} 项 LFS SHA-256" if sha_count > 0 else "")
+        self._current_gguf_variants = state.gguf_variants
+        if state.gguf_variants and not state.loading:
+            self._hf_files_heading.setText("当前量化版本 GGUF 文件清单（LFS SHA-256）")
+            self._hf_gguf_picker_box.setVisible(True)
+            if state.license_notice:
+                self._hf_license_notice_label.setText(state.license_notice)
+                self._hf_license_notice_label.setProperty("tone", "warn" if state.license_warning else "ok")
+                self._hf_license_notice_label.setVisible(True)
+                repolish_widget(self._hf_license_notice_label)
+            else:
+                self._hf_license_notice_label.setVisible(False)
+
+            valid_quants = [v.quant_label for v in state.gguf_variants]
+            if repo_changed or self._selected_quant_label not in valid_quants:
+                self._selected_quant_label = (
+                    state.selected_quant_label if state.selected_quant_label in valid_quants else valid_quants[0]
+                )
+
+            self._hf_quant_combo.blockSignals(True)
+            self._hf_quant_combo.clear()
+            for variant in state.gguf_variants:
+                star = " ★推荐" if variant.recommended else ""
+                shard_tag = f" · {variant.shard_count} 分片" if variant.is_split else ""
+                size_tag = f" · {format_bytes(variant.total_size_bytes)}" if variant.total_size_bytes > 0 else ""
+                self._hf_quant_combo.addItem(f"{variant.quant_label}{star}{shard_tag}{size_tag}", variant.quant_label)
+            combo_idx = self._hf_quant_combo.findData(self._selected_quant_label)
+            if combo_idx >= 0:
+                self._hf_quant_combo.setCurrentIndex(combo_idx)
+            self._hf_quant_combo.blockSignals(False)
+
+            active_variant = next(
+                (v for v in state.gguf_variants if v.quant_label == self._selected_quant_label),
+                state.gguf_variants[0],
             )
-            self._hf_size_label.setVisible(True)
-            for entry in state.files:
-                item = QListWidgetItem(self._hf_file_list)
-                row_widget = _HfFileRowWidget(entry, parent=self._hf_file_list)
-                row_widget.ensurePolished()
-                hint = row_widget.sizeHint()
-                item.setSizeHint(QSize(0, max(48, hint.height() + 6)))
-                self._hf_file_list.addItem(item)
-                self._hf_file_list.setItemWidget(item, row_widget)
+            self._render_gguf_variant_files(active_variant)
         else:
-            self._hf_size_label.setText("未检测到可下载的运行时文件")
-            self._hf_size_label.setVisible(True)
+            self._hf_gguf_picker_box.setVisible(False)
+            self._selected_quant_label = ""
+            self._hf_files_heading.setText("运行时文件树（已自动过滤 FP32 与示例音频）")
+            self._hf_file_list.clear()
+            if state.loading:
+                self._hf_size_label.setText("正在读取仓库文件树与 LFS 大小...")
+                self._hf_size_label.setVisible(True)
+            elif state.files:
+                sha_count = sum(1 for f in state.files if f.sha256)
+                self._hf_size_label.setText(
+                    f"共 {len(state.files)} 个运行时文件 · 总计 {format_bytes(state.total_size_bytes)}"
+                    + (f" · {sha_count} 项 LFS SHA-256" if sha_count > 0 else "")
+                )
+                self._hf_size_label.setVisible(True)
+                self._populate_hf_file_list(state.files)
+            else:
+                self._hf_size_label.setText("未检测到可下载的运行时文件")
+                self._hf_size_label.setVisible(True)
 
         if state.blocked_by_privacy_lock or privacy_lock:
             self._hf_feedback_label.setText(state.error or "纯离线隐私锁已开启：已阻断外部查询与下载。")
@@ -1052,13 +1351,63 @@ class ModelHubRightSidebar(QWidget):
             self._hf_feedback_label.setVisible(False)
         repolish_widget(self._hf_feedback_label)
 
+        has_downloadable = bool(state.gguf_variants) or bool(state.files)
         self.update_hf_download_progress(
             download_progress,
             is_installed=is_installed,
             privacy_lock=privacy_lock,
             loading_tree=state.loading,
-            has_files=bool(state.files),
+            has_files=has_downloadable,
         )
+
+    def _populate_hf_file_list(self, entries: Sequence[HfRepoFileEntry]) -> None:
+        self._hf_file_list.clear()
+        for entry in entries:
+            item = QListWidgetItem(self._hf_file_list)
+            row_widget = _HfFileRowWidget(entry, parent=self._hf_file_list)
+            row_widget.ensurePolished()
+            hint = row_widget.sizeHint()
+            item.setSizeHint(QSize(0, max(48, hint.height() + 6)))
+            self._hf_file_list.addItem(item)
+            self._hf_file_list.setItemWidget(item, row_widget)
+
+    def _render_gguf_variant_files(self, variant: GgufQuantVariant) -> None:
+        detail_parts: list[str] = [f"{variant.shard_count} 个文件", format_bytes(variant.total_size_bytes)]
+        if variant.estimated_vram_mib > 0:
+            vram_gb = variant.estimated_vram_mib / 1024.0
+            detail_parts.append(f"预计显存 ~{vram_gb:.1f} GB")
+        if variant.notes:
+            detail_parts.append(variant.notes)
+        self._hf_quant_detail_label.setText(" · ".join(detail_parts))
+
+        sha_count = sum(1 for f in variant.files if f.sha256)
+        self._hf_size_label.setText(
+            f"量化 {variant.quant_label} · {variant.shard_count} 个文件 · "
+            f"总计 {format_bytes(variant.total_size_bytes)}"
+            + (f" · {sha_count} 项 LFS SHA-256" if sha_count > 0 else "")
+        )
+        self._hf_size_label.setVisible(True)
+        self._populate_hf_file_list(variant.files)
+
+    def _on_hf_quant_combo_changed(self, index: int) -> None:
+        if index < 0:
+            return
+        data = self._hf_quant_combo.itemData(index)
+        if not isinstance(data, str) or not data:
+            return
+        self._selected_quant_label = data
+        variant = next((v for v in self._current_gguf_variants if v.quant_label == data), None)
+        if variant is not None:
+            self._render_gguf_variant_files(variant)
+            self.update_hf_download_progress(
+                self._last_hf_download_progress,
+                is_installed=self._last_hf_is_installed,
+                privacy_lock=self._last_hf_privacy_lock,
+                loading_tree=False,
+                has_files=bool(variant.files),
+            )
+        if self._current_hf_repo_id:
+            self.hf_quant_selected.emit(self._current_hf_repo_id, data)
 
     def update_hf_download_progress(
         self,
@@ -1114,23 +1463,46 @@ class ModelHubRightSidebar(QWidget):
             self._hf_feedback_label.setVisible(True)
             repolish_widget(self._hf_feedback_label)
 
+        quant_suffix = f"（{self._selected_quant_label}）" if self._selected_quant_label else ""
         if is_active:
             self._hf_download_btn.setText("正在下载..." if status == AssetInstallStatus.DOWNLOADING else "正在校验...")
             self._hf_download_btn.setEnabled(False)
         elif has_partial:
-            self._hf_download_btn.setText("继续下载到模型目录")
+            self._hf_download_btn.setText(f"继续下载{quant_suffix}到模型目录")
             self._hf_download_btn.setEnabled(not privacy_lock and not loading_tree and has_files)
         elif is_installed or status == AssetInstallStatus.INSTALLED:
-            self._hf_download_btn.setText("重新下载到模型目录")
+            self._hf_download_btn.setText(f"重新下载{quant_suffix}到模型目录")
             self._hf_download_btn.setEnabled(not privacy_lock and not loading_tree and has_files)
         else:
-            self._hf_download_btn.setText("下载到模型目录")
+            self._hf_download_btn.setText(f"下载{quant_suffix}到模型目录")
             self._hf_download_btn.setEnabled(
                 self._current_hf_repo_id is not None and not privacy_lock and not loading_tree and has_files
             )
 
         self._hf_cancel_btn.setVisible(is_active)
         self._hf_cancel_btn.setEnabled(status == AssetInstallStatus.DOWNLOADING)
+
+    def set_readonly_mounts(self, mounts: Sequence[ExternalModelMount]) -> None:
+        """Render the read-only external GGUF directory mount entries cleanly."""
+        for row in self._mount_rows.values():
+            self._mounts_list_layout.removeWidget(row)
+            row.hide()
+            row.setParent(None)
+            row.deleteLater()
+        self._mount_rows.clear()
+
+        self._mounts_empty_label.setVisible(len(mounts) == 0)
+        for mount in mounts:
+            row = _ReadonlyMountRowWidget(mount, parent=self)
+            row.remove_requested.connect(self.remove_readonly_mount_requested.emit)
+            self._mount_rows[mount.mount_id] = row
+            self._mounts_list_layout.addWidget(row)
+
+    def show_mount_feedback(self, message: str, *, error: bool = False) -> None:
+        self._mount_feedback_label.setText(message)
+        self._mount_feedback_label.setProperty("tone", "err" if error else "ok")
+        self._mount_feedback_label.setVisible(bool(message.strip()))
+        repolish_widget(self._mount_feedback_label)
 
     def set_models_dir(self, models_path: Path, *, has_custom_override: bool) -> None:
         self._models_dir_field.setText(str(models_path))

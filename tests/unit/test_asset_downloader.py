@@ -216,6 +216,10 @@ def test_curated_asset_catalog_uses_official_sources_checksums_and_clean_env() -
         "anime-whisper-hf",
         "asr-env-cpu",
         "asr-env-torch-cuda",
+        "qwen3-4b-gguf-q4km",
+        "qwen3-8b-gguf-q4km",
+        "qwen2.5-7b-instruct-gguf-q4km",
+        "deepseek-r1-distill-qwen-7b-gguf-q4km",
     }
     # Legacy redundant default ASR cards were pruned from curated MANAGED_ASSETS (still available via HF Search).
     for pruned_id in (
@@ -254,6 +258,7 @@ def test_curated_asset_catalog_uses_official_sources_checksums_and_clean_env() -
     assert len(list_assets(AssetKind.BINARY_TOOL)) == 2
     assert len(list_assets(AssetKind.ASR_MODEL)) == 5
     assert len(list_assets(AssetKind.COMPONENT_ENV)) == 2
+    assert len(list_assets(AssetKind.LLM_MODEL)) == 4
 
     # Verify curated Qwen3-ASR 1.7B HF + ForcedAligner 0.6B HF + Torch CUDA env metadata.
     qwen3_17b = get_asset_spec("qwen3-asr-1.7b-hf")

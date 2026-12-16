@@ -251,7 +251,7 @@ class ModelHubLeftSidebar(QWidget):
             "hf_search",
             label="Hugging Face 搜索",
             accessible_name="Hugging Face 在线模型搜索",
-            tooltip="搜索 Hugging Face 兼容离线语音模型并按需下载",
+            tooltip="搜索 Hugging Face 大语言模型（GGUF）与离线语音模型并按需下载",
             parent=body,
         )
         self._hf_btn.setIconSize(QSize(15, 15))
@@ -472,13 +472,19 @@ class ModelHubLeftSidebar(QWidget):
         repolish_widget(self._ready_value_label)
 
         self._disk_value_label.setText(format_bytes(summary.disk_usage_bytes))
-        self._disk_hint_label.setText(
-            f"模型 {format_bytes(summary.models_bytes)} · 工具 {format_bytes(summary.bin_bytes)}"
-        )
+        disk_hint = f"模型 {format_bytes(summary.models_bytes)} · 工具 {format_bytes(summary.bin_bytes)}"
+        if summary.mounted_llm_count > 0:
+            disk_hint = f"{disk_hint} · 外部挂载 {summary.mounted_llm_count} 个"
+        self._disk_hint_label.setText(disk_hint)
         self._disk_value_label.setToolTip(
             f"模型目录：{format_bytes(summary.models_bytes)}\n"
             f"工具目录 (bin/)：{format_bytes(summary.bin_bytes)}\n"
             f"隔离环境 (envs/)：{format_bytes(summary.envs_bytes)}"
+            + (
+                f"\n只读外部挂载：{summary.readonly_mount_count} 个目录（{summary.mounted_llm_count} 个 GGUF）"
+                if summary.readonly_mount_count > 0
+                else ""
+            )
         )
 
     def _refresh_nav_icons(self) -> None:
