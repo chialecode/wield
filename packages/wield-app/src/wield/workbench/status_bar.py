@@ -77,8 +77,8 @@ class GlobalStatusBar(QFrame):
         self.setProperty("privacyLock", False)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 0, 10, 0)
-        layout.setSpacing(8)
+        layout.setContentsMargins(12, 0, 12, 0)
+        layout.setSpacing(10)
 
         # 1. Gateway status indicator (symbol + text + accessibleName)
         self._gateway_label = QLabel("○ 网关 离线", self)
@@ -87,8 +87,6 @@ class GlobalStatusBar(QFrame):
         self._gateway_label.setAccessibleName("本地网关状态：离线")
         self._gateway_label.setToolTip("L1 本地 AI 网关连接状态（默认 127.0.0.1:11480）")
         layout.addWidget(self._gateway_label)
-
-        layout.addWidget(_make_separator(self))
 
         # 2. 1-click Offline Privacy Lock toggle button (icon + text + teal highlight)
         self._privacy_button = QPushButton("在线模式", self)
@@ -125,8 +123,6 @@ class GlobalStatusBar(QFrame):
         self._cpu_label.setToolTip("本机 CPU 实时占用率")
         layout.addWidget(self._cpu_label)
 
-        layout.addWidget(_make_separator(self))
-
         self._mem_label = QLabel("内存 --", self)
         self._mem_label.setObjectName("WieldStatusMetricLabel")
         self._mem_label.setProperty("metricLevel", "ok")
@@ -142,7 +138,7 @@ class GlobalStatusBar(QFrame):
         self._vram_bar.setRange(0, 100)
         self._vram_bar.setValue(0)
         self._vram_bar.setTextVisible(False)
-        self._vram_bar.setFixedSize(60, 8)
+        self._vram_bar.setFixedSize(56, 6)
         self._vram_bar.setProperty("vramLevel", "ok")
         self._vram_bar.setAccessibleName("GPU 显存水位")
         self._vram_bar.setVisible(False)
@@ -166,8 +162,6 @@ class GlobalStatusBar(QFrame):
         self._panic_vram_button.setToolTip("一键释放显存（Panic Free VRAM）")
         self._panic_vram_button.clicked.connect(self.panic_free_vram_requested.emit)
         layout.addWidget(self._panic_vram_button)
-
-        layout.addWidget(_make_separator(self))
 
         # 6. Active job queue count
         self._jobs_button = QPushButton("后台: 0", self)

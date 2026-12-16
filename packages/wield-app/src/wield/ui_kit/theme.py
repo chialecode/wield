@@ -17,6 +17,7 @@ from wield.platform import WindowChromeBackend, create_window_chrome_backend
 from wield.ui_kit.icons import clear_icon_cache
 from wield.ui_kit.tokens import (
     DEFAULT_ACCENT_DARK,
+    DEFAULT_ACCENT_DARK_CTA,
     DEFAULT_ACCENT_LIGHT,
     MONO_FONT_FAMILY,
     REQUIRED_SEMANTIC_TOKEN_KEYS,
@@ -34,6 +35,7 @@ from wield.ui_kit.tokens import (
 
 __all__ = [
     "DEFAULT_ACCENT_DARK",
+    "DEFAULT_ACCENT_DARK_CTA",
     "DEFAULT_ACCENT_LIGHT",
     "MONO_FONT_FAMILY",
     "REQUIRED_SEMANTIC_TOKEN_KEYS",
@@ -85,8 +87,8 @@ def _build_qt_palette(tokens: WieldColorTokens) -> QPalette:
     base = QColor(tokens.surface_elevated)
     text = QColor(tokens.text_primary)
     muted = QColor(tokens.text_muted)
-    accent = QColor(tokens.accent_primary)
-    accent_text = QColor(tokens.accent_text)
+    accent = QColor(tokens.accent_cta_bg)
+    accent_text = QColor(tokens.accent_cta_text)
 
     palette.setColor(QPalette.ColorRole.Window, bg)
     palette.setColor(QPalette.ColorRole.WindowText, text)

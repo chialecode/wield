@@ -221,6 +221,16 @@ _RAW_ICON_PATHS: dict[str, str] = {
         '<circle cx="7.2" cy="7.25" r="0.9" fill="currentColor" stroke="none" />'
         '<circle cx="7.2" cy="16.75" r="0.9" fill="currentColor" stroke="none" />'
     ),
+    "info": (
+        '<circle cx="12" cy="12" r="9.2" />'
+        '<line x1="12" y1="11.2" x2="12" y2="16.4" />'
+        '<circle cx="12" cy="7.8" r="0.95" fill="currentColor" stroke="none" />'
+    ),
+    "more_horizontal": (
+        '<circle cx="6" cy="12" r="1.25" fill="currentColor" stroke="none" />'
+        '<circle cx="12" cy="12" r="1.25" fill="currentColor" stroke="none" />'
+        '<circle cx="18" cy="12" r="1.25" fill="currentColor" stroke="none" />'
+    ),
 }
 
 BUILTIN_ICON_PATHS: Mapping[str, str] = MappingProxyType(_RAW_ICON_PATHS)

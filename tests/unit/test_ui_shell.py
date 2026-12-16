@@ -913,9 +913,9 @@ def test_accessibility_names_hit_targets_and_theme_hot_switch(qapp) -> None:
 
     # Live Light <-> Dark hot switch updates window QSS cleanly
     win.theme.set_mode("light", app=qapp)
-    assert "#1A1A1A" in win.styleSheet()
+    assert "#0F172A" in win.styleSheet()
     win.theme.set_mode("dark", app=qapp)
-    assert "#F3F3F3" in win.styleSheet()
+    assert "#F1F5F9" in win.styleSheet()
 
     win.close()
     win.deleteLater()
@@ -1009,10 +1009,10 @@ def test_win11_predicted_backdrop_avoids_show_event_theme_rebuild_and_falls_back
     assert win_ok.property("backdropActive") is True
     # Live Light <-> Dark hot switch under inherit_app_stylesheet=True refreshes app QSS cleanly without duplicating it.
     theme_ok.set_mode("light", app=qapp)
-    assert "#1A1A1A" in qapp.styleSheet()
+    assert "#0F172A" in qapp.styleSheet()
     assert win_ok.styleSheet() == ""
     theme_ok.set_mode("dark", app=qapp)
-    assert "#F3F3F3" in qapp.styleSheet()
+    assert "#F1F5F9" in qapp.styleSheet()
     win_ok.close()
     win_ok.deleteLater()
 

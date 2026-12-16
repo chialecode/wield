@@ -5,12 +5,16 @@ compilation can be imported and unit-tested on minimal headless Linux CI runners
 `libEGL.so.1` or any Qt GUI dependency.
 
 Visual direction (`docs/ui.md#tokens`):
-- Calm, minimal, border-light, neutral monochrome-first desktop workbench.
-- Tonal surface layering (`rail` -> `sidebar` -> `canvas`) and generous spacing replace
-  stacked `1px` wireframes.
-- Restrained low-saturation slate-cobalt accent (`#3B66B8` light / `#6B92DC` dark) reserved
-  for the primary CTA and slim playback progress bar; Windows DWM accent following is opt-in
-  (`follow_system_accent=False` by default) and gently chroma-clamped when enabled.
+- Airy, luminous, layered, border-light native desktop workbench.
+- Light ("Airy Porcelain & Crisp White"): cool porcelain Layer 0 chrome (`#F1F5FA`) and
+  frosted sidebar (`#F7F9FC`) framing pure crisp white (`#FFFFFF`) content planes and cards.
+- Dark ("Luminous Obsidian Slate"): deep obsidian Layer 0 chrome (`#0D1017`) and cool
+  sidebar (`#11151E`) framing luminous slate (`#151A24`) canvas and elevated cards (`#1C222E`).
+- Crafted 4-tier button hierarchy (`primary`, `secondary`, `tonal`, `ghost`, plus `danger` /
+  `danger-ghost`) with Fluent 2 tactile bottom bevels and unified token-driven controls.
+- Modern cobalt accent (`#2563EB` light / `#60A5FA` dark foreground + `#2563EB` dark CTA);
+  Windows DWM accent following is opt-in (`follow_system_accent=False` by default) and
+  chroma-clamped + WCAG AA calibrated when enabled.
 """
 
 from __future__ import annotations
@@ -22,8 +26,9 @@ from typing import Literal
 ThemeMode = Literal["system", "light", "dark"]
 ResolvedTheme = Literal["light", "dark"]
 
-DEFAULT_ACCENT_LIGHT = "#3B66B8"  # Restrained slate-cobalt (contrast ~5.56:1 on #FFFFFF)
-DEFAULT_ACCENT_DARK = "#6B92DC"  # Restrained slate-cobalt for dark canvas (contrast ~5.93:1 on #141416)
+DEFAULT_ACCENT_LIGHT = "#2563EB"  # Modern luminous cobalt (5.17:1 on #FFFFFF; #FFFFFF on #2563EB is 5.17:1)
+DEFAULT_ACCENT_DARK = "#60A5FA"  # Luminous sky-cobalt on dark slate (6.85:1 on #151A24; 6.27:1 on #1C222E)
+DEFAULT_ACCENT_DARK_CTA = "#2563EB"  # Crisp cobalt primary CTA fill in dark mode (5.17:1 with #FFFFFF)
 
 UI_FONT_FAMILY = '"Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif'
 MONO_FONT_FAMILY = '"Cascadia Code", "Consolas", monospace'
@@ -82,7 +87,7 @@ def temper_system_accent(accent_hex: str, *, dark: bool) -> str:
     h, lightness, sat = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
     # Clamp screaming crimson/red/orange hues tighter than calm blues/teals.
     is_warm_red = h < 0.08 or h > 0.90
-    max_sat = (0.44 if dark else 0.46) if is_warm_red else (0.62 if dark else 0.58)
+    max_sat = (0.44 if dark else 0.46) if is_warm_red else (0.66 if dark else 0.62)
     clamped_sat = min(sat, max_sat)
     if clamped_sat == sat:
         return _format_hex_rgb(r, g, b)
@@ -97,8 +102,8 @@ def calibrate_accent_for_wcag_aa(
     dark: bool,
     min_ratio: float = 4.5,
 ) -> str:
-    """Adjust `accent_hex` luminance until it meets WCAG AA (`>= 4.5:1`) against theme surface."""
-    surface_bg = "#222226" if dark else "#FFFFFF"
+    """Adjust `accent_hex` luminance until it meets WCAG AA (`>= 4.5:1`) against elevated surface."""
+    surface_bg = "#1C222E" if dark else "#FFFFFF"
     try:
         rgb = _parse_hex_rgb(accent_hex)
     except ValueError:
@@ -121,14 +126,32 @@ def calibrate_accent_for_wcag_aa(
     return best
 
 
+def _calibrate_white_on_fill(hex_color: str, *, min_ratio: float = 4.5) -> str:
+    """Darken `hex_color` just enough so `#FFFFFF` text on top meets WCAG AA (`>= 4.5:1`)."""
+    rgb = _parse_hex_rgb(hex_color)
+    if contrast_ratio("#FFFFFF", _format_hex_rgb(*rgb)) >= min_ratio:
+        return _format_hex_rgb(*rgb)
+    lo, hi = 0.0, 1.0
+    best = "#1E3A8A"
+    for _ in range(18):
+        mid = (lo + hi) / 2.0
+        candidate = _format_hex_rgb(*_blend_rgb(rgb, (0, 0, 0), mid))
+        if contrast_ratio("#FFFFFF", candidate) >= min_ratio:
+            best = candidate
+            hi = mid
+        else:
+            lo = mid
+    return best
+
+
 def _derive_hover_pressed(hex_color: str, *, dark: bool) -> tuple[str, str]:
     rgb = _parse_hex_rgb(hex_color)
     if dark:
-        hover = _format_hex_rgb(*_blend_rgb(rgb, (255, 255, 255), 0.12))
-        pressed = _format_hex_rgb(*_blend_rgb(rgb, (0, 0, 0), 0.14))
+        hover = _format_hex_rgb(*_blend_rgb(rgb, (255, 255, 255), 0.16))
+        pressed = _format_hex_rgb(*_blend_rgb(rgb, (0, 0, 0), 0.18))
     else:
-        hover = _format_hex_rgb(*_blend_rgb(rgb, (0, 0, 0), 0.10))
-        pressed = _format_hex_rgb(*_blend_rgb(rgb, (0, 0, 0), 0.20))
+        hover = _format_hex_rgb(*_blend_rgb(rgb, (0, 0, 0), 0.12))
+        pressed = _format_hex_rgb(*_blend_rgb(rgb, (0, 0, 0), 0.24))
     return hover, pressed
 
 
@@ -176,6 +199,27 @@ class WieldColorTokens:
     accent_text: str
     close_hover_bg: str
     close_hover_text: str
+    # Layered surface & crafted control tokens
+    surface_card: str
+    surface_input: str
+    surface_input_hover: str
+    surface_input_focus: str
+    surface_control: str
+    surface_control_hover: str
+    surface_control_pressed: str
+    border_control: str
+    border_control_bottom: str
+    accent_soft: str
+    accent_soft_hover: str
+    accent_soft_pressed: str
+    accent_cta_bg: str
+    accent_cta_hover: str
+    accent_cta_pressed: str
+    accent_cta_text: str
+    accent_cta_border_bottom: str
+    status_ok_bg: str
+    status_warn_bg: str
+    status_err_bg: str
 
     def as_dict(self) -> dict[str, str]:
         """Return canonical dot-separated semantic token map from `docs/ui.md#tokens`."""
@@ -184,6 +228,13 @@ class WieldColorTokens:
             "surface.solidBackdrop": self.surface_solid_backdrop,
             "surface.canvas": self.surface_canvas,
             "surface.elevated": self.surface_elevated,
+            "surface.card": self.surface_card,
+            "surface.input": self.surface_input,
+            "surface.inputHover": self.surface_input_hover,
+            "surface.inputFocus": self.surface_input_focus,
+            "surface.control": self.surface_control,
+            "surface.controlHover": self.surface_control_hover,
+            "surface.controlPressed": self.surface_control_pressed,
             "surface.subtle": self.surface_subtle,
             "surface.hover": self.surface_hover,
             "surface.selected": self.surface_selected,
@@ -197,11 +248,16 @@ class WieldColorTokens:
             "text.muted": self.text_muted,
             "border.hairline": self.border_hairline,
             "border.strong": self.border_strong,
+            "border.control": self.border_control,
+            "border.controlBottom": self.border_control_bottom,
             "border.hairlineSolid": self.border_hairline_solid,
             "border.strongSolid": self.border_strong_solid,
             "status.ok": self.status_ok,
+            "status.okBg": self.status_ok_bg,
             "status.warn": self.status_warn,
+            "status.warnBg": self.status_warn_bg,
             "status.err": self.status_err,
+            "status.errBg": self.status_err_bg,
             "status.errMuted": self.status_err_muted,
             "status.errHoverBg": self.status_err_hover_bg,
             "status.offlineLock": self.status_offline_lock,
@@ -211,7 +267,15 @@ class WieldColorTokens:
             "accent.hover": self.accent_hover,
             "accent.pressed": self.accent_pressed,
             "accent.subtle": self.accent_subtle,
+            "accent.soft": self.accent_soft,
+            "accent.softHover": self.accent_soft_hover,
+            "accent.softPressed": self.accent_soft_pressed,
             "accent.text": self.accent_text,
+            "accent.ctaBg": self.accent_cta_bg,
+            "accent.ctaHover": self.accent_cta_hover,
+            "accent.ctaPressed": self.accent_cta_pressed,
+            "accent.ctaText": self.accent_cta_text,
+            "accent.ctaBorderBottom": self.accent_cta_border_bottom,
         }
 
 
@@ -219,6 +283,9 @@ REQUIRED_SEMANTIC_TOKEN_KEYS: tuple[str, ...] = (
     "surface.backdrop",
     "surface.canvas",
     "surface.elevated",
+    "surface.card",
+    "surface.input",
+    "surface.control",
     "surface.subtle",
     "surface.hover",
     "surface.selected",
@@ -226,6 +293,7 @@ REQUIRED_SEMANTIC_TOKEN_KEYS: tuple[str, ...] = (
     "text.secondary",
     "text.muted",
     "border.hairline",
+    "border.control",
     "status.ok",
     "status.warn",
     "status.err",
@@ -233,6 +301,8 @@ REQUIRED_SEMANTIC_TOKEN_KEYS: tuple[str, ...] = (
     "status.errHoverBg",
     "status.offlineLock",
     "accent.primary",
+    "accent.soft",
+    "accent.ctaBg",
 )
 
 
@@ -243,35 +313,69 @@ def build_color_tokens(
     backdrop_enabled: bool = False,
     high_contrast: bool = False,
 ) -> WieldColorTokens:
-    """Build calibrated calm neutral-first `WieldColorTokens` for Light or Dark mode."""
+    """Build calibrated airy layered `WieldColorTokens` for Light or Dark mode."""
     dark = resolved == "dark"
+    is_custom_accent = bool(accent_hex)
     if accent_hex:
         tempered = temper_system_accent(accent_hex, dark=dark)
         accent_primary = calibrate_accent_for_wcag_aa(tempered, dark=dark)
     else:
         default_raw = DEFAULT_ACCENT_DARK if dark else DEFAULT_ACCENT_LIGHT
+        tempered = default_raw
         accent_primary = calibrate_accent_for_wcag_aa(default_raw, dark=dark)
 
-    accent_hover, accent_pressed = _derive_hover_pressed(accent_primary, dark=dark)
-    accent_text = "#FFFFFF" if contrast_ratio("#FFFFFF", accent_primary) >= 4.5 else "#111111"
-
     if dark:
-        solid_backdrop = "#101012" if high_contrast else "#141416"
+        if not is_custom_accent:
+            accent_hover = "#93C5FD"
+            accent_pressed = "#3B82F6"
+            accent_cta_bg = DEFAULT_ACCENT_DARK_CTA
+            accent_cta_hover = "#3B82F6"
+            accent_cta_pressed = "#1D4ED8"
+            accent_cta_border_bottom = "#1E3A8A"
+            accent_soft = "rgba(59, 130, 246, 0.16)"
+            accent_soft_hover = "rgba(59, 130, 246, 0.24)"
+            accent_soft_pressed = "rgba(59, 130, 246, 0.30)"
+        else:
+            accent_hover, accent_pressed = _derive_hover_pressed(accent_primary, dark=True)
+            accent_cta_bg = _calibrate_white_on_fill(tempered)
+            cta_rgb = _parse_hex_rgb(accent_cta_bg)
+            accent_cta_hover = _format_hex_rgb(*_blend_rgb(cta_rgb, (255, 255, 255), 0.12))
+            accent_cta_pressed = _format_hex_rgb(*_blend_rgb(cta_rgb, (0, 0, 0), 0.16))
+            accent_cta_border_bottom = _format_hex_rgb(*_blend_rgb(cta_rgb, (0, 0, 0), 0.28))
+            accent_soft = _rgba_from_hex(accent_primary, 0.16)
+            accent_soft_hover = _rgba_from_hex(accent_primary, 0.24)
+            accent_soft_pressed = _rgba_from_hex(accent_primary, 0.30)
+
+        accent_text = "#FFFFFF" if contrast_ratio("#FFFFFF", accent_primary) >= 4.5 else "#0B1120"
+        accent_cta_text = "#FFFFFF" if contrast_ratio("#FFFFFF", accent_cta_bg) >= 4.5 else "#0B1120"
+
+        solid_backdrop = "#0A0D13" if high_contrast else "#0D1017"
         surface_backdrop = "transparent" if (backdrop_enabled and not high_contrast) else solid_backdrop
-        surface_rail = "#121214" if high_contrast else "#161618"
-        surface_sidebar = "#18181B" if high_contrast else "#1B1B1E"
-        surface_canvas = "#101012" if high_contrast else "#141416"
-        surface_elevated = "#222226"
-        surface_titlebar = "#121214" if high_contrast else "#161618"
-        surface_statusbar = "#121214" if high_contrast else "#161618"
+        surface_rail = "#0A0D13" if high_contrast else "#0D1017"
+        surface_sidebar = "#0E121A" if high_contrast else "#11151E"
+        surface_canvas = "#10141D" if high_contrast else "#151A24"
+        surface_elevated = "#1C222E"
+        surface_card = "#1C222E"
+        surface_input = "#222938"
+        surface_input_hover = "#283144"
+        surface_input_focus = "#1E2534"
+        surface_control = "#222938"
+        surface_control_hover = "#2A3244"
+        surface_control_pressed = "#1A202D"
+        surface_titlebar = "#0A0D13" if high_contrast else "#0D1017"
+        surface_statusbar = "#0A0D13" if high_contrast else "#0D1017"
         surface_subtle = "rgba(255, 255, 255, 0.04)"
-        surface_hover = "rgba(255, 255, 255, 0.06)"
-        surface_selected = "rgba(255, 255, 255, 0.10)"
-        border_hairline = "#FFFFFF" if high_contrast else "rgba(255, 255, 255, 0.06)"
-        border_strong = "#FFFFFF" if high_contrast else "rgba(255, 255, 255, 0.13)"
-        border_hairline_solid = "#FFFFFF" if high_contrast else "#252529"
-        border_strong_solid = "#FFFFFF" if high_contrast else "#3A3A40"
-        status_err = "#D48A8A"
+        surface_hover = "rgba(255, 255, 255, 0.07)"
+        surface_selected = "rgba(255, 255, 255, 0.11)"
+        border_hairline = "#FFFFFF" if high_contrast else "rgba(255, 255, 255, 0.07)"
+        border_strong = "#FFFFFF" if high_contrast else "rgba(255, 255, 255, 0.14)"
+        border_control = "#FFFFFF" if high_contrast else "rgba(255, 255, 255, 0.10)"
+        border_control_bottom = "#FFFFFF" if high_contrast else "rgba(0, 0, 0, 0.42)"
+        border_hairline_solid = "#FFFFFF" if high_contrast else "#232A38"
+        border_strong_solid = "#FFFFFF" if high_contrast else "#333D52"
+        status_ok = "#34D399"
+        status_warn = "#FBBF24"
+        status_err = "#F87171"
         offline_lock = "#2DD4BF"
         return WieldColorTokens(
             resolved_theme="dark",
@@ -286,47 +390,99 @@ def build_color_tokens(
             surface_sidebar=surface_sidebar,
             surface_titlebar=surface_titlebar,
             surface_statusbar=surface_statusbar,
-            surface_video_stage="#0E0E10",
-            text_primary="#F3F3F3",
-            text_secondary="#A1A1AA",
-            text_muted="#82828E",
+            surface_video_stage="#0B0E14",
+            text_primary="#F1F5F9",
+            text_secondary="#94A3B8",
+            text_muted="#8290A5",
             border_hairline=border_hairline,
             border_strong=border_strong,
             border_hairline_solid=border_hairline_solid,
             border_strong_solid=border_strong_solid,
-            status_ok="#6CCB5F",
-            status_warn="#E5B84B",
+            status_ok=status_ok,
+            status_warn=status_warn,
             status_err=status_err,
             status_err_muted=status_err,
-            status_err_hover_bg=_rgba_from_hex(status_err, 0.14),
+            status_err_hover_bg=_rgba_from_hex(status_err, 0.15),
             status_offline_lock=offline_lock,
             status_offline_lock_bg=_rgba_from_hex(offline_lock, 0.14),
-            status_offline_lock_border=_rgba_from_hex(offline_lock, 0.36),
+            status_offline_lock_border=_rgba_from_hex(offline_lock, 0.34),
             accent_primary=accent_primary,
             accent_hover=accent_hover,
             accent_pressed=accent_pressed,
-            accent_subtle=_rgba_from_hex(accent_primary, 0.15),
+            accent_subtle=_rgba_from_hex(accent_primary, 0.16),
             accent_text=accent_text,
-            close_hover_bg="#C94A4A",
+            close_hover_bg="#DC2626",
             close_hover_text="#FFFFFF",
+            surface_card=surface_card,
+            surface_input=surface_input,
+            surface_input_hover=surface_input_hover,
+            surface_input_focus=surface_input_focus,
+            surface_control=surface_control,
+            surface_control_hover=surface_control_hover,
+            surface_control_pressed=surface_control_pressed,
+            border_control=border_control,
+            border_control_bottom=border_control_bottom,
+            accent_soft=accent_soft,
+            accent_soft_hover=accent_soft_hover,
+            accent_soft_pressed=accent_soft_pressed,
+            accent_cta_bg=accent_cta_bg,
+            accent_cta_hover=accent_cta_hover,
+            accent_cta_pressed=accent_cta_pressed,
+            accent_cta_text=accent_cta_text,
+            accent_cta_border_bottom=accent_cta_border_bottom,
+            status_ok_bg=_rgba_from_hex(status_ok, 0.13),
+            status_warn_bg=_rgba_from_hex(status_warn, 0.14),
+            status_err_bg=_rgba_from_hex(status_err, 0.12),
         )
 
-    solid_backdrop = "#FFFFFF" if high_contrast else "#F5F5F6"
+    # Light mode: "Airy Porcelain & Crisp White"
+    if not is_custom_accent:
+        accent_hover = "#1D4ED8"
+        accent_pressed = "#1E40AF"
+        accent_soft = "#EFF6FF"
+        accent_soft_hover = "#DBEAFE"
+        accent_soft_pressed = "#BFDBFE"
+    else:
+        accent_hover, accent_pressed = _derive_hover_pressed(accent_primary, dark=False)
+        acc_rgb = _parse_hex_rgb(accent_primary)
+        accent_soft = _format_hex_rgb(*_blend_rgb(acc_rgb, (255, 255, 255), 0.90))
+        accent_soft_hover = _format_hex_rgb(*_blend_rgb(acc_rgb, (255, 255, 255), 0.82))
+        accent_soft_pressed = _format_hex_rgb(*_blend_rgb(acc_rgb, (255, 255, 255), 0.74))
+
+    accent_text = "#FFFFFF" if contrast_ratio("#FFFFFF", accent_primary) >= 4.5 else "#0F172A"
+    accent_cta_bg = accent_primary
+    accent_cta_hover = accent_hover
+    accent_cta_pressed = accent_pressed
+    accent_cta_text = accent_text
+    accent_cta_border_bottom = accent_pressed
+
+    solid_backdrop = "#FFFFFF" if high_contrast else "#F1F5FA"
     surface_backdrop = "transparent" if (backdrop_enabled and not high_contrast) else solid_backdrop
-    surface_rail = "#F5F5F6"
-    surface_sidebar = "#FFFFFF" if high_contrast else "#FAFAFB"
+    surface_rail = "#FFFFFF" if high_contrast else "#F1F5FA"
+    surface_sidebar = "#FFFFFF" if high_contrast else "#F7F9FC"
     surface_canvas = "#FFFFFF"
     surface_elevated = "#FFFFFF"
-    surface_titlebar = "#F5F5F6"
-    surface_statusbar = "#F5F5F6"
-    surface_subtle = "rgba(0, 0, 0, 0.035)"
-    surface_hover = "rgba(0, 0, 0, 0.045)"
-    surface_selected = "rgba(0, 0, 0, 0.075)"
-    border_hairline = "#1A1A1A" if high_contrast else "rgba(0, 0, 0, 0.06)"
-    border_strong = "#1A1A1A" if high_contrast else "rgba(0, 0, 0, 0.13)"
-    border_hairline_solid = "#111111" if high_contrast else "#EBEBEF"
-    border_strong_solid = "#111111" if high_contrast else "#D6D6DE"
-    status_err = "#B35656"
+    surface_card = "#FFFFFF"
+    surface_input = "#F1F5F9"
+    surface_input_hover = "#E8EEF6"
+    surface_input_focus = "#FFFFFF"
+    surface_control = "#FFFFFF"
+    surface_control_hover = "#F8FAFC"
+    surface_control_pressed = "#EEF2F7"
+    surface_titlebar = "#FFFFFF" if high_contrast else "#F1F5FA"
+    surface_statusbar = "#FFFFFF" if high_contrast else "#F1F5FA"
+    surface_subtle = "rgba(15, 23, 42, 0.035)"
+    surface_hover = "rgba(15, 23, 42, 0.055)"
+    surface_selected = "rgba(15, 23, 42, 0.085)"
+    border_hairline = "#111111" if high_contrast else "rgba(15, 23, 42, 0.07)"
+    border_strong = "#111111" if high_contrast else "rgba(15, 23, 42, 0.14)"
+    border_control = "#111111" if high_contrast else "rgba(15, 23, 42, 0.10)"
+    border_control_bottom = "#111111" if high_contrast else "rgba(15, 23, 42, 0.20)"
+    border_hairline_solid = "#111111" if high_contrast else "#E6ECF4"
+    border_strong_solid = "#111111" if high_contrast else "#CBD5E1"
+    status_ok = "#047857"
+    status_warn = "#B45309"
+    status_err = "#DC2626"
     offline_lock = "#0F766E"
     return WieldColorTokens(
         resolved_theme="light",
@@ -341,37 +497,61 @@ def build_color_tokens(
         surface_sidebar=surface_sidebar,
         surface_titlebar=surface_titlebar,
         surface_statusbar=surface_statusbar,
-        surface_video_stage="#111113",
-        text_primary="#1A1A1A",
-        text_secondary="#5C5C5C",
-        text_muted="#767676",
+        surface_video_stage="#0F141C",
+        text_primary="#0F172A",
+        text_secondary="#475569",
+        text_muted="#64748B",
         border_hairline=border_hairline,
         border_strong=border_strong,
         border_hairline_solid=border_hairline_solid,
         border_strong_solid=border_strong_solid,
-        status_ok="#107C10",
-        status_warn="#9D5D00",
+        status_ok=status_ok,
+        status_warn=status_warn,
         status_err=status_err,
         status_err_muted=status_err,
         status_err_hover_bg=_rgba_from_hex(status_err, 0.10),
         status_offline_lock=offline_lock,
         status_offline_lock_bg=_rgba_from_hex(offline_lock, 0.10),
-        status_offline_lock_border=_rgba_from_hex(offline_lock, 0.30),
+        status_offline_lock_border=_rgba_from_hex(offline_lock, 0.28),
         accent_primary=accent_primary,
         accent_hover=accent_hover,
         accent_pressed=accent_pressed,
         accent_subtle=_rgba_from_hex(accent_primary, 0.12),
         accent_text=accent_text,
-        close_hover_bg="#C94A4A",
+        close_hover_bg="#DC2626",
         close_hover_text="#FFFFFF",
+        surface_card=surface_card,
+        surface_input=surface_input,
+        surface_input_hover=surface_input_hover,
+        surface_input_focus=surface_input_focus,
+        surface_control=surface_control,
+        surface_control_hover=surface_control_hover,
+        surface_control_pressed=surface_control_pressed,
+        border_control=border_control,
+        border_control_bottom=border_control_bottom,
+        accent_soft=accent_soft,
+        accent_soft_hover=accent_soft_hover,
+        accent_soft_pressed=accent_soft_pressed,
+        accent_cta_bg=accent_cta_bg,
+        accent_cta_hover=accent_cta_hover,
+        accent_cta_pressed=accent_cta_pressed,
+        accent_cta_text=accent_cta_text,
+        accent_cta_border_bottom=accent_cta_border_bottom,
+        status_ok_bg=_rgba_from_hex(status_ok, 0.09),
+        status_warn_bg=_rgba_from_hex(status_warn, 0.10),
+        status_err_bg=_rgba_from_hex(status_err, 0.08),
     )
 
 
 def compile_wield_qss(tokens: WieldColorTokens) -> str:
-    """Compile semantic `WieldColorTokens` into calm, border-light global QSS for the 5-region workbench."""
+    """Compile semantic `WieldColorTokens` into airy, border-light global QSS.
+
+    Strictly avoids broad descendant selectors (`QWidget *` / universal rules) to comply
+    with POC-2 Law #1 on streaming message feeds.
+    """
     t = tokens
     return f"""
-/* Wield Native Zero-WebView Calm Neutral Theme ({t.resolved_theme}) */
+/* Wield Native Zero-WebView Airy Layered Theme ({t.resolved_theme}) */
 
 QWidget {{
     font-family: {UI_FONT_FAMILY};
@@ -392,10 +572,10 @@ QWidget#WieldRootSurface[windowActive="false"] QLabel#WieldModuleTitle {{
     color: {t.text_muted};
 }}
 
-/* ---- 40px Custom Frameless Titlebar (minimal, border-light) ---- */
+/* ---- 40px Custom Frameless Titlebar (seamless Layer 0 chrome, zero divider wall) ---- */
 QFrame#WieldTitleBar {{
     background-color: {t.surface_titlebar};
-    border-bottom: 1px solid {t.border_hairline_solid};
+    border: none;
 }}
 
 QFrame#WieldTitleBar[privacyLock="true"] {{
@@ -404,7 +584,7 @@ QFrame#WieldTitleBar[privacyLock="true"] {{
 
 QLabel#WieldBrandTitle {{
     font-size: 13px;
-    font-weight: 600;
+    font-weight: 700;
     color: {t.text_primary};
     background: transparent;
 }}
@@ -423,23 +603,24 @@ QLabel#WieldModuleTitle {{
 }}
 
 QLabel#WieldPrivacyBadge {{
-    font-size: 12px;
+    font-size: 11px;
     font-weight: 600;
     color: {t.status_offline_lock};
     background-color: {t.status_offline_lock_bg};
-    border: none;
-    border-radius: 5px;
-    padding: 2px 8px;
+    border: 1px solid {t.status_offline_lock_border};
+    border-radius: 10px;
+    padding: 2px 10px;
 }}
 
 QToolButton#WieldIconButton,
 QPushButton#WieldTitleActionButton {{
     background: transparent;
     color: {t.text_secondary};
-    border: none;
-    border-radius: 7px;
+    border: 1px solid transparent;
+    border-radius: 8px;
     padding: 4px 6px;
     font-size: 12px;
+    font-weight: 500;
 }}
 
 QToolButton#WieldIconButton:hover,
@@ -448,10 +629,16 @@ QPushButton#WieldTitleActionButton:hover {{
     color: {t.text_primary};
 }}
 
+QToolButton#WieldIconButton:pressed,
+QPushButton#WieldTitleActionButton:pressed {{
+    background-color: {t.surface_selected};
+    color: {t.text_primary};
+}}
+
 QToolButton#WieldIconButton:checked {{
     background-color: {t.surface_selected};
     color: {t.text_primary};
-    border: none;
+    border: 1px solid transparent;
 }}
 
 QToolButton#WieldIconButton:disabled,
@@ -459,41 +646,45 @@ QPushButton#WieldTitleActionButton:disabled {{
     color: {t.text_muted};
 }}
 
+QToolButton#WieldInfoTip {{
+    background: transparent;
+    color: {t.text_muted};
+    border: 1px solid transparent;
+    border-radius: 11px;
+    padding: 0px;
+}}
+
+QToolButton#WieldInfoTip:hover {{
+    background-color: {t.accent_soft};
+    color: {t.accent_primary};
+}}
+
+QToolButton#WieldInfoTip:focus {{
+    border: 2px solid {t.accent_primary};
+    outline: none;
+}}
+
 QToolButton#WieldDangerIconButton,
 QPushButton#WieldDangerButton {{
     background: transparent;
     color: {t.text_secondary};
-    border: none;
-    border-radius: 7px;
-    padding: 4px 8px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 5px 10px;
     font-size: 13px;
+    font-weight: 500;
 }}
 
 QToolButton#WieldDangerIconButton:hover,
 QPushButton#WieldDangerButton:hover {{
     background-color: {t.status_err_hover_bg};
     color: {t.status_err};
-    border: none;
+    border: 1px solid transparent;
 }}
 
 QToolButton#WieldDangerIconButton:disabled,
 QPushButton#WieldDangerButton:disabled {{
     color: {t.text_muted};
-}}
-
-QToolButton#WieldIconButton:focus,
-QToolButton#WieldDangerIconButton:focus,
-QPushButton#WieldDangerButton:focus,
-QPushButton#WieldTitleActionButton:focus,
-QPushButton#WieldRailButton:focus,
-QPushButton#WieldChromeButton:focus,
-QPushButton#WieldCloseButton:focus,
-QPushButton#WieldPrivacyLockButton:focus,
-QPushButton#WieldPanicVramButton:focus,
-QPushButton#WieldPrimaryButton:focus,
-QPushButton#WieldSubtleButton:focus {{
-    border: 2px solid {t.accent_primary};
-    outline: none;
 }}
 
 QPushButton#WieldChromeButton,
@@ -514,10 +705,10 @@ QPushButton#WieldCloseButton:hover {{
     color: {t.close_hover_text};
 }}
 
-/* ---- Region 1: 52px Left Icon Activity Rail (neutral monochrome pill) ---- */
+/* ---- Region 1: 52px Left Icon Activity Rail (seamless porcelain/obsidian chrome + soft-accent pill) ---- */
 QFrame#WieldActivityRail {{
     background-color: {t.surface_rail};
-    border-right: 1px solid {t.border_hairline_solid};
+    border: none;
 }}
 
 QFrame#WieldRailDivider {{
@@ -528,7 +719,7 @@ QFrame#WieldRailDivider {{
 
 QPushButton#WieldRailButton {{
     background: transparent;
-    border: none;
+    border: 1px solid transparent;
     border-radius: 10px;
     padding: 0px;
 }}
@@ -538,20 +729,23 @@ QPushButton#WieldRailButton:hover {{
 }}
 
 QPushButton#WieldRailButton:checked {{
-    background-color: {t.surface_selected};
-    border: none;
+    background-color: {t.accent_soft};
+    border: 1px solid transparent;
 }}
 
-/* ---- Regions 2, 3, 4, 5: Sidebars, Main Panel, Bottom Bar ---- */
+/* ---- Regions 2, 3, 4, 5: Tonal Plane Separation (zero harsh wireframe dividers) ---- */
 QWidget#WieldBodyRow,
-QWidget#WieldCenterContainer,
 QSplitter#WieldMainSplitter {{
+    background-color: {t.surface_rail};
+}}
+
+QWidget#WieldCenterContainer {{
     background-color: {t.surface_canvas};
 }}
 
 QSplitter#WieldMainSplitter::handle {{
-    background-color: {t.border_hairline_solid};
-    width: 1px;
+    background-color: {t.surface_sidebar};
+    width: 2px;
 }}
 
 QSplitter#WieldMainSplitter::handle:hover {{
@@ -561,6 +755,7 @@ QSplitter#WieldMainSplitter::handle:hover {{
 QFrame#WieldLeftSidebar {{
     background-color: {t.surface_sidebar};
     border: none;
+    border-top-left-radius: 10px;
 }}
 
 QFrame#WieldRightSidebar {{
@@ -570,6 +765,11 @@ QFrame#WieldRightSidebar {{
 
 QFrame#WieldMainPanel {{
     background-color: {t.surface_canvas};
+    border: none;
+}}
+
+QFrame#WieldMainPanel[leftEdgeRounded="true"] {{
+    border-top-left-radius: 10px;
 }}
 
 QFrame#WieldBottomBar {{
@@ -579,27 +779,27 @@ QFrame#WieldBottomBar {{
 
 QFrame#WieldPaneHeader {{
     background: transparent;
-    border-bottom: 1px solid {t.border_hairline};
+    border: none;
 }}
 
 QLabel#WieldPaneHeaderTitle {{
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 600;
-    color: {t.text_secondary};
+    color: {t.text_primary};
     background: transparent;
 }}
 
-/* ---- Cards, Buttons, Empty States ---- */
+/* ---- Surfaces, Typography & Cards ---- */
 QFrame#WieldCard {{
-    background-color: {t.surface_elevated};
+    background-color: {t.surface_card};
     border: 1px solid {t.border_hairline};
-    border-radius: 10px;
+    border-radius: 12px;
 }}
 
 QFrame#WieldSubtlePanel {{
     background-color: {t.surface_subtle};
     border: none;
-    border-radius: 8px;
+    border-radius: 10px;
 }}
 
 QLabel#WieldSectionTitle {{
@@ -628,45 +828,384 @@ QLabel#WieldMonoText {{
     background: transparent;
 }}
 
-QPushButton#WieldPrimaryButton {{
-    background-color: {t.accent_primary};
-    color: {t.accent_text};
-    border: none;
-    border-radius: 7px;
-    padding: 6px 14px;
+/* ---- Crafted 4-Tier (+ Danger) Button System (dynamic `btnVariant` + `btnSize`) ---- */
+
+/* Tier 1: Primary CTA (luminous cobalt fill + Fluent 2 tactile bottom bevel) */
+QPushButton#WieldPrimaryButton,
+QPushButton[btnVariant="primary"],
+QToolButton[btnVariant="primary"] {{
+    background-color: {t.accent_cta_bg};
+    color: {t.accent_cta_text};
+    border: 1px solid {t.accent_cta_bg};
+    border-bottom: 1px solid {t.accent_cta_border_bottom};
+    border-radius: 8px;
+    padding: 6px 15px;
+    min-height: 20px;
     font-size: 13px;
     font-weight: 600;
 }}
 
-QPushButton#WieldPrimaryButton:hover {{
-    background-color: {t.accent_hover};
+QPushButton#WieldPrimaryButton:hover,
+QPushButton[btnVariant="primary"]:hover,
+QToolButton[btnVariant="primary"]:hover {{
+    background-color: {t.accent_cta_hover};
+    border-color: {t.accent_cta_hover};
+    border-bottom-color: {t.accent_cta_border_bottom};
 }}
 
-QPushButton#WieldPrimaryButton:pressed {{
-    background-color: {t.accent_pressed};
+QPushButton#WieldPrimaryButton:pressed,
+QPushButton[btnVariant="primary"]:pressed,
+QToolButton[btnVariant="primary"]:pressed {{
+    background-color: {t.accent_cta_pressed};
+    border-color: {t.accent_cta_pressed};
 }}
 
-QPushButton#WieldSubtleButton {{
-    background-color: {t.surface_subtle};
-    color: {t.text_primary};
-    border: none;
-    border-radius: 7px;
-    padding: 6px 12px;
-    font-size: 13px;
-}}
-
-QPushButton#WieldSubtleButton:hover {{
+QPushButton#WieldPrimaryButton:disabled,
+QPushButton[btnVariant="primary"]:disabled,
+QToolButton[btnVariant="primary"]:disabled {{
     background-color: {t.surface_hover};
+    color: {t.text_muted};
+    border: 1px solid {t.border_hairline};
 }}
 
-QPushButton#WieldSubtleButton:disabled {{
+/* Tier 2: Secondary Elevated (crisp white/slate card surface + tactile bottom depth) */
+QPushButton#WieldSubtleButton,
+QPushButton[btnVariant="secondary"],
+QToolButton[btnVariant="secondary"] {{
+    background-color: {t.surface_control};
+    color: {t.text_primary};
+    border: 1px solid {t.border_control};
+    border-bottom: 1px solid {t.border_control_bottom};
+    border-radius: 8px;
+    padding: 6px 13px;
+    min-height: 20px;
+    font-size: 13px;
+    font-weight: 500;
+}}
+
+QPushButton#WieldSubtleButton:hover,
+QPushButton[btnVariant="secondary"]:hover,
+QToolButton[btnVariant="secondary"]:hover {{
+    background-color: {t.surface_control_hover};
+    border-color: {t.border_strong};
+    border-bottom-color: {t.border_control_bottom};
+}}
+
+QPushButton#WieldSubtleButton:pressed,
+QPushButton[btnVariant="secondary"]:pressed,
+QToolButton[btnVariant="secondary"]:pressed {{
+    background-color: {t.surface_control_pressed};
+    border-color: {t.border_control};
+}}
+
+QPushButton[btnVariant="secondary"]:checked,
+QToolButton[btnVariant="secondary"]:checked {{
+    background-color: {t.accent_soft};
+    color: {t.accent_primary};
+    border: 1px solid {t.accent_subtle};
+    font-weight: 600;
+}}
+
+QPushButton#WieldSubtleButton:disabled,
+QPushButton[btnVariant="secondary"]:disabled,
+QToolButton[btnVariant="secondary"]:disabled {{
+    background-color: {t.surface_subtle};
+    color: {t.text_muted};
+    border: 1px solid {t.border_hairline};
+}}
+
+/* Tier 3: Tonal Soft Accent Pill (borderless highlight for secondary AI/add actions) */
+QPushButton[btnVariant="tonal"],
+QToolButton[btnVariant="tonal"] {{
+    background-color: {t.accent_soft};
+    color: {t.accent_primary};
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 6px 13px;
+    min-height: 20px;
+    font-size: 13px;
+    font-weight: 600;
+}}
+
+QPushButton[btnVariant="tonal"]:hover,
+QToolButton[btnVariant="tonal"]:hover {{
+    background-color: {t.accent_soft_hover};
+}}
+
+QPushButton[btnVariant="tonal"]:pressed,
+QToolButton[btnVariant="tonal"]:pressed {{
+    background-color: {t.accent_soft_pressed};
+}}
+
+QPushButton[btnVariant="tonal"]:disabled,
+QToolButton[btnVariant="tonal"]:disabled {{
+    background-color: {t.surface_subtle};
     color: {t.text_muted};
 }}
 
-/* ---- 28px Global Status Bar (quiet, borderless) ---- */
+/* Tier 4: Ghost Quiet Action (transparent at rest, crisp rounded tonal pill on hover) */
+QPushButton[btnVariant="ghost"],
+QToolButton[btnVariant="ghost"] {{
+    background: transparent;
+    color: {t.text_secondary};
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 5px 10px;
+    min-height: 20px;
+    font-size: 13px;
+    font-weight: 500;
+}}
+
+QPushButton[btnVariant="ghost"]:hover,
+QToolButton[btnVariant="ghost"]:hover {{
+    background-color: {t.surface_hover};
+    color: {t.text_primary};
+}}
+
+QPushButton[btnVariant="ghost"]:pressed,
+QToolButton[btnVariant="ghost"]:pressed {{
+    background-color: {t.surface_selected};
+    color: {t.text_primary};
+}}
+
+QPushButton[btnVariant="ghost"]:checked,
+QToolButton[btnVariant="ghost"]:checked {{
+    background-color: {t.accent_soft};
+    color: {t.accent_primary};
+    font-weight: 600;
+}}
+
+QPushButton[btnVariant="ghost"]:disabled,
+QToolButton[btnVariant="ghost"]:disabled {{
+    background: transparent;
+    color: {t.text_muted};
+}}
+
+/* Tier 5a: Danger Solid-Tinted (explicit destructive confirmation) */
+QPushButton[btnVariant="danger"],
+QToolButton[btnVariant="danger"] {{
+    background-color: {t.status_err_bg};
+    color: {t.status_err};
+    border: 1px solid {t.status_err_hover_bg};
+    border-radius: 8px;
+    padding: 6px 13px;
+    min-height: 20px;
+    font-size: 13px;
+    font-weight: 600;
+}}
+
+QPushButton[btnVariant="danger"]:hover,
+QToolButton[btnVariant="danger"]:hover {{
+    background-color: {t.close_hover_bg};
+    color: {t.close_hover_text};
+    border-color: {t.close_hover_bg};
+}}
+
+QPushButton[btnVariant="danger"]:pressed,
+QToolButton[btnVariant="danger"]:pressed {{
+    background-color: {t.close_hover_bg};
+    color: {t.close_hover_text};
+}}
+
+QPushButton[btnVariant="danger"]:disabled,
+QToolButton[btnVariant="danger"]:disabled {{
+    background-color: {t.surface_subtle};
+    color: {t.text_muted};
+    border-color: {t.border_hairline};
+}}
+
+/* Tier 5b: Danger Ghost (calm transparent at rest, crimson rose pill on hover) */
+QPushButton[btnVariant="danger-ghost"],
+QToolButton[btnVariant="danger-ghost"] {{
+    background: transparent;
+    color: {t.text_secondary};
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 5px 10px;
+    min-height: 20px;
+    font-size: 13px;
+    font-weight: 500;
+}}
+
+QPushButton[btnVariant="danger-ghost"]:hover,
+QToolButton[btnVariant="danger-ghost"]:hover {{
+    background-color: {t.status_err_hover_bg};
+    color: {t.status_err};
+}}
+
+QPushButton[btnVariant="danger-ghost"]:pressed,
+QToolButton[btnVariant="danger-ghost"]:pressed {{
+    background-color: {t.status_err_hover_bg};
+    color: {t.status_err};
+}}
+
+QPushButton[btnVariant="danger-ghost"]:disabled,
+QToolButton[btnVariant="danger-ghost"]:disabled {{
+    background: transparent;
+    color: {t.text_muted};
+}}
+
+/* Button Size Modifiers */
+QPushButton[btnSize="sm"],
+QToolButton[btnSize="sm"] {{
+    padding: 4px 10px;
+    min-height: 18px;
+    font-size: 12px;
+    border-radius: 7px;
+}}
+
+QPushButton[btnSize="lg"],
+QToolButton[btnSize="lg"] {{
+    padding: 8px 18px;
+    min-height: 22px;
+    font-size: 13px;
+    border-radius: 9px;
+}}
+
+/* Accessible Keyboard Focus Rings (`docs/ui.md#accessibility`) */
+QToolButton#WieldIconButton:focus,
+QToolButton#WieldDangerIconButton:focus,
+QPushButton#WieldDangerButton:focus,
+QPushButton#WieldTitleActionButton:focus,
+QPushButton#WieldRailButton:focus,
+QPushButton#WieldChromeButton:focus,
+QPushButton#WieldCloseButton:focus,
+QPushButton#WieldPrivacyLockButton:focus,
+QPushButton#WieldPanicVramButton:focus,
+QPushButton#WieldPrimaryButton:focus,
+QPushButton#WieldSubtleButton:focus,
+QPushButton[btnVariant="primary"]:focus,
+QPushButton[btnVariant="secondary"]:focus,
+QPushButton[btnVariant="tonal"]:focus,
+QPushButton[btnVariant="ghost"]:focus,
+QPushButton[btnVariant="danger"]:focus,
+QPushButton[btnVariant="danger-ghost"]:focus,
+QToolButton[btnVariant="primary"]:focus,
+QToolButton[btnVariant="secondary"]:focus,
+QToolButton[btnVariant="tonal"]:focus,
+QToolButton[btnVariant="ghost"]:focus,
+QToolButton[btnVariant="danger"]:focus,
+QToolButton[btnVariant="danger-ghost"]:focus {{
+    border: 2px solid {t.accent_primary};
+    outline: none;
+}}
+
+/* ---- Unified Crafted Form Controls (`wieldControl="true"`) ---- */
+QLineEdit[wieldControl="true"],
+QComboBox[wieldControl="true"],
+QSpinBox[wieldControl="true"],
+QDoubleSpinBox[wieldControl="true"] {{
+    background-color: {t.surface_input};
+    color: {t.text_primary};
+    border: 1px solid {t.border_hairline};
+    border-radius: 8px;
+    padding: 6px 10px;
+    min-height: 20px;
+    font-size: 13px;
+}}
+
+QLineEdit[wieldControl="true"]:hover,
+QComboBox[wieldControl="true"]:hover,
+QSpinBox[wieldControl="true"]:hover,
+QDoubleSpinBox[wieldControl="true"]:hover {{
+    background-color: {t.surface_input_hover};
+    border-color: {t.border_control};
+}}
+
+QLineEdit[wieldControl="true"]:focus,
+QComboBox[wieldControl="true"]:focus,
+QSpinBox[wieldControl="true"]:focus,
+QDoubleSpinBox[wieldControl="true"]:focus {{
+    background-color: {t.surface_input_focus};
+    border: 2px solid {t.accent_primary};
+    padding: 5px 9px;
+}}
+
+QLineEdit[wieldControl="true"]:disabled,
+QComboBox[wieldControl="true"]:disabled,
+QSpinBox[wieldControl="true"]:disabled,
+QDoubleSpinBox[wieldControl="true"]:disabled {{
+    background-color: {t.surface_subtle};
+    color: {t.text_muted};
+    border-color: {t.border_hairline};
+}}
+
+QComboBox[wieldControl="true"] {{
+    padding-right: 28px;
+}}
+
+QComboBox[wieldControl="true"]::drop-down {{
+    border: none;
+    background: transparent;
+    width: 24px;
+}}
+
+QComboBox[wieldControl="true"]::down-arrow {{
+    image: none;
+    width: 0px;
+    height: 0px;
+}}
+
+QComboBox[wieldControl="true"] QAbstractItemView {{
+    background-color: {t.surface_elevated};
+    color: {t.text_primary};
+    border: 1px solid {t.border_control};
+    border-radius: 10px;
+    padding: 4px;
+    selection-background-color: {t.accent_soft};
+    selection-color: {t.accent_primary};
+    outline: none;
+}}
+
+QSpinBox[wieldControl="true"],
+QDoubleSpinBox[wieldControl="true"] {{
+    padding-right: 26px;
+}}
+
+QSpinBox[wieldControl="true"]::up-button,
+QSpinBox[wieldControl="true"]::down-button,
+QDoubleSpinBox[wieldControl="true"]::up-button,
+QDoubleSpinBox[wieldControl="true"]::down-button {{
+    border: none;
+    background: transparent;
+    width: 22px;
+}}
+
+QSpinBox[wieldControl="true"]::up-arrow,
+QSpinBox[wieldControl="true"]::down-arrow,
+QDoubleSpinBox[wieldControl="true"]::up-arrow,
+QDoubleSpinBox[wieldControl="true"]::down-arrow {{
+    image: none;
+    width: 0px;
+    height: 0px;
+}}
+
+QCheckBox[wieldControl="true"] {{
+    spacing: 10px;
+    font-size: 13px;
+    color: {t.text_primary};
+    background: transparent;
+}}
+
+QCheckBox[wieldControl="true"]::indicator {{
+    width: 18px;
+    height: 18px;
+    background: transparent;
+    border: none;
+}}
+
+QCheckBox[wieldControl="true"]:disabled {{
+    color: {t.text_muted};
+}}
+
+QCheckBox[wieldControl="true"]:focus {{
+    outline: 2px solid {t.accent_primary};
+}}
+
+/* ---- 28px Global Status Bar (airy seamless Layer 0 chrome, sleek pill badges) ---- */
 QFrame#WieldStatusBar {{
     background-color: {t.surface_statusbar};
-    border-top: 1px solid {t.border_hairline_solid};
+    border: none;
 }}
 
 QFrame#WieldStatusBar[privacyLock="true"] {{
@@ -678,7 +1217,7 @@ QFrame#WieldStatusSep {{
     background-color: {t.border_hairline};
     max-width: 1px;
     min-width: 1px;
-    margin: 6px 2px;
+    margin: 9px 1px;
 }}
 
 QLabel#WieldStatusGateway {{
@@ -725,9 +1264,9 @@ QLabel#WieldStatusVramLabel[vramLevel="err"] {{
 QPushButton#WieldPrivacyLockButton {{
     background: transparent;
     color: {t.text_secondary};
-    border: none;
-    border-radius: 5px;
-    padding: 1px 8px;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    padding: 1px 9px;
     font-size: 12px;
     font-weight: 500;
 }}
@@ -740,7 +1279,7 @@ QPushButton#WieldPrivacyLockButton:hover {{
 QPushButton#WieldPrivacyLockButton[privacyLock="true"] {{
     background-color: {t.status_offline_lock_bg};
     color: {t.status_offline_lock};
-    border: none;
+    border: 1px solid {t.status_offline_lock_border};
     font-weight: 600;
 }}
 
@@ -768,10 +1307,11 @@ QPushButton#WieldPanicVramButton,
 QPushButton#WieldStatusJobsButton {{
     background: transparent;
     color: {t.text_secondary};
-    border: none;
-    border-radius: 5px;
-    padding: 1px 7px;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    padding: 1px 9px;
     font-size: 12px;
+    font-weight: 500;
 }}
 
 QPushButton#WieldPanicVramButton:hover {{
@@ -785,23 +1325,27 @@ QPushButton#WieldStatusJobsButton:hover {{
 }}
 
 QPushButton#WieldStatusJobsButton[hasActiveJobs="true"] {{
-    background-color: {t.surface_selected};
-    color: {t.text_primary};
-    border: none;
+    background-color: {t.accent_soft};
+    color: {t.accent_primary};
+    border: 1px solid transparent;
     font-weight: 600;
 }}
 
-/* ---- Scrollbars, Menus & Tooltips ---- */
+/* ---- Ultra-Slim Floating Scrollbars, Menus & Tooltips ---- */
 QScrollBar:vertical {{
     background: transparent;
-    width: 7px;
-    margin: 2px;
+    width: 6px;
+    margin: 2px 1px;
 }}
 
 QScrollBar::handle:vertical {{
     background: {t.border_strong};
     border-radius: 3px;
     min-height: 28px;
+}}
+
+QScrollBar::handle:vertical:hover {{
+    background: {t.text_muted};
 }}
 
 QScrollBar::add-line:vertical,
@@ -812,36 +1356,61 @@ QScrollBar::sub-page:vertical {{
     height: 0px;
 }}
 
+QScrollBar:horizontal {{
+    background: transparent;
+    height: 6px;
+    margin: 1px 2px;
+}}
+
+QScrollBar::handle:horizontal {{
+    background: {t.border_strong};
+    border-radius: 3px;
+    min-width: 28px;
+}}
+
+QScrollBar::handle:horizontal:hover {{
+    background: {t.text_muted};
+}}
+
+QScrollBar::add-line:horizontal,
+QScrollBar::sub-line:horizontal,
+QScrollBar::add-page:horizontal,
+QScrollBar::sub-page:horizontal {{
+    background: transparent;
+    width: 0px;
+}}
+
 QMenu {{
     background-color: {t.surface_elevated};
     color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 8px;
-    padding: 4px;
+    border: 1px solid {t.border_control};
+    border-radius: 10px;
+    padding: 5px;
 }}
 
 QMenu::item {{
     padding: 6px 14px;
-    border-radius: 5px;
+    border-radius: 6px;
+    font-size: 13px;
 }}
 
 QMenu::item:selected {{
-    background-color: {t.surface_selected};
-    color: {t.text_primary};
+    background-color: {t.accent_soft};
+    color: {t.accent_primary};
 }}
 
 QMenu::separator {{
     height: 1px;
     background-color: {t.border_hairline_solid};
-    margin: 4px 8px;
+    margin: 5px 8px;
 }}
 
 QToolTip {{
     background-color: {t.surface_elevated};
     color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 6px;
-    padding: 4px 8px;
+    border: 1px solid {t.border_control};
+    border-radius: 8px;
+    padding: 6px 10px;
     font-size: 12px;
 }}
 """

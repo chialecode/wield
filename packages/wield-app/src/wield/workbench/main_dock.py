@@ -177,7 +177,7 @@ class MainDockWindow(WieldFramelessChrome):
         self._titlebar.setFixedHeight(TITLEBAR_HEIGHT)
         self._titlebar.setProperty("privacyLock", False)
         tb_layout = QHBoxLayout(self._titlebar)
-        tb_layout.setContentsMargins(12, 0, 0, 0)
+        tb_layout.setContentsMargins(14, 0, 0, 0)
         tb_layout.setSpacing(6)
 
         self._brand_icon_label = QLabel(self._titlebar)
@@ -302,7 +302,7 @@ class MainDockWindow(WieldFramelessChrome):
         self._activity_rail.setObjectName("WieldActivityRail")
         self._activity_rail.setFixedWidth(ACTIVITY_RAIL_WIDTH)
         rail_layout = QVBoxLayout(self._activity_rail)
-        rail_layout.setContentsMargins(6, 8, 6, 8)
+        rail_layout.setContentsMargins(6, 6, 6, 8)
         rail_layout.setSpacing(6)
 
         self._rail_top_layout = QVBoxLayout()
@@ -315,7 +315,7 @@ class MainDockWindow(WieldFramelessChrome):
 
         self._rail_divider = QFrame(self._activity_rail)
         self._rail_divider.setObjectName("WieldRailDivider")
-        self._rail_divider.setFixedSize(28, 1)
+        self._rail_divider.setFixedSize(24, 1)
         self._rail_divider.setVisible(False)
         rail_layout.addWidget(self._rail_divider, 0, Qt.AlignmentFlag.AlignHCenter)
 
@@ -335,13 +335,14 @@ class MainDockWindow(WieldFramelessChrome):
         self._splitter.setObjectName("WieldMainSplitter")
         self._splitter.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._splitter.setOpaqueResize(True)
-        self._splitter.setHandleWidth(1)
+        self._splitter.setHandleWidth(2)
         self._splitter.setChildrenCollapsible(False)
         self._splitter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         # Region 2: Collapsible Left Sidebar
         self._left_sidebar_frame = QFrame(self._splitter)
         self._left_sidebar_frame.setObjectName("WieldLeftSidebar")
+        self._left_sidebar_frame.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._left_sidebar_frame.setMinimumWidth(180)
         self._left_sidebar_frame.setMaximumWidth(420)
         left_layout = QVBoxLayout(self._left_sidebar_frame)
@@ -361,6 +362,8 @@ class MainDockWindow(WieldFramelessChrome):
 
         self._main_panel_frame = QFrame(self._center_container)
         self._main_panel_frame.setObjectName("WieldMainPanel")
+        self._main_panel_frame.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._main_panel_frame.setProperty("leftEdgeRounded", False)
         self._main_panel_frame.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._main_panel_frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         main_layout = QVBoxLayout(self._main_panel_frame)
@@ -392,6 +395,7 @@ class MainDockWindow(WieldFramelessChrome):
         # Region 4: Collapsible Right Sidebar
         self._right_sidebar_frame = QFrame(self._splitter)
         self._right_sidebar_frame.setObjectName("WieldRightSidebar")
+        self._right_sidebar_frame.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._right_sidebar_frame.setMinimumWidth(240)
         self._right_sidebar_frame.setMaximumWidth(520)
         right_layout = QVBoxLayout(self._right_sidebar_frame)
@@ -480,7 +484,7 @@ class MainDockWindow(WieldFramelessChrome):
 
     def _refresh_chrome_icons(self) -> None:
         tokens = self._theme.tokens
-        brand_icon = make_tinted_icon("wield_brand", tokens.text_primary)
+        brand_icon = make_tinted_icon("wield_brand", tokens.accent_primary)
         self._brand_icon_label.setPixmap(brand_icon.pixmap(QSize(18, 18)))
 
         text_resolver = make_theme_icon_resolver(self._theme, normal_attr="text_primary", active_attr="text_primary")
@@ -764,6 +768,9 @@ class MainDockWindow(WieldFramelessChrome):
         self._left_sidebar_frame.setVisible(show_left)
         self._right_sidebar_frame.setVisible(show_right)
         self._bottom_bar_frame.setVisible(show_bottom)
+        if bool(self._main_panel_frame.property("leftEdgeRounded")) != (not show_left):
+            self._main_panel_frame.setProperty("leftEdgeRounded", not show_left)
+            repolish_widget(self._main_panel_frame)
 
         if show_left or show_right:
             total_w = max(self._splitter.width(), self.width() - ACTIVITY_RAIL_WIDTH)

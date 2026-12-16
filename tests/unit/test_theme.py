@@ -89,50 +89,63 @@ def test_color_tokens_cover_every_required_doc_token_in_light_and_dark() -> None
         for key in REQUIRED_SEMANTIC_TOKEN_KEYS:
             assert key in mapping and mapping[key], f"Missing semantic token {key!r}"
 
-    # Verify exact calm neutral-first docs/ui.md#tokens values
-    assert light_solid.surface_backdrop == "#F5F5F6"
+    # Verify exact Airy Porcelain (Light) & Luminous Obsidian Slate (Dark) docs/ui.md#tokens values
+    assert light_solid.surface_backdrop == "#F1F5FA"
     assert light_mica.surface_backdrop == "transparent"
-    assert light_solid.surface_rail == "#F5F5F6"
-    assert light_solid.surface_sidebar == "#FAFAFB"
+    assert light_solid.surface_rail == "#F1F5FA"
+    assert light_solid.surface_sidebar == "#F7F9FC"
     assert light_solid.surface_canvas == "#FFFFFF"
     assert light_solid.surface_elevated == "#FFFFFF"
-    assert light_solid.surface_subtle == "rgba(0, 0, 0, 0.035)"
-    assert light_solid.surface_hover == "rgba(0, 0, 0, 0.045)"
-    assert light_solid.surface_selected == "rgba(0, 0, 0, 0.075)"
-    assert light_solid.text_primary == "#1A1A1A"
-    assert light_solid.text_secondary == "#5C5C5C"
-    assert light_solid.text_muted == "#767676"
-    assert light_solid.border_hairline == "rgba(0, 0, 0, 0.06)"
-    assert light_solid.border_hairline_solid == "#EBEBEF"
-    assert light_solid.border_strong_solid == "#D6D6DE"
-    assert light_solid.status_ok == "#107C10"
-    assert light_solid.status_warn == "#9D5D00"
-    assert light_solid.status_err == "#B35656"
-    assert light_solid.status_err_muted == "#B35656"
+    assert light_solid.surface_card == "#FFFFFF"
+    assert light_solid.surface_input == "#F1F5F9"
+    assert light_solid.surface_control == "#FFFFFF"
+    assert light_solid.surface_subtle == "rgba(15, 23, 42, 0.035)"
+    assert light_solid.surface_hover == "rgba(15, 23, 42, 0.055)"
+    assert light_solid.surface_selected == "rgba(15, 23, 42, 0.085)"
+    assert light_solid.text_primary == "#0F172A"
+    assert light_solid.text_secondary == "#475569"
+    assert light_solid.text_muted == "#64748B"
+    assert light_solid.border_hairline == "rgba(15, 23, 42, 0.07)"
+    assert light_solid.border_hairline_solid == "#E6ECF4"
+    assert light_solid.border_strong_solid == "#CBD5E1"
+    assert light_solid.accent_soft == "#EFF6FF"
+    assert light_solid.accent_soft_hover == "#DBEAFE"
+    assert light_solid.accent_cta_bg == "#2563EB"
+    assert light_solid.accent_cta_text == "#FFFFFF"
+    assert light_solid.status_ok == "#047857"
+    assert light_solid.status_warn == "#B45309"
+    assert light_solid.status_err == "#DC2626"
+    assert light_solid.status_err_muted == "#DC2626"
     assert light_solid.status_offline_lock == "#0F766E"
-    assert light_solid.close_hover_bg == "#C94A4A"
+    assert light_solid.close_hover_bg == "#DC2626"
 
-    assert dark_solid.surface_backdrop == "#141416"
+    assert dark_solid.surface_backdrop == "#0D1017"
     assert dark_mica.surface_backdrop == "transparent"
-    assert dark_solid.surface_rail == "#161618"
-    assert dark_solid.surface_sidebar == "#1B1B1E"
-    assert dark_solid.surface_canvas == "#141416"
-    assert dark_solid.surface_elevated == "#222226"
+    assert dark_solid.surface_rail == "#0D1017"
+    assert dark_solid.surface_sidebar == "#11151E"
+    assert dark_solid.surface_canvas == "#151A24"
+    assert dark_solid.surface_elevated == "#1C222E"
+    assert dark_solid.surface_card == "#1C222E"
+    assert dark_solid.surface_input == "#222938"
+    assert dark_solid.surface_control == "#222938"
     assert dark_solid.surface_subtle == "rgba(255, 255, 255, 0.04)"
-    assert dark_solid.surface_hover == "rgba(255, 255, 255, 0.06)"
-    assert dark_solid.surface_selected == "rgba(255, 255, 255, 0.10)"
-    assert dark_solid.text_primary == "#F3F3F3"
-    assert dark_solid.text_secondary == "#A1A1AA"
-    assert dark_solid.text_muted == "#82828E"
-    assert dark_solid.border_hairline == "rgba(255, 255, 255, 0.06)"
-    assert dark_solid.border_hairline_solid == "#252529"
-    assert dark_solid.border_strong_solid == "#3A3A40"
-    assert dark_solid.status_ok == "#6CCB5F"
-    assert dark_solid.status_warn == "#E5B84B"
-    assert dark_solid.status_err == "#D48A8A"
-    assert dark_solid.status_err_muted == "#D48A8A"
+    assert dark_solid.surface_hover == "rgba(255, 255, 255, 0.07)"
+    assert dark_solid.surface_selected == "rgba(255, 255, 255, 0.11)"
+    assert dark_solid.text_primary == "#F1F5F9"
+    assert dark_solid.text_secondary == "#94A3B8"
+    assert dark_solid.text_muted == "#8290A5"
+    assert dark_solid.border_hairline == "rgba(255, 255, 255, 0.07)"
+    assert dark_solid.border_hairline_solid == "#232A38"
+    assert dark_solid.border_strong_solid == "#333D52"
+    assert dark_solid.accent_soft == "rgba(59, 130, 246, 0.16)"
+    assert dark_solid.accent_cta_bg == "#2563EB"
+    assert dark_solid.accent_cta_text == "#FFFFFF"
+    assert dark_solid.status_ok == "#34D399"
+    assert dark_solid.status_warn == "#FBBF24"
+    assert dark_solid.status_err == "#F87171"
+    assert dark_solid.status_err_muted == "#F87171"
     assert dark_solid.status_offline_lock == "#2DD4BF"
-    assert dark_solid.close_hover_bg == "#C94A4A"
+    assert dark_solid.close_hover_bg == "#DC2626"
 
     # High contrast solid hairlines stay sharp opaque monochrome
     light_hc = build_color_tokens("light", high_contrast=True)
@@ -158,20 +171,33 @@ def test_text_and_calibrated_accent_meet_wcag_aa_and_aaa_targets() -> None:
     light = build_color_tokens("light")
     dark = build_color_tokens("dark")
 
-    # docs/ui.md#tokens: primary text >= 7:1, secondary text >= 4.5:1
-    assert contrast_ratio(light.text_primary, "#FFFFFF") >= 7.0
-    assert contrast_ratio(light.text_secondary, "#FFFFFF") >= 4.5
-    assert contrast_ratio(dark.text_primary, "#141416") >= 7.0
-    assert contrast_ratio(dark.text_secondary, "#141416") >= 4.5
-    assert contrast_ratio(light.status_err, "#FFFFFF") >= 4.5
-    assert contrast_ratio(dark.status_err, "#141416") >= 4.5
+    # docs/ui.md#tokens: primary text >= 7:1, secondary & muted & semantic statuses >= 4.5:1
+    assert contrast_ratio(light.text_primary, light.surface_canvas) >= 7.0
+    assert contrast_ratio(light.text_secondary, light.surface_canvas) >= 4.5
+    assert contrast_ratio(light.text_muted, light.surface_canvas) >= 4.5
+    assert contrast_ratio(dark.text_primary, dark.surface_canvas) >= 7.0
+    assert contrast_ratio(dark.text_primary, dark.surface_card) >= 7.0
+    assert contrast_ratio(dark.text_secondary, dark.surface_canvas) >= 4.5
+    assert contrast_ratio(dark.text_secondary, dark.surface_card) >= 4.5
+    assert contrast_ratio(dark.text_muted, dark.surface_card) >= 4.5
+    assert contrast_ratio(light.status_ok, light.surface_canvas) >= 4.5
+    assert contrast_ratio(light.status_warn, light.surface_canvas) >= 4.5
+    assert contrast_ratio(light.status_err, light.surface_canvas) >= 4.5
+    assert contrast_ratio(dark.status_ok, dark.surface_card) >= 4.5
+    assert contrast_ratio(dark.status_warn, dark.surface_card) >= 4.5
+    assert contrast_ratio(dark.status_err, dark.surface_card) >= 4.5
+    assert contrast_ratio(light.accent_cta_text, light.accent_cta_bg) >= 4.5
+    assert contrast_ratio(dark.accent_cta_text, dark.accent_cta_bg) >= 4.5
+    assert contrast_ratio(light.accent_primary, light.accent_soft) >= 4.5
 
     # Extreme Windows DWM accents are tempered and calibrated to >= 4.5:1 in both Light & Dark
     for sample in ("#0078D4", "#FFFF99", "#0D1117", "#E81123", "#107C10", "#FFB900"):
         cal_light = calibrate_accent_for_wcag_aa(temper_system_accent(sample, dark=False), dark=False)
         cal_dark = calibrate_accent_for_wcag_aa(temper_system_accent(sample, dark=True), dark=True)
-        assert contrast_ratio(cal_light, "#FFFFFF") >= 4.5
-        assert contrast_ratio(cal_dark, "#141416") >= 4.5
+        assert contrast_ratio(cal_light, light.surface_canvas) >= 4.5
+        assert contrast_ratio(cal_dark, dark.surface_card) >= 4.5
+        custom_dark = build_color_tokens("dark", accent_hex=sample)
+        assert contrast_ratio(custom_dark.accent_cta_text, custom_dark.accent_cta_bg) >= 4.5
 
     # Screaming crimson (#E81123) gets its chroma gently clamped when tempered
     tempered_red = temper_system_accent("#E81123", dark=False)
@@ -179,9 +205,9 @@ def test_text_and_calibrated_accent_meet_wcag_aa_and_aaa_targets() -> None:
     _, _, sat = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
     assert sat <= 0.48, f"Expected tempered red saturation <= 0.48, got {sat:.2f}"
 
-    # Calm low-saturation slate-cobalt defaults when no system accent exists
-    assert light.accent_primary == DEFAULT_ACCENT_LIGHT == "#3B66B8"
-    assert dark.accent_primary == DEFAULT_ACCENT_DARK == "#6B92DC"
+    # Modern cobalt defaults when no system accent exists
+    assert light.accent_primary == DEFAULT_ACCENT_LIGHT == "#2563EB"
+    assert dark.accent_primary == DEFAULT_ACCENT_DARK == "#60A5FA"
     assert parse_dwm_accent_abgr(0xFFD47800) == "#0078D4"
 
 
@@ -199,10 +225,21 @@ def test_compiled_qss_contains_semantic_tokens_and_privacy_lock_rules() -> None:
         assert tokens.status_offline_lock in qss
         assert tokens.status_err_hover_bg in qss
         assert tokens.accent_primary in qss
+        assert tokens.accent_soft in qss
+        assert tokens.accent_cta_bg in qss
         assert tokens.border_hairline_solid in qss
         assert tokens.border_strong_solid in qss
         assert "QSplitter#WieldMainSplitter" in qss
         assert "#WieldDangerButton" in qss
+        assert 'btnVariant="primary"' in qss
+        assert 'btnVariant="secondary"' in qss
+        assert 'btnVariant="tonal"' in qss
+        assert 'btnVariant="ghost"' in qss
+        assert 'btnVariant="danger"' in qss
+        assert 'btnVariant="danger-ghost"' in qss
+        assert 'wieldControl="true"' in qss
+        assert "#WieldInfoTip" in qss
+        assert "QWidget *" not in qss
         assert 'privacyLock="true"' in qss
         assert "Segoe UI Variable Text" in qss
         assert "Cascadia Code" in qss
@@ -349,13 +386,13 @@ def test_wield_theme_switches_modes_and_reads_system_accent(qapp, monkeypatch: p
     assert theme.resolved_theme == "dark"
     assert theme.is_dark is True
     assert contrast_ratio(theme.tokens.accent_primary, "#202020") >= 4.5
-    assert theme.tokens.text_primary == "#F3F3F3"
+    assert theme.tokens.text_primary == "#F1F5F9"
     assert qapp.styleSheet() == qss_dark
 
     resolved = theme.set_mode("light", app=qapp)
     assert resolved == "light"
     assert theme.is_dark is False
-    assert theme.tokens.text_primary == "#1A1A1A"
+    assert theme.tokens.text_primary == "#0F172A"
     assert observed[-1] == "light"
     if hints is not None and hasattr(hints, "setColorScheme"):
         assert Qt.ColorScheme.Light in recorded_schemes
@@ -443,6 +480,8 @@ def test_tinted_svg_icon_engine_renders_all_required_icons_and_caches_by_dpr(qap
         "pin",
         "server",
         "chevron_up",
+        "info",
+        "more_horizontal",
     )
     for icon_name in (*REQUIRED_ICON_NAMES, *expected_new_icons):
         assert icon_name in BUILTIN_ICON_PATHS
@@ -544,3 +583,96 @@ def test_apply_to_application_skips_redundant_set_style_and_qss_reapply(qapp, mo
         win10_theme.apply_to_application(qapp)
         assert len(set_style_calls) == 1
         assert str(set_style_calls[0]).lower() == "fusion"
+
+
+@pytest.mark.gui
+def test_crafted_controls_and_button_variants_render_across_theme_switches(qapp) -> None:
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    from wield.ui_kit.theme import WieldTheme
+    from wield.ui_kit.widgets import (
+        WieldActivityRailButton,
+        WieldCheckBox,
+        WieldComboBox,
+        WieldDoubleSpinBox,
+        WieldInfoTip,
+        WieldSpinBox,
+        apply_button_variant,
+        make_action_button,
+        make_info_tip_button,
+    )
+
+    theme = WieldTheme(mode="light", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    theme.apply_to_application(qapp)
+
+    host = QWidget()
+    layout = QVBoxLayout(host)
+
+    primary_btn = make_action_button("保存设置", variant="primary", icon_name="check", theme=theme, parent=host)
+    secondary_btn = make_action_button("测试连通", variant="secondary", parent=host)
+    tonal_btn = make_action_button(
+        "润色翻译", variant="tonal", size="sm", icon_name="sparkles", theme=theme, parent=host
+    )
+    ghost_btn = make_action_button("刷新", variant="ghost", size="sm", icon_name="refresh", theme=theme, parent=host)
+    danger_btn = make_action_button(
+        "清除密钥", variant="danger-ghost", size="sm", icon_name="trash", theme=theme, parent=host
+    )
+    info_tip = make_info_tip_button("纯离线锁开启时仅允许回环流量。", theme=theme, parent=host)
+    combo = WieldComboBox(theme=theme, parent=host)
+    combo.addItems(["选项一", "选项二"])
+    spin = WieldSpinBox(theme=theme, parent=host)
+    spin.setRange(0, 100)
+    spin.setValue(20)
+    dspin = WieldDoubleSpinBox(theme=theme, parent=host)
+    dspin.setRange(0.0, 2.0)
+    dspin.setValue(0.6)
+    chk_on = WieldCheckBox("启用流式输出", theme=theme, parent=host)
+    chk_on.setChecked(True)
+    chk_off = WieldCheckBox("禁用项", theme=theme, parent=host)
+    chk_off.setChecked(False)
+    rail_btn = WieldActivityRailButton("ai_workbench", "ai_workbench", theme=theme, title="大模型工作台", parent=host)
+    rail_btn.setChecked(True)
+
+    for w in (
+        primary_btn,
+        secondary_btn,
+        tonal_btn,
+        ghost_btn,
+        danger_btn,
+        info_tip,
+        combo,
+        spin,
+        dspin,
+        chk_on,
+        chk_off,
+        rail_btn,
+    ):
+        layout.addWidget(w)
+
+    assert primary_btn.property("btnVariant") == "primary"
+    assert tonal_btn.property("btnVariant") == "tonal"
+    assert tonal_btn.property("btnSize") == "sm"
+    assert isinstance(info_tip, WieldInfoTip)
+    assert info_tip.width() == 22 and info_tip.height() == 22
+    assert combo.property("wieldControl") is True
+    assert spin.property("wieldControl") is True
+    assert dspin.property("wieldControl") is True
+    assert chk_on.property("wieldControl") is True
+
+    apply_button_variant(secondary_btn, "tonal", size="lg")
+    assert secondary_btn.property("btnVariant") == "tonal"
+    assert secondary_btn.property("btnSize") == "lg"
+
+    host.resize(320, 480)
+    host.show()
+    qapp.processEvents()
+    pm_light = host.grab()
+    assert not pm_light.isNull() and pm_light.width() > 0
+
+    theme.set_mode("dark", app=qapp)
+    qapp.processEvents()
+    pm_dark = host.grab()
+    assert not pm_dark.isNull() and pm_dark.width() > 0
+
+    host.close()
+    host.deleteLater()
