@@ -40,6 +40,7 @@ from wield.tools.subtitle_studio.controller import (
     reveal_path_in_file_manager,
 )
 from wield.ui_kit.theme import WieldTheme
+from wield.ui_kit.widgets import apply_button_variant, make_info_tip_button
 
 _KEY_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 _EXISTS_ROLE = int(Qt.ItemDataRole.UserRole) + 2
@@ -58,34 +59,37 @@ QDialog#SubtitleCacheManagerDialog {{
 }}
 
 QFrame#CacheInfoCard {{
-    background-color: {t.surface_subtle};
+    background-color: {t.surface_card};
     border: {hc_border};
-    border-radius: 8px;
+    border-radius: 12px;
 }}
 
 QLabel#CacheDialogTitle {{
     color: {t.text_primary};
     font-size: 15px;
     font-weight: 600;
+    background: transparent;
 }}
 
 QLabel#CacheMutedText {{
     color: {t.text_muted};
     font-size: 12px;
+    background: transparent;
 }}
 
 QLabel#CachePathText {{
     color: {t.text_secondary};
     font-family: "Cascadia Code", "Consolas", monospace;
     font-size: 11px;
+    background: transparent;
 }}
 
 QPushButton#CacheFilterChip {{
     background-color: transparent;
     color: {t.text_secondary};
     border: none;
-    border-radius: 6px;
-    padding: 4px 10px;
+    border-radius: 8px;
+    padding: 5px 11px;
     font-size: 12px;
     font-weight: 500;
 }}
@@ -96,71 +100,50 @@ QPushButton#CacheFilterChip:hover {{
 }}
 
 QPushButton#CacheFilterChip:checked {{
-    background-color: {t.surface_selected};
-    color: {t.text_primary};
+    background-color: {t.accent_soft};
+    color: {t.accent_primary};
     font-weight: 600;
-}}
-
-QPushButton#CacheActionButton {{
-    background-color: {t.surface_subtle};
-    color: {t.text_primary};
-    border: {hc_border};
-    border-radius: 6px;
-    padding: 5px 12px;
-    font-size: 12px;
-}}
-
-QPushButton#CacheActionButton:hover {{
-    background-color: {t.surface_hover};
-}}
-
-QPushButton#CacheActionButton:disabled {{
-    color: {t.text_muted};
-}}
-
-QPushButton#CacheDangerButton {{
-    background-color: {t.surface_subtle};
-    color: {t.status_err};
-    border: {hc_border};
-    border-radius: 6px;
-    padding: 5px 12px;
-    font-size: 12px;
-    font-weight: 600;
-}}
-
-QPushButton#CacheDangerButton:hover {{
-    background-color: {t.surface_hover};
-}}
-
-QPushButton#CacheDangerButton:disabled {{
-    color: {t.text_muted};
 }}
 
 QLineEdit#CacheSearchInput {{
-    background-color: {t.surface_subtle};
+    background-color: {t.surface_input};
     color: {t.text_primary};
-    border: {hc_border};
-    border-radius: 6px;
-    padding: 4px 10px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 5px 10px;
     font-size: 12px;
 }}
 
+QLineEdit#CacheSearchInput:hover {{
+    background-color: {t.surface_input_hover};
+}}
+
+QLineEdit#CacheSearchInput:focus {{
+    background-color: {t.surface_input_focus};
+    border: 2px solid {t.accent_primary};
+    padding: 4px 9px;
+}}
+
 QListWidget#CacheEntryList {{
-    background-color: {t.surface_elevated};
+    background-color: {t.surface_card};
     color: {t.text_primary};
     border: {hc_border};
-    border-radius: 8px;
-    padding: 4px;
+    border-radius: 10px;
+    padding: 6px;
     outline: none;
 }}
 
 QListWidget#CacheEntryList::item {{
-    padding: 6px 8px;
-    border-radius: 6px;
+    padding: 8px 10px;
+    border-radius: 8px;
+}}
+
+QListWidget#CacheEntryList::item:hover {{
+    background-color: {t.surface_hover};
 }}
 
 QListWidget#CacheEntryList::item:selected {{
-    background-color: {t.surface_selected};
+    background-color: {t.accent_soft};
     color: {t.text_primary};
 }}
 """
@@ -202,24 +185,33 @@ class SubtitleCacheManagerDialog(QDialog):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(6)
         title = QLabel("字幕缓存与失效记录管理", self)
         title.setObjectName("CacheDialogTitle")
-        subtitle = QLabel(
+        title_row.addWidget(title)
+        cache_tip = make_info_tip_button(
             "所有已识别的字幕与全文检索索引均集中保存在本地 SQLite 数据库（workspace.db）中；"
-            "源视频在外部删除后，可在此定位、导出 SRT、清理失效记录并压缩回收空间。",
-            self,
+            "源视频在外部删除后，可在此定位、导出 SRT、清理失效记录并执行 VACUUM 压缩回收空间。",
+            theme=self._theme,
+            accessible_name="字幕缓存存储说明",
+            parent=self,
         )
+        title_row.addWidget(cache_tip)
+        title_row.addStretch(1)
+        layout.addLayout(title_row)
+
+        subtitle = QLabel("管理本地字幕库与缺失源文件记录，支持导出备份及一键回收空间。", self)
         subtitle.setObjectName("CacheMutedText")
-        subtitle.setWordWrap(True)
-        layout.addWidget(title)
         layout.addWidget(subtitle)
 
         # Storage location summary card
         card = QFrame(self)
         card.setObjectName("CacheInfoCard")
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(12, 10, 12, 10)
-        card_layout.setSpacing(6)
+        card_layout.setContentsMargins(14, 12, 14, 12)
+        card_layout.setSpacing(8)
 
         db_row = QHBoxLayout()
         db_row.setContentsMargins(0, 0, 0, 0)
@@ -229,11 +221,11 @@ class SubtitleCacheManagerDialog(QDialog):
         self._db_path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._open_db_dir_btn = QPushButton("打开所在文件夹", card)
         self._open_db_dir_btn.setObjectName("CacheActionButton")
-        self._open_db_dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        apply_button_variant(self._open_db_dir_btn, "secondary", size="sm")
         self._open_db_dir_btn.setToolTip("在资源管理器中打开目录并定位选中 workspace.db")
         self._compact_btn = QPushButton("压缩数据库释放空间", card)
         self._compact_btn.setObjectName("CacheActionButton")
-        self._compact_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        apply_button_variant(self._compact_btn, "secondary", size="sm")
         db_row.addWidget(self._db_path_label, 1)
         db_row.addWidget(self._open_db_dir_btn)
         db_row.addWidget(self._compact_btn)
@@ -247,7 +239,7 @@ class SubtitleCacheManagerDialog(QDialog):
         self._cache_dir_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._clear_temp_btn = QPushButton("清空临时缓存", card)
         self._clear_temp_btn.setObjectName("CacheActionButton")
-        self._clear_temp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        apply_button_variant(self._clear_temp_btn, "ghost", size="sm")
         cache_row.addWidget(self._cache_dir_label, 1)
         cache_row.addWidget(self._clear_temp_btn)
         card_layout.addLayout(cache_row)
@@ -305,21 +297,21 @@ class SubtitleCacheManagerDialog(QDialog):
 
         self._export_btn = QPushButton("导出选中 SRT", self)
         self._export_btn.setObjectName("CacheActionButton")
-        self._export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        apply_button_variant(self._export_btn, "secondary", size="sm")
         self._export_btn.setEnabled(False)
 
         self._delete_selected_btn = QPushButton("删除选中缓存", self)
         self._delete_selected_btn.setObjectName("CacheDangerButton")
-        self._delete_selected_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        apply_button_variant(self._delete_selected_btn, "danger-ghost", size="sm")
         self._delete_selected_btn.setEnabled(False)
 
         self._purge_missing_btn = QPushButton("一键清理全部缺失源记录", self)
         self._purge_missing_btn.setObjectName("CacheDangerButton")
-        self._purge_missing_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        apply_button_variant(self._purge_missing_btn, "danger", size="sm")
 
         self._close_btn = QPushButton("关闭", self)
         self._close_btn.setObjectName("CacheActionButton")
-        self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        apply_button_variant(self._close_btn, "ghost", size="sm")
 
         btn_row.addWidget(self._export_btn)
         btn_row.addWidget(self._delete_selected_btn)

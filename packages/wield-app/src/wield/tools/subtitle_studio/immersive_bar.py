@@ -21,7 +21,7 @@ from __future__ import annotations
 import contextlib
 import os
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QEnterEvent,
@@ -31,7 +31,9 @@ from PySide6.QtGui import (
     QLinearGradient,
     QMouseEvent,
     QPainter,
+    QPainterPath,
     QPaintEvent,
+    QPen,
     QResizeEvent,
     QShowEvent,
 )
@@ -70,6 +72,14 @@ def _use_floating_tool_overlay() -> bool:
 
 def _compile_immersive_bar_qss(theme: WieldTheme) -> str:
     accent = theme.tokens.accent_primary
+    accent_qc = parse_theme_color(accent)
+    if accent_qc.isValid():
+        r, g, b = accent_qc.red(), accent_qc.green(), accent_qc.blue()
+        accent_glass = f"rgba({r}, {g}, {b}, 0.30)"
+        accent_glass_hover = f"rgba({r}, {g}, {b}, 0.42)"
+    else:
+        accent_glass = "rgba(96, 165, 250, 0.30)"
+        accent_glass_hover = "rgba(96, 165, 250, 0.42)"
     return f"""
 QWidget#SubtitleImmersiveBar {{
     background: transparent;
@@ -81,8 +91,8 @@ QPushButton#ImmersiveSubtitleToggle {{
     background: transparent;
     color: rgba(255, 255, 255, 0.92);
     border: none;
-    border-radius: 6px;
-    padding: 4px 5px;
+    border-radius: 7px;
+    padding: 4px 6px;
     font-size: 12px;
     font-weight: 500;
 }}
@@ -101,9 +111,13 @@ QPushButton#ImmersiveSubtitleToggle:pressed {{
 }}
 
 QPushButton#ImmersiveSubtitleToggle:checked {{
-    background-color: rgba(255, 255, 255, 0.18);
+    background-color: {accent_glass};
     color: rgba(255, 255, 255, 1.0);
     font-weight: 600;
+}}
+
+QPushButton#ImmersiveSubtitleToggle:checked:hover {{
+    background-color: {accent_glass_hover};
 }}
 
 QPushButton#ImmersiveIconButton:focus,
@@ -119,21 +133,21 @@ QLabel#ImmersiveTimeLabel {{
     font-weight: 500;
     color: rgba(255, 255, 255, 0.92);
     background: transparent;
-    padding: 0px 2px;
+    padding: 0px 3px;
 }}
 
 QComboBox#ImmersiveSpeedCombo {{
-    background: transparent;
+    background-color: rgba(255, 255, 255, 0.08);
     color: rgba(255, 255, 255, 0.92);
     border: none;
-    border-radius: 6px;
-    padding: 4px 5px;
+    border-radius: 7px;
+    padding: 4px 16px 4px 7px;
     font-size: 12px;
     font-weight: 500;
 }}
 
 QComboBox#ImmersiveSpeedCombo:hover {{
-    background-color: rgba(255, 255, 255, 0.16);
+    background-color: rgba(255, 255, 255, 0.18);
     color: rgba(255, 255, 255, 1.0);
 }}
 
@@ -144,28 +158,36 @@ QComboBox#ImmersiveSpeedCombo:focus {{
 
 QComboBox#ImmersiveSpeedCombo::drop-down {{
     border: none;
-    width: 12px;
+    background: transparent;
+    width: 14px;
+}}
+
+QComboBox#ImmersiveSpeedCombo::down-arrow {{
+    image: none;
+    width: 0px;
+    height: 0px;
 }}
 
 QComboBox#ImmersiveSpeedCombo QAbstractItemView {{
-    background-color: rgba(24, 26, 32, 0.96);
-    color: rgba(245, 245, 248, 0.96);
+    background-color: rgba(21, 26, 36, 0.96);
+    color: rgba(241, 245, 249, 0.96);
     border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 8px;
+    border-radius: 10px;
     selection-background-color: {accent};
     selection-color: rgba(255, 255, 255, 1.0);
     padding: 4px;
+    outline: none;
 }}
 
 QSlider#ImmersiveVolumeSlider::groove:horizontal {{
-    height: 3px;
-    background-color: rgba(255, 255, 255, 0.28);
-    border-radius: 1.5px;
+    height: 4px;
+    background-color: rgba(255, 255, 255, 0.24);
+    border-radius: 2px;
 }}
 
 QSlider#ImmersiveVolumeSlider::sub-page:horizontal {{
     background-color: {accent};
-    border-radius: 1.5px;
+    border-radius: 2px;
 }}
 
 QSlider#ImmersiveVolumeSlider::handle:horizontal {{
@@ -173,10 +195,30 @@ QSlider#ImmersiveVolumeSlider::handle:horizontal {{
     border: none;
     width: 10px;
     height: 10px;
-    margin: -3.5px 0;
+    margin: -3px 0;
     border-radius: 5px;
 }}
 """
+
+
+class _ImmersiveSpeedCombo(QComboBox):
+    """Dark-scrim speed selector painting a crisp translucent white downward chevron."""
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(255, 255, 255, 200), 1.4)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        cx = float(self.width() - 9)
+        cy = float(self.height()) / 2.0
+        path = QPainterPath(QPointF(cx - 3.0, cy - 1.4))
+        path.lineTo(QPointF(cx, cy + 1.8))
+        path.lineTo(QPointF(cx + 3.0, cy - 1.4))
+        painter.drawPath(path)
+        painter.end()
 
 
 class _ImmersiveSeekBar(QSlider):
@@ -534,9 +576,10 @@ class BilibiliImmersiveBar(QWidget):
         self._subtitle_toggle_btn.setToolTip("开启或关闭视频画面上的国标实时字幕显示")
         row.addWidget(self._subtitle_toggle_btn, 0)
 
-        self._speed_combo = QComboBox(self)
+        self._speed_combo = _ImmersiveSpeedCombo(self)
         self._speed_combo.setObjectName("ImmersiveSpeedCombo")
-        self._speed_combo.setFixedSize(56, 32)
+        self._speed_combo.setFixedSize(58, 32)
+        self._speed_combo.setCursor(Qt.CursorShape.PointingHandCursor)
         self._speed_combo.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._speed_combo.setAccessibleName("播放倍速")
         self._speed_combo.setToolTip("切换视频播放倍速 ([ / ])")
@@ -992,11 +1035,22 @@ class BilibiliImmersiveBar(QWidget):
         del event
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        grad = QLinearGradient(0.0, 0.0, 0.0, float(self.height()))
+        w = float(self.width())
+        h = float(self.height())
+        r = min(12.0, w / 2.0, h / 2.0)
+        clip_path = QPainterPath()
+        clip_path.moveTo(0.0, 0.0)
+        clip_path.lineTo(w, 0.0)
+        clip_path.lineTo(w, h - r)
+        clip_path.quadTo(w, h, w - r, h)
+        clip_path.lineTo(r, h)
+        clip_path.quadTo(0.0, h, 0.0, h - r)
+        clip_path.closeSubpath()
+        grad = QLinearGradient(0.0, 0.0, 0.0, h)
         grad.setColorAt(0.0, QColor(0, 0, 0, 0))
-        grad.setColorAt(0.32, QColor(10, 12, 16, 138))
-        grad.setColorAt(1.0, QColor(10, 12, 16, 224))
-        painter.fillRect(self.rect(), grad)
+        grad.setColorAt(0.32, QColor(12, 16, 24, 138))
+        grad.setColorAt(1.0, QColor(12, 16, 24, 224))
+        painter.fillPath(clip_path, grad)
         painter.end()
 
     # ------------------------------------------------------------------

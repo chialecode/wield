@@ -68,7 +68,7 @@ from wield.tools.subtitle_studio.gb_subtitle import (
 from wield.tools.subtitle_studio.immersive_bar import BilibiliImmersiveBar
 from wield.ui_kit.icons import make_tinted_icon
 from wield.ui_kit.theme import WieldTheme
-from wield.ui_kit.widgets import WieldCard, repolish_widget
+from wield.ui_kit.widgets import WieldCard, apply_button_variant, make_info_tip_button, repolish_widget
 
 VIDEO_OVERLAY_TITLE_RGBA = "rgba(243, 243, 243, 0.96)"
 VIDEO_OVERLAY_META_RGBA = "rgba(200, 200, 200, 0.88)"
@@ -649,13 +649,13 @@ class SubtitlePlayerPanel(QWidget):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 12)
-        layout.setSpacing(8)
+        layout.setContentsMargins(16, 12, 16, 14)
+        layout.setSpacing(10)
 
-        # ---- Top Media Info Bar (borderless quiet header) ----
+        # ---- Top Media Info Bar (airy borderless strip with crisp metadata & status pills) ----
         self._info_bar = QFrame(self)
         self._info_bar.setObjectName("SubtitleMediaInfoBar")
-        self._info_bar.setFixedHeight(32)
+        self._info_bar.setFixedHeight(36)
         info_layout = QHBoxLayout(self._info_bar)
         info_layout.setContentsMargins(4, 0, 4, 0)
         info_layout.setSpacing(10)
@@ -666,8 +666,8 @@ class SubtitlePlayerPanel(QWidget):
         info_layout.addWidget(self._media_title, 1)
 
         self._media_meta = QLabel("待加载 · --:--", self._info_bar)
-        self._media_meta.setObjectName("WieldMonoText")
-        info_layout.addWidget(self._media_meta, 0)
+        self._media_meta.setObjectName("SubtitleMediaMetaPill")
+        info_layout.addWidget(self._media_meta, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._media_status_badge = QLabel("○ 未转写", self._info_bar)
         self._media_status_badge.setObjectName("SubtitleStatusPill")
@@ -711,14 +711,27 @@ class SubtitlePlayerPanel(QWidget):
         self._missing_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         card_layout.addWidget(self._missing_icon)
 
+        missing_title_row = QHBoxLayout()
+        missing_title_row.setContentsMargins(0, 0, 0, 0)
+        missing_title_row.setSpacing(6)
+        missing_title_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
         missing_title = QLabel("未检测到 mpv 播放引擎", missing_card)
         missing_title.setObjectName("WieldSectionTitle")
         missing_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        card_layout.addWidget(missing_title)
+        missing_title_row.addWidget(missing_title)
+
+        missing_tip = make_info_tip_button(
+            "字幕工坊通过独立隔离的 mpv.exe 子进程提供 .mp4 / .ts / .flv 硬解播放与毫秒级精准跳转。",
+            theme=self._theme,
+            accessible_name="mpv 播放引擎说明",
+            parent=missing_card,
+        )
+        missing_title_row.addWidget(missing_tip)
+        card_layout.addLayout(missing_title_row)
 
         missing_desc = QLabel(
-            "字幕工坊通过独立隔离的 mpv.exe 子进程提供 .mp4 / .ts / .flv 硬解播放与毫秒级精准跳转。\n"
-            "请前往「模型与组件中心」从官方源下载 mpv，或手动指定本机已安装的 mpv.exe 路径。",
+            "请前往「模型与组件中心」下载 mpv，或手动指定本机路径。",
             missing_card,
         )
         missing_desc.setObjectName("WieldSecondaryText")
@@ -728,8 +741,8 @@ class SubtitlePlayerPanel(QWidget):
 
         self._missing_mpv_btn = QPushButton("前往模型与组件页下载 mpv", missing_card)
         self._missing_mpv_btn.setObjectName("WieldPrimaryButton")
-        self._missing_mpv_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._missing_mpv_btn.setMinimumSize(32, 34)
+        apply_button_variant(self._missing_mpv_btn, "primary")
+        self._missing_mpv_btn.setMinimumSize(32, 36)
         self._missing_mpv_btn.setAccessibleName("前往模型与组件页下载 mpv")
         self._missing_mpv_btn.setToolTip("打开模型与组件下载管理页安装 mpv 或指定本地路径")
         self._missing_mpv_btn.clicked.connect(lambda: self.open_module_requested.emit("model_hub"))

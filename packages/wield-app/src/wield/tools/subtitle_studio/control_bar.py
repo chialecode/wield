@@ -37,7 +37,13 @@ from wield.tools.subtitle_studio.controller import (
     normalize_session_asr_prompt,
 )
 from wield.ui_kit.theme import WieldTheme
-from wield.ui_kit.widgets import WieldIconButton, repolish_widget
+from wield.ui_kit.widgets import (
+    WieldComboBox,
+    WieldIconButton,
+    apply_button_variant,
+    make_info_tip_button,
+    repolish_widget,
+)
 
 CONTROL_BAR_HEIGHT = 112
 
@@ -104,7 +110,7 @@ QLabel#SubtitleHotwordsCount {{
 QFrame#SubtitleHotwordsBanner {{
     background-color: {t.surface_subtle};
     border: none;
-    border-radius: 8px;
+    border-radius: 10px;
 }}
 QLabel#SubtitleHotwordsEngineNote {{
     font-size: 12px;
@@ -119,21 +125,25 @@ QLabel#SubtitleHotwordsEngineNote[tone="ok"] {{
     color: {t.status_ok};
 }}
 QPlainTextEdit#SubtitleHotwordsEdit {{
-    background-color: {t.surface_subtle};
+    background-color: {t.surface_input};
     color: {t.text_primary};
     border: 1px solid {t.border_hairline};
-    border-radius: 8px;
+    border-radius: 10px;
     padding: 8px 10px;
     font-size: 13px;
 }}
+QPlainTextEdit#SubtitleHotwordsEdit:hover {{
+    background-color: {t.surface_input_hover};
+    border-color: {t.border_control};
+}}
 QPlainTextEdit#SubtitleHotwordsEdit:focus {{
-    background-color: {t.surface_elevated};
+    background-color: {t.surface_input_focus};
     border: 2px solid {t.accent_primary};
 }}
 QFrame#SubtitleHotwordsGlossaryBox {{
-    background-color: {t.surface_subtle};
-    border: none;
-    border-radius: 8px;
+    background-color: {t.surface_card};
+    border: 1px solid {t.border_hairline};
+    border-radius: 10px;
 }}
 QLabel#SubtitleHotwordsSectionLabel {{
     font-size: 12px;
@@ -142,22 +152,27 @@ QLabel#SubtitleHotwordsSectionLabel {{
     background: transparent;
 }}
 QComboBox#SubtitleHotwordsCombo {{
-    background-color: {t.surface_elevated};
+    background-color: {t.surface_input};
     color: {t.text_primary};
     border: 1px solid {t.border_hairline};
-    border-radius: 7px;
-    padding: 4px 8px;
+    border-radius: 8px;
+    padding: 4px 26px 4px 10px;
     font-size: 12px;
 }}
+QComboBox#SubtitleHotwordsCombo:hover {{
+    background-color: {t.surface_input_hover};
+    border-color: {t.border_control};
+}}
 QComboBox#SubtitleHotwordsCombo:focus {{
+    background-color: {t.surface_input_focus};
     border: 2px solid {t.accent_primary};
     outline: none;
 }}
 QPushButton#SubtitleHotwordsGhostBtn {{
     background: transparent;
     color: {t.text_secondary};
-    border: none;
-    border-radius: 7px;
+    border: 1px solid transparent;
+    border-radius: 8px;
     padding: 6px 12px;
     font-size: 12px;
     font-weight: 500;
@@ -175,22 +190,26 @@ QPushButton#SubtitleHotwordsGhostBtn:focus {{
     outline: none;
 }}
 QPushButton#SubtitleHotwordsPrimaryBtn {{
-    background-color: {t.accent_primary};
-    color: {t.accent_text};
-    border: none;
-    border-radius: 7px;
-    padding: 6px 14px;
+    background-color: {t.accent_cta_bg};
+    color: {t.accent_cta_text};
+    border: 1px solid {t.accent_cta_bg};
+    border-bottom: 1px solid {t.accent_cta_border_bottom};
+    border-radius: 8px;
+    padding: 6px 15px;
     font-size: 12px;
     font-weight: 600;
 }}
 QPushButton#SubtitleHotwordsPrimaryBtn:hover {{
-    background-color: {t.accent_hover};
+    background-color: {t.accent_cta_hover};
+    border-color: {t.accent_cta_hover};
+    border-bottom-color: {t.accent_cta_border_bottom};
 }}
 QPushButton#SubtitleHotwordsPrimaryBtn:pressed {{
-    background-color: {t.accent_pressed};
+    background-color: {t.accent_cta_pressed};
+    border-color: {t.accent_cta_pressed};
 }}
 QPushButton#SubtitleHotwordsPrimaryBtn:focus {{
-    border: 2px solid {t.text_primary};
+    border: 2px solid {t.accent_primary};
     outline: none;
 }}
 """
@@ -242,15 +261,24 @@ class AsrHotwordsDialog(QDialog):
         root.setContentsMargins(20, 18, 20, 16)
         root.setSpacing(10)
 
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(6)
         title = QLabel("本次识别热词 / 绑定术语集", self)
         title.setObjectName("SubtitleHotwordsTitle")
-        root.addWidget(title)
-
-        hint = QLabel(
+        title_row.addWidget(title)
+        title_tip = make_info_tip_button(
             "可绑定术语集自动注入已启用词条，也可补充额外热词"
             f"（每行一条或用逗号分隔，总计最多 {MAX_ASR_PROMPT_CHARS} 字）。",
-            self,
+            theme=self._theme,
+            accessible_name="热词与术语集注入说明",
+            parent=self,
         )
+        title_row.addWidget(title_tip)
+        title_row.addStretch(1)
+        root.addLayout(title_row)
+
+        hint = QLabel("绑定术语集或补充专有名词热词，提交离线识别时自动合并去重。", self)
         hint.setObjectName("SubtitleHotwordsHint")
         hint.setWordWrap(True)
         root.addWidget(hint)
@@ -319,7 +347,7 @@ class AsrHotwordsDialog(QDialog):
         bind_row.setContentsMargins(0, 0, 0, 0)
         bind_row.setSpacing(6)
 
-        self._scope_combo = QComboBox(glossary_box)
+        self._scope_combo = WieldComboBox(theme=self._theme, parent=glossary_box)
         self._scope_combo.setObjectName("SubtitleHotwordsCombo")
         self._scope_combo.setMinimumHeight(32)
         self._scope_combo.setAccessibleName("术语集绑定作用范围")
@@ -335,7 +363,7 @@ class AsrHotwordsDialog(QDialog):
         self._scope_combo.currentIndexChanged.connect(self._on_scope_combo_changed)
         bind_row.addWidget(self._scope_combo, 0)
 
-        self._glossary_combo = QComboBox(glossary_box)
+        self._glossary_combo = WieldComboBox(theme=self._theme, parent=glossary_box)
         self._glossary_combo.setObjectName("SubtitleHotwordsCombo")
         self._glossary_combo.setMinimumHeight(32)
         self._glossary_combo.setAccessibleName("选择要绑定的术语集")
@@ -801,8 +829,7 @@ class SubtitleControlBar(QFrame):
     def _make_transport_btn(self, text: str, accessible_name: str, tooltip: str) -> QPushButton:
         btn = QPushButton(text, self)
         btn.setObjectName("SubtitleTransportButton")
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        apply_button_variant(btn, "ghost", size="sm")
         btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         btn.setMinimumSize(32, 32)
         btn.setAccessibleName(accessible_name)
@@ -851,6 +878,7 @@ class SubtitleControlBar(QFrame):
             tooltip="播放 / 暂停 (Space)",
             icon_size=16,
             min_hit_size=32,
+            variant="tonal",
             parent=self,
         )
         self._play_pause_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -867,12 +895,12 @@ class SubtitleControlBar(QFrame):
 
         row2.addStretch(1)
 
-        # Playback speed selector (flat borderless trigger)
-        self._speed_combo = QComboBox(self)
+        # Playback speed selector (crafted compact trigger)
+        self._speed_combo = WieldComboBox(theme=self._theme, parent=self)
         self._speed_combo.setObjectName("SubtitleFlatComboBox")
         self._speed_combo.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._speed_combo.setMinimumHeight(32)
-        self._speed_combo.setMaximumWidth(62)
+        self._speed_combo.setMaximumWidth(64)
         self._speed_combo.setAccessibleName("播放倍速")
         self._speed_combo.setToolTip("选择播放倍速 ([ 减速 / ] 加速)")
         for preset in SPEED_PRESETS:
@@ -914,7 +942,7 @@ class SubtitleControlBar(QFrame):
         row3.addWidget(self._asr_model_label, 1, Qt.AlignmentFlag.AlignVCenter)
 
         # Compact quick source-language override (`自动` / `中文` / `日语` / `英语`, >=32px hit height)
-        self._language_combo = QComboBox(self)
+        self._language_combo = WieldComboBox(theme=self._theme, parent=self)
         self._language_combo.setObjectName("SubtitleFlatComboBox")
         self._language_combo.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._language_combo.setMinimumHeight(32)
@@ -931,10 +959,9 @@ class SubtitleControlBar(QFrame):
         # Compact hotwords / glossary prompt button opening lightweight modal editor
         self._hotwords_btn = QPushButton("热词", self)
         self._hotwords_btn.setObjectName("SubtitleHotwordsButton")
+        apply_button_variant(self._hotwords_btn, "ghost", size="sm")
         self._hotwords_btn.setProperty("active", False)
         self._hotwords_btn.setProperty("promptSkipped", False)
-        self._hotwords_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._hotwords_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._hotwords_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._hotwords_btn.setMinimumHeight(32)
         self._hotwords_btn.setAccessibleName("编辑本次识别热词与术语提示")
@@ -958,8 +985,8 @@ class SubtitleControlBar(QFrame):
         # Primary CTA: Start / Cancel AI Subtitle Recognition
         self._transcribe_btn = QPushButton("开始 AI 字幕识别", self)
         self._transcribe_btn.setObjectName("SubtitlePrimaryCta")
+        apply_button_variant(self._transcribe_btn, "primary", size="sm")
         self._transcribe_btn.setProperty("transcribing", False)
-        self._transcribe_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._transcribe_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._transcribe_btn.setMinimumHeight(32)
         self._transcribe_btn.setAccessibleName("开始 AI 字幕识别")
@@ -969,8 +996,8 @@ class SubtitleControlBar(QFrame):
         # Export button menu (SRT / TXT)
         self._export_btn = _CompactToolButton("导出", self)
         self._export_btn.setObjectName("SubtitleExportButton")
+        apply_button_variant(self._export_btn, "ghost", size="sm")
         self._export_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self._export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._export_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._export_btn.setMinimumHeight(32)
         self._export_btn.setAccessibleName("导出字幕")
@@ -1152,6 +1179,11 @@ class SubtitleControlBar(QFrame):
         self._hotwords_btn.setText("热词•" if has_prompt else "热词")
         self._hotwords_btn.setProperty("active", has_prompt)
         self._hotwords_btn.setProperty("promptSkipped", is_prompt_skipped)
+        apply_button_variant(
+            self._hotwords_btn,
+            "tonal" if (has_prompt and not is_prompt_skipped) else "ghost",
+            size="sm",
+        )
 
         tip_lines: list[str] = []
         if self._bound_glossary_names:

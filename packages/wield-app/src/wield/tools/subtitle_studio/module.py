@@ -76,37 +76,62 @@ def _default_open_directory(folder: Path) -> bool:
 
 
 def compile_subtitle_studio_qss(tokens: WieldColorTokens) -> str:
-    """Compile calm, border-light Subtitle Studio QSS strictly from `WieldColorTokens`."""
+    """Compile airy, border-light Subtitle Studio QSS strictly from `WieldColorTokens`.
+
+    Defers button chrome (`primary`, `secondary`, `tonal`, `ghost`) to the global Wave 0
+    `btnVariant` / `btnSize` rules in `ui_kit/tokens.py` and supplies only studio-specific
+    layout surfaces, pills, sliders, tabs, and narrow-width compact padding overrides.
+    """
     t = tokens
     return f"""
-QLineEdit#SubtitleSearchInput,
-QComboBox#SubtitleComboBox {{
-    background-color: {t.surface_subtle};
+QLineEdit#SubtitleSearchInput {{
+    background-color: {t.surface_input};
     color: {t.text_primary};
     border: 1px solid transparent;
-    border-radius: 8px;
-    padding: 5px 10px;
+    border-radius: 9px;
+    padding: 5px 11px;
     font-size: 13px;
 }}
 
-QLineEdit#SubtitleSearchInput:hover,
-QComboBox#SubtitleComboBox:hover {{
-    background-color: {t.surface_hover};
+QLineEdit#SubtitleSearchInput:hover {{
+    background-color: {t.surface_input_hover};
 }}
 
-QLineEdit#SubtitleSearchInput:focus,
+QLineEdit#SubtitleSearchInput:focus {{
+    background-color: {t.surface_input_focus};
+    border: 2px solid {t.accent_primary};
+    padding: 4px 10px;
+}}
+
+QComboBox#SubtitleComboBox {{
+    background-color: {t.surface_input};
+    color: {t.text_primary};
+    border: 1px solid transparent;
+    border-radius: 9px;
+    padding: 4px 26px 4px 10px;
+    min-height: 22px;
+    font-size: 13px;
+}}
+
+QComboBox#SubtitleComboBox:hover {{
+    background-color: {t.surface_input_hover};
+}}
+
 QComboBox#SubtitleComboBox:focus {{
-    background-color: {t.surface_elevated};
-    border: 1px solid {t.border_strong};
+    background-color: {t.surface_input_focus};
+    border: 2px solid {t.accent_primary};
+    padding: 3px 25px 3px 9px;
 }}
 
 QComboBox#SubtitleFlatComboBox {{
-    background: transparent;
+    background-color: {t.surface_subtle};
     color: {t.text_secondary};
-    border: none;
+    border: 1px solid transparent;
     border-radius: 7px;
-    padding: 4px 6px;
+    padding: 4px 20px 4px 8px;
+    min-height: 22px;
     font-size: 12px;
+    font-weight: 500;
 }}
 
 QComboBox#SubtitleFlatComboBox:hover {{
@@ -115,31 +140,48 @@ QComboBox#SubtitleFlatComboBox:hover {{
 }}
 
 QComboBox#SubtitleFlatComboBox:focus {{
+    background-color: {t.surface_input_focus};
     border: 2px solid {t.accent_primary};
+    padding: 3px 19px 3px 7px;
 }}
 
-QComboBox#SubtitleComboBox::drop-down,
+QComboBox#SubtitleComboBox::drop-down {{
+    border: none;
+    background: transparent;
+    width: 22px;
+}}
+
 QComboBox#SubtitleFlatComboBox::drop-down {{
     border: none;
+    background: transparent;
     width: 16px;
+}}
+
+QComboBox#SubtitleComboBox::down-arrow,
+QComboBox#SubtitleFlatComboBox::down-arrow {{
+    image: none;
+    width: 0px;
+    height: 0px;
 }}
 
 QComboBox#SubtitleComboBox QAbstractItemView,
 QComboBox#SubtitleFlatComboBox QAbstractItemView {{
     background-color: {t.surface_elevated};
     color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 8px;
-    selection-background-color: {t.surface_selected};
-    selection-color: {t.text_primary};
+    border: 1px solid {t.border_control};
+    border-radius: 10px;
+    padding: 4px;
+    selection-background-color: {t.accent_soft};
+    selection-color: {t.accent_primary};
+    outline: none;
 }}
 
 QPushButton#SubtitleFilterChip {{
     background: transparent;
     color: {t.text_secondary};
     border: none;
-    border-radius: 7px;
-    padding: 3px 8px;
+    border-radius: 8px;
+    padding: 3px 9px;
     font-size: 12px;
     font-weight: 500;
 }}
@@ -150,29 +192,10 @@ QPushButton#SubtitleFilterChip:hover {{
 }}
 
 QPushButton#SubtitleFilterChip:checked {{
-    background-color: {t.surface_selected};
-    color: {t.text_primary};
+    background-color: {t.accent_soft};
+    color: {t.accent_primary};
     border: none;
     font-weight: 600;
-}}
-
-QPushButton#SubtitleGhostButton {{
-    background: transparent;
-    color: {t.text_secondary};
-    border: none;
-    border-radius: 7px;
-    padding: 5px 10px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-
-QPushButton#SubtitleGhostButton:hover {{
-    background-color: {t.surface_hover};
-    color: {t.text_primary};
-}}
-
-QPushButton#SubtitleGhostButton:disabled {{
-    color: {t.text_muted};
 }}
 
 QListView#SubtitleFileListView,
@@ -192,7 +215,7 @@ QTreeView#SubtitleFileTreeView::branch {{
 
 QFrame#SubtitleSidebarFooter {{
     background: transparent;
-    border-top: 1px solid {t.border_hairline};
+    border: none;
 }}
 
 QFrame#SubtitleMediaInfoBar {{
@@ -207,40 +230,56 @@ QLabel#SubtitleMediaTitle {{
     background: transparent;
 }}
 
+QLabel#SubtitleMediaMetaPill {{
+    font-family: {MONO_FONT_FAMILY};
+    font-size: 12px;
+    color: {t.text_secondary};
+    background-color: {t.surface_subtle};
+    border: none;
+    border-radius: 8px;
+    padding: 3px 10px;
+}}
+
 QLabel#SubtitleStatusPill {{
     font-size: 12px;
-    font-weight: 500;
-    padding: 2px 8px;
-    border-radius: 6px;
+    font-weight: 600;
+    padding: 3px 10px;
+    border-radius: 10px;
     background-color: {t.surface_subtle};
-    color: {t.text_secondary};
+    color: {t.text_muted};
     border: none;
 }}
 
 QLabel#SubtitleStatusPill[transcriptStatus="completed"] {{
+    background-color: {t.status_ok_bg};
     color: {t.status_ok};
 }}
 
 QLabel#SubtitleStatusPill[transcriptStatus="running"] {{
+    background-color: {t.accent_soft};
     color: {t.accent_primary};
-    background-color: {t.accent_subtle};
+}}
+
+QLabel#SubtitleStatusPill[transcriptStatus="queued"] {{
+    background-color: {t.status_warn_bg};
+    color: {t.status_warn};
 }}
 
 QLabel#SubtitleStatusPill[transcriptStatus="failed"] {{
+    background-color: {t.status_err_bg};
     color: {t.status_err};
-    background-color: {t.status_err_hover_bg};
 }}
 
 QFrame#SubtitleViewportFrame {{
     background-color: {t.surface_video_stage};
     border: none;
-    border-radius: 10px;
+    border-radius: 12px;
 }}
 
 QWidget#SubtitleVideoSurface {{
     background-color: {t.surface_video_stage};
     border: none;
-    border-radius: 10px;
+    border-radius: 12px;
 }}
 
 QLabel#SubtitleViewportOverlayTitle {{
@@ -257,16 +296,15 @@ QLabel#SubtitleViewportOverlayMeta {{
     background: transparent;
 }}
 
-QPushButton#SubtitleTransportButton,
-QToolButton#SubtitleExportButton,
-QPushButton#SubtitleHotwordsButton {{
-    background: transparent;
-    color: {t.text_secondary};
-    border: none;
-    border-radius: 7px;
-    padding: 4px 6px;
-    font-size: 12px;
-    font-weight: 500;
+QPushButton#SubtitleBatchButton,
+QPushButton#SubtitleGhostButton,
+QPushButton#SubtitleTransportButton {{
+    min-height: 22px;
+}}
+
+QToolButton#SubtitleExportButton {{
+    padding: 4px 7px;
+    min-height: 22px;
 }}
 
 QToolButton#SubtitleExportButton::menu-indicator {{
@@ -274,47 +312,29 @@ QToolButton#SubtitleExportButton::menu-indicator {{
     width: 0px;
 }}
 
-QPushButton#SubtitleTransportButton:hover,
-QToolButton#SubtitleExportButton:hover,
-QPushButton#SubtitleHotwordsButton:hover {{
-    background-color: {t.surface_hover};
-    color: {t.text_primary};
-}}
-
-QPushButton#SubtitleHotwordsButton[active="true"] {{
-    background-color: {t.accent_subtle};
-    color: {t.accent_primary};
-    font-weight: 600;
+QPushButton#SubtitleHotwordsButton {{
+    padding: 4px 7px;
+    min-height: 22px;
 }}
 
 QPushButton#SubtitleHotwordsButton[active="true"][promptSkipped="true"] {{
-    background-color: {t.surface_selected};
+    background-color: {t.surface_subtle};
     color: {t.text_secondary};
     font-weight: 500;
 }}
 
-QPushButton#SubtitleTransportButton:checked {{
-    background-color: {t.surface_selected};
+QPushButton#SubtitleHotwordsButton[active="true"][promptSkipped="true"]:hover {{
+    background-color: {t.surface_hover};
     color: {t.text_primary};
-    border: none;
-}}
-
-QPushButton#SubtitleTransportButton:focus,
-QToolButton#SubtitleExportButton:focus,
-QPushButton#SubtitleHotwordsButton:focus,
-QPushButton#SubtitleWarnButton:focus,
-QPushButton#SubtitleFollowButton:focus,
-QPushButton#SubtitleGhostButton:focus {{
-    border: 2px solid {t.accent_primary};
-    outline: none;
 }}
 
 QPushButton#SubtitleWarnButton {{
-    background-color: {t.surface_subtle};
+    background-color: {t.status_warn_bg};
     color: {t.status_warn};
-    border: none;
+    border: 1px solid transparent;
     border-radius: 7px;
-    padding: 4px 6px;
+    padding: 4px 7px;
+    min-height: 22px;
     font-size: 12px;
     font-weight: 600;
 }}
@@ -323,74 +343,57 @@ QPushButton#SubtitleWarnButton:hover {{
     background-color: {t.surface_hover};
 }}
 
-QLabel#SubtitleAsrModelLabel {{
-    font-size: 12px;
-    color: {t.text_muted};
-    background: transparent;
-    padding: 0px 4px;
-}}
-
-QPushButton#SubtitlePrimaryCta {{
-    background-color: {t.accent_primary};
-    color: {t.accent_text};
-    border: none;
-    border-radius: 7px;
-    padding: 4px 6px;
-    font-size: 12px;
-    font-weight: 600;
-}}
-
-QPushButton#SubtitlePrimaryCta:hover {{
-    background-color: {t.accent_hover};
-}}
-
-QPushButton#SubtitlePrimaryCta:pressed {{
-    background-color: {t.accent_pressed};
-}}
-
-QPushButton#SubtitlePrimaryCta:focus {{
-    border: 2px solid {t.text_primary};
-    outline: none;
-}}
-
-QPushButton#SubtitlePrimaryCta[transcribing="true"] {{
-    background-color: {t.surface_selected};
-    color: {t.text_primary};
-    border: none;
-}}
-
-QPushButton#SubtitlePrimaryCta[transcribing="true"]:hover {{
-    background-color: {t.status_err_hover_bg};
-    color: {t.status_err};
-}}
-
-QPushButton#SubtitleTranslateBtn {{
-    background-color: {t.surface_subtle};
-    color: {t.text_primary};
-    border: none;
-    border-radius: 7px;
-    padding: 4px 8px;
-    font-size: 12px;
-    font-weight: 600;
-}}
-
-QPushButton#SubtitleTranslateBtn:hover {{
-    background-color: {t.surface_selected};
-}}
-
-QPushButton#SubtitleTranslateBtn:focus {{
+QPushButton#SubtitleWarnButton:focus {{
     border: 2px solid {t.accent_primary};
     outline: none;
 }}
 
+QLabel#SubtitleAsrModelLabel {{
+    font-size: 12px;
+    font-weight: 500;
+    color: {t.text_secondary};
+    background-color: {t.surface_subtle};
+    border-radius: 7px;
+    padding: 0px 8px;
+}}
+
+QPushButton#SubtitlePrimaryCta {{
+    padding: 4px 8px;
+    min-height: 22px;
+}}
+
+QPushButton#SubtitlePrimaryCta[transcribing="true"] {{
+    background-color: {t.status_err_bg};
+    color: {t.status_err};
+    border: 1px solid {t.status_err_hover_bg};
+}}
+
+QPushButton#SubtitlePrimaryCta[transcribing="true"]:hover {{
+    background-color: {t.close_hover_bg};
+    color: {t.close_hover_text};
+    border-color: {t.close_hover_bg};
+}}
+
+QPushButton#SubtitleTranslateBtn {{
+    padding: 4px 8px;
+    min-height: 22px;
+}}
+
 QPushButton#SubtitleTranslateBtn[translating="true"] {{
-    background-color: {t.surface_selected};
-    color: {t.accent_primary};
+    background-color: {t.status_err_bg};
+    color: {t.status_err};
+    border: 1px solid {t.status_err_hover_bg};
 }}
 
 QPushButton#SubtitleTranslateBtn[translating="true"]:hover {{
-    background-color: {t.status_err_hover_bg};
-    color: {t.status_err};
+    background-color: {t.close_hover_bg};
+    color: {t.close_hover_text};
+    border-color: {t.close_hover_bg};
+}}
+
+QFrame#SubtitleControlBar {{
+    background-color: {t.surface_canvas};
+    border: none;
 }}
 
 QSlider#SubtitleTimelineSlider::groove:horizontal,
@@ -406,17 +409,17 @@ QSlider#SubtitleTimelineSlider::sub-page:horizontal {{
 }}
 
 QSlider#SubtitleVolumeSlider::sub-page:horizontal {{
-    background-color: {t.text_secondary};
+    background-color: {t.accent_primary};
     border-radius: 2px;
 }}
 
 QSlider#SubtitleTimelineSlider::handle:horizontal {{
     background-color: {t.accent_primary};
-    border: none;
+    border: 2px solid {t.surface_card};
     width: 12px;
     height: 12px;
-    margin: -4px 0;
-    border-radius: 6px;
+    margin: -5px 0;
+    border-radius: 7px;
 }}
 
 QSlider#SubtitleVolumeSlider::handle:horizontal {{
@@ -430,7 +433,6 @@ QSlider#SubtitleVolumeSlider::handle:horizontal {{
 
 QTabWidget#SubtitleRightTabs::pane {{
     border: none;
-    border-top: 1px solid {t.border_hairline};
     background: transparent;
 }}
 
@@ -445,63 +447,50 @@ QTabWidget#SubtitleRightTabs QTabBar::tab {{
     color: {t.text_secondary};
     border: none;
     border-bottom: 2px solid transparent;
-    padding: 9px 14px;
+    padding: 8px 14px;
+    margin-left: 4px;
     margin-right: 4px;
     font-size: 13px;
     font-weight: 500;
 }}
 
 QTabWidget#SubtitleRightTabs QTabBar::tab:selected {{
-    color: {t.text_primary};
+    color: {t.accent_primary};
     font-weight: 600;
     border: none;
-    border-bottom: 2px solid {t.text_primary};
+    border-bottom: 2px solid {t.accent_primary};
 }}
 
 QTabWidget#SubtitleRightTabs QTabBar::tab:hover {{
     color: {t.text_primary};
 }}
 
-QPushButton#SubtitleFollowButton {{
-    background-color: {t.surface_selected};
-    color: {t.text_primary};
-    border: none;
-    border-radius: 6px;
-    padding: 3px 10px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-
-QPushButton#SubtitleFollowButton:hover {{
-    background-color: {t.surface_hover};
-}}
-
 QPushButton#SubtitleActiveFilterPill {{
-    background-color: {t.surface_selected};
+    background-color: {t.accent_soft};
     color: {t.accent_primary};
     border: none;
     border-radius: 10px;
-    padding: 1px 8px;
+    padding: 2px 10px;
     font-size: 11px;
     font-weight: 600;
 }}
 
 QPushButton#SubtitleActiveFilterPill:hover {{
-    background-color: {t.surface_hover};
+    background-color: {t.accent_soft_hover};
 }}
 
 QPushButton#SubtitleQueueLinkButton {{
     background-color: transparent;
     color: {t.accent_primary};
-    border: none;
-    border-radius: 4px;
-    padding: 1px 6px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 2px 7px;
     font-size: 11px;
     font-weight: 600;
 }}
 
 QPushButton#SubtitleQueueLinkButton:hover {{
-    background-color: {t.surface_hover};
+    background-color: {t.accent_soft};
 }}
 
 QPushButton#SubtitleQueueLinkButton:focus,
@@ -512,17 +501,17 @@ QPushButton#SubtitleNoticeCloseButton:focus {{
 
 QFrame#SubtitleAsrControlCard {{
     background: transparent;
-    border-bottom: 1px solid {t.border_hairline};
+    border: none;
 }}
 
 QFrame#SubtitleSidebarNoticeBar {{
     background-color: {t.surface_subtle};
     border: none;
-    border-radius: 7px;
+    border-radius: 8px;
 }}
 
 QFrame#SubtitleSidebarNoticeBar[errorTone="true"] {{
-    background-color: {t.status_err_hover_bg};
+    background-color: {t.status_err_bg};
 }}
 
 QLabel#SubtitleSidebarNoticeText {{
@@ -538,8 +527,8 @@ QFrame#SubtitleSidebarNoticeBar[errorTone="true"] QLabel#SubtitleSidebarNoticeTe
 QPushButton#SubtitleNoticeCloseButton {{
     background: transparent;
     color: {t.text_muted};
-    border: none;
-    border-radius: 4px;
+    border: 1px solid transparent;
+    border-radius: 6px;
     font-size: 13px;
     font-weight: 600;
     padding: 0px;
@@ -551,9 +540,9 @@ QPushButton#SubtitleNoticeCloseButton:hover {{
 }}
 
 QFrame#SubtitleProgressBox {{
-    background-color: {t.surface_subtle};
-    border: none;
-    border-radius: 8px;
+    background-color: {t.surface_card};
+    border: 1px solid {t.border_hairline};
+    border-radius: 10px;
 }}
 
 QProgressBar#SubtitleAsrProgressBar {{

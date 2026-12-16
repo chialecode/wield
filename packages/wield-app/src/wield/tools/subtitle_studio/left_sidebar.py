@@ -53,7 +53,7 @@ from wield.tools.subtitle_studio.file_model import (
     MediaTreeItemDelegate,
 )
 from wield.ui_kit.theme import WieldTheme
-from wield.ui_kit.widgets import WieldIconButton, WieldPaneHeader
+from wield.ui_kit.widgets import WieldComboBox, WieldIconButton, WieldPaneHeader, apply_button_variant
 
 SEARCH_DEBOUNCE_MS = 150
 AUTO_EXPAND_SEARCH_FOLDER_LIMIT = 100
@@ -263,6 +263,7 @@ class SubtitleLeftSidebar(QWidget):
             tooltip="添加本地视频文件夹并后台扫描索引",
             icon_size=15,
             min_hit_size=32,
+            variant="ghost",
             parent=self._header,
         )
         self._filter_btn = WieldIconButton(
@@ -273,6 +274,7 @@ class SubtitleLeftSidebar(QWidget):
             checkable=True,
             icon_size=15,
             min_hit_size=32,
+            variant="ghost",
             parent=self._header,
         )
         self._rescan_btn = WieldIconButton(
@@ -282,6 +284,7 @@ class SubtitleLeftSidebar(QWidget):
             tooltip="重新扫描当前视频目录",
             icon_size=15,
             min_hit_size=32,
+            variant="ghost",
             parent=self._header,
         )
         self._header.add_action_widget(self._add_root_btn)
@@ -292,17 +295,17 @@ class SubtitleLeftSidebar(QWidget):
         # Compact controls container
         controls = QWidget(self)
         ctrl_layout = QVBoxLayout(controls)
-        ctrl_layout.setContentsMargins(10, 6, 10, 6)
-        ctrl_layout.setSpacing(6)
+        ctrl_layout.setContentsMargins(10, 6, 10, 8)
+        ctrl_layout.setSpacing(7)
 
         # Root folder selector + compact tree/flat view mode toggle button
         root_row = QHBoxLayout()
         root_row.setContentsMargins(0, 0, 0, 0)
         root_row.setSpacing(6)
 
-        self._root_combo = QComboBox(controls)
+        self._root_combo = WieldComboBox(theme=self._theme, parent=controls)
         self._root_combo.setObjectName("SubtitleComboBox")
-        self._root_combo.setMinimumHeight(28)
+        self._root_combo.setMinimumHeight(32)
         self._root_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._root_combo.setMinimumContentsLength(6)
         self._root_combo.setAccessibleName("选择视频根目录")
@@ -316,6 +319,7 @@ class SubtitleLeftSidebar(QWidget):
             tooltip="切换视频目录的层级视图与扁平列表视图",
             icon_size=15,
             min_hit_size=32,
+            variant="ghost",
             parent=controls,
         )
         self._view_mode_btn.setFixedSize(32, 32)
@@ -325,9 +329,10 @@ class SubtitleLeftSidebar(QWidget):
         # Instant filename search box (150ms debounce)
         self._search_input = QLineEdit(controls)
         self._search_input.setObjectName("SubtitleSearchInput")
+        self._search_input.setProperty("wieldControl", True)
         self._search_input.setPlaceholderText("搜索文件名...")
         self._search_input.setClearButtonEnabled(True)
-        self._search_input.setMinimumHeight(30)
+        self._search_input.setMinimumHeight(32)
         self._search_input.setAccessibleName("搜索视频文件名")
         self._search_input.setToolTip("按文件名或相对路径实时过滤视频列表")
         ctrl_layout.addWidget(self._search_input)
@@ -390,7 +395,7 @@ class SubtitleLeftSidebar(QWidget):
         self._view_stack.addWidget(self._tree_view)
         root_layout.addWidget(self._view_stack, 1)
 
-        # Footer quick actions (borderless quiet actions)
+        # Footer quick actions (borderless crafted secondary + ghost actions)
         footer = QFrame(self)
         footer.setObjectName("SubtitleSidebarFooter")
         footer_layout = QHBoxLayout(footer)
@@ -398,15 +403,15 @@ class SubtitleLeftSidebar(QWidget):
         footer_layout.setSpacing(6)
 
         self._batch_btn = QPushButton("批量识别筛选结果", footer)
-        self._batch_btn.setObjectName("SubtitleGhostButton")
-        self._batch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._batch_btn.setObjectName("SubtitleBatchButton")
+        apply_button_variant(self._batch_btn, "secondary", size="sm")
         self._batch_btn.setMinimumSize(32, 32)
         self._batch_btn.setAccessibleName("批量识别筛选结果")
         self._batch_btn.setToolTip("将当前筛选出的视频批量加入离线 AI 字幕识别队列")
 
         self._enqueue_btn = QPushButton("加入队列", footer)
         self._enqueue_btn.setObjectName("SubtitleGhostButton")
-        self._enqueue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        apply_button_variant(self._enqueue_btn, "ghost", size="sm")
         self._enqueue_btn.setMinimumSize(32, 32)
         self._enqueue_btn.setAccessibleName("将选中视频加入识别队列")
         self._enqueue_btn.setToolTip("将当前选中的视频加入串行 AI 识别队列")

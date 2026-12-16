@@ -11,7 +11,6 @@ from __future__ import annotations
 from collections import OrderedDict
 from enum import IntEnum
 import os
-import re
 
 from PySide6.QtCore import (
     QAbstractItemModel,
@@ -38,6 +37,7 @@ from wield.tools.subtitle_studio.controller import (
 from wield.ui_kit.icons import render_svg_pixmap
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import WieldColorTokens
+from wield.ui_kit.widgets import parse_token_color
 
 DEFAULT_PAGE_SIZE = 200
 MAX_CACHED_PAGES = 32
@@ -47,24 +47,10 @@ UNROOTED_FOLDER_LABEL = "未归属视频"
 
 FolderKey = tuple[str | None, str]
 
-_RGBA_RE = re.compile(
-    r"^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([0-9]*\.?[0-9]+)\s*)?\)$",
-    re.IGNORECASE,
-)
-
 
 def parse_theme_color(color_str: str) -> QColor:
     """Parse `#RRGGBB`, `#AARRGGBB`, or CSS `rgba(r, g, b, a)` token strings into a valid `QColor`."""
-    cleaned = color_str.strip()
-    match = _RGBA_RE.match(cleaned)
-    if match:
-        r = max(0, min(255, int(match.group(1))))
-        g = max(0, min(255, int(match.group(2))))
-        b = max(0, min(255, int(match.group(3))))
-        raw_alpha = match.group(4)
-        alpha = max(0, min(255, round(float(raw_alpha) * 255))) if raw_alpha is not None else 255
-        return QColor(r, g, b, alpha)
-    return QColor(cleaned)
+    return parse_token_color(color_str)
 
 
 def _to_svg11_color(color_str: str) -> str:
@@ -119,16 +105,28 @@ def format_media_meta_line(entry: MediaFileEntry) -> str:
     return f"{ext_tag} · {dur} · {size}"
 
 
-def _status_badge_color(tokens: WieldColorTokens, status: TranscriptStatus) -> QColor:
+def _status_badge_colors(
+    tokens: WieldColorTokens,
+    status: TranscriptStatus,
+    *,
+    on_active_card: bool = False,
+) -> tuple[QColor, QColor]:
+    """Return `(fg_color, pill_bg_color)` semantic colors for a media transcript status pill."""
     if status == TranscriptStatus.COMPLETED:
-        return QColor(tokens.status_ok)
+        return parse_token_color(tokens.status_ok), parse_token_color(tokens.status_ok_bg)
     if status == TranscriptStatus.RUNNING:
-        return QColor(tokens.accent_primary)
+        bg_tok = tokens.accent_soft_hover if on_active_card else tokens.accent_soft
+        return parse_token_color(tokens.accent_primary), parse_token_color(bg_tok)
     if status == TranscriptStatus.QUEUED:
-        return QColor(tokens.status_warn)
+        return parse_token_color(tokens.status_warn), parse_token_color(tokens.status_warn_bg)
     if status == TranscriptStatus.FAILED:
-        return QColor(tokens.status_err)
-    return QColor(tokens.text_muted)
+        return parse_token_color(tokens.status_err), parse_token_color(tokens.status_err_bg)
+    bg_tok = tokens.surface_card if on_active_card else tokens.surface_subtle
+    return parse_token_color(tokens.text_muted), parse_token_color(bg_tok)
+
+
+def _status_badge_color(tokens: WieldColorTokens, status: TranscriptStatus) -> QColor:
+    return _status_badge_colors(tokens, status)[0]
 
 
 def _paint_media_file_card(
@@ -151,54 +149,83 @@ def _paint_media_file_card(
     is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
     is_hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
 
-    if is_selected or is_active_media:
+    if is_active_media:
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(parse_theme_color(tokens.surface_selected))
+        painter.setBrush(parse_token_color(tokens.accent_soft))
         painter.drawRoundedRect(card_rect, 8.0, 8.0)
+        painter.setBrush(parse_token_color(tokens.accent_primary))
+        bar_h = max(18.0, card_rect.height() - 18.0)
+        bar_y = card_rect.y() + (card_rect.height() - bar_h) / 2.0
+        painter.drawRoundedRect(QRectF(card_rect.x() + 2.0, bar_y, 3.0, bar_h), 1.5, 1.5)
+    elif is_selected:
+        painter.setPen(parse_token_color(tokens.border_control))
+        painter.setBrush(parse_token_color(tokens.surface_card))
+        painter.drawRoundedRect(card_rect.adjusted(0.5, 0.5, -0.5, -0.5), 8.0, 8.0)
     elif is_hovered:
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(parse_theme_color(tokens.surface_hover))
+        painter.setBrush(parse_token_color(tokens.surface_hover))
         painter.drawRoundedRect(card_rect, 8.0, 8.0)
 
     # Row 1: Filename
-    pad_x = 10
-    content_left = int(card_rect.x()) + pad_x
-    content_right = int(card_rect.right()) - pad_x
+    pad_left = 12 if is_active_media else 10
+    pad_right = 10
+    content_left = int(card_rect.x()) + pad_left
+    content_right = int(card_rect.right()) - pad_right
     content_width = max(40, content_right - content_left)
 
     title_font = QFont(option.font)
     title_font.setPixelSize(13)
     title_font.setWeight(QFont.Weight.DemiBold if (is_selected or is_active_media) else QFont.Weight.Normal)
     painter.setFont(title_font)
-    painter.setPen(QColor(tokens.text_primary))
+    painter.setPen(parse_token_color(tokens.text_primary))
     title_fm = QFontMetrics(title_font)
     elided_title = title_fm.elidedText(entry.display_name, Qt.TextElideMode.ElideMiddle, content_width)
     title_rect = QRect(content_left, int(card_rect.y()) + 7, content_width, 20)
     painter.drawText(title_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_title)
 
-    # Row 2: Left metadata + Right quiet status text (glyph + label, zero boxed outline)
+    # Row 2: Left metadata + Right crisp semantic status pill
     meta_font = QFont(option.font)
     meta_font.setPixelSize(11)
     painter.setFont(meta_font)
     meta_fm = QFontMetrics(meta_font)
 
+    pill_font = QFont(option.font)
+    pill_font.setPixelSize(10)
+    pill_font.setWeight(
+        QFont.Weight.DemiBold if entry.transcript_status != TranscriptStatus.UNTRANSCRIBED else QFont.Weight.Medium
+    )
+    pill_fm = QFontMetrics(pill_font)
+
     glyph = status_symbol_glyph(entry.transcript_status)
     badge_label = f"{glyph} {status_display_label(entry.transcript_status, entry.segment_count)}"
-    badge_text_w = meta_fm.horizontalAdvance(badge_label)
-    badge_w = min(content_width // 2 + 20, badge_text_w + 4)
+    pill_pad_x = 6
+    badge_text_w = pill_fm.horizontalAdvance(badge_label)
+    badge_w = min(content_width // 2 + 24, badge_text_w + pill_pad_x * 2)
     badge_h = 18
     badge_x = content_right - badge_w
     badge_y = int(card_rect.y()) + 30
 
-    painter.setPen(_status_badge_color(tokens, entry.transcript_status))
-    badge_rect = QRect(badge_x, badge_y, badge_w, badge_h)
-    elided_badge = meta_fm.elidedText(badge_label, Qt.TextElideMode.ElideRight, badge_rect.width())
-    painter.drawText(badge_rect, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, elided_badge)
+    badge_fg, badge_bg = _status_badge_colors(
+        tokens,
+        entry.transcript_status,
+        on_active_card=is_active_media,
+    )
+    pill_rect = QRectF(float(badge_x), float(badge_y), float(badge_w), float(badge_h))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(badge_bg)
+    painter.drawRoundedRect(pill_rect, 9.0, 9.0)
+
+    painter.setFont(pill_font)
+    painter.setPen(badge_fg)
+    text_inner_rect = QRect(badge_x + pill_pad_x, badge_y, max(8, badge_w - pill_pad_x * 2), badge_h)
+    elided_badge = pill_fm.elidedText(badge_label, Qt.TextElideMode.ElideRight, text_inner_rect.width())
+    painter.drawText(text_inner_rect, Qt.AlignmentFlag.AlignCenter, elided_badge)
 
     meta_max_w = max(20, badge_x - content_left - 8)
     meta_text = format_media_meta_line(entry)
+    painter.setFont(meta_font)
     elided_meta = meta_fm.elidedText(meta_text, Qt.TextElideMode.ElideRight, meta_max_w)
-    painter.setPen(QColor(tokens.text_muted))
+    painter.setPen(parse_token_color(tokens.text_secondary if is_active_media else tokens.text_muted))
     meta_rect = QRect(content_left, badge_y, meta_max_w, badge_h)
     painter.drawText(meta_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_meta)
 
@@ -1157,19 +1184,19 @@ class MediaTreeItemDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         rect = option.rect
-        card_rect = QRectF(rect.x() + 4, rect.y() + 2, max(0, rect.width() - 12), max(0, rect.height() - 4))
+        card_rect = QRectF(rect.x() + 6, rect.y() + 2, max(0, rect.width() - 14), max(0, rect.height() - 4))
         is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
         is_hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         is_root_folder = bool(index.data(int(MediaFileRoles.IS_ROOT_FOLDER)))
 
         if is_selected:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(parse_theme_color(tokens.surface_selected))
-            painter.drawRoundedRect(card_rect, 6.0, 6.0)
+            painter.setBrush(parse_token_color(tokens.accent_soft))
+            painter.drawRoundedRect(card_rect, 7.0, 7.0)
         elif is_hovered:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(parse_theme_color(tokens.surface_hover))
-            painter.drawRoundedRect(card_rect, 6.0, 6.0)
+            painter.setBrush(parse_token_color(tokens.surface_hover))
+            painter.drawRoundedRect(card_rect, 7.0, 7.0)
 
         is_expanded = bool(option.state & QStyle.StateFlag.State_Open)
         if not is_expanded and isinstance(option.widget, QTreeView) and isinstance(index, QModelIndex):
@@ -1180,40 +1207,51 @@ class MediaTreeItemDelegate(QStyledItemDelegate):
 
         chevron_px = 12
         folder_px = 15
-        left_x = int(card_rect.x()) + 6
+        left_x = int(card_rect.x()) + 7
         center_y = int(card_rect.y() + card_rect.height() / 2.0)
 
         chevron_name = "chevron_down" if is_expanded else "chevron_right"
-        chevron_color = _to_svg11_color(tokens.text_secondary if (is_hovered or is_selected) else tokens.text_muted)
+        chevron_color = _to_svg11_color(
+            tokens.accent_primary if is_selected else (tokens.text_secondary if is_hovered else tokens.text_muted)
+        )
         chevron_pm = render_svg_pixmap(chevron_name, chevron_px, chevron_color, dpr)
         painter.drawPixmap(QRect(left_x, center_y - chevron_px // 2, chevron_px, chevron_px), chevron_pm)
 
-        folder_x = left_x + chevron_px + 4
+        folder_x = left_x + chevron_px + 5
         folder_color = _to_svg11_color(
-            tokens.text_primary if (is_root_folder or is_selected) else tokens.text_secondary
+            tokens.accent_primary if is_selected else (tokens.text_primary if is_root_folder else tokens.text_secondary)
         )
         folder_pm = render_svg_pixmap("folder", folder_px, folder_color, dpr)
         painter.drawPixmap(QRect(folder_x, center_y - folder_px // 2, folder_px, folder_px), folder_pm)
 
-        # Right-aligned muted recursive file count (hide cleanly if deeply nested row is too narrow)
+        # Right-aligned quiet pill file count (hide cleanly if deeply nested row is too narrow)
         raw_count = index.data(int(MediaFileRoles.FOLDER_FILE_COUNT))
         file_count = int(raw_count) if isinstance(raw_count, int) else 0
         count_text = f"{file_count:,}"
 
         count_font = QFont(option.font)
-        count_font.setPixelSize(11)
+        count_font.setPixelSize(10)
+        count_font.setWeight(QFont.Weight.DemiBold if is_selected else QFont.Weight.Medium)
         count_fm = QFontMetrics(count_font)
-        count_w = count_fm.horizontalAdvance(count_text) + 4
-        right_edge = int(card_rect.right()) - 8
-        count_x = right_edge - count_w
-        name_left = folder_x + folder_px + 6
+        count_pill_w = max(20, count_fm.horizontalAdvance(count_text) + 12)
+        count_pill_h = 17
+        right_edge = int(card_rect.right()) - 7
+        count_x = right_edge - count_pill_w
+        name_left = folder_x + folder_px + 7
         show_count = (count_x - name_left) >= 28
 
         if show_count:
+            count_y = int(card_rect.y() + (card_rect.height() - count_pill_h) / 2.0)
+            pill_bg = parse_token_color(tokens.surface_card if is_selected else tokens.surface_subtle)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(pill_bg)
+            painter.drawRoundedRect(
+                QRectF(float(count_x), float(count_y), float(count_pill_w), float(count_pill_h)), 8.5, 8.5
+            )
             painter.setFont(count_font)
-            painter.setPen(QColor(tokens.text_muted))
-            count_rect = QRect(count_x, int(card_rect.y()), count_w, int(card_rect.height()))
-            painter.drawText(count_rect, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, count_text)
+            painter.setPen(parse_token_color(tokens.accent_primary if is_selected else tokens.text_muted))
+            count_rect = QRect(count_x, count_y, count_pill_w, count_pill_h)
+            painter.drawText(count_rect, Qt.AlignmentFlag.AlignCenter, count_text)
 
         # Folder display name
         raw_name = index.data(int(MediaFileRoles.DISPLAY_NAME))
@@ -1226,7 +1264,13 @@ class MediaTreeItemDelegate(QStyledItemDelegate):
             name_font.setPixelSize(13)
             name_font.setWeight(QFont.Weight.DemiBold if (is_root_folder or is_selected) else QFont.Weight.Medium)
             painter.setFont(name_font)
-            painter.setPen(QColor(tokens.text_primary if (is_root_folder or is_selected) else tokens.text_secondary))
+            painter.setPen(
+                parse_token_color(
+                    tokens.accent_primary
+                    if is_selected
+                    else (tokens.text_primary if is_root_folder else tokens.text_secondary)
+                )
+            )
             name_fm = QFontMetrics(name_font)
             elided_name = name_fm.elidedText(folder_name, Qt.TextElideMode.ElideMiddle, name_w)
             name_rect = QRect(name_left, int(card_rect.y()), name_w, int(card_rect.height()))

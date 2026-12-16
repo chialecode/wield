@@ -23,7 +23,16 @@ from PySide6.QtCore import (
     QVariantAnimation,
     Signal,
 )
-from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QFontMetrics, QGuiApplication, QKeyEvent, QPainter
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QFont,
+    QFontMetrics,
+    QGuiApplication,
+    QKeyEvent,
+    QPainter,
+    QResizeEvent,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -71,13 +80,17 @@ from wield.tools.subtitle_studio.controller import (
     format_time_hms,
     normalize_session_asr_prompt,
 )
-from wield.tools.subtitle_studio.file_model import parse_theme_color
 from wield.ui_kit.theme import WieldTheme
-from wield.ui_kit.widgets import repolish_widget
+from wield.ui_kit.widgets import (
+    WieldComboBox,
+    apply_button_variant,
+    parse_token_color,
+    repolish_widget,
+)
 
 CROSS_SEARCH_DEBOUNCE_MS = 200
-SUBTITLE_ROW_MIN_HEIGHT = 54
-SEARCH_HIT_ROW_HEIGHT = 76
+SUBTITLE_ROW_MIN_HEIGHT = 58
+SEARCH_HIT_ROW_HEIGHT = 78
 
 DISPLAY_MODE_OPTIONS: tuple[tuple[SubtitleDisplayMode, str], ...] = (
     ("bilingual_tgt_top", "上中下日"),
@@ -147,39 +160,49 @@ QLabel#SubtitleEditLabel {{
 QLabel#SubtitleEditRawBox {{
     font-size: 12px;
     color: {t.text_secondary};
-    background-color: {t.surface_subtle};
-    border-radius: 8px;
-    padding: 8px 10px;
+    background-color: {t.surface_card};
+    border: 1px solid {t.border_hairline};
+    border-radius: 10px;
+    padding: 8px 12px;
 }}
 QPlainTextEdit#SubtitleEditField {{
-    background-color: {t.surface_subtle};
+    background-color: {t.surface_input};
     color: {t.text_primary};
     border: 1px solid {t.border_hairline};
-    border-radius: 8px;
+    border-radius: 10px;
     padding: 8px 10px;
     font-size: 13px;
 }}
+QPlainTextEdit#SubtitleEditField:hover {{
+    background-color: {t.surface_input_hover};
+    border-color: {t.border_control};
+}}
 QPlainTextEdit#SubtitleEditField:focus {{
-    background-color: {t.surface_elevated};
+    background-color: {t.surface_input_focus};
     border: 2px solid {t.accent_primary};
 }}
 QPushButton#SubtitleEditPrimaryBtn {{
-    background-color: {t.accent_primary};
-    color: {t.accent_text};
-    border: none;
-    border-radius: 7px;
-    padding: 6px 14px;
+    background-color: {t.accent_cta_bg};
+    color: {t.accent_cta_text};
+    border: 1px solid {t.accent_cta_bg};
+    border-bottom: 1px solid {t.accent_cta_border_bottom};
+    border-radius: 8px;
+    padding: 6px 15px;
     font-size: 12px;
     font-weight: 600;
 }}
 QPushButton#SubtitleEditPrimaryBtn:hover {{
-    background-color: {t.accent_hover};
+    background-color: {t.accent_cta_hover};
+    border-color: {t.accent_cta_hover};
+}}
+QPushButton#SubtitleEditPrimaryBtn:pressed {{
+    background-color: {t.accent_cta_pressed};
 }}
 QPushButton#SubtitleEditGhostBtn {{
     background: transparent;
     color: {t.text_secondary};
-    border: none;
-    border-radius: 7px;
+    border: 1px solid transparent;
+    border-radius: 8px;
     padding: 6px 12px;
     font-size: 12px;
     font-weight: 500;
@@ -645,8 +668,8 @@ class SubtitleItemDelegate(QStyledItemDelegate):
             sec_bounds = self._cached_sec_fm.boundingRect(
                 QRect(0, 0, avail_w, 10_000), Qt.TextFlag.TextWordWrap, secondary
             )
-            body_h += 4 + sec_bounds.height()
-        height = max(SUBTITLE_ROW_MIN_HEIGHT, body_h + 38)
+            body_h += 6 + sec_bounds.height()
+        height = max(SUBTITLE_ROW_MIN_HEIGHT, body_h + 44)
         result = QSize(avail_w + 32, height)
         if len(self._size_cache) >= self._MAX_CACHE_ENTRIES:
             self._size_cache.clear()
@@ -673,30 +696,34 @@ class SubtitleItemDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         rect = option.rect
-        card_rect = QRectF(rect.x() + 4, rect.y() + 2, max(0, rect.width() - 8), max(0, rect.height() - 4))
+        card_rect = QRectF(rect.x() + 4, rect.y() + 3, max(0, rect.width() - 8), max(0, rect.height() - 6))
 
-        if is_active or is_selected:
+        if is_active:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(parse_theme_color(tokens.surface_selected))
-            painter.drawRoundedRect(card_rect, 8.0, 8.0)
-            if is_active:
-                painter.setBrush(parse_theme_color(tokens.accent_primary))
-                bar_h = max(14.0, card_rect.height() - 18.0)
-                bar_y = card_rect.y() + (card_rect.height() - bar_h) / 2.0
-                painter.drawRoundedRect(QRectF(card_rect.x() + 2.0, bar_y, 2.0, bar_h), 1.0, 1.0)
+            painter.setBrush(parse_token_color(tokens.accent_soft))
+            painter.drawRoundedRect(card_rect, 10.0, 10.0)
+            painter.setBrush(parse_token_color(tokens.accent_primary))
+            bar_h = max(16.0, card_rect.height() - 18.0)
+            bar_y = card_rect.y() + (card_rect.height() - bar_h) / 2.0
+            painter.drawRoundedRect(QRectF(card_rect.x() + 2.5, bar_y, 3.0, bar_h), 1.5, 1.5)
+        elif is_selected:
+            painter.setPen(parse_token_color(tokens.border_control))
+            painter.setBrush(parse_token_color(tokens.surface_card))
+            painter.drawRoundedRect(card_rect.adjusted(0.5, 0.5, -0.5, -0.5), 10.0, 10.0)
         elif is_hovered:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(parse_theme_color(tokens.surface_hover))
-            painter.drawRoundedRect(card_rect, 8.0, 8.0)
+            painter.setBrush(parse_token_color(tokens.surface_hover))
+            painter.drawRoundedRect(card_rect, 10.0, 10.0)
 
-        left = int(card_rect.x()) + 12
-        width = max(40, int(card_rect.width()) - 22)
+        left = int(card_rect.x()) + (14 if is_active else 12)
+        right = int(card_rect.right()) - 12
+        width = max(40, right - left)
 
-        # Monospace timestamp line + subtle bilingual/polish badge on top right
+        # Monospace timestamp line + crisp soft pill bilingual/polish badge on top right
         ts_font = self._mono_font(option.font)
         painter.setFont(ts_font)
-        painter.setPen(QColor(tokens.text_primary if is_active else tokens.text_muted))
-        ts_rect = QRect(left, int(card_rect.y()) + 6, width, 16)
+        painter.setPen(parse_token_color(tokens.accent_primary if is_active else tokens.text_muted))
+        ts_rect = QRect(left, int(card_rect.y()) + 7, width, 18)
         ts_prefix = "▶ " if is_active else ""
         painter.drawText(
             ts_rect,
@@ -715,19 +742,33 @@ class SubtitleItemDelegate(QStyledItemDelegate):
             badge_font = QFont(option.font)
             badge_font.setPixelSize(10)
             badge_font.setWeight(QFont.Weight.DemiBold)
+            badge_fm = QFontMetrics(badge_font)
+            pill_w = badge_fm.horizontalAdvance(badge_text) + 12
+            pill_h = 17
+            pill_x = right - pill_w
+            pill_y = int(card_rect.y()) + 7
+            pill_bg = parse_token_color(
+                (tokens.accent_soft_hover if is_active else tokens.accent_soft)
+                if seg.has_translation
+                else (tokens.surface_card if is_active else tokens.surface_subtle)
+            )
+            pill_fg = parse_token_color(tokens.accent_primary if seg.has_translation else tokens.text_secondary)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(pill_bg)
+            painter.drawRoundedRect(QRectF(float(pill_x), float(pill_y), float(pill_w), float(pill_h)), 8.5, 8.5)
             painter.setFont(badge_font)
-            painter.setPen(QColor(tokens.accent_primary if seg.has_translation else tokens.text_muted))
+            painter.setPen(pill_fg)
             painter.drawText(
-                ts_rect,
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                QRect(pill_x, pill_y, pill_w, pill_h),
+                Qt.AlignmentFlag.AlignCenter,
                 badge_text,
             )
 
         # Primary subtitle text
         txt_font = self._text_font(option.font, is_active)
         painter.setFont(txt_font)
-        painter.setPen(QColor(tokens.text_primary))
-        top_text_y = int(card_rect.y()) + 24
+        painter.setPen(parse_token_color(tokens.text_primary))
+        top_text_y = int(card_rect.y()) + 28
         if secondary:
             prim_fm = QFontMetrics(txt_font)
             prim_bounds = prim_fm.boundingRect(QRect(0, 0, width, 10_000), Qt.TextFlag.TextWordWrap, primary)
@@ -737,18 +778,18 @@ class SubtitleItemDelegate(QStyledItemDelegate):
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
                 primary,
             )
-            sec_y = top_text_y + prim_h + 4
-            sec_h = max(16, int(card_rect.bottom()) - sec_y - 4)
+            sec_y = top_text_y + prim_h + 6
+            sec_h = max(16, int(card_rect.bottom()) - sec_y - 5)
             sec_font = self._secondary_font(option.font)
             painter.setFont(sec_font)
-            painter.setPen(QColor(tokens.text_secondary))
+            painter.setPen(parse_token_color(tokens.text_secondary))
             painter.drawText(
                 QRect(left, sec_y, width, sec_h),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
                 secondary,
             )
         else:
-            txt_rect = QRect(left, top_text_y, width, max(18, int(card_rect.height()) - 28))
+            txt_rect = QRect(left, top_text_y, width, max(18, int(card_rect.height()) - 32))
             painter.drawText(
                 txt_rect,
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
@@ -838,36 +879,37 @@ class SearchHitDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         rect = option.rect
-        card_rect = QRectF(rect.x() + 4, rect.y() + 2, max(0, rect.width() - 8), max(0, rect.height() - 4))
+        card_rect = QRectF(rect.x() + 4, rect.y() + 3, max(0, rect.width() - 8), max(0, rect.height() - 6))
         if is_selected:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(parse_theme_color(tokens.surface_selected))
-            painter.drawRoundedRect(card_rect, 8.0, 8.0)
+            painter.setBrush(parse_token_color(tokens.accent_soft))
+            painter.drawRoundedRect(card_rect, 9.0, 9.0)
         elif is_hovered:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(parse_theme_color(tokens.surface_hover))
-            painter.drawRoundedRect(card_rect, 8.0, 8.0)
+            painter.setBrush(parse_token_color(tokens.surface_hover))
+            painter.drawRoundedRect(card_rect, 9.0, 9.0)
 
-        left = int(card_rect.x()) + 10
-        right = int(card_rect.right()) - 10
+        left = int(card_rect.x()) + 12
+        right = int(card_rect.right()) - 12
         width = max(60, right - left)
 
         ts_text = f"[{format_time_hms(hit.start_ms)}]"
         ts_font = QFont(option.font)
         ts_font.setFamilies(["Cascadia Code", "Consolas", "monospace"])
-        ts_font.setPixelSize(11)
+        ts_font.setPixelSize(10)
         ts_font.setWeight(QFont.Weight.DemiBold)
         ts_fm = QFontMetrics(ts_font)
-        ts_w = ts_fm.horizontalAdvance(ts_text) + 4
+        ts_pill_w = ts_fm.horizontalAdvance(ts_text) + 12
+        ts_pill_h = 17
 
-        # Line 1: Recording filename (left) + [HH:MM:SS] (right)
+        # Line 1: Recording filename (left) + crisp [HH:MM:SS] pill (right)
         name_font = QFont(option.font)
         name_font.setPixelSize(12)
         name_font.setWeight(QFont.Weight.DemiBold)
         name_fm = QFontMetrics(name_font)
-        name_w = max(40, width - ts_w - 8)
+        name_w = max(40, width - ts_pill_w - 8)
         painter.setFont(name_font)
-        painter.setPen(QColor(tokens.text_secondary))
+        painter.setPen(parse_token_color(tokens.text_secondary))
         elided_name = name_fm.elidedText(hit.display_name, Qt.TextElideMode.ElideMiddle, name_w)
         painter.drawText(
             QRect(left, int(card_rect.y()) + 7, name_w, 18),
@@ -875,11 +917,16 @@ class SearchHitDelegate(QStyledItemDelegate):
             elided_name,
         )
 
+        ts_x = right - ts_pill_w
+        ts_y = int(card_rect.y()) + 7
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(parse_token_color(tokens.surface_card if is_selected else tokens.accent_soft))
+        painter.drawRoundedRect(QRectF(float(ts_x), float(ts_y), float(ts_pill_w), float(ts_pill_h)), 8.5, 8.5)
         painter.setFont(ts_font)
-        painter.setPen(QColor(tokens.text_muted))
+        painter.setPen(parse_token_color(tokens.accent_primary))
         painter.drawText(
-            QRect(right - ts_w, int(card_rect.y()) + 7, ts_w, 18),
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            QRect(ts_x, ts_y, ts_pill_w, ts_pill_h),
+            Qt.AlignmentFlag.AlignCenter,
             ts_text,
         )
 
@@ -889,10 +936,10 @@ class SearchHitDelegate(QStyledItemDelegate):
         snip_font.setPixelSize(13)
         snip_fm = QFontMetrics(snip_font)
         painter.setFont(snip_font)
-        painter.setPen(QColor(tokens.text_primary))
+        painter.setPen(parse_token_color(tokens.text_primary))
         elided_snip = snip_fm.elidedText(primary_snip, Qt.TextElideMode.ElideRight, width)
         painter.drawText(
-            QRect(left, int(card_rect.y()) + 27, width, 20),
+            QRect(left, int(card_rect.y()) + 28, width, 20),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             elided_snip,
         )
@@ -903,10 +950,10 @@ class SearchHitDelegate(QStyledItemDelegate):
             sec_font.setPixelSize(11)
             sec_fm = QFontMetrics(sec_font)
             painter.setFont(sec_font)
-            painter.setPen(QColor(tokens.text_secondary))
+            painter.setPen(parse_token_color(tokens.text_secondary))
             elided_sec = sec_fm.elidedText(secondary_snip, Qt.TextElideMode.ElideRight, width)
             painter.drawText(
-                QRect(left, int(card_rect.y()) + 48, width, 18),
+                QRect(left, int(card_rect.y()) + 49, width, 18),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                 elided_sec,
             )
@@ -1164,16 +1211,17 @@ class SubtitleRightSidebar(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # ---- Top ASR Control Panel (Model, Language, Hotwords, Start/Cancel CTA, Export) ----
+        # ---- Decluttered 2-Row Top Action Header (Meta Strip + Crafted Primary/Tonal Actions) ----
         self._asr_card = QFrame(self)
         self._asr_card.setObjectName("SubtitleAsrControlCard")
         asr_layout = QVBoxLayout(self._asr_card)
-        asr_layout.setContentsMargins(10, 6, 10, 6)
-        asr_layout.setSpacing(4)
+        asr_layout.setContentsMargins(8, 8, 8, 6)
+        asr_layout.setSpacing(6)
 
+        # Row 1: Compact Meta Selectors & Quick Menus (Model tag, Language, Hotwords, Export, Options)
         row_meta = QHBoxLayout()
         row_meta.setContentsMargins(0, 0, 0, 0)
-        row_meta.setSpacing(6)
+        row_meta.setSpacing(4)
 
         self._asr_model_label = _ElidedLabel("", max_width=400, parent=self._asr_card)
         self._asr_model_label.setObjectName("SubtitleAsrModelLabel")
@@ -1183,11 +1231,11 @@ class SubtitleRightSidebar(QWidget):
         self._asr_model_label.setVisible(False)
         row_meta.addWidget(self._asr_model_label, 1)
 
-        self._language_combo = QComboBox(self._asr_card)
+        self._language_combo = WieldComboBox(theme=self._theme, parent=self._asr_card)
         self._language_combo.setObjectName("SubtitleFlatComboBox")
-        self._language_combo.setMinimumSize(56, 32)
+        self._language_combo.setMinimumSize(58, 32)
+        self._language_combo.setFixedHeight(32)
         self._language_combo.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._language_combo.setCursor(Qt.CursorShape.PointingHandCursor)
         self._language_combo.setAccessibleName("离线字幕识别语言")
         self._language_combo.setToolTip("选择本次离线字幕识别语言（自动 / 中文 / 日语 / 英语）")
         for code, label in QUICK_ASR_LANGUAGE_OPTIONS:
@@ -1199,44 +1247,21 @@ class SubtitleRightSidebar(QWidget):
 
         self._hotwords_btn = QPushButton("热词", self._asr_card)
         self._hotwords_btn.setObjectName("SubtitleHotwordsButton")
-        self._hotwords_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._hotwords_btn.setMinimumSize(46, 32)
+        apply_button_variant(self._hotwords_btn, "ghost", size="sm")
+        self._hotwords_btn.setMinimumSize(44, 32)
+        self._hotwords_btn.setFixedHeight(32)
         self._hotwords_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._hotwords_btn.setProperty("active", False)
         self._hotwords_btn.setProperty("promptSkipped", False)
         self._hotwords_btn.setAccessibleName("编辑本次识别热词与术语提示")
         self._hotwords_btn.setToolTip("编辑本次识别热词 / 绑定术语集（角色名、声优名与专有名词）")
         row_meta.addWidget(self._hotwords_btn, 0)
-        asr_layout.addLayout(row_meta)
-
-        row_cta = QHBoxLayout()
-        row_cta.setContentsMargins(0, 0, 0, 0)
-        row_cta.setSpacing(6)
-
-        self._transcribe_btn = QPushButton("开始 AI 识别", self._asr_card)
-        self._transcribe_btn.setObjectName("SubtitlePrimaryCta")
-        self._transcribe_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._transcribe_btn.setMinimumSize(88, 32)
-        self._transcribe_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self._transcribe_btn.setProperty("transcribing", False)
-        self._transcribe_btn.setAccessibleName("开始 AI 字幕识别")
-        self._transcribe_btn.setToolTip("调用本地 L1 网关离线流式识别当前视频字幕")
-        row_cta.addWidget(self._transcribe_btn, 1)
-
-        self._missing_deps_btn = QPushButton("装组件", self._asr_card)
-        self._missing_deps_btn.setObjectName("SubtitleWarnButton")
-        self._missing_deps_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._missing_deps_btn.setMinimumSize(52, 32)
-        self._missing_deps_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._missing_deps_btn.setAccessibleName("安装缺失的离线识别组件")
-        self._missing_deps_btn.setToolTip("前往模型与组件中心下载 FFmpeg、VAD 或 ASR 模型")
-        self._missing_deps_btn.setVisible(False)
-        row_cta.addWidget(self._missing_deps_btn, 0)
 
         self._export_btn = _CompactToolButton("导出", self._asr_card)
         self._export_btn.setObjectName("SubtitleExportButton")
-        self._export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._export_btn.setMinimumSize(44, 32)
+        apply_button_variant(self._export_btn, "ghost", size="sm")
+        self._export_btn.setMinimumSize(42, 32)
+        self._export_btn.setFixedHeight(32)
         self._export_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._export_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._export_btn.setAccessibleName("导出字幕文件")
@@ -1263,39 +1288,13 @@ class SubtitleRightSidebar(QWidget):
         self._export_menu.addAction(self._action_export_bi_ass_tgt)
         self._export_menu.addAction(self._action_export_bi_ass_src)
         self._export_btn.setMenu(self._export_menu)
-        row_cta.addWidget(self._export_btn, 0)
-
-        asr_layout.addLayout(row_cta)
-
-        # Row 3: Compact AI Bilingual Polish / Translate action bar (clean at 240px & 960x640!)
-        row_translate = QHBoxLayout()
-        row_translate.setContentsMargins(0, 0, 0, 0)
-        row_translate.setSpacing(6)
-
-        self._translate_btn = QPushButton("润色翻译", self._asr_card)
-        self._translate_btn.setObjectName("SubtitleTranslateBtn")
-        self._translate_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._translate_btn.setMinimumSize(72, 32)
-        self._translate_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self._translate_btn.setProperty("translating", False)
-        self._translate_btn.setAccessibleName("开始或取消 AI 字幕润色翻译")
-        self._translate_btn.setToolTip("调用已配置的大模型服务并结合绑定术语集执行两阶段日文润色与中文翻译")
-        row_translate.addWidget(self._translate_btn, 1)
-
-        self._translate_retry_btn = QPushButton("重试", self._asr_card)
-        self._translate_retry_btn.setObjectName("SubtitleWarnButton")
-        self._translate_retry_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._translate_retry_btn.setMinimumSize(44, 32)
-        self._translate_retry_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._translate_retry_btn.setAccessibleName("重试失败的字幕翻译批次")
-        self._translate_retry_btn.setToolTip("仅重试上次 AI 翻译中失败的字幕批次")
-        self._translate_retry_btn.setVisible(False)
-        row_translate.addWidget(self._translate_retry_btn, 0)
+        row_meta.addWidget(self._export_btn, 0)
 
         self._translate_options_btn = _CompactToolButton("选项", self._asr_card)
         self._translate_options_btn.setObjectName("SubtitleExportButton")
-        self._translate_options_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._translate_options_btn.setMinimumSize(44, 32)
+        apply_button_variant(self._translate_options_btn, "ghost", size="sm")
+        self._translate_options_btn.setMinimumSize(42, 32)
+        self._translate_options_btn.setFixedHeight(32)
         self._translate_options_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._translate_options_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._translate_options_btn.setAccessibleName("AI 润色翻译模式与选项")
@@ -1324,10 +1323,65 @@ class SubtitleRightSidebar(QWidget):
         self._action_open_llm_settings = QAction("配置大模型（LLM）服务...", self._translate_options_menu)
         self._translate_options_menu.addAction(self._action_open_llm_settings)
         self._translate_options_btn.setMenu(self._translate_options_menu)
-        self.set_translation_providers(())
-        row_translate.addWidget(self._translate_options_btn, 0)
+        row_meta.addWidget(self._translate_options_btn, 0)
+        asr_layout.addLayout(row_meta)
 
-        asr_layout.addLayout(row_translate)
+        # Row 2: Crafted Action Hierarchy — Primary CTA + Tonal Polish/Translate + conditional pills
+        self._row_cta = QHBoxLayout()
+        self._row_cta.setContentsMargins(0, 0, 0, 0)
+        self._row_cta.setSpacing(6)
+
+        self._transcribe_btn = QPushButton("开始 AI 识别", self._asr_card)
+        self._transcribe_btn.setObjectName("SubtitlePrimaryCta")
+        apply_button_variant(self._transcribe_btn, "primary", size="sm")
+        self._transcribe_btn.setMinimumSize(86, 32)
+        self._transcribe_btn.setFixedHeight(32)
+        self._transcribe_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._transcribe_btn.setProperty("transcribing", False)
+        self._transcribe_btn.setAccessibleName("开始 AI 字幕识别")
+        self._transcribe_btn.setToolTip("调用本地 L1 网关离线流式识别当前视频字幕")
+        self._row_cta.addWidget(self._transcribe_btn, 5)
+
+        self._translate_btn = QPushButton("润色翻译", self._asr_card)
+        self._translate_btn.setObjectName("SubtitleTranslateBtn")
+        apply_button_variant(self._translate_btn, "tonal", size="sm")
+        self._translate_btn.setMinimumSize(64, 32)
+        self._translate_btn.setFixedHeight(32)
+        self._translate_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._translate_btn.setProperty("translating", False)
+        self._translate_btn.setAccessibleName("开始或取消 AI 字幕润色翻译")
+        self._translate_btn.setToolTip("调用已配置的大模型服务并结合绑定术语集执行两阶段日文润色与中文翻译")
+        self._row_cta.addWidget(self._translate_btn, 4)
+        self.set_translation_providers(())
+
+        self._missing_deps_btn = QPushButton("装组件", self._asr_card)
+        self._missing_deps_btn.setObjectName("SubtitleWarnButton")
+        self._missing_deps_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._missing_deps_btn.setMinimumSize(48, 32)
+        self._missing_deps_btn.setFixedHeight(32)
+        self._missing_deps_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._missing_deps_btn.setAccessibleName("安装缺失的离线识别组件")
+        self._missing_deps_btn.setToolTip("前往模型与组件中心下载 FFmpeg、VAD 或 ASR 模型")
+        self._missing_deps_btn.setVisible(False)
+        self._row_cta.addWidget(self._missing_deps_btn, 0)
+
+        self._translate_retry_btn = QPushButton("重试", self._asr_card)
+        self._translate_retry_btn.setObjectName("SubtitleWarnButton")
+        self._translate_retry_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._translate_retry_btn.setMinimumSize(40, 32)
+        self._translate_retry_btn.setFixedHeight(32)
+        self._translate_retry_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._translate_retry_btn.setAccessibleName("重试失败的字幕翻译批次")
+        self._translate_retry_btn.setToolTip("仅重试上次 AI 翻译中失败的字幕批次")
+        self._translate_retry_btn.setVisible(False)
+        self._row_cta.addWidget(self._translate_retry_btn, 0)
+
+        asr_layout.addLayout(self._row_cta)
+
+        # Compact overflow row used only at super-narrow widths (<268px) when warning/retry pills appear
+        self._asr_layout = asr_layout
+        self._row_cta_overflow: QHBoxLayout | None = None
+        self._warn_pills_in_overflow = False
 
         # Compact strictly single-line dismissible notice/error strip (never dumps multi-line logs onto video!)
         self._notice_bar = QFrame(self._asr_card)
@@ -1398,6 +1452,7 @@ class SubtitleRightSidebar(QWidget):
 
         self._timeline_filter = QLineEdit(tab1)
         self._timeline_filter.setObjectName("SubtitleSearchInput")
+        self._timeline_filter.setProperty("wieldControl", True)
         self._timeline_filter.setPlaceholderText("筛选字幕（原文/润色/译文）...")
         self._timeline_filter.setClearButtonEnabled(True)
         self._timeline_filter.setMinimumHeight(32)
@@ -1405,11 +1460,10 @@ class SubtitleRightSidebar(QWidget):
         self._timeline_filter.setToolTip("在当前视频已识别的原文、润色与译文字幕中即时筛选关键词")
         filter_row.addWidget(self._timeline_filter, 1)
 
-        self._display_mode_combo = QComboBox(tab1)
+        self._display_mode_combo = WieldComboBox(theme=self._theme, parent=tab1)
         self._display_mode_combo.setObjectName("SubtitleFlatComboBox")
-        self._display_mode_combo.setMinimumSize(72, 32)
+        self._display_mode_combo.setMinimumSize(82, 32)
         self._display_mode_combo.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._display_mode_combo.setCursor(Qt.CursorShape.PointingHandCursor)
         self._display_mode_combo.setAccessibleName("双语字幕显示模式")
         self._display_mode_combo.setToolTip(
             "切换播放器画面与时间轴字幕显示模式（上中下日 / 上日下中 / 原字幕 / 仅译文）"
@@ -1429,8 +1483,8 @@ class SubtitleRightSidebar(QWidget):
 
         self._back_to_current_btn = QPushButton("回到当前播放", tab1)
         self._back_to_current_btn.setObjectName("SubtitleFollowButton")
-        self._back_to_current_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._back_to_current_btn.setMinimumHeight(26)
+        apply_button_variant(self._back_to_current_btn, "tonal", size="sm")
+        self._back_to_current_btn.setMinimumHeight(28)
         self._back_to_current_btn.setAccessibleName("回到当前播放字幕位置")
         self._back_to_current_btn.setToolTip("恢复字幕时间轴自动跟随播放进度")
         self._back_to_current_btn.setVisible(False)
@@ -1541,6 +1595,7 @@ class SubtitleRightSidebar(QWidget):
 
         self._cross_search_input = QLineEdit(tab2)
         self._cross_search_input.setObjectName("SubtitleSearchInput")
+        self._cross_search_input.setProperty("wieldControl", True)
         self._cross_search_input.setPlaceholderText("跨视频搜索原文/润色/译文关键词...")
         self._cross_search_input.setClearButtonEnabled(True)
         self._cross_search_input.setMinimumHeight(32)
@@ -1624,6 +1679,51 @@ class SubtitleRightSidebar(QWidget):
         self._search_view.clicked.connect(self._on_search_hit_clicked)
         self._search_view.installEventFilter(self)
         self._theme.theme_changed.connect(self._on_theme_changed)
+
+    def _sync_compact_action_rows(self) -> None:
+        """Keep actions on 2 clean rows at normal widths, wrapping warning pills only below 268px."""
+        has_warn = (not self._missing_deps_btn.isHidden()) or (not self._translate_retry_btn.isHidden())
+        use_overflow = bool(self.width() > 0 and self.width() < 268 and has_warn)
+        if use_overflow == self._warn_pills_in_overflow:
+            return
+        self._warn_pills_in_overflow = use_overflow
+        if use_overflow:
+            for btn in (self._missing_deps_btn, self._translate_retry_btn):
+                self._row_cta.removeWidget(btn)
+            overflow = QHBoxLayout()
+            overflow.setContentsMargins(0, 0, 0, 0)
+            overflow.setSpacing(6)
+            for btn in (self._missing_deps_btn, self._translate_retry_btn):
+                overflow.addWidget(btn, 0)
+            overflow.addStretch(1)
+            self._row_cta_overflow = overflow
+            # Insert right after `_row_cta` (index 2, before `_notice_bar`)
+            self._asr_layout.insertLayout(2, overflow)
+        else:
+            overflow = self._row_cta_overflow
+            self._row_cta_overflow = None
+            if overflow is not None:
+                for btn in (self._missing_deps_btn, self._translate_retry_btn):
+                    overflow.removeWidget(btn)
+                while overflow.count() > 0:
+                    item = overflow.takeAt(0)
+                    if item is not None:
+                        del item
+                self._asr_layout.removeItem(overflow)
+                overflow.deleteLater()
+            for btn in (self._missing_deps_btn, self._translate_retry_btn):
+                self._row_cta.addWidget(btn, 0)
+        self._asr_layout.invalidate()
+        self._asr_layout.activate()
+        self._asr_card.updateGeometry()
+        root_layout = self.layout()
+        if root_layout is not None:
+            root_layout.invalidate()
+            root_layout.activate()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._sync_compact_action_rows()
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         ev_type = event.type()
@@ -1987,6 +2087,11 @@ class SubtitleRightSidebar(QWidget):
         self._hotwords_btn.setText("热词•" if has_prompt else "热词")
         self._hotwords_btn.setProperty("active", has_prompt)
         self._hotwords_btn.setProperty("promptSkipped", is_prompt_skipped)
+        apply_button_variant(
+            self._hotwords_btn,
+            "tonal" if (has_prompt and not is_prompt_skipped) else "ghost",
+            size="sm",
+        )
 
         tip_lines: list[str] = []
         if self._bound_glossary_names:
@@ -2208,6 +2313,7 @@ class SubtitleRightSidebar(QWidget):
         self._failed_batch_indices = failed
         self._refresh_translate_button_label()
         self._translate_retry_btn.setVisible((not active) and bool(failed))
+        self._sync_compact_action_rows()
         if failed:
             self._translate_retry_btn.setToolTip(f"重试上次失败的 {len(failed)} 个字幕翻译批次")
 
@@ -2256,6 +2362,7 @@ class SubtitleRightSidebar(QWidget):
     ) -> None:
         show_missing = (not allow_injected_gateway) and (not readiness.is_asr_ready)
         self._missing_deps_btn.setVisible(show_missing)
+        self._sync_compact_action_rows()
         if show_missing:
             if readiness.asr_readiness_hint:
                 self._missing_deps_btn.setToolTip(readiness.asr_readiness_hint)
