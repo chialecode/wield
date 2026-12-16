@@ -28,6 +28,13 @@ from tomlkit.items import AoT, Item, Table
 from watchfiles import watch as watch_files
 
 from wield.core.paths import WieldPaths, atomic_write_bytes, atomic_write_text
+from wield.sdk.llm_types import (
+    LlmPromptStyle,
+    LlmProviderKind,
+    SubtitleDisplayMode,
+    SubtitleTranslationMode,
+    validate_llm_base_url,
+)
 
 DEFAULT_CONFIG_FILENAME = "config.toml"
 
@@ -50,7 +57,7 @@ AsrEngineName = Literal[
 
 ALLOWED_PROXY_SCHEMES: frozenset[str] = frozenset({"http", "https", "socks5", "socks5h"})
 _DYNAMIC_MAP_KEYS: frozenset[str] = frozenset({"custom_download_urls", "tool_paths"})
-_AOT_KEYS: frozenset[str] = frozenset({"custom_asr_models"})
+_AOT_KEYS: frozenset[str] = frozenset({"custom_asr_models", "providers"})
 
 
 def _validate_proxy_url_string(url: str) -> str:
@@ -141,6 +148,101 @@ class AsrConfig(BaseModel):
     num_threads: StrictInt = Field(default=4, ge=1, le=64)
 
 
+class LlmProviderEntry(BaseModel):
+    """Configured cloud or local OpenAI-compatible LLM provider persisted under `[[llm.providers]]`.
+
+    Never persists plaintext API keys: `secret_id` references an entry in encrypted `vault.enc`
+    (or stays empty for unauthenticated loopback providers such as Ollama / LM Studio).
+    """
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    provider_id: str
+    display_name: str
+    kind: LlmProviderKind = "openai_compat"
+    base_url: str
+    model: str = ""
+    secret_id: str = ""
+    enabled: StrictBool = True
+    timeout_sec: float = Field(default=60.0, ge=1.0, le=600.0)
+    temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+
+    @field_validator("provider_id", mode="before")
+    @classmethod
+    def _validate_provider_id(cls, value: object) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("provider_id must be a non-empty string")
+        cleaned = value.strip()
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("provider_id must not contain whitespace or control characters")
+        return cleaned
+
+    @field_validator("display_name", mode="before")
+    @classmethod
+    def _validate_display_name(cls, value: object) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("display_name must be a non-empty string")
+        return value.strip()
+
+    @field_validator("base_url", mode="before")
+    @classmethod
+    def _validate_base_url(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("base_url must be a string")
+        return validate_llm_base_url(value)
+
+    @field_validator("model", "secret_id", mode="before")
+    @classmethod
+    def _normalize_optional_str(cls, value: object) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("Optional LLM provider field must be a string")
+        return value.strip()
+
+    @field_validator("timeout_sec", "temperature", mode="before")
+    @classmethod
+    def _reject_bool_and_non_finite_float(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("Numeric LLM provider field must be a finite number, not a boolean")
+        if isinstance(value, int | float) and not math.isfinite(float(value)):
+            raise ValueError("Numeric LLM provider field must be finite")
+        return value
+
+
+class LlmConfig(BaseModel):
+    """LLM routing and bilingual subtitle translation defaults persisted under `[llm]`."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    default_translation_provider_id: str = ""
+    batch_size: StrictInt = Field(default=20, ge=1, le=200)
+    context_window: StrictInt = Field(default=3, ge=0, le=20)
+    translation_mode: SubtitleTranslationMode = "polish_and_translate"
+    enable_reflection: StrictBool = False
+    prompt_style: LlmPromptStyle = "anime_radio"
+    providers: list[LlmProviderEntry] = Field(default_factory=list)
+
+    @field_validator("default_translation_provider_id", mode="before")
+    @classmethod
+    def _normalize_default_provider_id(cls, value: object) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("default_translation_provider_id must be a string")
+        return value.strip()
+
+    @field_validator("providers")
+    @classmethod
+    def _validate_unique_provider_ids(cls, providers: list[LlmProviderEntry]) -> list[LlmProviderEntry]:
+        seen: set[str] = set()
+        for entry in providers:
+            if entry.provider_id in seen:
+                raise ValueError(f"Duplicate LLM provider_id: {entry.provider_id!r}")
+            seen.add(entry.provider_id)
+        return providers
+
+
 class SubtitleStudioConfig(BaseModel):
     """Subtitle Studio workspace & layout preferences persisted under `[subtitle_studio]`."""
 
@@ -149,6 +251,7 @@ class SubtitleStudioConfig(BaseModel):
     library_roots: list[str] = Field(default_factory=list)
     last_opened_root: str = ""
     library_view_mode: LibraryViewMode = "tree"
+    subtitle_display_mode: SubtitleDisplayMode = "bilingual_tgt_top"
     default_speed: float = Field(default=1.0, ge=0.25, le=4.0)
     auto_follow_subtitle: StrictBool = True
     left_sidebar_visible: StrictBool = True
@@ -179,6 +282,7 @@ class WieldConfig(BaseModel):
     tool_paths: dict[str, str] = Field(default_factory=dict)
     network: NetworkConfig = Field(default_factory=NetworkConfig)
     asr: AsrConfig = Field(default_factory=AsrConfig)
+    llm: LlmConfig = Field(default_factory=LlmConfig)
     subtitle_studio: SubtitleStudioConfig = Field(default_factory=SubtitleStudioConfig)
     custom_asr_models: list[CustomAsrModelEntry] = Field(default_factory=list)
 
@@ -298,10 +402,15 @@ def _build_default_document(config: WieldConfig) -> tomlkit.TOMLDocument:
         doc[key] = payload[key]
 
     doc.add(tomlkit.nl())
-    for table_key in ("custom_download_urls", "tool_paths", "network", "asr", "subtitle_studio"):
+    for table_key in ("custom_download_urls", "tool_paths", "network", "asr", "llm", "subtitle_studio"):
         tbl = tomlkit.table()
         for sub_key, sub_val in payload[table_key].items():
-            tbl[sub_key] = sub_val
+            if sub_key in _AOT_KEYS and isinstance(sub_val, list):
+                dict_entries = [item for item in sub_val if isinstance(item, Mapping)]
+                if dict_entries:
+                    tbl[sub_key] = _build_aot_from_entries(dict_entries)
+            else:
+                tbl[sub_key] = sub_val
         doc[table_key] = tbl
 
     custom_models = payload.get("custom_asr_models") or []
@@ -523,9 +632,15 @@ __all__ = [
     "CustomAsrModelEntry",
     "DEFAULT_CONFIG_FILENAME",
     "LibraryViewMode",
+    "LlmConfig",
+    "LlmPromptStyle",
+    "LlmProviderEntry",
+    "LlmProviderKind",
     "NetworkConfig",
     "ProxyMode",
+    "SubtitleDisplayMode",
     "SubtitleStudioConfig",
+    "SubtitleTranslationMode",
     "ThemeMode",
     "WieldConfig",
     "config_path_for",

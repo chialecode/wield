@@ -14,10 +14,13 @@ dependencies = [
   "uvicorn>=0.32,<1",
   "httpx>=0.28,<1",
   "httpx-sse>=0.4,<1",
+  "socksio>=1.0,<2",
   "pydantic>=2.9,<3",
   "psutil>=6.1",
   "filelock>=3.16",
   "python-multipart>=0.0.18",
+  "keyring>=25.0,<26",
+  "cryptography>=44.0,<47",
   "nvidia-ml-py>=12.560; sys_platform == 'win32'",
 ]
 

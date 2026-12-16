@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import socket
 import sys
+import traceback
 import uuid
 
 import uvicorn
@@ -38,8 +39,31 @@ from wield.sdk.gateway_types import (
     DEFAULT_GATEWAY_PORT,
     LaunchOrigin,
 )
+from wield.sdk.vault_types import redact_secrets_in_text
 
 LOGGER = logging.getLogger("wield.gateway")
+
+
+class GatewaySecretRedactingFilter(logging.Filter):
+    """Logging filter scrubbing Bearer tokens, API keys, and URL credentials from gateway logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+        except Exception:
+            rendered = str(record.msg)
+        record.msg = redact_secrets_in_text(rendered)
+        record.args = None
+        if record.exc_text:
+            record.exc_text = redact_secrets_in_text(record.exc_text)
+        elif record.exc_info:
+            exc_type, exc_val, exc_tb = record.exc_info
+            if exc_type is not None:
+                formatted_exc = "".join(traceback.format_exception(exc_type, exc_val, exc_tb)).rstrip("\n")
+                record.exc_text = redact_secrets_in_text(formatted_exc)
+        if record.stack_info:
+            record.stack_info = redact_secrets_in_text(str(record.stack_info))
+        return True
 
 
 def _ensure_safe_stdio() -> None:
@@ -67,6 +91,7 @@ def configure_gateway_logging(logs_dir: Path | None) -> list[logging.Handler]:
                 errors="replace",
             )
             file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+            file_handler.addFilter(GatewaySecretRedactingFilter())
             handlers.append(file_handler)
         except OSError:
             handlers.append(logging.NullHandler())
@@ -213,6 +238,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bin-dir", type=Path, default=None)
     parser.add_argument("--envs-dir", type=Path, default=None)
     parser.add_argument("--data-dir", type=Path, default=None)
+    parser.add_argument("--secrets-dir", type=Path, default=None)
     parser.add_argument("--logs-dir", type=Path, default=None)
     parser.add_argument("--config-file", type=Path, default=None)
     parser.add_argument("--runtime-python-dir", type=Path, default=None)
@@ -241,9 +267,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     bin_dir: Path | None = args.bin_dir.expanduser().resolve() if args.bin_dir is not None else None
     envs_dir: Path | None = args.envs_dir.expanduser().resolve() if args.envs_dir is not None else None
     data_dir: Path | None = args.data_dir.expanduser().resolve() if args.data_dir is not None else None
+    secrets_dir: Path | None = args.secrets_dir.expanduser().resolve() if args.secrets_dir is not None else None
     logs_dir: Path | None = args.logs_dir.expanduser().resolve() if args.logs_dir is not None else None
     config_file: Path | None = args.config_file.expanduser().resolve() if args.config_file is not None else None
 
+    if secrets_dir is None and data_dir is not None:
+        secrets_dir = data_dir / "secrets"
     if logs_dir is None and data_dir is not None:
         logs_dir = data_dir / "logs"
 
@@ -279,6 +308,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         version=str(args.version).strip() or GATEWAY_VERSION,
         instance_id=instance_id,
         data_dir=data_dir,
+        secrets_dir=secrets_dir,
         models_dir=effective_models_dir,
         envs_dir=envs_dir,
         bin_dir=bin_dir,

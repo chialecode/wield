@@ -15,7 +15,10 @@ import os
 from pathlib import Path
 import re
 import threading
+import traceback
 from typing import Literal
+
+from wield.sdk.vault_types import redact_secrets_in_text
 
 LogSource = Literal["all", "gateway", "app"]
 LogLevelFilter = Literal["all", "warn_error"]
@@ -37,6 +40,30 @@ _TIMESTAMP_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(
 _BRACKET_LEVEL_RE = re.compile(r"\[(CRITICAL|FATAL|ERROR|WARNING|WARN|INFO|DEBUG)\]", re.IGNORECASE)
 _PLAIN_LEVEL_RE = re.compile(r"(?:^|\s)(CRITICAL|FATAL|ERROR|WARNING|WARN)(?::|\s)", re.IGNORECASE)
 _WARN_ERROR_LEVELS: frozenset[str] = frozenset({"WARNING", "WARN", "ERROR", "CRITICAL", "FATAL"})
+
+
+class SecretRedactingFilter(logging.Filter):
+    """Logging filter scrubbing Bearer tokens, API keys, and embedded URL credentials from records."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered_msg = record.getMessage()
+        except Exception:
+            rendered_msg = str(record.msg)
+        record.msg = redact_secrets_in_text(rendered_msg)
+        record.args = None
+
+        if record.exc_text:
+            record.exc_text = redact_secrets_in_text(record.exc_text)
+        elif record.exc_info:
+            exc_type, exc_val, exc_tb = record.exc_info
+            if exc_type is not None:
+                formatted_exc = "".join(traceback.format_exception(exc_type, exc_val, exc_tb)).rstrip("\n")
+                record.exc_text = redact_secrets_in_text(formatted_exc)
+
+        if record.stack_info:
+            record.stack_info = redact_secrets_in_text(str(record.stack_info))
+        return True
 
 
 def _is_quiet_environment() -> bool:
@@ -96,6 +123,7 @@ def configure_app_logging(
                 errors="replace",
             )
             handler.setFormatter(logging.Formatter(LOG_FORMAT))
+            handler.addFilter(SecretRedactingFilter())
             setattr(handler, _HANDLER_TAG_ATTR, True)
             setattr(handler, _HANDLER_PATH_ATTR, resolved_key)
         except OSError:
@@ -294,6 +322,7 @@ __all__ = [
     "LOG_FORMAT",
     "LogLevelFilter",
     "LogSource",
+    "SecretRedactingFilter",
     "close_app_logging",
     "configure_app_logging",
     "read_recent_logs",

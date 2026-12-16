@@ -18,6 +18,8 @@ GATEWAY_VRAM_PANIC_FREE_PATH = "/internal/vram/panic-free"
 GATEWAY_PRIVACY_LOCK_PATH = "/internal/privacy-lock"
 GATEWAY_ASR_JOBS_PATH = "/internal/asr/jobs"
 GATEWAY_ASSETS_PATH = "/internal/assets"
+GATEWAY_LLM_CHAT_PATH = "/internal/llm/chat"
+GATEWAY_LLM_TEST_PATH = "/internal/llm/test"
 
 SSE_EVENT_KINDS: tuple[GatewayEventKind, ...] = (
     GatewayEventKind.ASR_JOB_STARTED,
@@ -165,6 +167,8 @@ __all__ = [
     "GATEWAY_ASSETS_PATH",
     "GATEWAY_EVENTS_PATH",
     "GATEWAY_HEALTH_PATH",
+    "GATEWAY_LLM_CHAT_PATH",
+    "GATEWAY_LLM_TEST_PATH",
     "GATEWAY_PRIVACY_LOCK_PATH",
     "GATEWAY_VRAM_PANIC_FREE_PATH",
     "GATEWAY_VRAM_STATUS_PATH",

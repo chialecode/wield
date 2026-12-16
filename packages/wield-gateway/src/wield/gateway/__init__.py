@@ -11,6 +11,9 @@ from __future__ import annotations
 from wield.gateway.app import (
     AsrJobCreateRequest,
     GatewayHealthResponse,
+    LlmChatHttpRequest,
+    LlmChatMessageModel,
+    LlmTestHttpRequest,
     PrivacyLockUpdateRequest,
     create_gateway_app,
 )
@@ -23,16 +26,20 @@ from wield.gateway.asr_service import (
     SubprocessAsrWorkerRunner,
 )
 from wield.gateway.config import (
+    ALLOWED_GATEWAY_PROXY_SCHEMES,
     GATEWAY_VERSION,
     OFFLINE_PRIVACY_ERROR_CODE,
     GatewayChannel,
     GatewayConfig,
+    GatewayNetworkSettings,
+    GatewayProxyMode,
     OfflineGuardedTransport,
     OfflinePrivacyBlockedError,
     PrivacyLockController,
     create_guarded_async_client,
     is_host_allowed_under_privacy_lock,
     remove_gateway_discovery,
+    resolve_effective_gateway_proxy,
     write_gateway_discovery,
 )
 from wield.gateway.env_manager import (
@@ -54,6 +61,7 @@ from wield.gateway.events_sse import (
     format_sse_comment,
     format_sse_event,
 )
+from wield.gateway.llm_service import LlmGatewayService, LlmServiceError
 from wield.gateway.telemetry import (
     GlobalVramReading,
     HardwareTelemetryProvider,
@@ -64,6 +72,7 @@ from wield.gateway.telemetry import (
     TelemetryBackend,
     VramBudgetSnapshot,
 )
+from wield.gateway.vault import MasterKeyResolver, VaultSecretReader
 from wield.gateway.vram_arbitrator import (
     AcquireResult,
     ArbitratorSlotState,
@@ -80,6 +89,7 @@ from wield.gateway.vram_arbitrator import (
 )
 
 __all__ = [
+    "ALLOWED_GATEWAY_PROXY_SCHEMES",
     "AcquireResult",
     "ArbitratorSlotState",
     "AsrJobCancelledError",
@@ -99,12 +109,20 @@ __all__ = [
     "GatewayConfig",
     "GatewayEventBus",
     "GatewayHealthResponse",
+    "GatewayNetworkSettings",
+    "GatewayProxyMode",
     "GlobalVramReading",
     "HardwareTelemetryProvider",
     "HardwareTelemetrySnapshot",
     "HealResult",
     "InsufficientVramError",
+    "LlmChatHttpRequest",
+    "LlmChatMessageModel",
+    "LlmGatewayService",
+    "LlmServiceError",
+    "LlmTestHttpRequest",
     "ManagedSlot",
+    "MasterKeyResolver",
     "OFFLINE_PRIVACY_ERROR_CODE",
     "OfflineGuardedTransport",
     "OfflinePrivacyBlockedError",
@@ -120,6 +138,7 @@ __all__ = [
     "SubprocessAsrWorkerRunner",
     "SysmemOverflowAlert",
     "TelemetryBackend",
+    "VaultSecretReader",
     "VramArbitrator",
     "VramBudgetSnapshot",
     "VramStatusSnapshot",
@@ -133,6 +152,7 @@ __all__ = [
     "heal_pyvenv_cfg",
     "is_host_allowed_under_privacy_lock",
     "remove_gateway_discovery",
+    "resolve_effective_gateway_proxy",
     "spawn_slot_process",
     "validate_env_packages",
     "write_gateway_discovery",

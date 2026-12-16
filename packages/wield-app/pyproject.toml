@@ -20,6 +20,8 @@ dependencies = [
   "psutil>=6.1",
   "filelock>=3.16",
   "watchfiles>=1.0",
+  "keyring>=25.0,<26",
+  "cryptography>=44.0,<47",
   "comtypes>=1.4; sys_platform == 'win32'",
 ]
 

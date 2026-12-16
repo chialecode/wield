@@ -314,6 +314,8 @@ class GatewayCoordinator:
             str(self._paths.envs),
             "--data-dir",
             str(self._paths.root),
+            "--secrets-dir",
+            str(self._paths.secrets),
             "--logs-dir",
             str(self._paths.logs),
             "--launched-by",

@@ -1,4 +1,4 @@
-"""Immutable configuration, offline privacy lock transport, and discovery helpers for the L1 gateway."""
+"""Immutable configuration, hardened offline privacy lock transport, proxy resolution, and discovery helpers."""
 
 from __future__ import annotations
 
@@ -8,10 +8,11 @@ import ipaddress
 import json
 import os
 from pathlib import Path
-import socket
 import threading
 import tomllib
 from typing import Literal
+from urllib.parse import urlsplit
+import urllib.request
 import uuid
 
 import httpx
@@ -24,12 +25,28 @@ from wield.sdk.gateway_types import (
     GatewayDiscovery,
     LaunchOrigin,
 )
+from wield.sdk.llm_types import (
+    AddrInfoResolver,
+    is_loopback_host,
+    is_private_lan_ip,
+    should_bypass_proxy,
+    strip_url_sensitive_parts,
+)
 
 GATEWAY_VERSION = "0.1.0.dev0"
 GatewayChannel = Literal["wield", "wield-dev", "wield-dev-test"]
+GatewayProxyMode = Literal["system", "direct", "custom"]
 OFFLINE_PRIVACY_ERROR_CODE = "offline_privacy_lock_active"
+ALLOWED_GATEWAY_PROXY_SCHEMES: frozenset[str] = frozenset({"http", "https", "socks5", "socks5h"})
 
-AddrInfoResolver = Callable[[str, int | None], list[tuple[int, int, int, str, tuple[object, ...]]]]
+
+@dataclass(frozen=True, slots=True)
+class GatewayNetworkSettings:
+    """Outbound proxy preferences lazily read from `[network]` in `config.toml`."""
+
+    proxy_mode: GatewayProxyMode = "system"
+    proxy_url: str = ""
+    no_proxy: str = ""
 
 
 class GatewayConfig(BaseModel):
@@ -45,6 +62,7 @@ class GatewayConfig(BaseModel):
     version: str = GATEWAY_VERSION
     instance_id: str = Field(default_factory=lambda: uuid.uuid4().hex)
     data_dir: Path | None = None
+    secrets_dir: Path | None = None
     models_dir: Path | None = None
     envs_dir: Path | None = None
     bin_dir: Path | None = None
@@ -60,7 +78,7 @@ class GatewayConfig(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class RuntimeConfigOverrides:
-    """Live overrides lazily parsed from `config.toml` at ASR job start (zero gateway restart)."""
+    """Live overrides lazily parsed from `config.toml` at request/job start (zero gateway restart)."""
 
     models_dir: Path | None = None
     ffmpeg_path: Path | None = None
@@ -68,10 +86,120 @@ class RuntimeConfigOverrides:
     use_forced_aligner: bool | None = None
     privacy_lock: bool | None = None
     custom_asr_targets: Mapping[str, str] = field(default_factory=dict)
+    network: GatewayNetworkSettings = field(default_factory=GatewayNetworkSettings)
+
+
+def _validate_gateway_proxy_url(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return ""
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ALLOWED_GATEWAY_PROXY_SCHEMES:
+        return ""
+    if not parsed.hostname:
+        return ""
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    try:
+        _ = parsed.port
+    except ValueError:
+        return ""
+    return cleaned
+
+
+def _normalize_system_proxy_entry(raw: str, *, default_scheme: str = "http") -> str:
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if "://" not in cleaned:
+        cleaned = f"{default_scheme}://{cleaned}"
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme == "socks":
+        cleaned = "socks5://" + cleaned[len("socks://") :]
+        parsed = urlsplit(cleaned)
+        scheme = "socks5"
+    if scheme not in ALLOWED_GATEWAY_PROXY_SCHEMES or not parsed.hostname:
+        return ""
+    try:
+        _ = parsed.port
+    except ValueError:
+        return ""
+    return cleaned
+
+
+def _merge_no_proxy(*values: str) -> str:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for raw in values:
+        for chunk in raw.replace(";", ",").split(","):
+            token = chunk.strip()
+            if token and token.lower() not in seen:
+                seen.add(token.lower())
+                ordered.append(token)
+    return ",".join(ordered)
+
+
+def resolve_effective_gateway_proxy(
+    network: GatewayNetworkSettings | None,
+    target_url: str,
+    *,
+    privacy_lock: bool = False,
+    resolver: AddrInfoResolver | None = None,
+) -> str | None:
+    """Resolve outbound proxy URL for `target_url` honoring Privacy Lock, loopback bypass, and `[network]`."""
+    if privacy_lock:
+        return None
+    if network is None or network.proxy_mode == "direct":
+        return None
+
+    parsed = urlsplit(target_url.strip())
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    if not host or is_loopback_host(host, resolver=resolver):
+        return None
+
+    if network.proxy_mode == "custom":
+        if should_bypass_proxy(host, network.no_proxy, resolver=resolver):
+            return None
+        validated = _validate_gateway_proxy_url(network.proxy_url)
+        return validated or None
+
+    # proxy_mode == "system"
+    try:
+        raw_proxies = urllib.request.getproxies()
+    except Exception:
+        raw_proxies = {}
+    normalized_map = {str(k).strip().lower(): str(v).strip() for k, v in raw_proxies.items() if str(v).strip()}
+    http_proxy = _normalize_system_proxy_entry(normalized_map.get("http", ""), default_scheme="http")
+    https_proxy = _normalize_system_proxy_entry(normalized_map.get("https", ""), default_scheme="http")
+    all_raw = normalized_map.get("all", "") or normalized_map.get("socks", "")
+    all_proxy = _normalize_system_proxy_entry(all_raw, default_scheme="http")
+
+    if not (http_proxy or https_proxy or all_proxy):
+        return None
+
+    combined_no_proxy = _merge_no_proxy(
+        os.environ.get("NO_PROXY", ""),
+        os.environ.get("no_proxy", ""),
+        normalized_map.get("no", ""),
+        network.no_proxy,
+    )
+    if should_bypass_proxy(host, combined_no_proxy, resolver=resolver):
+        return None
+
+    if scheme == "https":
+        return https_proxy or all_proxy or None
+    if scheme == "http":
+        return http_proxy or all_proxy or None
+    return all_proxy or https_proxy or http_proxy or None
 
 
 def read_runtime_config_overrides(config_file: Path | None) -> RuntimeConfigOverrides:
-    """Safely read dynamic path/ASR overrides from `config.toml` using stdlib `tomllib`."""
+    """Safely read dynamic path/ASR/network overrides from `config.toml` using stdlib `tomllib`."""
     if config_file is None:
         return RuntimeConfigOverrides()
     target = config_file.expanduser()
@@ -130,6 +258,25 @@ def read_runtime_config_overrides(config_file: Path | None) -> RuntimeConfigOver
             if isinstance(hf_repo_id, str) and hf_repo_id.strip():
                 custom_asr_targets[hf_repo_id.strip()] = cleaned_target
 
+    proxy_mode: GatewayProxyMode = "system"
+    proxy_url = ""
+    no_proxy = ""
+    raw_network = parsed.get("network")
+    if isinstance(raw_network, dict):
+        raw_mode = raw_network.get("proxy_mode")
+        if raw_mode == "direct":
+            proxy_mode = "direct"
+        elif raw_mode == "custom":
+            proxy_mode = "custom"
+        elif raw_mode == "system":
+            proxy_mode = "system"
+        raw_proxy_url = raw_network.get("proxy_url")
+        if isinstance(raw_proxy_url, str):
+            proxy_url = _validate_gateway_proxy_url(raw_proxy_url)
+        raw_no_proxy = raw_network.get("no_proxy")
+        if isinstance(raw_no_proxy, str):
+            no_proxy = raw_no_proxy.strip()
+
     return RuntimeConfigOverrides(
         models_dir=models_dir,
         ffmpeg_path=ffmpeg_path,
@@ -137,6 +284,11 @@ def read_runtime_config_overrides(config_file: Path | None) -> RuntimeConfigOver
         use_forced_aligner=use_forced_aligner,
         privacy_lock=privacy_lock,
         custom_asr_targets=custom_asr_targets,
+        network=GatewayNetworkSettings(
+            proxy_mode=proxy_mode,
+            proxy_url=proxy_url,
+            no_proxy=no_proxy,
+        ),
     )
 
 
@@ -146,9 +298,29 @@ class OfflinePrivacyBlockedError(RuntimeError):
     def __init__(self, *, host: str, url: str = "", message: str | None = None) -> None:
         self.code = OFFLINE_PRIVACY_ERROR_CODE
         self.host = host
-        self.url = url
+        self.url = strip_url_sensitive_parts(url)
         detail = message or f"Outbound request to {host!r} blocked because global offline privacy lock is active."
         super().__init__(detail)
+
+
+def _normalize_allowed_lan_ips(allowed_lan_ips: Collection[str]) -> frozenset[str]:
+    """Keep strictly RFC1918 IPv4 / ULA IPv6 literals from `allowed_lan_ips`."""
+    normalized: set[str] = set()
+    for raw_ip in allowed_lan_ips:
+        cleaned = raw_ip.strip()
+        if not cleaned or not is_private_lan_ip(cleaned):
+            continue
+        bare = cleaned[1:-1] if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
+        bare = bare.split("%", 1)[0]
+        try:
+            parsed = ipaddress.ip_address(bare)
+        except ValueError:
+            continue
+        if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+            normalized.add(str(parsed.ipv4_mapped))
+        else:
+            normalized.add(str(parsed))
+    return frozenset(normalized)
 
 
 class PrivacyLockController:
@@ -164,7 +336,7 @@ class PrivacyLockController:
         self._lock = threading.RLock()
         self._enabled = bool(enabled)
         self._reason = str(reason)
-        self._allowed_lan_ips: frozenset[str] = frozenset(ip.strip() for ip in allowed_lan_ips if ip.strip())
+        self._allowed_lan_ips: frozenset[str] = _normalize_allowed_lan_ips(allowed_lan_ips)
 
     def is_enabled(self) -> bool:
         with self._lock:
@@ -198,10 +370,6 @@ class PrivacyLockController:
             }
 
 
-def _default_addrinfo_resolver(host: str, port: int | None) -> list[tuple[int, int, int, str, tuple[object, ...]]]:
-    return list(socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP))
-
-
 def is_host_allowed_under_privacy_lock(
     host: str | None,
     *,
@@ -211,66 +379,52 @@ def is_host_allowed_under_privacy_lock(
     """Return True iff `host` is permitted while the global offline privacy lock is active.
 
     Permitted targets:
-    1. Literal loopback IPs (`127.0.0.0/8`, `::1`).
+    1. Literal loopback IPs (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/8`).
     2. Literal `"localhost"` ONLY when every resolved address is loopback (anti-hosts-hijack).
-    3. Explicitly whitelisted LAN IP literals configured by the user.
+    3. Explicitly whitelisted RFC1918 / ULA private LAN IP literals only (public, unspecified
+       `0.0.0.0`/`::`, link-local, or domain entries in `allowed_lan_ips` are ignored).
 
-    All other hostnames are rejected immediately WITHOUT performing DNS resolution (anti-DNS-rebinding).
+    All other hostnames (`localhost.evil.com`, `127.0.0.1.evil.com`, cloud APIs) are rejected
+    immediately WITHOUT performing DNS resolution (anti-DNS-rebinding).
     """
     if not host:
         return False
 
-    cleaned = host.strip().lower().rstrip(".")
-    if not cleaned:
+    if is_loopback_host(host, resolver=resolver):
+        return True
+
+    if not allowed_lan_ips:
         return False
 
-    # Strip IPv6 brackets and optional zone identifier if present.
+    cleaned = host.strip().lower().rstrip(".")
     if cleaned.startswith("[") and cleaned.endswith("]"):
         cleaned = cleaned[1:-1]
     ip_candidate = cleaned.split("%", 1)[0]
 
-    allowed_ips: set[str] = set()
-    for raw_ip in allowed_lan_ips:
-        try:
-            allowed_ips.add(str(ipaddress.ip_address(raw_ip.strip())))
-        except ValueError:
-            continue
+    if not is_private_lan_ip(ip_candidate):
+        return False
 
     try:
         parsed_ip = ipaddress.ip_address(ip_candidate)
     except ValueError:
-        parsed_ip = None
-
-    if parsed_ip is not None:
-        return bool(parsed_ip.is_loopback or str(parsed_ip) in allowed_ips)
-
-    if cleaned == "localhost":
-        resolve_fn = resolver if resolver is not None else _default_addrinfo_resolver
-        try:
-            records = resolve_fn("localhost", None)
-        except OSError:
-            return False
-        if not records:
-            return False
-        for record in records:
-            sockaddr = record[4]
-            if not sockaddr:
-                return False
-            resolved_host = str(sockaddr[0]).split("%", 1)[0]
-            try:
-                resolved_ip = ipaddress.ip_address(resolved_host)
-            except ValueError:
-                return False
-            if not resolved_ip.is_loopback:
-                return False
-        return True
-
-    # Reject any non-localhost domain name without performing DNS lookup.
-    return False
+        return False
+    canonical = (
+        str(parsed_ip.ipv4_mapped)
+        if isinstance(parsed_ip, ipaddress.IPv6Address) and parsed_ip.ipv4_mapped is not None
+        else str(parsed_ip)
+    )
+    allowed_set = _normalize_allowed_lan_ips(allowed_lan_ips)
+    return canonical in allowed_set
 
 
 class OfflineGuardedTransport(httpx.AsyncBaseTransport):
-    """Transport-layer hard block preventing any non-loopback traffic when privacy lock is enabled."""
+    """Hardened async transport enforcing Privacy Lock first, direct loopback, and live `[network]` proxy.
+
+    Hard invariants:
+    1. Privacy Lock is evaluated FIRST on actual `request.url.host` before any proxy lookup or DNS.
+    2. Every underlying `httpx.AsyncHTTPTransport` hardcodes `trust_env=False`.
+    3. Loopback targets ALWAYS bypass proxies directly.
+    """
 
     def __init__(
         self,
@@ -279,25 +433,71 @@ class OfflineGuardedTransport(httpx.AsyncBaseTransport):
         inner: httpx.AsyncBaseTransport | None = None,
         allowed_lan_ips: Collection[str] = (),
         resolver: AddrInfoResolver | None = None,
+        network_settings_getter: Callable[[], GatewayNetworkSettings | None] | None = None,
     ) -> None:
         self._privacy_lock_getter = privacy_lock_getter
-        self._inner = inner if inner is not None else httpx.AsyncHTTPTransport(trust_env=False)
+        self._inner_override = inner
+        self._direct = httpx.AsyncHTTPTransport(trust_env=False) if inner is None else None
         self._allowed_lan_ips = tuple(allowed_lan_ips)
         self._resolver = resolver
+        self._network_settings_getter = network_settings_getter
+        self._proxy_transports: dict[str, httpx.AsyncHTTPTransport] = {}
+        self._proxy_lock = threading.Lock()
+
+    def _get_or_create_proxy_transport(self, proxy_url: str) -> httpx.AsyncHTTPTransport:
+        with self._proxy_lock:
+            existing = self._proxy_transports.get(proxy_url)
+            if existing is not None:
+                return existing
+            created = httpx.AsyncHTTPTransport(proxy=proxy_url, trust_env=False)
+            self._proxy_transports[proxy_url] = created
+            return created
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        # HARD INVARIANT: check Offline Privacy Lock FIRST before any proxy lookup or socket open.
+        host = request.url.host or ""
         if self._privacy_lock_getter():
-            host = request.url.host or ""
             if not is_host_allowed_under_privacy_lock(
                 host,
                 allowed_lan_ips=self._allowed_lan_ips,
                 resolver=self._resolver,
             ):
-                raise OfflinePrivacyBlockedError(host=host, url=str(request.url))
-        return await self._inner.handle_async_request(request)
+                raise OfflinePrivacyBlockedError(
+                    host=host,
+                    url=strip_url_sensitive_parts(str(request.url)),
+                )
+
+        if self._inner_override is not None:
+            return await self._inner_override.handle_async_request(request)
+
+        assert self._direct is not None
+        if is_loopback_host(host, resolver=self._resolver):
+            return await self._direct.handle_async_request(request)
+
+        if self._network_settings_getter is not None:
+            net_settings = self._network_settings_getter()
+            effective_proxy = resolve_effective_gateway_proxy(
+                net_settings,
+                str(request.url),
+                privacy_lock=False,
+                resolver=self._resolver,
+            )
+            if effective_proxy:
+                proxy_transport = self._get_or_create_proxy_transport(effective_proxy)
+                return await proxy_transport.handle_async_request(request)
+
+        return await self._direct.handle_async_request(request)
 
     async def aclose(self) -> None:
-        await self._inner.aclose()
+        if self._inner_override is not None:
+            await self._inner_override.aclose()
+        if self._direct is not None:
+            await self._direct.aclose()
+        with self._proxy_lock:
+            transports = list(self._proxy_transports.values())
+            self._proxy_transports.clear()
+        for transport in transports:
+            await transport.aclose()
 
 
 def create_guarded_async_client(
@@ -306,16 +506,23 @@ def create_guarded_async_client(
     inner_transport: httpx.AsyncBaseTransport | None = None,
     allowed_lan_ips: Collection[str] = (),
     resolver: AddrInfoResolver | None = None,
+    network_settings_getter: Callable[[], GatewayNetworkSettings | None] | None = None,
     timeout: float = 10.0,
 ) -> httpx.AsyncClient:
-    """Create an `httpx.AsyncClient` with `trust_env=False` and `OfflineGuardedTransport`."""
+    """Create an `httpx.AsyncClient` with `trust_env=False`, `follow_redirects=False`, and `OfflineGuardedTransport`."""
     transport = OfflineGuardedTransport(
         privacy_lock_getter=privacy_lock_getter,
         inner=inner_transport,
         allowed_lan_ips=allowed_lan_ips,
         resolver=resolver,
+        network_settings_getter=network_settings_getter,
     )
-    return httpx.AsyncClient(transport=transport, trust_env=False, timeout=timeout)
+    return httpx.AsyncClient(
+        transport=transport,
+        trust_env=False,
+        follow_redirects=False,
+        timeout=timeout,
+    )
 
 
 def write_gateway_discovery(

@@ -172,10 +172,27 @@ CROSS_PLATFORM_LOCKED_LICENSES: Mapping[tuple[str, str], DistributionLicenseReco
         version="1.5.0",
         license_expression="MIT",
     ),
+    ("jeepney", "0.9.0"): DistributionLicenseRecord(
+        name="jeepney",
+        version="0.9.0",
+        license_expression="MIT",
+        classifiers=("License :: OSI Approved :: MIT License",),
+    ),
     ("nvidia-ml-py", "13.615.71"): DistributionLicenseRecord(
         name="nvidia-ml-py",
         version="13.615.71",
         license_header="BSD",
+        classifiers=("License :: OSI Approved :: BSD License",),
+    ),
+    ("pywin32-ctypes", "0.2.3"): DistributionLicenseRecord(
+        name="pywin32-ctypes",
+        version="0.2.3",
+        license_header="BSD-3-Clause",
+    ),
+    ("secretstorage", "3.5.0"): DistributionLicenseRecord(
+        name="secretstorage",
+        version="3.5.0",
+        license_expression="BSD-3-Clause",
         classifiers=("License :: OSI Approved :: BSD License",),
     ),
 }

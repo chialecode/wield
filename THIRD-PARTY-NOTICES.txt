@@ -29,6 +29,7 @@ Locked runtime dependencies in `uv.lock` (MVP-1 thin-core workspace):
 - `annotated-doc` 0.0.7 — MIT
 - `annotated-types` 0.8.0 — MIT
 - `anyio` 4.16.0 — MIT
+- `cffi` 2.1.1 — MIT-0
 - `click` 8.5.1 — BSD-3-Clause
 - `comtypes` 1.5.0 — MIT (`sys_platform == "win32"`, https://github.com/enthought/comtypes)
 - `fastapi` 0.165.2 — MIT
@@ -38,11 +39,20 @@ Locked runtime dependencies in `uv.lock` (MVP-1 thin-core workspace):
 - `httpx` 0.29.0 — BSD-3-Clause
 - `httpx-sse` 0.4.3 — MIT (https://github.com/florimondmanca/httpx-sse)
 - `idna` 3.21 — BSD-3-Clause
+- `jaraco-classes` 3.4.0 — MIT
+- `jaraco-context` 6.1.2 — MIT
+- `jaraco-functools` 4.6.0 — MIT
+- `jeepney` 0.9.0 — MIT (`sys_platform == "linux"`)
+- `keyring` 25.7.0 — MIT (https://github.com/jaraco/keyring)
+- `more-itertools` 11.2.1 — MIT
 - `nvidia-ml-py` 13.615.71 — BSD (`sys_platform == "win32"`, https://forums.developer.nvidia.com)
 - `platformdirs` 4.14.9 — MIT
 - `psutil` 7.2.2 — BSD-3-Clause (https://github.com/giampaolo/psutil)
+- `pycparser` 3.12 — BSD-3-Clause
 - `pydantic` 2.14.4 — MIT
 - `pydantic-core` 2.50.5 — MIT
+- `pywin32-ctypes` 0.2.3 — BSD-3-Clause (`sys_platform == "win32"`, https://github.com/enthought/pywin32-ctypes)
+- `secretstorage` 3.5.0 — BSD-3-Clause (`sys_platform == "linux"`)
 - `socksio` 1.0.0 — MIT (https://github.com/sethmlarson/socksio)
 - `starlette` 1.10.0 — BSD-3-Clause
 - `tomlkit` 0.15.3 — MIT (https://github.com/python-poetry/tomlkit)
@@ -56,7 +66,7 @@ stages (exact locked versions will be added here as they enter `uv.lock`):
 
 - CPython 3.12 (`python-build-standalone`, `install_only_stripped`) — PSF-2.0
   Upstream: https://github.com/astral-sh/python-build-standalone
-- `keyring` / `aiosqlite` — MIT / BSD-3-Clause
+- `aiosqlite` — MIT / BSD-3-Clause
 - `markdown-it-py` / `mdit-py-plugins` / `Pygments` / `ziamath` / `latex2mathml`
   / `Lucide Icons` — MIT / BSD-2-Clause / ISC
 - `mss` / `windows-capture` / `pysubs2` / `fontTools` / `ctranslate2` /
@@ -70,6 +80,8 @@ stages (exact locked versions will be added here as they enter `uv.lock`):
 Locked runtime & build-toolchain Apache-2.0 components (full verbatim Apache
 License 2.0 text is reproduced in Section 7 below):
 
+- `cryptography` 46.0.7 (AES-256-GCM envelope encryption) — Apache-2.0 OR BSD-3-Clause
+  Upstream: https://github.com/pyca/cryptography
 - `opentelemetry-api` 1.46.1 — Apache-2.0 (transitive runtime dependency of
   `fastapi` / `starlette` / `uvicorn`)
 - `python-multipart` 0.0.34 — Apache-2.0
@@ -80,8 +92,6 @@ License 2.0 text is reproduced in Section 7 below):
 
 Planned Apache-2.0 components in later MVP-1 / MVP-2 / V1 stages:
 
-- `cryptography` (AES-256-GCM envelope encryption) — Apache-2.0 OR BSD-3-Clause
-  Upstream: https://github.com/pyca/cryptography
 - `huggingface_hub` / `onnxruntime*` / `rapidocr` / `pypdfium2` / `sherpa-onnx`
   / `sqlite-vec` / `mcp` — Apache-2.0 (or dual Apache-2.0 / MIT / BSD)
 

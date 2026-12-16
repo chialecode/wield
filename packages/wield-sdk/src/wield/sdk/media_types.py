@@ -256,6 +256,22 @@ class TranscriptSegment:
     tokens: tuple[TranscriptToken, ...] = ()
     translated_text: str = ""
     language: str = ""
+    polished_text: str = ""
+
+    @property
+    def effective_source_text(self) -> str:
+        """Return polished source text when present, otherwise raw ASR `text`."""
+        return self.polished_text if self.polished_text.strip() else self.text
+
+    @property
+    def has_polish(self) -> bool:
+        """Return True when this segment carries non-empty AI-polished source text."""
+        return bool(self.polished_text.strip())
+
+    @property
+    def has_translation(self) -> bool:
+        """Return True when this segment carries non-empty translated text."""
+        return bool(self.translated_text.strip())
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -266,6 +282,8 @@ class TranscriptSegment:
             "confidence": self.confidence,
             "tokens": [token.to_dict() for token in self.tokens],
         }
+        if self.polished_text:
+            payload["polished_text"] = self.polished_text
         if self.translated_text:
             payload["translated_text"] = self.translated_text
         if self.language:
@@ -284,6 +302,7 @@ class TranscriptSegment:
                     parsed_tokens.append(TranscriptToken.from_dict(item))
         raw_translated = payload.get("translated_text")
         raw_language = payload.get("language")
+        raw_polished = payload.get("polished_text")
         return cls(
             index=_coerce_int(payload.get("index"), 0),
             start_ms=_coerce_int(payload.get("start_ms"), 0),
@@ -293,6 +312,7 @@ class TranscriptSegment:
             tokens=tuple(parsed_tokens),
             translated_text="" if raw_translated is None else str(raw_translated),
             language="" if raw_language is None else str(raw_language),
+            polished_text="" if raw_polished is None else str(raw_polished),
         )
 
 
@@ -350,9 +370,11 @@ class SubtitleSearchHit:
     start_ms: int
     end_ms: int
     text: str
+    polished_text: str = ""
+    translated_text: str = ""
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "media_key": self.media_key,
             "display_name": self.display_name,
             "segment_index": self.segment_index,
@@ -360,9 +382,16 @@ class SubtitleSearchHit:
             "end_ms": self.end_ms,
             "text": self.text,
         }
+        if self.polished_text:
+            payload["polished_text"] = self.polished_text
+        if self.translated_text:
+            payload["translated_text"] = self.translated_text
+        return payload
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, object]) -> SubtitleSearchHit:
+        raw_polished = payload.get("polished_text")
+        raw_translated = payload.get("translated_text")
         return cls(
             media_key=str(payload.get("media_key", "")),
             display_name=str(payload.get("display_name", "")),
@@ -370,6 +399,8 @@ class SubtitleSearchHit:
             start_ms=_coerce_int(payload.get("start_ms"), 0),
             end_ms=_coerce_int(payload.get("end_ms"), 0),
             text=str(payload.get("text", "")),
+            polished_text="" if raw_polished is None else str(raw_polished),
+            translated_text="" if raw_translated is None else str(raw_translated),
         )
 
 
