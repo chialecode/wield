@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Literal
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QMouseEvent
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -120,6 +120,23 @@ def _danger_hover_bg(theme: WieldTheme) -> str:
     if isinstance(raw, str) and raw:
         return raw
     return _alpha_tint(theme.tokens.status_err, 0.12 if theme.is_dark else 0.10)
+
+
+class _ChipButton(QPushButton):
+    """Filter/preset pill whose `sizeHint` reserves `:checked` DemiBold text width so glyphs never clip."""
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        text = self.text()
+        if not text:
+            return hint
+        base_font = self.font()
+        bold_font = QFont(base_font)
+        bold_font.setWeight(QFont.Weight.DemiBold)
+        bold_width = QFontMetrics(bold_font).horizontalAdvance(text)
+        base_width = QFontMetrics(base_font).horizontalAdvance(text)
+        delta = max(0, bold_width - base_width) + 6
+        return QSize(hint.width() + delta, hint.height())
 
 
 class _FlowLayout(QLayout):
@@ -372,7 +389,7 @@ QPushButton#ModelHubKindChip {{
     color: {t.text_secondary};
     border: {hc_border};
     border-radius: 8px;
-    padding: 5px 12px;
+    padding: 5px 14px;
     font-size: 12px;
     font-weight: 500;
 }}
@@ -1748,10 +1765,12 @@ class ModelHubMainPanel(QWidget):
         kind_wrap = QWidget(controls)
         kind_layout = _FlowLayout(kind_wrap, h_spacing=6, v_spacing=6)
         kind_layout.setContentsMargins(0, 0, 0, 0)
+        self._kind_wrap = kind_wrap
+        self._kind_layout = kind_layout
         self._kind_buttons.clear()
         self._kind_labels.clear()
         for kind_key, kind_label in KIND_FILTER_ENTRIES:
-            chip = QPushButton(kind_label, kind_wrap)
+            chip = _ChipButton(kind_label, kind_wrap)
             chip.setObjectName("ModelHubKindChip")
             chip.setCheckable(True)
             chip.setMinimumSize(32, 32)
@@ -1987,7 +2006,7 @@ class ModelHubMainPanel(QWidget):
         mode_row.setContentsMargins(0, 0, 0, 0)
         mode_row.setSpacing(6)
 
-        self._hf_mode_all_btn = QPushButton("全部 / 语音模型", controls)
+        self._hf_mode_all_btn = _ChipButton("全部 / 语音模型", controls)
         self._hf_mode_all_btn.setObjectName("ModelHubKindChip")
         self._hf_mode_all_btn.setCheckable(True)
         self._hf_mode_all_btn.setChecked(True)
@@ -2000,7 +2019,7 @@ class ModelHubMainPanel(QWidget):
         self._hf_mode_group.addButton(self._hf_mode_all_btn)
         mode_row.addWidget(self._hf_mode_all_btn)
 
-        self._hf_mode_gguf_btn = QPushButton("大语言模型（GGUF）", controls)
+        self._hf_mode_gguf_btn = _ChipButton("大语言模型（GGUF）", controls)
         self._hf_mode_gguf_btn.setObjectName("ModelHubKindChip")
         self._hf_mode_gguf_btn.setCheckable(True)
         self._hf_mode_gguf_btn.setMinimumSize(32, 32)
@@ -2020,7 +2039,7 @@ class ModelHubMainPanel(QWidget):
         chips_layout.setContentsMargins(0, 0, 0, 0)
         self._hf_preset_buttons.clear()
         for chip_label, chip_query in HF_SEARCH_PRESETS:
-            chip = QPushButton(chip_label, self._hf_asr_chips_wrap)
+            chip = _ChipButton(chip_label, self._hf_asr_chips_wrap)
             chip.setObjectName("ModelHubPresetChip")
             chip.setMinimumSize(32, 32)
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2037,7 +2056,7 @@ class ModelHubMainPanel(QWidget):
         gguf_chips_layout.setContentsMargins(0, 0, 0, 0)
         self._hf_gguf_preset_buttons.clear()
         for chip_label, chip_query in HF_GGUF_SEARCH_PRESETS:
-            chip = QPushButton(chip_label, self._hf_gguf_chips_wrap)
+            chip = _ChipButton(chip_label, self._hf_gguf_chips_wrap)
             chip.setObjectName("ModelHubPresetChip")
             chip.setMinimumSize(32, 32)
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2236,6 +2255,11 @@ class ModelHubMainPanel(QWidget):
         btn.blockSignals(True)
         btn.setChecked(True)
         btn.blockSignals(False)
+        for chip in self._kind_buttons.values():
+            repolish_widget(chip)
+            chip.updateGeometry()
+        self._kind_layout.invalidate()
+        self._kind_wrap.updateGeometry()
         changed = self._active_kind_filter != kind
         self._active_kind_filter = kind
         self._sync_gguf_search_cta_visibility()
@@ -2252,7 +2276,11 @@ class ModelHubMainPanel(QWidget):
         """Update asset kind filter pill labels with counts scoped to the active app filter."""
         for kind_key, base_label in self._kind_labels.items():
             count = counts.get(kind_key, 0)
-            self._kind_buttons[kind_key].setText(f"{base_label} ({count})")
+            chip = self._kind_buttons[kind_key]
+            chip.setText(f"{base_label} ({count})")
+            chip.updateGeometry()
+        self._kind_layout.invalidate()
+        self._kind_wrap.updateGeometry()
 
     def set_app_bundle_context(
         self,

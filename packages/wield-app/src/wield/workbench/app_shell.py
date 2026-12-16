@@ -1,13 +1,14 @@
-"""Full MVP-1 desktop composition root (`WieldDesktopShell`) wiring all 5 modules and L1 Gateway.
+"""Full desktop composition root (`WieldDesktopShell`) wiring all docked modules and L1 Gateway.
 
 Composes:
 - `WieldTheme` (System / Light / Dark hot-switching from `config.toml`)
 - `MainDockWindow` (5-region zero-WebView Win11 native workbench shell)
 - `SubtitleStudioModule` (default active module on top Activity Rail)
+- `AiWorkbenchModule` (native zero-WebView LLM chat workbench on top Activity Rail)
 - `GlossaryHubModule` (independent `dock_only` Bangumi proper-noun & glossary hub on top Activity Rail)
-- `ModelHubModule` (managed official-source downloader on top Activity Rail)
+- `ModelHubModule` (managed official-source downloader & GGUF LLM hub on top Activity Rail)
 - `TaskQueueModule` (unified background ASR & download queue on bottom Activity Rail)
-- `SettingsCenterModule` (appearance, paths/sources/ASR, About & Licenses on bottom Activity Rail)
+- `SettingsCenterModule` (appearance, paths/sources/ASR/LLM & loopback API, About on bottom Activity Rail)
 - `GatewayCoordinator` (non-blocking detached L1 Gateway bootstrap + SSE event fan-out)
 
 Enforces all architectural boundaries:
@@ -37,10 +38,12 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 import shiboken6
 
+from wield.core.chat_store import ChatStore
 from wield.core.config import ConfigManager, ThemeMode, WieldConfig, config_path_for
 from wield.core.gateway_boot import GatewayCoordinator, read_gateway_discovery
 from wield.core.glossary_store import GlossaryStore
 from wield.core.lifecycle import channel_display_name, resolve_launcher_exe, resolve_runtime_version
+from wield.core.llm_client import HttpLlmStreamingClient
 from wield.core.logging_setup import configure_app_logging
 from wield.core.media_store import MediaStore
 from wield.core.paths import WieldPaths
@@ -52,6 +55,7 @@ from wield.sdk.events import (
     PrivacyLockChangedEvent,
 )
 from wield.sdk.gateway_types import (
+    DEFAULT_GATEWAY_HOST,
     DEFAULT_GATEWAY_PORT,
     GATEWAY_EVENTS_PATH,
     GATEWAY_PRIVACY_LOCK_PATH,
@@ -63,6 +67,7 @@ from wield.sdk.vault_types import BANGUMI_TOKEN_SECRET_ID, VaultError
 
 if TYPE_CHECKING:
     from wield.core.vault import SecretVault
+from wield.tools.ai_workbench.module import AiWorkbenchModule
 from wield.tools.glossary_hub.module import GlossaryHubModule
 from wield.tools.model_hub.controller import (
     ModelHubListener,
@@ -167,6 +172,7 @@ class WieldDesktopShell(QObject):
 
         self._media_store = MediaStore(self._base_paths.workspace / "workspace.db")
         self._glossary_store = GlossaryStore(self._base_paths.workspace / "workspace.db")
+        self._chat_store = ChatStore(self._base_paths.workspace / "workspace.db")
         if vault is not None:
             self._vault: SecretVault = vault
         else:
@@ -175,6 +181,8 @@ class WieldDesktopShell(QObject):
             self._vault = create_default_vault(self._base_paths)
         self._state_lock = threading.RLock()
         self._gateway_discovery: GatewayDiscovery | None = None
+        initial_gw_url = self._current_gateway_base_url() or f"http://{DEFAULT_GATEWAY_HOST}:{DEFAULT_GATEWAY_PORT}"
+        self._llm_streaming_client = HttpLlmStreamingClient(initial_gw_url)
 
         effective_chrome_backend = chrome_backend if chrome_backend is not None else create_window_chrome_backend()
         expected_backdrop = predict_system_backdrop(effective_chrome_backend, backdrop)
@@ -207,7 +215,7 @@ class WieldDesktopShell(QObject):
         # Single-owner unified `后台: N` badge (prevents gateway SSE from clobbering queued + download totals).
         self._main_dock.status_bar.set_jobs_badge_managed(True)
 
-        # Instantiate all 5 MVP-1 modules (zero cross-tool imports).
+        # Instantiate all docked modules (zero cross-tool imports).
         self._subtitle_studio = SubtitleStudioModule(
             media_store=self._media_store,
             glossary_store=self._glossary_store,
@@ -218,6 +226,16 @@ class WieldDesktopShell(QObject):
             vault=self._vault,
             readiness_checker=self._check_studio_readiness,
             parent=self,
+        )
+        self._ai_workbench = AiWorkbenchModule(
+            paths=self._base_paths,
+            theme=self._theme,
+            config_manager=self._config_manager,
+            chat_store=self._chat_store,
+            config=self._config,
+            llm_client=self._llm_streaming_client,
+            gateway_base_url=initial_gw_url,
+            parent=None,
         )
         self._glossary_hub = GlossaryHubModule(
             glossary_store=self._glossary_store,
@@ -255,6 +273,7 @@ class WieldDesktopShell(QObject):
 
         # Register modules into MainDockWindow: Subtitle Studio first (default active).
         self._subtitle_studio.register_on(self._main_dock, position="top")
+        self._ai_workbench.register_on(self._main_dock, position="top")
         self._glossary_hub.register_on(self._main_dock, position="top")
         self._model_hub.register_on(self._main_dock)
         self._task_queue.register_on(self._main_dock, position="bottom")
@@ -341,6 +360,14 @@ class WieldDesktopShell(QObject):
         return self._glossary_store
 
     @property
+    def chat_store(self) -> ChatStore:
+        return self._chat_store
+
+    @property
+    def llm_streaming_client(self) -> HttpLlmStreamingClient:
+        return self._llm_streaming_client
+
+    @property
     def vault(self) -> SecretVault:
         return self._vault
 
@@ -355,6 +382,10 @@ class WieldDesktopShell(QObject):
     @property
     def subtitle_studio(self) -> SubtitleStudioModule:
         return self._subtitle_studio
+
+    @property
+    def ai_workbench(self) -> AiWorkbenchModule:
+        return self._ai_workbench
 
     @property
     def glossary_hub(self) -> GlossaryHubModule:
@@ -422,6 +453,8 @@ class WieldDesktopShell(QObject):
             return True, "正在下载模型或组件"
         if self._glossary_hub.controller.is_busy:
             return True, "正在提取 Bangumi 专有名词术语"
+        if self._ai_workbench.is_busy():
+            return True, "正在进行大模型对话生成"
         return False, ""
 
     # ------------------------------------------------------------------
@@ -436,6 +469,9 @@ class WieldDesktopShell(QObject):
         self._settings_center.vault_changed.connect(self._on_settings_vault_changed)
         self._settings_center.open_module_requested.connect(self._on_open_module_requested)
         self._subtitle_studio.open_module_requested.connect(self._on_open_module_requested)
+        self._ai_workbench.open_llm_settings_requested.connect(self._on_open_llm_settings)
+        self._ai_workbench.open_module_requested.connect(self._on_open_module_requested)
+        self._theme.theme_changed.connect(self._on_shell_theme_changed)
 
         self._main_dock.privacy_lock_toggled.connect(self._on_privacy_lock_toggled)
         self._main_dock.panic_free_vram_requested.connect(self._on_panic_free_vram_requested)
@@ -771,12 +807,21 @@ class WieldDesktopShell(QObject):
         if force_panel_refresh or self._main_dock.active_module_id == "task_queue":
             self._task_queue.refresh()
 
+    def _on_open_llm_settings(self) -> None:
+        self._on_open_module_requested("settings_center:llm")
+
+    def _on_shell_theme_changed(self, _resolved: str) -> None:
+        if self._closed:
+            return
+        self._ai_workbench.apply_theme(self._theme)
+
     def _on_model_hub_asset_changed(self, _asset_id: str) -> None:
         if self._closed:
             return
         loaded = self._config_manager.load()
         self._apply_config_to_studio(loaded)
         self._settings_center.reload_config(loaded)
+        self._ai_workbench.reload_config(loaded)
 
     def _on_model_hub_config_changed(self, cfg_obj: object) -> None:
         if self._closed or self._syncing_config or not isinstance(cfg_obj, WieldConfig):
@@ -785,6 +830,7 @@ class WieldDesktopShell(QObject):
         try:
             self._apply_config_to_studio(cfg_obj)
             self._settings_center.reload_config(cfg_obj)
+            self._ai_workbench.reload_config(cfg_obj)
         finally:
             self._syncing_config = False
 
@@ -796,6 +842,7 @@ class WieldDesktopShell(QObject):
             self._apply_config_to_studio(cfg_obj)
             self._model_hub.controller.reload_config()
             self._glossary_hub.reload_config(cfg_obj)
+            self._ai_workbench.reload_config(cfg_obj)
         finally:
             self._syncing_config = False
 
@@ -803,11 +850,13 @@ class WieldDesktopShell(QObject):
         if self._closed:
             return
         self._subtitle_studio.refresh_llm_config(self._config)
+        self._ai_workbench.refresh_providers(self._config)
 
     def _on_theme_mode_changed(self, _mode: ThemeMode) -> None:
         app_inst = QApplication.instance()
         if isinstance(app_inst, QApplication):
             self._theme.apply_to_application(app_inst)
+        self._ai_workbench.apply_theme(self._theme)
 
     def _on_left_sidebar_toggled(self, visible: bool) -> None:
         self._saved_left_visible = bool(visible)
@@ -984,9 +1033,10 @@ class WieldDesktopShell(QObject):
             self._user_toggled_privacy_lock = True
             self._privacy_lock_state = flag
         self._persist_privacy_lock(flag)
-        # Ensure ModelHub, GlossaryHub & SettingsCenter enforce lock immediately (idempotent with register_on).
+        # Ensure ModelHub, GlossaryHub, AiWorkbench & SettingsCenter enforce lock immediately.
         self._model_hub.set_privacy_lock(flag)
         self._glossary_hub.set_privacy_lock(flag)
+        self._ai_workbench.set_privacy_lock(flag)
         self._settings_center.set_privacy_lock(flag)
         self._post_privacy_lock_async(flag, reason="user_toggle")
 
@@ -1193,6 +1243,8 @@ class WieldDesktopShell(QObject):
             port=disc_obj.port,
         )
         self._bind_studio_gateway_url(disc_obj.base_url)
+        self._llm_streaming_client.set_base_url(disc_obj.base_url)
+        self._ai_workbench.set_gateway_base_url(disc_obj.base_url)
         self._settings_center.set_gateway_base_url(disc_obj.base_url)
 
     def _on_gateway_boot_failed(self, detail: str) -> None:
@@ -1285,6 +1337,7 @@ class WieldDesktopShell(QObject):
         self._main_dock.apply_gateway_event(event_obj)
         self._model_hub.apply_gateway_event(event_obj)
         self._glossary_hub.apply_gateway_event(event_obj)
+        self._ai_workbench.apply_gateway_event(event_obj)
 
         if isinstance(event_obj.payload, PrivacyLockChangedEvent):
             self._settings_center.set_privacy_lock(event_obj.payload.enabled)
@@ -1359,6 +1412,13 @@ class WieldDesktopShell(QObject):
             vram_thread.join(timeout=1.5)
 
         with contextlib.suppress(Exception):
+            self._llm_streaming_client.close()
+        with contextlib.suppress(Exception):
+            self._ai_workbench.shutdown()
+        if shiboken6.isValid(self._ai_workbench):
+            with contextlib.suppress(Exception):
+                self._ai_workbench.deleteLater()
+        with contextlib.suppress(Exception):
             self._subtitle_studio.close()
         with contextlib.suppress(Exception):
             self._glossary_hub.shutdown()
@@ -1367,6 +1427,8 @@ class WieldDesktopShell(QObject):
         if shiboken6.isValid(self._main_dock):
             with contextlib.suppress(Exception):
                 self._main_dock.force_close()
+        with contextlib.suppress(Exception):
+            self._chat_store.close(checkpoint=True)
         with contextlib.suppress(Exception):
             self._glossary_store.close(checkpoint=True)
         with contextlib.suppress(Exception):

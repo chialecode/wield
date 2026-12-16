@@ -879,20 +879,20 @@ class AiWorkbenchMainPanel(QWidget):
         self._provider_combo = QComboBox(self._top_bar)
         self._provider_combo.setObjectName("AiProviderCombo")
         self._provider_combo.setMinimumContentsLength(4)
-        self._provider_combo.setMinimumWidth(56)
+        self._provider_combo.setMinimumWidth(68)
         self._provider_combo.setMaximumWidth(180)
         self._provider_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._provider_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._provider_combo.setAccessibleName("选择大模型服务商")
         self._provider_combo.currentIndexChanged.connect(self._on_provider_combo_changed)
-        top_layout.addWidget(self._provider_combo, 1)
+        top_layout.addWidget(self._provider_combo, 2)
 
         self._model_combo = QComboBox(self._top_bar)
         self._model_combo.setObjectName("AiModelCombo")
         self._model_combo.setEditable(True)
         self._model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self._model_combo.setMinimumContentsLength(5)
-        self._model_combo.setMinimumWidth(68)
+        self._model_combo.setMinimumWidth(76)
         self._model_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._model_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._model_combo.setAccessibleName("选择或输入模型名称")
@@ -901,7 +901,7 @@ class AiWorkbenchMainPanel(QWidget):
             model_line.setPlaceholderText("选择或输入模型")
             model_line.setMinimumWidth(40)
         self._model_combo.currentTextChanged.connect(self._on_model_text_changed)
-        top_layout.addWidget(self._model_combo, 2)
+        top_layout.addWidget(self._model_combo, 3)
 
         self._refresh_models_btn = WieldIconButton(
             "refresh",

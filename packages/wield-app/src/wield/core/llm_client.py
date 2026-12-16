@@ -50,11 +50,12 @@ class LlmClientError(RuntimeError):
     ) -> None:
         self.error_code = str(error_code or "llm_client_error")
         self.status_code = int(status_code)
+        self.detail = str(message)
         if is_privacy_blocked is None:
             self.is_privacy_blocked = self.status_code == 403 and self.error_code == OFFLINE_PRIVACY_ERROR_CODE
         else:
             self.is_privacy_blocked = bool(is_privacy_blocked)
-        super().__init__(str(message))
+        super().__init__(self.detail)
 
 
 @runtime_checkable
@@ -123,10 +124,17 @@ class HttpLlmStreamingClient:
         if not cleaned:
             raise ValueError("base_url must not be empty")
         self._base_url = cleaned
+        self._transport = transport
         self._timeout_sec = max(1.0, float(timeout_sec))
-        self._client = httpx.Client(
-            base_url=self._base_url,
-            transport=transport,
+        self._lock = threading.Lock()
+        self._active_responses: set[httpx.Response] = set()
+        self._closed = False
+        self._client = self._build_client(self._base_url)
+
+    def _build_client(self, base_url: str) -> httpx.Client:
+        return httpx.Client(
+            base_url=base_url,
+            transport=self._transport,
             trust_env=False,
             follow_redirects=False,
             timeout=httpx.Timeout(
@@ -136,13 +144,33 @@ class HttpLlmStreamingClient:
                 pool=5.0,
             ),
         )
-        self._lock = threading.Lock()
-        self._active_responses: set[httpx.Response] = set()
-        self._closed = False
 
     @property
     def base_url(self) -> str:
-        return self._base_url
+        with self._lock:
+            return self._base_url
+
+    def set_base_url(self, base_url: str) -> None:
+        """Hot-update the loopback L1 gateway base URL without recreating callers."""
+        cleaned = base_url.strip().rstrip("/")
+        if not cleaned:
+            return
+        old_client: httpx.Client | None = None
+        with self._lock:
+            if self._closed or cleaned == self._base_url:
+                return
+            old_client = self._client
+            self._base_url = cleaned
+            self._client = self._build_client(cleaned)
+        if old_client is not None:
+            with contextlib.suppress(Exception):
+                old_client.close()
+
+    def _snapshot_client(self) -> httpx.Client:
+        with self._lock:
+            if self._closed:
+                raise LlmClientError("LLM 客户端已关闭", error_code="client_closed")
+            return self._client
 
     def __enter__(self) -> HttpLlmStreamingClient:
         return self
@@ -179,8 +207,9 @@ class HttpLlmStreamingClient:
     def list_models(self, request: LlmModelsRequest) -> LlmModelsResponse:
         extra_secrets: tuple[str, ...] = (request.api_key_override,) if request.api_key_override else ()
         timeout = self._request_timeout(request.timeout_sec)
+        client = self._snapshot_client()
         try:
-            resp = self._client.post(
+            resp = client.post(
                 GATEWAY_LLM_MODELS_PATH,
                 json=request.to_dict(),
                 timeout=timeout,
@@ -217,8 +246,9 @@ class HttpLlmStreamingClient:
 
     def chat(self, request: LlmChatRequest) -> LlmChatResponse:
         timeout = self._request_timeout(request.timeout_sec)
+        client = self._snapshot_client()
         try:
-            resp = self._client.post(
+            resp = client.post(
                 GATEWAY_LLM_CHAT_PATH,
                 json=request.to_dict(),
                 timeout=timeout,
@@ -255,8 +285,9 @@ class HttpLlmStreamingClient:
 
     def embeddings(self, request: LlmEmbeddingRequest) -> LlmEmbeddingResponse:
         timeout = self._request_timeout(request.timeout_sec)
+        client = self._snapshot_client()
         try:
-            resp = self._client.post(
+            resp = client.post(
                 GATEWAY_LLM_EMBEDDINGS_PATH,
                 json=request.to_dict(),
                 timeout=timeout,
@@ -300,11 +331,13 @@ class HttpLlmStreamingClient:
         """Stream SSE `LlmStreamDelta` objects from `/internal/llm/chat/stream`, closing promptly on cancel."""
         if cancel_event is not None and cancel_event.is_set():
             return
-        if self._closed:
-            return
+        with self._lock:
+            if self._closed:
+                return
+            client = self._client
 
         timeout = self._request_timeout(request.timeout_sec)
-        http_req = self._client.build_request(
+        http_req = client.build_request(
             "POST",
             GATEWAY_LLM_CHAT_STREAM_PATH,
             json=request.to_dict(),
@@ -312,7 +345,7 @@ class HttpLlmStreamingClient:
             timeout=timeout,
         )
         try:
-            resp = self._client.send(http_req, stream=True)
+            resp = client.send(http_req, stream=True)
         except httpx.TimeoutException as exc:
             if (cancel_event is not None and cancel_event.is_set()) or self._closed:
                 return
@@ -492,11 +525,12 @@ class HttpLlmStreamingClient:
             self._closed = True
             active = list(self._active_responses)
             self._active_responses.clear()
+            client = self._client
         for resp in active:
             with contextlib.suppress(Exception):
                 resp.close()
         with contextlib.suppress(Exception):
-            self._client.close()
+            client.close()
 
 
 __all__ = [

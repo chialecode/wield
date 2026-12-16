@@ -36,8 +36,22 @@ left_sidebar_visible = true
 right_sidebar_visible = true
 bottom_bar_visible = true
 
+[gateway]
+expose_openai_api = true                   # 是否在本机 127.0.0.1 暴露 /v1/* OpenAI 兼容接口
+require_api_key = true                     # 是否强制要求 Authorization: Bearer <wld-gw-*> 鉴权（密钥存 vault.enc）
+default_provider_id = ""                   # wield/default 别名默认转发的 provider_id（留空取首个已启用服务）
+default_model = ""                         # 可选覆写 wield/default 的默认模型 ID
+exposed_provider_ids = []                  # 留空暴露全部已启用服务；非空则仅暴露白名单中的 provider_id
+
 [llm]
 default_translation_provider_id = ""       # 默认字幕翻译提供商 provider_id
+default_chat_provider_id = ""              # 大模型工作台默认对话提供商 provider_id
+default_chat_model = ""                    # 大模型工作台默认对话模型 ID
+default_llm_model_id = ""                  # 模型中心选定的默认本地 GGUF 模型 asset_id
+chat_system_prompt = ""                    # 大模型工作台新建会话的默认系统提示词
+chat_temperature = 0.7                     # 大模型工作台默认采样温度（0.0..2.0）
+chat_max_tokens = 0                        # 大模型工作台默认最大输出 Token（0 = 跟随服务端默认）
+chat_context_turns = 20                    # 大模型工作台附带的历史对话轮数上限（0..200）
 batch_size = 20                            # 单批送入 LLM 的字幕句数（1..200）
 context_window = 3                         # 前后上下文参考句数（0..20）
 translation_mode = "polish_and_translate"  # "polish_only" | "polish_and_translate" | "translate_only"
@@ -60,6 +74,7 @@ prompt_style = "anime_radio"               # "anime_radio"（动画/声优电台
 # 手动指向本机已有可执行文件，留空则由模型中心管理
 # ffmpeg = "<path-to-ffmpeg>"
 # mpv = "<path-to-mpv>"
+# llama_server = "<path-to-llama-server>"
 
 [custom_download_urls]
 # 按 asset_id 单独覆盖某个资产的下载地址
@@ -74,6 +89,24 @@ prompt_style = "anime_radio"               # "anime_radio"（动画/声优电台
 # license_spdx = "MIT"
 # relative_target = "models/asr/custom-hf-whisper-large"
 # size_bytes = 0
+
+# 通过模型中心在线搜索并选定量化后下载的自定义 GGUF 大模型条目（可重复多条）
+# [[custom_llm_models]]
+# asset_id = "custom-llm-qwen3-8b-q4-k-m"
+# display_name = "Qwen3 8B (Q4_K_M)"
+# hf_repo_id = "Qwen/Qwen3-8B-GGUF"
+# quant_label = "Q4_K_M"
+# filenames = ["Qwen3-8B-Q4_K_M.gguf"]
+# license_spdx = "Apache-2.0"
+# relative_target = "models/llm/custom-llm-qwen3-8b-q4-k-m"
+# size_bytes = 0
+
+# 只读挂载的本机已有 GGUF 模型目录（严禁修改/删除外部目录内任何文件）
+# [[readonly_model_mounts]]
+# mount_id = "mount-local-gguf"
+# path = "<path-to-local-gguf-dir>"
+# label = "本机共享 GGUF 目录"
+# readonly = true                          # 强制锁定为 true，写入 false 将被校验拒绝
 ```
 
 ## 字段逐项说明
@@ -121,15 +154,32 @@ prompt_style = "anime_radio"               # "anime_radio"（动画/声优电台
 | `right_sidebar_visible` | 布尔 | `true` | 右侧字幕与搜索栏初始展开状态 |
 | `bottom_bar_visible` | 布尔 | `true` | 底部辅助面板初始展开状态 |
 
-### `[llm]` 与 `[[llm.providers]]` 大模型服务与双语字幕翻译配置
+### `[gateway]` 本机对外 OpenAI 兼容 API 配置
 
-> **凭据隔离原则**：`config.toml` **永不存储明文 API Key 或 Bangumi Access Token**。所有密钥均由 `SecretVault` 通过 AES-256-GCM 加密写入 `<channel_root>/secrets/vault.enc`（主密钥由 OS 凭据管理器 `keyring` 或便携 DPAPI 托管），`[[llm.providers]]` 仅保存非敏感引用键 `secret_id`。
+| 键名 | 类型 | 默认值 | 校验规则与说明 |
+| :--- | :--- | :--- | :--- |
+| `expose_openai_api` | 布尔 | `true` | 严格布尔值；是否在本机回环 `127.0.0.1` 暴露 `/v1/models`、`/v1/chat/completions` 与 `/v1/embeddings` |
+| `require_api_key` | 布尔 | `true` | 严格布尔值；开启后所有 `/v1/*` 请求必须携带与 `vault.enc`（`gateway:api_key`）匹配的 Bearer Token |
+| `default_provider_id` | 字符串 | `""` | `wield/default` 模型别名默认路由到的 `provider_id`（留空时取首个已启用且允许暴露的提供商） |
+| `default_model` | 字符串 | `""` | 可选覆写 `wield/default` 转发时使用的模型 ID（留空则跟随所选提供商默认模型） |
+| `exposed_provider_ids` | 字符串数组 | `[]` | 留空暴露全部已启用提供商；非空时仅允许路由白名单内的 `provider_id` |
+
+### `[llm]` 与 `[[llm.providers]]` 大模型工作台与双语字幕翻译配置
+
+> **凭据隔离原则**：`config.toml` **永不存储明文 API Key、网关访问密钥（`wld-gw-*`）或 Bangumi Access Token**。所有密钥均由 `SecretVault` 通过 AES-256-GCM 加密写入 `<channel_root>/secrets/vault.enc`（主密钥由 OS 凭据管理器 `keyring` 或便携 DPAPI 托管），`[[llm.providers]]` 仅保存非敏感引用键 `secret_id`。
 
 `[llm]` 顶层字段：
 
 | 键名 | 类型 | 默认值 | 校验规则与说明 |
 | :--- | :--- | :--- | :--- |
 | `default_translation_provider_id` | 字符串 | `""` | 字幕工坊默认使用的 `provider_id`（留空时自动回退至首个已启用提供商） |
+| `default_chat_provider_id` | 字符串 | `""` | 大模型工作台默认使用的 `provider_id`（留空时自动回退至首个已启用提供商） |
+| `default_chat_model` | 字符串 | `""` | 大模型工作台默认对话模型 ID |
+| `default_llm_model_id` | 字符串 | `""` | 模型与组件中心选定的默认本地 GGUF 大模型 `asset_id` |
+| `chat_system_prompt` | 字符串 | `""` | 大模型工作台新建会话的默认系统提示词 |
+| `chat_temperature` | 浮点数 | `0.7` | 大模型工作台默认采样温度，有限浮点数范围 `0.0..2.0` |
+| `chat_max_tokens` | 整数 | `0` | 大模型工作台默认最大输出 Token 数，`0` 表示不显式截断（`0..262144`） |
+| `chat_context_turns` | 整数 | `20` | 大模型工作台每次请求附带的历史对话轮数上限，严格整数范围 `0..200` |
 | `batch_size` | 整数 | `20` | 每次送入 LLM 批处理的字幕条数，严格整数范围 `1..200` |
 | `context_window` | 整数 | `3` | 批处理前后附带的只读上下文句数，严格整数范围 `0..20` |
 | `translation_mode` | 字符串 | `"polish_and_translate"` | 可选 `"polish_and_translate"`（润色 + 翻译）、`"polish_only"`（仅润色原文）、`"translate_only"`（直接翻译） |
@@ -154,7 +204,7 @@ prompt_style = "anime_radio"               # "anime_radio"（动画/声优电台
 
 | 段名 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `[tool_paths]` | `dict[str, str]` | `{}` | 键为工具名（如 `ffmpeg`、`mpv`），值为本机可执行文件路径 |
+| `[tool_paths]` | `dict[str, str]` | `{}` | 键为工具名（如 `ffmpeg`、`mpv`、`llama_server`），值为本机可执行文件路径 |
 | `[custom_download_urls]` | `dict[str, str]` | `{}` | 键为资产 `asset_id`，值为覆盖官方源的自定义下载 URL |
 
 ### `[[custom_asr_models]]` 自定义 Hugging Face 模型表
@@ -171,10 +221,36 @@ prompt_style = "anime_radio"               # "anime_radio"（动画/声优电台
 | `relative_target` | 字符串 | `""` | 相对于渠道根目录的目标存储路径 |
 | `size_bytes` | 整数 | `0`（`>= 0`） | 估算或已落盘体积（字节） |
 
+### `[[custom_llm_models]]` 自定义 GGUF 大模型表
+
+每个数组元素包含以下字段（`asset_id` 不可重复，且禁止路径穿越）：
+
+| 键名 | 类型 | 必填 / 默认 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `asset_id` | 字符串 | 必填（唯一非空） | 本地唯一资产标识 |
+| `display_name` | 字符串 | 必填（非空） | 界面展示名称 |
+| `hf_repo_id` | 字符串 | 必填（非空） | Hugging Face GGUF 仓库标识（如 `Qwen/Qwen3-8B-GGUF`） |
+| `quant_label` | 字符串 | `""` | 选定的 GGUF 量化标签（如 `Q4_K_M`、`Q5_K_M`、`Q8_0`） |
+| `filenames` | 字符串数组 | `[]` | 该量化变体对应的全部 `.gguf` 文件（含多分片文件列表） |
+| `license_spdx` | 字符串 | `""` | 许可证 SPDX 标识 |
+| `relative_target` | 字符串 | `""` | 相对于渠道根目录的目标存储路径（拒绝 `..` 与绝对路径） |
+| `size_bytes` | 整数 | `0`（`>= 0`） | 估算或已落盘总体积（字节） |
+
+### `[[readonly_model_mounts]]` 只读外部 GGUF 模型目录表
+
+每个数组元素包含以下字段（`mount_id` 不可重复）：
+
+| 键名 | 类型 | 必填 / 默认 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `mount_id` | 字符串 | 必填（唯一非空） | 挂载点唯一标识 |
+| `path` | 字符串 | 必填（非空） | 本机已有 GGUF 权重目录路径（扫描器对外部目录严格只读且防范符号链接越界） |
+| `label` | 字符串 | `""` | 界面展示标签 |
+| `readonly` | 布尔 | `true`（强制锁定） | **恒为 `true`**；配置校验器严格拒绝 `readonly = false`，移除挂载仅删除索引记录、绝不触碰外部目录文件 |
+
 ## 持久化、热重载与容错机制
 
 - **注释保留式原子写入**：通过界面保存设置时，`save_config()` 使用 `tomlkit` 增量更新对应键值并先写入同目录临时文件再调用 `os.replace()` 原子替换，不会丢弃你手写的注释，也不会产生半写损坏文件。
 - **未知字段前向兼容**：所有配置模型启用 `extra="ignore"`，低版本读取高版本新增字段时不会崩溃。
 - **损坏自动备份恢复**：若手工编辑引入 TOML 语法错误或非法字段类型，加载器会自动将损坏文件备份为同目录下的 `config.toml.bak.<UTC时间戳>`，并安全回退至默认配置启动，防止软件无法打开。
 - **桌面端热重载**：桌面端通过 `watchfiles` 监听 `config.toml`（`120 ms` 防抖），外部编辑器修改保存后界面会自动同步主题、代理与隐私锁状态。
-- **L1 网关按任务实时生效项**：无需重启 L1 网关，每次新建 ASR 任务时网关都会从 `config.toml` 懒读取最新值：`models_dir`、`tool_paths.ffmpeg`、`asr.num_threads`、`asr.use_forced_aligner`、`privacy_lock` 以及 `custom_asr_models`。
+- **L1 网关按请求实时生效项**：无需重启 L1 网关，每次新建 ASR 任务或处理 `/v1/*` 请求时网关都会从 `config.toml` 懒读取最新值：`models_dir`、`tool_paths.ffmpeg`、`asr.num_threads`、`asr.use_forced_aligner`、`privacy_lock`、`custom_asr_models`、`[gateway]` 以及 `[[llm.providers]]`。

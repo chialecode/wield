@@ -1172,15 +1172,23 @@ class ParagraphBlockWidget(QTextBrowser):
     def _render_html(self) -> None:
         text = self._raw_markdown
         processed = text
+        placeholders: list[tuple[str, str]] = []
         dpr = self._effective_dpr()
         if ("$" in text or r"\(" in text) and self._inline_math_images:
             segments = split_inline_math(text)
             parts: list[str] = []
             color_tag = to_svg11_color(self._theme.tokens.text_primary)
-            for seg_kind, seg_val in segments:
+            # Pick a benign ASCII sentinel prefix guaranteed absent from `text` so `markdown_it`
+            # keeps `html=False` (preventing untrusted HTML injection) while our safe math tags
+            # are substituted verbatim after Markdown rendering.
+            sentinel = "WIELDINLINEMATH"
+            while sentinel in text:
+                sentinel += "X"
+            for idx, (seg_kind, seg_val) in enumerate(segments):
                 if seg_kind == "text":
                     parts.append(seg_val)
                 else:
+                    token = f"{sentinel}{idx}END"
                     img = self._inline_math_images.get(seg_val)
                     if img is not None and not img.isNull():
                         digest = hashlib.sha256(f"{seg_val}:{color_tag}".encode()).hexdigest()[:16]
@@ -1188,12 +1196,16 @@ class ParagraphBlockWidget(QTextBrowser):
                         self.document().addResource(QTextDocument.ResourceType.ImageResource, url, img)
                         logical_w = max(10, int(round(img.width() / dpr)))
                         logical_h = max(10, int(round(img.height() / dpr)))
-                        parts.append(f'<img src="math://{digest}" width="{logical_w}" height="{logical_h}" />')
+                        tag = f'<img src="math://{digest}" width="{logical_w}" height="{logical_h}" />'
                     else:
-                        parts.append(f"<code>{html.escape(seg_val)}</code>")
+                        tag = f"<code>{html.escape(seg_val)}</code>"
+                    placeholders.append((token, tag))
+                    parts.append(token)
             processed = "".join(parts)
 
         rendered_body = _MD_RENDERER.render(processed)
+        for token, safe_tag in placeholders:
+            rendered_body = rendered_body.replace(token, safe_tag)
         full_html = _build_prose_css(self._theme.tokens) + rendered_body
         self.setHtml(full_html)
         self._fit_height()

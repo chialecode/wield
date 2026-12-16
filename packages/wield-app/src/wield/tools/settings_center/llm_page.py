@@ -1156,6 +1156,10 @@ class LlmSettingsPage(QWidget):
         self._override_gateway_url = base_url.strip().rstrip("/")
         self._gateway_api_section.set_gateway_base_url(self._resolve_gateway_base_url())
 
+    def refresh_gateway_base_url(self) -> None:
+        """Re-sync live gateway `/v1` base URL into `GatewayApiSectionWidget`."""
+        self._gateway_api_section.set_gateway_base_url(self._resolve_gateway_base_url())
+
     def _resolve_gateway_base_url(self) -> str:
         if self._override_gateway_url:
             return self._override_gateway_url
@@ -1422,7 +1426,12 @@ class LlmSettingsPage(QWidget):
         updated = update_config(target_path, _apply_gateway)
         return updated.gateway
 
-    def commit_pending_secrets(self, llm_config: LlmConfig) -> LlmConfig:
+    def commit_pending_secrets(
+        self,
+        llm_config: LlmConfig,
+        *,
+        config_path: Path | None = None,
+    ) -> LlmConfig:
         """Persist any unsaved draft API key / Bangumi token to `SecretVault` and update `secret_id`."""
         updated_cfg = llm_config.model_copy(deep=True)
         changed = False
@@ -1475,7 +1484,7 @@ class LlmSettingsPage(QWidget):
 
         # Persist `[gateway]` exposed API toggles & default provider before SettingsCenterPanel writes `[llm]`.
         valid_ids = {entry.provider_id for entry in updated_cfg.providers}
-        self.save_gateway_config(valid_provider_ids=valid_ids)
+        self.save_gateway_config(config_path=config_path, valid_provider_ids=valid_ids)
 
         return updated_cfg
 

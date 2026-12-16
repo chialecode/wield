@@ -100,6 +100,8 @@ def test_capture_module_imports_zero_pyside6_and_exposes_expected_scenes() -> No
     assert expected == (
         "wield-subtitle-studio-dark.png",
         "wield-subtitle-studio-light.png",
+        "wield-ai-workbench-dark.png",
+        "wield-ai-workbench-light.png",
         "wield-glossary-hub-dark.png",
         "wield-glossary-hub-light.png",
         "wield-model-hub-dark.png",
@@ -212,8 +214,8 @@ def test_offscreen_capture_pipeline_1280x800_all_scenes_and_themes(tmp_path: Pat
 
     payload = json.loads(report_path.read_text(encoding="utf-8"))
     assert payload["passed"] is True
-    assert payload["total_shots"] == 10
-    assert payload["total_checks"] >= 650
+    assert payload["total_shots"] == 12
+    assert payload["total_checks"] >= 750
     for item in payload["results"]:
         assert item["passed"] is True, f"{item['scene']}[{item['theme']}] failed: {item['failures']}"
         assert item["pixel_stats"]["width"] == 1280
@@ -234,5 +236,5 @@ def test_offscreen_capture_pipeline_960x640_narrow_responsive_layout(tmp_path: P
 
     payload = json.loads(report_path.read_text(encoding="utf-8"))
     assert payload["passed"] is True
-    assert payload["total_shots"] == 5
-    assert payload["total_checks"] >= 300
+    assert payload["total_shots"] == 6
+    assert payload["total_checks"] >= 350

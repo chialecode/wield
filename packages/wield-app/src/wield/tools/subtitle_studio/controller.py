@@ -1084,6 +1084,8 @@ class SubtitleStudioController:
         self._translation_thread: threading.Thread | None = None
         self._last_translation_options: dict[str, TranslationOptions] = {}
         self._failed_translation_batches: dict[str, tuple[int, ...]] = {}
+        self._selected_translation_provider_id: str = ""
+        self._selected_translation_model: str = ""
         self._closed = False
 
         # Observer lists (all safe to subscribe from UI signal bridges or tests)
@@ -1235,7 +1237,79 @@ class SubtitleStudioController:
             updated = self._config
         with self._lock:
             self._config = updated
+            if self._selected_translation_provider_id:
+                matched = next(
+                    (
+                        p
+                        for p in updated.llm.providers
+                        if p.enabled and p.provider_id == self._selected_translation_provider_id
+                    ),
+                    None,
+                )
+                if matched is None:
+                    self._selected_translation_provider_id = ""
+                    self._selected_translation_model = ""
+                else:
+                    self._selected_translation_model = matched.model.strip()
         return updated
+
+    @property
+    def selected_translation_provider_id(self) -> str:
+        """Optional session-level LLM provider ID override (`''` means follow Settings default)."""
+        with self._lock:
+            return self._selected_translation_provider_id
+
+    @property
+    def selected_translation_model(self) -> str:
+        """Optional session-level LLM model override (`''` means follow selected provider's default model)."""
+        with self._lock:
+            return self._selected_translation_model
+
+    def list_translation_providers(self) -> list[LlmProviderEntry]:
+        """Return enabled LLM provider profiles currently configured in `[llm]`."""
+        return [p for p in self._effective_llm_config().providers if p.enabled]
+
+    def set_translation_provider(self, provider_id: str, *, model: str = "") -> tuple[str, str]:
+        """Select a session override LLM provider/model (`''` resets to Settings default)."""
+        cleaned_pid = provider_id.strip()
+        cleaned_model = model.strip()
+        if not cleaned_pid:
+            with self._lock:
+                self._selected_translation_provider_id = ""
+                self._selected_translation_model = ""
+            return "", ""
+        matched = next((p for p in self.list_translation_providers() if p.provider_id == cleaned_pid), None)
+        if matched is None:
+            with self._lock:
+                self._selected_translation_provider_id = ""
+                self._selected_translation_model = ""
+            return "", ""
+        eff_model = cleaned_model or matched.model.strip()
+        with self._lock:
+            self._selected_translation_provider_id = matched.provider_id
+            self._selected_translation_model = eff_model
+        return matched.provider_id, eff_model
+
+    def resolve_effective_translation_provider(self) -> tuple[LlmProviderEntry | None, str]:
+        """Resolve `(provider, model)` honoring Subtitle Studio menu override then Settings default."""
+        llm_cfg = self._effective_llm_config()
+        enabled = [p for p in llm_cfg.providers if p.enabled]
+        if not enabled:
+            return None, ""
+        with self._lock:
+            override_pid = self._selected_translation_provider_id
+            override_model = self._selected_translation_model
+        if override_pid:
+            matched = next((p for p in enabled if p.provider_id == override_pid), None)
+            if matched is not None:
+                return matched, override_model or matched.model.strip()
+        default_pid = llm_cfg.default_translation_provider_id.strip()
+        if default_pid:
+            matched = next((p for p in enabled if p.provider_id == default_pid), None)
+            if matched is not None:
+                return matched, matched.model.strip()
+        first = enabled[0]
+        return first, first.model.strip()
 
     @property
     def player(self) -> MediaPlayerBackend:
@@ -2367,10 +2441,13 @@ class SubtitleStudioController:
                 "尚未配置可用的大模型（LLM）服务，请前往「设置中心 → 大模型（LLM）服务」添加提供商",
             )
 
+        with self._lock:
+            override_pid = self._selected_translation_provider_id
+            override_model = self._selected_translation_model
         requested_pid = (
             options.provider_id.strip()
             if options is not None and options.provider_id.strip()
-            else llm_cfg.default_translation_provider_id.strip()
+            else (override_pid or llm_cfg.default_translation_provider_id.strip())
         )
         provider: LlmProviderEntry | None = None
         if requested_pid:
@@ -2387,7 +2464,12 @@ class SubtitleStudioController:
         else:
             provider = enabled_providers[0]
 
-        eff_model = options.model.strip() if options is not None and options.model.strip() else provider.model.strip()
+        if options is not None and options.model.strip():
+            eff_model = options.model.strip()
+        elif override_pid and provider.provider_id == override_pid and override_model:
+            eff_model = override_model
+        else:
+            eff_model = provider.model.strip()
         if not eff_model:
             return (
                 None,

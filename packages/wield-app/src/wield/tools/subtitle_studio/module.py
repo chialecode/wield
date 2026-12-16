@@ -7,6 +7,7 @@ import contextlib
 import os
 from pathlib import Path
 from typing import Any, Literal, cast
+from urllib.parse import urlsplit
 
 from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication
@@ -27,6 +28,7 @@ from wield.sdk.llm_types import (
     VALID_SUBTITLE_DISPLAY_MODES,
     SubtitleDisplayMode,
     SubtitleExportVariant,
+    is_loopback_host,
 )
 from wield.sdk.media_types import (
     MediaFileEntry,
@@ -807,6 +809,7 @@ class SubtitleStudioModule(QObject):
         self._right_sidebar.translate_clicked.connect(self._on_start_translation)
         self._right_sidebar.cancel_translate_clicked.connect(self._on_cancel_translation)
         self._right_sidebar.retry_translate_failed_clicked.connect(self._on_retry_failed_translation)
+        self._right_sidebar.translation_provider_changed.connect(self._on_translation_provider_changed)
         self._right_sidebar.display_mode_changed.connect(self._on_display_mode_changed)
         self._right_sidebar.edit_segment_requested.connect(self._on_edit_segment_requested)
         self._right_sidebar.retranslate_segments_requested.connect(self._on_retranslate_segments)
@@ -1030,7 +1033,7 @@ class SubtitleStudioModule(QObject):
         self._controller.set_llm_client(client, owned=True)
 
     def refresh_llm_config(self, config: WieldConfig | None = None) -> None:
-        """Sync bilingual display mode & default LLM translation mode onto controller, player, and sidebar."""
+        """Sync bilingual display mode, translation mode, and configured LLM providers onto sidebar."""
         if config is not None:
             self._controller.refresh_config(config)
         cfg = config if config is not None else self._controller.config
@@ -1040,20 +1043,33 @@ class SubtitleStudioModule(QObject):
         self._player_panel.set_subtitle_display_mode(raw_mode)
         self._right_sidebar.set_display_mode(raw_mode, emit_signal=False)
         self._right_sidebar.set_translation_mode(cfg.llm.translation_mode, emit_signal=False)
+        self._sync_translation_providers_menu()
+
+    def _sync_translation_providers_menu(self) -> None:
+        providers = self._controller.list_translation_providers()
+        tuples: list[tuple[str, str, str, bool]] = []
+        for entry in providers:
+            try:
+                host = urlsplit(entry.base_url).hostname
+            except ValueError:
+                host = None
+            tuples.append((entry.provider_id, entry.display_name, entry.model, is_loopback_host(host)))
+        self._right_sidebar.set_translation_providers(
+            tuples,
+            selected_provider_id=self._controller.selected_translation_provider_id,
+            selected_model=self._controller.selected_translation_model,
+            default_provider_id=self._controller.config.llm.default_translation_provider_id,
+        )
+
+    def _on_translation_provider_changed(self, provider_id: str, model: str) -> None:
+        self._controller.set_translation_provider(provider_id, model=model)
+        self._sync_translation_providers_menu()
 
     def _build_translation_options(self, *, target_indices: tuple[int, ...] | None = None) -> TranslationOptions:
-        """Build `TranslationOptions` from `config.llm` + right-sidebar mode."""
+        """Build `TranslationOptions` from `config.llm` + right-sidebar mode & provider selection."""
         llm_cfg = self._controller.config.llm
-        provider_id = llm_cfg.default_translation_provider_id.strip()
-        model = ""
-        selected_provider = None
-        if provider_id:
-            selected_provider = next((p for p in llm_cfg.providers if p.provider_id == provider_id and p.enabled), None)
-        if selected_provider is None:
-            selected_provider = next((p for p in llm_cfg.providers if p.enabled), None)
-        if selected_provider is not None:
-            provider_id = selected_provider.provider_id
-            model = selected_provider.model
+        selected_provider, model = self._controller.resolve_effective_translation_provider()
+        provider_id = selected_provider.provider_id if selected_provider is not None else ""
 
         eff_src_lang = self._controller.effective_asr_language.strip()
         source_language = eff_src_lang if eff_src_lang and eff_src_lang != "auto" else "ja"

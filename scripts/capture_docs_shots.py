@@ -34,6 +34,7 @@ DEFAULT_HEIGHT = 800
 DEFAULT_THEMES: tuple[ThemeName, ...] = ("dark", "light")
 DEFAULT_SCENES: tuple[str, ...] = (
     "subtitle_studio",
+    "ai_workbench",
     "glossary_hub",
     "model_hub",
     "task_queue",
@@ -42,6 +43,7 @@ DEFAULT_SCENES: tuple[str, ...] = (
 
 SCENE_FILE_STEMS: dict[str, str] = {
     "subtitle_studio": "wield-subtitle-studio",
+    "ai_workbench": "wield-ai-workbench",
     "glossary_hub": "wield-glossary-hub",
     "model_hub": "wield-model-hub",
     "task_queue": "wield-task-queue",
@@ -475,8 +477,12 @@ def expected_asset_filenames(
 
 def _build_synthetic_workspace(base_tmp: Path) -> tuple[Any, Path, str, str]:
     """Populate a completely isolated temp `WieldPaths` with synthetic media, transcripts, and glossaries."""
+    from wield.core.chat_store import ChatStore
     from wield.core.config import (
         AsrConfig,
+        GatewayApiConfig,
+        LlmConfig,
+        LlmProviderEntry,
         NetworkConfig,
         SubtitleStudioConfig,
         WieldConfig,
@@ -486,6 +492,7 @@ def _build_synthetic_workspace(base_tmp: Path) -> tuple[Any, Path, str, str]:
     from wield.core.glossary_store import GlossaryStore
     from wield.core.media_store import MediaStore, ScannedMediaRecord
     from wield.core.paths import resolve_paths
+    from wield.sdk.chat_types import ChatGenerationParams
     from wield.sdk.glossary_types import GlossaryCategory, GlossaryEntry
     from wield.sdk.media_types import AsrEngineKind, TranscriptSegment, TranscriptStatus
 
@@ -565,6 +572,40 @@ def _build_synthetic_workspace(base_tmp: Path) -> tuple[Any, Path, str, str]:
             left_sidebar_visible=True,
             right_sidebar_visible=True,
             bottom_bar_visible=True,
+        ),
+        gateway=GatewayApiConfig(
+            expose_openai_api=True,
+            require_api_key=True,
+            default_provider_id="local-qwen",
+        ),
+        llm=LlmConfig(
+            default_translation_provider_id="local-qwen",
+            default_chat_provider_id="local-qwen",
+            default_chat_model="qwen3:8b",
+            chat_system_prompt="使用清晰简洁的简体中文回答，必要时给出代码与数学公式。",
+            chat_temperature=0.6,
+            chat_max_tokens=2048,
+            chat_context_turns=20,
+            providers=[
+                LlmProviderEntry(
+                    provider_id="local-qwen",
+                    display_name="本机推理服务",
+                    kind="openai_compat",
+                    base_url="http://127.0.0.1:11434/v1",
+                    model="qwen3:8b",
+                    secret_id="",
+                    enabled=True,
+                ),
+                LlmProviderEntry(
+                    provider_id="cloud-compat",
+                    display_name="云端兼容接口",
+                    kind="openai_compat",
+                    base_url="https://api.example.invalid/v1",
+                    model="deepseek-reasoner",
+                    secret_id="llm:cloud-compat",
+                    enabled=True,
+                ),
+            ],
         ),
     )
     save_config(cfg, config_path_for(paths))
@@ -818,6 +859,98 @@ def _build_synthetic_workspace(base_tmp: Path) -> tuple[Any, Path, str, str]:
         primary_glossary_id = g1.glossary_id
     finally:
         glossary_store.close()
+
+    # Populate synthetic AI Workbench sessions in workspace.db v4 (Markdown, code, <think>, LaTeX math).
+    chat_store = ChatStore(paths.workspace / "workspace.db")
+    try:
+        s1 = chat_store.create_session(
+            title="注意力机制与异步限流器",
+            provider_id="local-qwen",
+            model="qwen3:8b",
+            system_prompt="使用清晰简洁的简体中文回答，必要时给出代码与数学公式。",
+            params=ChatGenerationParams(
+                system_prompt="使用清晰简洁的简体中文回答，必要时给出代码与数学公式。",
+                temperature=0.6,
+                max_tokens=2048,
+                context_turns=20,
+                stream=True,
+            ),
+        )
+        chat_store.set_session_pinned(s1.session_id, True)
+        chat_store.append_message(
+            s1.session_id,
+            "user",
+            "请写出 Scaled Dot-Product Attention 的公式，并给出一个 Python 3.12 令牌桶异步限流器示例。",
+            model="qwen3:8b",
+            provider_id="local-qwen",
+        )
+        chat_store.append_message(
+            s1.session_id,
+            "assistant",
+            (
+                "### 1. Scaled Dot-Product Attention\n\n"
+                "$$\n"
+                r"\mathrm{Attention}(Q, K, V) = \mathrm{softmax}\!\left(\frac{Q K^T}{\sqrt{d_k}}\right) V"
+                "\n$$\n\n"
+                "缩放因子 $\\sqrt{d_k}$ 用来抑制高维点积方差膨胀，避免 softmax 进入梯度饱和区。\n\n"
+                "### 2. Python 3.12 异步令牌桶\n\n"
+                "```python\n"
+                "import asyncio, time\n\n"
+                "class AsyncTokenBucket:\n"
+                "    def __init__(self, rate: float, capacity: float) -> None:\n"
+                "        self._rate, self._cap, self._tokens = rate, capacity, capacity\n"
+                "        self._last = time.monotonic()\n"
+                "        self._lock = asyncio.Lock()\n\n"
+                "    async def acquire(self, cost: float = 1.0) -> None:\n"
+                "        async with self._lock:\n"
+                "            now = time.monotonic()\n"
+                "            self._tokens = min(self._cap, self._tokens + (now - self._last) * self._rate)\n"
+                "            self._last = now\n"
+                "            if self._tokens < cost:\n"
+                "                await asyncio.sleep((cost - self._tokens) / self._rate)\n"
+                "            self._tokens = max(0.0, self._tokens - cost)\n"
+                "```\n"
+            ),
+            reasoning_content=(
+                "1. 先给出标准 Scaled Dot-Product Attention 公式，并解释分母 sqrt(d_k) 抑制方差的作用。\n"
+                "2. 再用标准库 asyncio.Lock 与 monotonic 时钟写出无第三方依赖的令牌桶限流器。"
+            ),
+            reasoning_duration_ms=1_420,
+            model="qwen3:8b",
+            provider_id="local-qwen",
+            status="completed",
+            finish_reason="stop",
+            prompt_tokens=64,
+            completion_tokens=218,
+            total_tokens=282,
+            latency_ms=2_150,
+        )
+
+        s2 = chat_store.create_session(
+            title="SQLite WAL 并发读写策略",
+            provider_id="local-qwen",
+            model="qwen3:8b",
+        )
+        chat_store.append_message(
+            s2.session_id,
+            "user",
+            "为什么本地桌面应用适合采用单写 WAL 模式？",
+            model="qwen3:8b",
+            provider_id="local-qwen",
+        )
+        chat_store.append_message(
+            s2.session_id,
+            "assistant",
+            "WAL 模式下读事务不阻塞写事务，配合 `BEGIN IMMEDIATE` 与 `busy_timeout` 可显著降低 `SQLITE_BUSY`。",
+            model="qwen3:8b",
+            provider_id="local-qwen",
+            status="completed",
+            finish_reason="stop",
+            total_tokens=96,
+            latency_ms=680,
+        )
+    finally:
+        chat_store.close()
 
     return paths, media_root, primary_media_key, primary_glossary_id
 
@@ -1235,6 +1368,11 @@ def capture_scenes(
                                 margin_bottom=v_pad,
                             )
                         )
+                    elif scene_name == "ai_workbench":
+                        from PySide6.QtCore import QThreadPool
+
+                        QThreadPool.globalInstance().waitForDone(3000)
+                        _process_qt_events(app, 6)
                     elif scene_name == "model_hub":
                         shell.model_hub.left_sidebar.set_active_nav("subtitle_studio", emit_signal=True)
                         shell.model_hub._on_asset_selected("qwen3-asr-1.7b-hf")
@@ -1305,6 +1443,40 @@ def capture_scenes(
                         ]
                     )
                     active_pane = studio.main_widget
+                elif scene_name == "ai_workbench":
+                    aw = shell.ai_workbench
+                    key_children.extend(
+                        [
+                            (_widget_rect_in_window(aw.left_sidebar, dock, "ai_wb_left"), left_box, 160, 260),
+                            (_widget_rect_in_window(aw.main_panel, dock, "ai_wb_main"), main_box, 320, 300),
+                            (_widget_rect_in_window(aw.right_sidebar, dock, "ai_wb_right"), right_box, 200, 260),
+                            (
+                                _widget_rect_in_window(aw.main_panel.provider_combo, dock, "ai_wb_provider"),
+                                main_box,
+                                60,
+                                24,
+                            ),
+                            (
+                                _widget_rect_in_window(aw.main_panel.model_combo, dock, "ai_wb_model"),
+                                main_box,
+                                60,
+                                24,
+                            ),
+                            (
+                                _widget_rect_in_window(aw.main_panel.composer_edit, dock, "ai_wb_composer"),
+                                main_box,
+                                180,
+                                36,
+                            ),
+                            (
+                                _widget_rect_in_window(aw.main_panel.send_button, dock, "ai_wb_send"),
+                                main_box,
+                                32,
+                                28,
+                            ),
+                        ]
+                    )
+                    active_pane = aw.main_panel
                 elif scene_name == "glossary_hub":
                     gh = shell.glossary_hub
                     key_children.extend(

@@ -1584,6 +1584,7 @@ class SettingsCenterPanel(QWidget):
             gateway_base_url_getter=self._gateway_base_url_getter,
             llm_test_handler=self._llm_test_handler,
             confirm_vault_reset_handler=self._confirm_vault_reset_handler,
+            clipboard_writer=self._clipboard_writer,
             privacy_lock=self._privacy_lock,
             parent=body,
         )
@@ -2176,6 +2177,7 @@ class SettingsCenterPanel(QWidget):
             self._refresh_connectivity_target_hint()
         elif valid == "llm":
             self._llm_page.refresh_vault_state()
+            self._llm_page.refresh_gateway_base_url()
         elif valid == "logs":
             self.refresh_logs()
         self._sync_logs_timer()
@@ -2698,7 +2700,10 @@ class SettingsCenterPanel(QWidget):
             return False
 
         try:
-            llm_config = self._llm_page.commit_pending_secrets(llm_config)
+            llm_config = self._llm_page.commit_pending_secrets(
+                llm_config,
+                config_path=self._config_manager.path,
+            )
         except VaultError as exc:
             self._set_feedback(f"密钥保存失败：{redact_secrets_in_text(str(exc))}", error=True)
             return False

@@ -239,13 +239,13 @@ flowchart TD
 
 | 需求编号 | 所属模块 | 能力摘要 | 目标阶段 | 当前状态 |
 | :--- | :--- | :--- | :---: | :---: |
-| `FR-GW-001` | 模块 1：本地 AI 网关 | 无头网关（`127.0.0.1:11480`）、内部 SSE 事件流与 OpenAI 兼容端点（`/v1/models`、`/v1/chat/completions`、`/v1/embeddings`） | MVP-1 / MVP-2 | 本阶段 |
+| `FR-GW-001` | 模块 1：本地 AI 网关 | 无头网关（`127.0.0.1:11480`）、内部 SSE 事件流、内部 `/internal/llm/{chat,chat/stream,models,embeddings,test}` 与本机回环 OpenAI 兼容端点（`GET /v1/models`、`POST /v1/chat/completions`、`POST /v1/embeddings`，默认 `wld-gw-*` Bearer 鉴权 + 0B 离线锁，[DEC-028](decisions.md#dec-028)） | MVP-1 / MVP-2 | 已实现 |
 | `FR-GW-002` | 模块 1：本地 AI 网关 | 语义能力槽位（`slot:*`）、弹性混合路由与状态栏一键全局纯离线隐私锁 | MVP-1 | 本阶段 |
 | `FR-GW-003` | 模块 1：本地 AI 网关 | 跨模态显存仲裁（Per-Slot Job Object + JIT + Idle TTL + 互斥驱逐 + `Panic Free VRAM` 一键释显存）与硬件绿/黄/红护栏 | MVP-1 / V1 | 本阶段 |
-| `FR-GW-004` | 模块 1：本地 AI 网关 | 独立 `model_hub` 模型与组件下载管理页（MVP-1：按应用/模块维度筛选与声明式动态套件就绪条、ASR/VAD 模型、`ffmpeg`/`ffprobe`/`mpv`、`envs/asr-*` 断点续传与 SHA-256 校验、HF 搜索下载、自定义 `<WIELD_MODELS_DIR>` 与 `HF_ENDPOINT`、离线锁守卫）；V1 扩展外部目录零拷贝挂载与原生 GGUF 自托管 | MVP-1 / V1 | 本阶段 |
+| `FR-GW-004` | 模块 1：本地 AI 网关 | 独立 `model_hub` 模型与组件下载管理页（已实现：按应用/模块维度筛选与动态套件、ASR/VAD 与 4 款官方 Apache-2.0 GGUF 大模型精选下载、HF GGUF 仓库搜索与量化变体选择、只读外部本地模型目录零拷贝挂载 `readonly=true`、`ffmpeg`/`ffprobe`/`mpv`、`envs/asr-*` `.part` 断点续传与 SHA-256 校验、自定义 `<WIELD_MODELS_DIR>` 与 `HF_ENDPOINT`、离线锁守卫；V1 补齐内嵌 `llama-server` 托管与显存自动驱逐） | MVP-1 / MVP-2 / V1 | 本阶段 |
 | `FR-GW-005` | 模块 1：本地 AI 网关 | Anthropic `/v1/messages`、`/v1/audio/transcriptions`、分客户端虚拟 Key 预算、LAN/CORS 开关、`wield gateway` 无头 CLI 与 V2 `/mcp` 外放 | V1 / V2 | 待实现 |
-| `FR-WB-001` | 模块 2：原生大模型工作台 | 零 WebView 多模型流式对话、`<think>` 思考链折叠、代码高亮与上下文截断分割线 | MVP-2 | 待实现 |
-| `FR-WB-002` | 模块 2：原生大模型工作台 | 原生矢量 LaTeX 公式与表格渲染、分级精选场景助手模板（MVP-2 10–15 → V1 15–20） | MVP-2 / V1 | 待实现 |
+| `FR-WB-001` | 模块 2：原生大模型工作台 | 零 WebView 多模型流式对话（`ai_workbench`，[DEC-028](decisions.md#dec-028) 已实现：3 栏原生布局、SQLite WAL + FTS5 会话与消息持久化、Block-Sealed 流式渲染、`<think>` 思考链折叠与秒表、Pygments 异步代码高亮与复制/换行、消息编辑重发与重新生成、0B 离线锁） | MVP-2 | 已实现 |
+| `FR-WB-002` | 模块 2：原生大模型工作台 | 原生矢量 LaTeX 公式（`ziamath` SVG 1.1 + `latex2mathml` 已实现）与原生表格渲染（已实现）；分级精选场景助手模板（MVP-2 10–15 → V1 15–20 待补齐） | MVP-2 / V1 | 本阶段 |
 | `FR-WB-003` | 模块 2：原生大模型工作台 | 千轮超长对话原生虚拟滚动、一问多答横向对比、对话分支与 `Quick Chat` 拆离浮窗 | V1 | 待实现 |
 | `FR-WB-004` | 模块 2：原生大模型工作台 | 可外放本地混合 RAG 知识库、双向 MCP Client（含高危写审批）与增量友好会话导出 | V1 / V2 | 待实现 |
 | `FR-MF-001` | 模块 3：现代小丸媒体工坊 | 场景化 CPU CRF 黄金预设与 NVIDIA NVENC 硬件加速编码（含真机探针与 CPU 一键回退） | MVP-2 | 待实现 |

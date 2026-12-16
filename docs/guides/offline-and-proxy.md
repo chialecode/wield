@@ -20,14 +20,14 @@ Wield 默认坚持本地优先与隐私可控：你可以随时开启 **纯离�
 - 顶部标题栏右侧亮起 **「纯离线锁」** 徽章；
 - 底部状态栏切换为青色 **「纯离线锁」** 按钮；
 - 设置中心「网络与代理」页展示青色离线横幅，「大模型（LLM）服务」页展示信封密钥与纯离线锁策略提示，且触发云端连通性测试时立即返回青色 `403` 拦截反馈；
-- 术语库的 Bangumi 导入、模型中心的在线下载/Hugging Face 搜索，以及云端 OpenAI 兼容 LLM 请求自动禁用。
+- 术语库的 Bangumi 导入、模型中心的在线下载与 Hugging Face 搜索（含 GGUF 大模型搜索与量化拉取），以及大模型工作台、字幕工坊与对外 `/v1/*` 网关中指向非回环云端服务的 OpenAI 兼容请求自动禁用。
 
 ### 传输层物理阻断机制
 
 纯离线隐私锁并非仅靠隐藏 UI 按钮实现，而是在底层 HTTP 客户端统一通过 `OfflineGuardedTransport` 强制拦截：
 
 - **本地回环直连不受阻断**：L0 桌面端与 L1 本地网关之间的 `127.0.0.1`、`::1`、`localhost` 通信始终强制 `trust_env=False` 直连，既不受系统代理干扰，也不会被纯离线隐私锁阻断。
-- **外部 LLM 0 字节拦截 vs 本机回环服务离线放行**：纯离线隐私锁激活时，任何指向公网域名或外部地址的 `/internal/llm/chat` 与 `/internal/llm/test` 请求都会在建立外网 Socket 前被物理拦截并返回 HTTP `403`（`error: "offline_privacy_lock_active"`，外发 **0 字节**）；而指向本机回环地址的标准 OpenAI 兼容服务（如 `http://127.0.0.1:11434/v1`、`http://127.0.0.1:1234/v1` 等）会自动直连放行，无需 API Key 即可完全离线执行字幕润色与双语翻译。
+- **外部 LLM 0 字节拦截 vs 本机回环服务离线放行**：纯离线隐私锁激活时，任何指向公网域名或外部地址的 `/internal/llm/{chat,chat/stream,models,embeddings,test}` 与对外 `/v1/{chat/completions,embeddings}` 请求都会在读取上游密钥与建立外网 Socket 前被物理拦截并返回 HTTP `403`（`offline_privacy_lock_active`，外发 **0 字节**）；`GET /v1/models` 亦自动隐藏外部提供商，仅列出本机回环服务。指向本机回环地址的标准 OpenAI 兼容服务（如 `http://127.0.0.1:11434/v1`、`http://127.0.0.1:1234/v1` 等）会自动直连放行，无需 API Key 即可在大模型工作台对话、字幕润色翻译及本机 `/v1/*` 转发中完全离线使用。
 - **可选局域网白名单**：`PrivacyLockState` 内部预留 `allowed_lan_ips` 字段（默认空集合，仅严格校验 IPv4/IPv6 字面量且必须属于 RFC1918/ULA 私有网段）。
 - **一切非回环目标 0 字节拦截**：任何试图访问公网域名或非白名单 IP 的请求都会在建立 Socket 连接前直接抛出 `OfflinePrivacyBlockedError`，若经由 L1 网关触发则返回 HTTP `403`（`error: "offline_privacy_lock_active"`）。
 - **优先级高于代理设置**：一旦纯离线隐私锁激活，无论 `[network]` 中配置了系统代理还是手动代理，均被物理覆盖，不会有任何数据包经由代理外发。
@@ -72,10 +72,10 @@ Wield 默认坚持本地优先与隐私可控：你可以随时开启 **纯离�
 
 ## 加密密钥库与凭据卫生（`vault.enc` + `keyring`）
 
-所有第三方敏感凭据（云端 LLM API Key、可选的 Bangumi Access Token）均与声明式配置严格分离，遵循信封加密隔离规范：
+所有第三方敏感凭据与本机网关鉴权密钥（云端 LLM API Key、本机 `/v1/*` 网关 Bearer 密钥 `gateway:api_key`［前缀 `wld-gw-`］、可选的 Bangumi Access Token）均与声明式配置严格分离，遵循信封加密隔离规范：
 
 - **32 字节主密钥 + AES-256-GCM 信封加密**：全部真实密钥经随机 12 字节 Nonce 与绑定渠道/密钥库 ID 的 AAD 加密写入 `<channel_root>/secrets/vault.enc`；主密钥仅 32 字节（Base64 44 字符），在标准安装模式下存放于操作系统凭据管理器（`keyring`，服务名按通道隔离为 `app.desktop.<channel>.vault`），在 Windows 便携模式下通过受当前用户保护的 DPAPI 加密存放于 `vault.dpapi.key`，彻底规避 Windows Credential Manager 2,560 字节单条上限。
-- **`config.toml` 与日志零明文**：`config.toml` 仅保存非敏感引用标识 `secret_id`；设置页加载时密钥输入框始终留空，仅在占位符显示不可逆脱敏提示（如 `已配置（sk-…abcd），留空保持不变`）；所有网关错误消息与诊断日志均经过正则脱敏，绝不回显或落盘明文凭据。
+- **`config.toml` 与日志零明文**：`config.toml` 仅保存非敏感引用标识 `secret_id` 与 `[gateway]` 布尔/路由开关；设置页加载时密钥输入框始终留空，本机网关密钥仅在生成/轮换时提供一次性明文展示与一键复制（离开页面自动清零），客户端示例片段始终使用脱敏占位符；所有网关错误消息与诊断日志（含 `app.log` 与 `gateway.log`）均经正则脱敏 Scrub，覆盖 `sk-*`、`wld-gw-*` 与 Bearer 凭据，绝不回显或落盘明文。
 - **损坏安全隔离与显式恢复**：若 `vault.enc` 遭外部篡改、跨通道迁移或系统主密钥缺失，系统绝不会静默覆盖原有文件；设置中心「大模型（LLM）服务」页会弹出恢复横幅，仅在用户二次确认点击「备份并重置密钥库」后将原文件备份为 `vault.enc.corrupt.<UTC时间戳>.bak` 并重建干净密钥库。
 
 ## 常见网络排查

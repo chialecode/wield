@@ -1149,3 +1149,289 @@ def test_http_llm_streaming_client_prompt_cancellation_on_live_slow_stream() -> 
 
         assert received == ["first-token"]
         assert elapsed < 3.0, f"Expected prompt stream cancellation, took {elapsed:.2f}s"
+
+
+@contextmanager
+def _run_live_fastapi_gateway(app: Any) -> Iterator[str]:
+    """Run a real FastAPI L1 gateway over loopback TCP `127.0.0.1:0` via uvicorn in a daemon thread."""
+    import uvicorn
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(16)
+    port = int(sock.getsockname()[1])
+    base_url = f"http://127.0.0.1:{port}"
+
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", access_log=False)
+    server = uvicorn.Server(config)
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, name="wield-test-l1-uvicorn", daemon=True)
+    thread.start()
+
+    deadline = time.monotonic() + 8.0
+    ready = False
+    try:
+        while time.monotonic() < deadline:
+            try:
+                with httpx.Client(base_url=base_url, trust_env=False, timeout=0.5) as client:
+                    if client.get("/healthz").status_code == 200:
+                        ready = True
+                        break
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.03)
+        assert ready, f"Live FastAPI L1 gateway at {base_url} did not become ready"
+        yield base_url
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+        sock.close()
+
+
+def test_true_e2e_loopback_external_v1_and_ai_workbench_chat_store(tmp_path: Path) -> None:
+    """True TCP loopback E2E: external `/v1/*` + `AiWorkbenchController` -> `HttpLlmStreamingClient` -> real L1."""
+    from wield.core.chat_store import ChatStore
+    from wield.core.config import ConfigManager, config_path_for
+    from wield.tools.ai_workbench.controller import (
+        AiWorkbenchController,
+        HttpLlmStreamingClient as WorkbenchHttpClient,
+    )
+
+    # Verify unified single canonical streaming client (no duplicate fallback class).
+    assert WorkbenchHttpClient is HttpLlmStreamingClient
+
+    stub_requests: list[tuple[str, str, dict[str, Any]]] = []
+
+    class _OpenAiStubHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path.endswith("/models"):
+                body = json.dumps({"object": "list", "data": [{"id": "qwen3-stub"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            payload = json.loads(raw.decode("utf-8"))
+            stub_requests.append((self.path, self.headers.get("Authorization", ""), payload))
+
+            if payload.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                chunks = [
+                    {
+                        "id": "chatcmpl-e2e-1",
+                        "object": "chat.completion.chunk",
+                        "model": "qwen3-stub",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": "<think>逐步推导"},
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": "chatcmpl-e2e-1",
+                        "object": "chat.completion.chunk",
+                        "model": "qwen3-stub",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": "完成</think>**答案**如下：\n\n```python\nprint(42)\n```"},
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": "chatcmpl-e2e-1",
+                        "object": "chat.completion.chunk",
+                        "model": "qwen3-stub",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 11, "completion_tokens": 19, "total_tokens": 30},
+                    },
+                ]
+                for chunk in chunks:
+                    self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            resp_body = json.dumps(
+                {
+                    "id": "chatcmpl-e2e-nonstream",
+                    "object": "chat.completion",
+                    "model": "qwen3-stub",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}
+                    ],
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp_body)))
+            self.end_headers()
+            self.wfile.write(resp_body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    paths = _make_paths(tmp_path)
+    cfg_file = config_path_for(paths)
+    vault = SecretVault(
+        paths.secrets,
+        channel=paths.channel,
+        key_provider=LocalFileMasterKeyProvider(paths.secrets),
+    )
+    gw_api_key = _synth_gw_key("e2e")
+    upstream_key = _synth_upstream_key("e2e")
+    vault.set_secret(GATEWAY_API_KEY_SECRET_ID, gw_api_key)
+    vault.set_secret("llm:local-stub", upstream_key)
+    vault.set_secret("llm:cloud-remote", upstream_key)
+
+    with _run_stub_http_server(_OpenAiStubHandler, threaded=True) as (stub_url, _stub_port):
+        cfg = WieldConfig(
+            privacy_lock=False,
+            gateway=GatewayApiConfig(
+                expose_openai_api=True,
+                require_api_key=True,
+                default_provider_id="local-stub",
+            ),
+            llm=LlmConfig(
+                default_chat_provider_id="local-stub",
+                default_chat_model="qwen3-stub",
+                providers=[
+                    LlmProviderEntry(
+                        provider_id="local-stub",
+                        display_name="本机回环 Stub",
+                        kind="openai_compat",
+                        base_url=f"{stub_url}/v1",
+                        model="qwen3-stub",
+                        secret_id="llm:local-stub",
+                        enabled=True,
+                    ),
+                    LlmProviderEntry(
+                        provider_id="cloud-remote",
+                        display_name="外部云端服务",
+                        kind="openai_compat",
+                        base_url="https://api.example.invalid/v1",
+                        model="remote-chat",
+                        secret_id="llm:cloud-remote",
+                        enabled=True,
+                    ),
+                ],
+            ),
+        )
+        save_config(cfg, cfg_file)
+
+        gw_cfg = GatewayConfig(
+            channel=paths.channel,
+            privacy_lock=False,
+            data_dir=paths.root,
+            models_dir=paths.models,
+            bin_dir=paths.bin,
+            envs_dir=paths.envs,
+            run_dir=paths.run,
+            secrets_dir=paths.secrets,
+            config_file=cfg_file,
+        )
+        secret_reader = VaultSecretReader(paths.secrets, channel=paths.channel)
+        app = create_gateway_app(gw_cfg, vault_reader=secret_reader)
+
+        with _run_live_fastapi_gateway(app) as gw_url:
+            # --- Part A: External OpenAI `/v1/*` client over real TCP loopback ---
+            with httpx.Client(base_url=gw_url, trust_env=False, timeout=5.0) as ext:
+                # 1. Fail-closed 401 on missing / wrong Bearer key
+                assert ext.get(GATEWAY_V1_MODELS_PATH).status_code == 401
+                assert ext.get(GATEWAY_V1_MODELS_PATH, headers={"Authorization": "Bearer wrong-key"}).status_code == 401
+
+                auth_headers = {"Authorization": f"Bearer {gw_api_key}"}
+                models_resp = ext.get(GATEWAY_V1_MODELS_PATH, headers=auth_headers)
+                assert models_resp.status_code == 200
+                model_ids = [item["id"] for item in models_resp.json()["data"]]
+                assert "wield/default" in model_ids
+                assert "local-stub/qwen3-stub" in model_ids
+
+                # 2. Streaming `/v1/chat/completions` preserves reasoning_content + content + [DONE]
+                with ext.stream(
+                    "POST",
+                    GATEWAY_V1_CHAT_COMPLETIONS_PATH,
+                    headers=auth_headers,
+                    json={
+                        "model": "wield/default",
+                        "stream": True,
+                        "messages": [{"role": "user", "content": "Hello via v1"}],
+                    },
+                ) as s_resp:
+                    assert s_resp.status_code == 200
+                    raw_sse = s_resp.read().decode("utf-8")
+                events = _parse_sse_data_events(raw_sse)
+                assert events[-1] == "[DONE]"
+                reasoning_acc = ""
+                content_acc = ""
+                for ev in events[:-1]:
+                    parsed = json.loads(ev)
+                    delta = parsed["choices"][0]["delta"]
+                    reasoning_acc += str(delta.get("reasoning_content") or "")
+                    content_acc += str(delta.get("content") or "")
+                assert "逐步推导完成" in reasoning_acc
+                assert "**答案**如下" in content_acc
+                assert "print(42)" in content_acc
+
+                # 3. Privacy Lock -> 403 offline_privacy_lock_active (0 bytes out for non-loopback)
+                assert ext.post("/internal/privacy-lock", json={"enabled": True, "reason": "e2e"}).status_code == 200
+                blocked = ext.post(
+                    GATEWAY_V1_CHAT_COMPLETIONS_PATH,
+                    headers=auth_headers,
+                    json={
+                        "model": "cloud-remote/remote-chat",
+                        "stream": True,
+                        "messages": [{"role": "user", "content": "must block"}],
+                    },
+                )
+                assert blocked.status_code == 403
+                assert blocked.json()["error"]["code"] == OFFLINE_PRIVACY_ERROR_CODE
+                assert ext.post("/internal/privacy-lock", json={"enabled": False, "reason": "e2e"}).status_code == 200
+
+            # --- Part B: `AiWorkbenchController` -> `HttpLlmStreamingClient` -> real L1 `/internal/llm/chat/stream` ---
+            client = HttpLlmStreamingClient("http://127.0.0.1:1")
+            client.set_base_url(gw_url)
+            assert client.base_url == gw_url
+            store = ChatStore(paths.workspace / "workspace.db")
+            cm = ConfigManager(cfg_file)
+            ctrl = AiWorkbenchController(
+                paths=paths,
+                config_manager=cm,
+                chat_store=store,
+                llm_client=client,
+                gateway_base_url=gw_url,
+            )
+            try:
+                placeholder = ctrl.send_message("请展示思考过程和 Python 代码块")
+                assert placeholder is not None
+                assert ctrl.wait_for_idle(timeout=8.0) is True
+
+                msgs = store.list_messages(placeholder.session_id)
+                assert len(msgs) == 2
+                assistant = msgs[1]
+                assert assistant.status == "completed"
+                assert "逐步推导完成" in assistant.reasoning_content
+                assert "**答案**如下" in assistant.content
+                assert "```python\nprint(42)\n```" in assistant.content
+                assert assistant.total_tokens == 30
+                hits = store.search_messages("print")
+                assert any(h.message_id == assistant.message_id for h in hits)
+            finally:
+                client.close()
+                ctrl.close()
+                store.close(checkpoint=True)

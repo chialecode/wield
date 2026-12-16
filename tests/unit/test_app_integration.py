@@ -484,6 +484,7 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
         dock = shell.main_dock
         assert dock.registered_module_ids() == (
             "subtitle_studio",
+            "ai_workbench",
             "glossary_hub",
             "model_hub",
             "task_queue",
@@ -491,6 +492,10 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
         )
         assert dock.active_module_id == "subtitle_studio"
         assert dock.windowTitle().startswith("WIELD Dev Test")
+        from wield.core.llm_client import HttpLlmStreamingClient
+
+        assert isinstance(shell.llm_streaming_client, HttpLlmStreamingClient)
+        assert shell.ai_workbench.controller._llm_client is shell.llm_streaming_client
 
         shell.present()
         QCoreApplication.processEvents()
@@ -509,8 +514,35 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
         assert disc is not None, "Background L1 Gateway bootstrap did not connect in time"
         gw_pid = disc.pid
         assert f"● 网关 :{disc.port}" == dock.status_bar.gateway_label.text()
+        assert shell.llm_streaming_client.base_url == disc.base_url
+        assert shell.ai_workbench.controller.gateway_base_url == disc.base_url
+        assert shell.settings_center.llm_page.gateway_api_section.base_url_field.text() == f"{disc.base_url}/v1"
 
-        # Module switching: subtitle_studio -> glossary_hub -> model_hub -> settings_center -> subtitle_studio.
+        # Module switching: subtitle_studio -> ai_workbench -> glossary_hub -> model_hub -> settings_center.
+        dock.activate_module("ai_workbench")
+        assert dock.active_module_id == "ai_workbench"
+        shell.ai_workbench.open_llm_settings_requested.emit()
+        QCoreApplication.processEvents()
+        assert dock.active_module_id == "settings_center"
+        assert shell.settings_center.panel.current_category == "llm"
+
+        # Saving LLM providers in Settings updates BOTH AiWorkbench providers AND Subtitle Studio options menu!
+        shell.settings_center.llm_page.add_preset_provider("local-openai")
+        shell.settings_center.llm_page.name_input.setText("本机测试网关")
+        shell.settings_center.llm_page.model_combo.setEditText("qwen3-8b")
+        assert shell.settings_center.panel.save_settings() is True
+        QCoreApplication.processEvents()
+        assert any(p.display_name == "本机测试网关" for p in shell.ai_workbench.controller.list_providers())
+        sub_provider_actions = shell.subtitle_studio.right_sidebar.translate_provider_menu.actions()
+        chosen_act = next(
+            (a for a in sub_provider_actions if "本机测试网关" in a.text() and "跟随默认" not in a.text()), None
+        )
+        assert chosen_act is not None, [a.text() for a in sub_provider_actions]
+        chosen_act.trigger()
+        QCoreApplication.processEvents()
+        assert shell.subtitle_studio.controller.selected_translation_provider_id != ""
+        assert shell.subtitle_studio._build_translation_options().model == "qwen3-8b"
+
         dock.activate_module("glossary_hub")
         assert dock.active_module_id == "glossary_hub"
         dock.activate_module("model_hub")
@@ -591,12 +623,13 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
         assert isinstance(player, MpvSubprocessPlayer)
         assert player._mpv_path is not None and player._mpv_path.resolve() == mpv_bin.resolve()
 
-        # Fail-closed Privacy Lock toggle propagates to config.toml, ModelHub, GlossaryHub, AND live L1 Gateway!
+        # Fail-closed Privacy Lock toggle propagates to config.toml, ModelHub, GlossaryHub, AiWorkbench, AND L1!
         dock.set_privacy_lock(True, emit_signal=True)
         QCoreApplication.processEvents()
         assert load_config(config_path_for(paths)).privacy_lock is True
         assert shell.model_hub.controller.privacy_lock is True
         assert shell.glossary_hub.controller.privacy_lock is True
+        assert shell.ai_workbench.controller.privacy_lock is True
 
         gw_deadline = time.monotonic() + 4.0
         gw_locked = False
@@ -747,6 +780,7 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
         assert shell2.main_dock.is_privacy_lock_enabled() is True
         assert shell2.model_hub.controller.privacy_lock is True
         assert shell2.glossary_hub.controller.privacy_lock is True
+        assert shell2.ai_workbench.controller.privacy_lock is True
         assert shell2.main_dock.is_left_sidebar_visible() is False
         assert shell2.main_dock.is_right_sidebar_visible() is False
         assert shell2.main_dock.is_bottom_bar_visible("subtitle_studio") is False

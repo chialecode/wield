@@ -644,3 +644,204 @@ def _gui_case_ai_workbench_offscreen_e2e(tmp_path: Path) -> None:
 def test_ai_workbench_offscreen_gui_e2e(tmp_path: Path) -> None:
     _exec_gui_case_in_subprocess("_gui_case_ai_workbench_offscreen_e2e", tmp_path)
     assert "PySide6" not in sys.modules
+
+
+def _gui_case_ai_workbench_module_live_l1_gateway_e2e(tmp_path: Path) -> None:
+    """True GUI E2E: `AiWorkbenchModule` -> `HttpLlmStreamingClient` -> live FastAPI L1 -> `ChatStore` v4."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    import socket
+
+    import httpx
+    from PySide6.QtCore import QCoreApplication
+    from PySide6.QtWidgets import QApplication
+    import uvicorn
+
+    from wield.core.config import GatewayApiConfig, save_config
+    from wield.core.llm_client import HttpLlmStreamingClient
+    from wield.gateway.app import create_gateway_app
+    from wield.gateway.config import GatewayConfig
+    from wield.gateway.vault import VaultSecretReader
+    from wield.platform import NullWindowChromeBackend
+    from wield.tools.ai_workbench.module import AiWorkbenchModule
+    from wield.ui_kit.markdown.blocks import CodeBlockWidget, ThinkingBlockWidget
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench.main_dock import MainDockWindow
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([sys.argv[0]])
+    assert isinstance(app, QApplication)
+
+    class _StubHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            chunks = [
+                {
+                    "id": "cmpl-gui-1",
+                    "object": "chat.completion.chunk",
+                    "model": "qwen3-live",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": "<think>检查思路</think>结论：**可用**\n\n"},
+                            "finish_reason": None,
+                        }
+                    ],
+                },
+                {
+                    "id": "cmpl-gui-1",
+                    "object": "chat.completion.chunk",
+                    "model": "qwen3-live",
+                    "choices": [{"index": 0, "delta": {"content": "```python\nx = 1 + 1\n```"}, "finish_reason": None}],
+                },
+                {
+                    "id": "cmpl-gui-1",
+                    "object": "chat.completion.chunk",
+                    "model": "qwen3-live",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 8, "completion_tokens": 12, "total_tokens": 20},
+                },
+            ]
+            for ch in chunks:
+                self.wfile.write(f"data: {json.dumps(ch, ensure_ascii=False)}\n\n".encode())
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    stub_server = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+    stub_port = int(stub_server.server_address[1])
+    stub_thread = threading.Thread(target=stub_server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    stub_thread.start()
+
+    paths = _make_paths(tmp_path)
+    cfg_file = config_path_for(paths)
+    cfg = WieldConfig(
+        privacy_lock=False,
+        gateway=GatewayApiConfig(expose_openai_api=True, require_api_key=True, default_provider_id="local-live"),
+        llm=LlmConfig(
+            default_chat_provider_id="local-live",
+            default_chat_model="qwen3-live",
+            providers=[
+                LlmProviderEntry(
+                    provider_id="local-live",
+                    display_name="本机 Live 模型",
+                    kind="openai_compat",
+                    base_url=f"http://127.0.0.1:{stub_port}/v1",
+                    model="qwen3-live",
+                    secret_id="",
+                    enabled=True,
+                )
+            ],
+        ),
+    )
+    save_config(cfg, cfg_file)
+    cm = ConfigManager(cfg_file)
+
+    gw_cfg = GatewayConfig(
+        channel=paths.channel,
+        privacy_lock=False,
+        data_dir=paths.root,
+        models_dir=paths.models,
+        bin_dir=paths.bin,
+        envs_dir=paths.envs,
+        run_dir=paths.run,
+        secrets_dir=paths.secrets,
+        config_file=cfg_file,
+    )
+    secret_reader = VaultSecretReader(paths.secrets, channel=paths.channel)
+    gw_app = create_gateway_app(gw_cfg, vault_reader=secret_reader)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(16)
+    gw_port = int(sock.getsockname()[1])
+    gw_url = f"http://127.0.0.1:{gw_port}"
+    uv_server = uvicorn.Server(
+        uvicorn.Config(gw_app, host="127.0.0.1", port=gw_port, log_level="error", access_log=False)
+    )
+    uv_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+    uv_thread = threading.Thread(target=uv_server.run, kwargs={"sockets": [sock]}, daemon=True)
+    uv_thread.start()
+
+    store = ChatStore(paths.workspace / "workspace.db")
+    client = HttpLlmStreamingClient(gw_url)
+    theme = WieldTheme(mode="light", chrome_backend=NullWindowChromeBackend())
+    theme.apply_to_application(app)
+    dock = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend(), inherit_app_stylesheet=True)
+    module = AiWorkbenchModule(
+        paths=paths,
+        theme=theme,
+        config_manager=cm,
+        chat_store=store,
+        config=cfg,
+        llm_client=client,
+        gateway_base_url=gw_url,
+    )
+    try:
+        # Wait for live FastAPI L1 healthz
+        ready_deadline = time.monotonic() + 8.0
+        while time.monotonic() < ready_deadline:
+            try:
+                with httpx.Client(base_url=gw_url, trust_env=False, timeout=0.5) as hc:
+                    if hc.get("/healthz").status_code == 200:
+                        break
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.03)
+
+        module.register_on(dock, position="top")
+        dock.activate_module("ai_workbench")
+        dock.resize(1280, 800)
+        dock.show()
+        QCoreApplication.processEvents()
+
+        module.main_panel.send_message_requested.emit("请输出思考过程和代码")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            QCoreApplication.processEvents()
+            msgs = store.list_messages(module.controller.active_session_id or "")
+            if not module.is_busy() and len(msgs) == 2 and msgs[1].status == "completed":
+                break
+            time.sleep(0.03)
+        for _ in range(5):
+            QCoreApplication.processEvents()
+
+        sid = module.controller.active_session_id
+        assert sid is not None
+        persisted = store.list_messages(sid)
+        assert len(persisted) == 2
+        assert persisted[1].status == "completed"
+        assert "检查思路" in persisted[1].reasoning_content
+        assert "x = 1 + 1" in persisted[1].content
+
+        asst_card = module.main_panel.message_widgets[persisted[1].message_id]
+        assert asst_card.findChildren(ThinkingBlockWidget), "Expected ThinkingBlockWidget in rendered assistant card"
+        assert asst_card.findChildren(CodeBlockWidget), "Expected CodeBlockWidget in rendered assistant card"
+    finally:
+        client.close()
+        module.shutdown()
+        dock.force_close()
+        store.close(checkpoint=True)
+        uv_server.should_exit = True
+        uv_thread.join(timeout=5.0)
+        sock.close()
+        stub_server.shutdown()
+        stub_server.server_close()
+        stub_thread.join(timeout=2.0)
+
+
+@pytest.mark.gui
+def test_ai_workbench_module_live_l1_gateway_e2e(tmp_path: Path) -> None:
+    _exec_gui_case_in_subprocess("_gui_case_ai_workbench_module_live_l1_gateway_e2e", tmp_path)
+    assert "PySide6" not in sys.modules

@@ -934,6 +934,7 @@ class SubtitleRightSidebar(QWidget):
     cancel_translate_clicked = Signal()
     retry_translate_failed_clicked = Signal()
     translation_mode_changed = Signal(str)  # SubtitleTranslationMode
+    translation_provider_changed = Signal(str, str)  # (provider_id, model)
     display_mode_changed = Signal(str)  # SubtitleDisplayMode
     edit_segment_requested = Signal(int, object, object)  # (segment_index, polished | None, translated | None)
     retranslate_segments_requested = Signal(object)  # list[int]
@@ -964,6 +965,8 @@ class SubtitleRightSidebar(QWidget):
         self._is_transcribing = False
         self._is_translating = False
         self._translation_mode: SubtitleTranslationMode = "polish_and_translate"
+        self._selected_translation_provider_id: str = ""
+        self._selected_translation_model: str = ""
         self._display_mode: SubtitleDisplayMode = "bilingual_tgt_top"
         self._failed_batch_indices: tuple[int, ...] = ()
         self._asr_language = "zh"
@@ -1033,6 +1036,22 @@ class SubtitleRightSidebar(QWidget):
     @property
     def translate_options_button(self) -> QToolButton:
         return self._translate_options_btn
+
+    @property
+    def translate_options_menu(self) -> QMenu:
+        return self._translate_options_menu
+
+    @property
+    def translate_provider_menu(self) -> QMenu:
+        return self._translate_provider_menu
+
+    @property
+    def selected_translation_provider_id(self) -> str:
+        return self._selected_translation_provider_id
+
+    @property
+    def selected_translation_model(self) -> str:
+        return self._selected_translation_model
 
     @property
     def display_mode_combo(self) -> QComboBox:
@@ -1294,12 +1313,18 @@ class SubtitleRightSidebar(QWidget):
             self._translate_options_menu.addAction(act)
             self._translate_mode_actions[mode_key] = act
         self._translate_options_menu.addSeparator()
+        self._translate_provider_menu = self._translate_options_menu.addMenu("翻译服务：跟随默认")
+        self._translate_provider_group = QActionGroup(self._translate_provider_menu)
+        self._translate_provider_group.setExclusive(True)
+        self._translate_provider_actions: list[QAction] = []
+        self._translate_options_menu.addSeparator()
         self._translate_glossary_status_action = QAction("术语集：未绑定", self._translate_options_menu)
         self._translate_glossary_status_action.setEnabled(False)
         self._translate_options_menu.addAction(self._translate_glossary_status_action)
         self._action_open_llm_settings = QAction("配置大模型（LLM）服务...", self._translate_options_menu)
         self._translate_options_menu.addAction(self._action_open_llm_settings)
         self._translate_options_btn.setMenu(self._translate_options_menu)
+        self.set_translation_providers(())
         row_translate.addWidget(self._translate_options_btn, 0)
 
         asr_layout.addLayout(row_translate)
@@ -2045,6 +2070,94 @@ class SubtitleRightSidebar(QWidget):
         self._refresh_translate_button_label()
         if emit_signal and changed:
             self.translation_mode_changed.emit(typed_mode)
+
+    def set_translation_providers(
+        self,
+        providers: Sequence[tuple[str, str, str, bool]],
+        *,
+        selected_provider_id: str = "",
+        selected_model: str = "",
+        default_provider_id: str = "",
+    ) -> None:
+        """Populate the translation options submenu from `(provider_id, display_name, model, is_loopback)`."""
+        for old_act in self._translate_provider_actions:
+            self._translate_provider_group.removeAction(old_act)
+        self._translate_provider_actions.clear()
+        self._translate_provider_menu.clear()
+
+        entries = list(providers)
+        valid_ids = {pid for pid, _name, _model, _local in entries}
+        eff_selected = selected_provider_id.strip() if selected_provider_id.strip() in valid_ids else ""
+        eff_model = selected_model.strip() if eff_selected else ""
+        self._selected_translation_provider_id = eff_selected
+        self._selected_translation_model = eff_model
+
+        default_entry = next((item for item in entries if item[0] == default_provider_id.strip()), None)
+        if default_entry is None and entries:
+            default_entry = entries[0]
+
+        if default_entry is not None:
+            def_label = f"{default_entry[1]} · {default_entry[2]}" if default_entry[2].strip() else default_entry[1]
+            auto_text = f"跟随默认设置（{def_label}）"
+        else:
+            auto_text = "跟随默认设置（未配置服务）"
+
+        auto_act = QAction(auto_text, self._translate_provider_menu)
+        auto_act.setCheckable(True)
+        auto_act.setChecked(eff_selected == "")
+        auto_act.setData(("", ""))
+        auto_act.triggered.connect(lambda _checked=False: self._on_translation_provider_action_triggered("", ""))
+        self._translate_provider_group.addAction(auto_act)
+        self._translate_provider_menu.addAction(auto_act)
+        self._translate_provider_actions.append(auto_act)
+
+        if entries:
+            self._translate_provider_menu.addSeparator()
+            for pid, display_name, model_name, is_loopback in entries:
+                clean_model = model_name.strip()
+                suffix_parts: list[str] = []
+                if clean_model:
+                    suffix_parts.append(clean_model)
+                else:
+                    suffix_parts.append("未填模型")
+                if is_loopback:
+                    suffix_parts.append("本机")
+                label = f"{display_name}（{' · '.join(suffix_parts)}）"
+                act = QAction(label, self._translate_provider_menu)
+                act.setCheckable(True)
+                act.setChecked(pid == eff_selected)
+                act.setData((pid, clean_model))
+                act.triggered.connect(
+                    lambda _checked=False, p=pid, m=clean_model: self._on_translation_provider_action_triggered(p, m)
+                )
+                self._translate_provider_group.addAction(act)
+                self._translate_provider_menu.addAction(act)
+                self._translate_provider_actions.append(act)
+        else:
+            self._translate_provider_menu.addSeparator()
+            empty_act = QAction("尚未配置已启用的 LLM 服务", self._translate_provider_menu)
+            empty_act.setEnabled(False)
+            self._translate_provider_menu.addAction(empty_act)
+
+        active_entry = next((item for item in entries if item[0] == eff_selected), None) if eff_selected else None
+        resolved = active_entry or default_entry
+        if resolved is not None:
+            r_name = resolved[1]
+            r_model = (eff_model if active_entry is not None and eff_model else resolved[2]).strip()
+            summary = f"{r_name} · {r_model}" if r_model else r_name
+            short = summary if len(summary) <= 24 else summary[:23] + "…"
+            self._translate_provider_menu.setTitle(f"翻译模型：{short}")
+            self._translate_btn.setToolTip(
+                f"当前翻译服务：{summary}\n调用已配置的大模型服务并结合绑定术语集执行字幕润色与翻译"
+            )
+        else:
+            self._translate_provider_menu.setTitle("翻译模型：未配置")
+            self._translate_btn.setToolTip("调用已配置的大模型服务并结合绑定术语集执行两阶段日文润色与中文翻译")
+
+    def _on_translation_provider_action_triggered(self, provider_id: str, model: str) -> None:
+        self._selected_translation_provider_id = provider_id.strip()
+        self._selected_translation_model = model.strip() if self._selected_translation_provider_id else ""
+        self.translation_provider_changed.emit(self._selected_translation_provider_id, self._selected_translation_model)
 
     def _on_display_mode_combo_changed(self, index: int) -> None:
         raw = self._display_mode_combo.itemData(index)

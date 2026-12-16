@@ -14,7 +14,7 @@ Design invariants:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable
 import contextlib
 from dataclasses import dataclass, replace
 import json
@@ -22,13 +22,16 @@ import logging
 import re
 import threading
 import time
-from typing import Protocol, runtime_checkable
 from urllib.parse import urlsplit
-
-import httpx
 
 from wield.core.chat_store import ChatStore
 from wield.core.config import ConfigManager, LlmProviderEntry, WieldConfig
+from wield.core.llm_client import (
+    OFFLINE_PRIVACY_ERROR_CODE,
+    HttpLlmStreamingClient,
+    LlmClientError,
+    LlmStreamingClient,
+)
 from wield.core.paths import WieldPaths
 from wield.sdk.chat_types import (
     ChatGenerationParams,
@@ -40,19 +43,13 @@ from wield.sdk.chat_types import (
 from wield.sdk.gateway_types import (
     DEFAULT_GATEWAY_HOST,
     DEFAULT_GATEWAY_PORT,
-    GATEWAY_LLM_CHAT_PATH,
-    GATEWAY_LLM_CHAT_STREAM_PATH,
-    GATEWAY_LLM_MODELS_PATH,
     GatewayDiscovery,
 )
 from wield.sdk.llm_types import (
     LlmChatMessage,
     LlmChatRequest,
-    LlmChatResponse,
     LlmModelsRequest,
-    LlmModelsResponse,
     LlmProviderKind,
-    LlmStreamDelta,
     is_loopback_host,
     strip_url_sensitive_parts,
 )
@@ -64,8 +61,6 @@ LOGGER = logging.getLogger("wield.tools.ai_workbench.controller")
 MODULE_ID = "ai_workbench"
 MODULE_TITLE = "大模型工作台"
 MODULE_ICON = "ai_workbench"
-
-OFFLINE_PRIVACY_ERROR_CODE = "offline_privacy_lock_active"
 
 PRIVACY_LOCK_CHAT_BLOCKED_ZH = (
     "纯离线隐私锁已开启（offline_privacy_lock_active）：已 0 字节拦截发往外部服务的请求。"
@@ -84,38 +79,6 @@ STARTER_PROMPTS: tuple[tuple[str, str], ...] = (
 _TITLE_PREFIX_RE = re.compile(r"^[#>*`\-\s]+")
 
 
-@runtime_checkable
-class LlmStreamingClient(Protocol):
-    """Injectable LLM streaming client contract matching L1 `/internal/llm/{models,chat,chat/stream}`."""
-
-    def list_models(self, request: LlmModelsRequest) -> LlmModelsResponse: ...
-
-    def chat(self, request: LlmChatRequest) -> LlmChatResponse: ...
-
-    def stream_chat(
-        self,
-        request: LlmChatRequest,
-        *,
-        cancel_event: threading.Event | None = None,
-    ) -> Iterator[LlmStreamDelta]: ...
-
-    def close(self) -> None: ...
-
-
-class LlmClientError(RuntimeError):
-    """Redacted error raised by `HttpLlmStreamingClient` on gateway or transport failures."""
-
-    def __init__(self, detail: str, *, status_code: int = 0, error_code: str = "llm_client_error") -> None:
-        self.status_code = int(status_code)
-        self.error_code = str(error_code or "llm_client_error")
-        self.detail = redact_secrets_in_text(str(detail or "").strip()) or self.error_code
-        super().__init__(self.detail)
-
-    @property
-    def is_privacy_blocked(self) -> bool:
-        return self.status_code == 403 and self.error_code == OFFLINE_PRIVACY_ERROR_CODE
-
-
 def _discover_gateway_base_url(paths: WieldPaths | None) -> str:
     if paths is not None:
         disc_file = paths.run / "gateway.json"
@@ -127,198 +90,6 @@ def _discover_gateway_base_url(paths: WieldPaths | None) -> str:
             except (OSError, json.JSONDecodeError, ValueError):
                 pass
     return f"http://{DEFAULT_GATEWAY_HOST}:{DEFAULT_GATEWAY_PORT}"
-
-
-def _extract_http_error(resp: httpx.Response) -> tuple[str, str]:
-    error_code = f"http_{resp.status_code}"
-    detail = ""
-    try:
-        parsed = resp.json()
-    except ValueError:
-        parsed = None
-    if isinstance(parsed, Mapping):
-        raw_err = parsed.get("error")
-        if isinstance(raw_err, Mapping):
-            code = raw_err.get("code") or raw_err.get("type")
-            if isinstance(code, str) and code.strip():
-                error_code = code.strip()
-            msg = raw_err.get("message")
-            if isinstance(msg, str) and msg.strip():
-                detail = msg.strip()
-        elif isinstance(raw_err, str) and raw_err.strip():
-            error_code = raw_err.strip()
-        if not detail:
-            raw_detail = parsed.get("detail") or parsed.get("message")
-            if isinstance(raw_detail, str) and raw_detail.strip():
-                detail = raw_detail.strip()
-    if not detail:
-        raw_text = resp.text.strip()
-        detail = raw_text[:400] if raw_text else f"网关返回 HTTP {resp.status_code}"
-    return error_code, redact_secrets_in_text(detail)
-
-
-class HttpLlmStreamingClient:
-    """Loopback-only `httpx` client (`trust_env=False`) calling L1 `/internal/llm/*` endpoints."""
-
-    def __init__(
-        self,
-        base_url: str | None = None,
-        *,
-        paths: WieldPaths | None = None,
-        transport: httpx.BaseTransport | None = None,
-        timeout_sec: float = 120.0,
-    ) -> None:
-        self._lock = threading.RLock()
-        self._base_url = (base_url or _discover_gateway_base_url(paths)).rstrip("/")
-        self._transport = transport
-        self._timeout_sec = max(1.0, float(timeout_sec))
-        self._closed = False
-        self._client = self._build_client()
-
-    def _build_client(self) -> httpx.Client:
-        return httpx.Client(
-            base_url=self._base_url,
-            transport=self._transport,
-            trust_env=False,
-            follow_redirects=False,
-            timeout=httpx.Timeout(
-                connect=min(10.0, self._timeout_sec),
-                read=self._timeout_sec,
-                write=min(30.0, self._timeout_sec),
-                pool=5.0,
-            ),
-        )
-
-    @property
-    def base_url(self) -> str:
-        with self._lock:
-            return self._base_url
-
-    def set_base_url(self, base_url: str) -> None:
-        cleaned = base_url.strip().rstrip("/")
-        if not cleaned:
-            return
-        with self._lock:
-            if cleaned == self._base_url:
-                return
-            old = self._client
-            self._base_url = cleaned
-            if not self._closed:
-                self._client = self._build_client()
-        with contextlib.suppress(Exception):
-            old.close()
-
-    def list_models(self, request: LlmModelsRequest) -> LlmModelsResponse:
-        with self._lock:
-            if self._closed:
-                raise LlmClientError("LLM 客户端已关闭", error_code="client_closed")
-            client = self._client
-        try:
-            resp = client.post(
-                GATEWAY_LLM_MODELS_PATH,
-                json=request.to_dict(),
-                timeout=max(2.0, float(request.timeout_sec)),
-            )
-        except httpx.HTTPError as exc:
-            raise LlmClientError(f"无法连接本地 AI 网关：{exc}", error_code="gateway_unreachable") from exc
-        if resp.status_code >= 400:
-            code, detail = _extract_http_error(resp)
-            raise LlmClientError(detail, status_code=resp.status_code, error_code=code)
-        try:
-            data = resp.json()
-        except ValueError as exc:
-            raise LlmClientError("本地网关返回的模型列表 JSON 格式无效", error_code="invalid_json") from exc
-        if not isinstance(data, Mapping):
-            raise LlmClientError("本地网关返回的模型列表结构异常", error_code="invalid_response")
-        return LlmModelsResponse.from_dict(data)
-
-    def chat(self, request: LlmChatRequest) -> LlmChatResponse:
-        with self._lock:
-            if self._closed:
-                raise LlmClientError("LLM 客户端已关闭", error_code="client_closed")
-            client = self._client
-        try:
-            resp = client.post(
-                GATEWAY_LLM_CHAT_PATH,
-                json=request.to_dict(),
-                timeout=max(5.0, float(request.timeout_sec)),
-            )
-        except httpx.HTTPError as exc:
-            raise LlmClientError(f"无法连接本地 AI 网关：{exc}", error_code="gateway_unreachable") from exc
-        if resp.status_code >= 400:
-            code, detail = _extract_http_error(resp)
-            raise LlmClientError(detail, status_code=resp.status_code, error_code=code)
-        try:
-            data = resp.json()
-        except ValueError as exc:
-            raise LlmClientError("本地网关返回的对话响应 JSON 格式无效", error_code="invalid_json") from exc
-        if not isinstance(data, Mapping):
-            raise LlmClientError("本地网关返回的对话响应结构异常", error_code="invalid_response")
-        return LlmChatResponse.from_dict(data)
-
-    def stream_chat(
-        self,
-        request: LlmChatRequest,
-        *,
-        cancel_event: threading.Event | None = None,
-    ) -> Iterator[LlmStreamDelta]:
-        with self._lock:
-            if self._closed:
-                raise LlmClientError("LLM 客户端已关闭", error_code="client_closed")
-            client = self._client
-        timeout = httpx.Timeout(
-            connect=min(10.0, max(2.0, float(request.timeout_sec))),
-            read=max(5.0, float(request.timeout_sec)),
-            write=min(30.0, max(5.0, float(request.timeout_sec))),
-            pool=5.0,
-        )
-        try:
-            with client.stream(
-                "POST",
-                GATEWAY_LLM_CHAT_STREAM_PATH,
-                json=request.to_dict(),
-                headers={"Accept": "text/event-stream"},
-                timeout=timeout,
-            ) as resp:
-                if resp.status_code >= 400:
-                    resp.read()
-                    code, detail = _extract_http_error(resp)
-                    raise LlmClientError(detail, status_code=resp.status_code, error_code=code)
-
-                for raw_line in resp.iter_lines():
-                    if cancel_event is not None and cancel_event.is_set():
-                        return
-                    line = raw_line.strip()
-                    if not line or line.startswith(":"):
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    payload_text = line[5:].strip()
-                    if not payload_text or payload_text == "[DONE]":
-                        return
-                    try:
-                        parsed = json.loads(payload_text)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(parsed, Mapping):
-                        continue
-                    delta = LlmStreamDelta.from_dict(parsed)
-                    yield delta
-                    if delta.done or delta.error:
-                        return
-        except httpx.HTTPError as exc:
-            if cancel_event is not None and cancel_event.is_set():
-                return
-            raise LlmClientError(f"流式请求中断：{exc}", error_code="stream_transport_error") from exc
-
-    def close(self) -> None:
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            client = self._client
-        with contextlib.suppress(Exception):
-            client.close()
 
 
 def is_provider_loopback(base_url: str) -> bool:
@@ -428,7 +199,7 @@ class AiWorkbenchController:
             self._llm_client: LlmStreamingClient = llm_client
             self._owns_client: bool = False
         else:
-            self._llm_client = HttpLlmStreamingClient(self._gateway_base_url, paths=paths)
+            self._llm_client = HttpLlmStreamingClient(self._gateway_base_url)
             self._owns_client = True
 
         self._models_cache: dict[str, tuple[str, ...]] = {}
@@ -706,7 +477,7 @@ class AiWorkbenchController:
                 self._llm_client = client
                 self._owns_client = False
             else:
-                self._llm_client = HttpLlmStreamingClient(self._gateway_base_url, paths=self._paths)
+                self._llm_client = HttpLlmStreamingClient(self._gateway_base_url)
                 self._owns_client = True
         if old_owned is not None:
             with contextlib.suppress(Exception):

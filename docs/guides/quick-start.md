@@ -74,13 +74,21 @@ Wield 采用 **瘦核心 + 按需下载** 策略，首次安装不包含 FFmpeg�
   </picture>
 </p>
 
-### 三个预置推荐套件
+### 预置推荐套件（字幕工坊与大模型工作台）
 
 | 套件 ID | 定位 | 包含资产 ID | 适用场景 |
 | :--- | :--- | :--- | :--- |
 | `subtitle-studio-cpu`（默认） | 轻量 CPU 套件 | `ffmpeg-essentials`、`mpv-win64`、`silero-vad-v5`、`sensevoice-small-int8`、`asr-env-cpu` | 零独显或核显设备，开箱即可离线中英日多语种快速转写 |
 | `subtitle-studio-gpu` | PyTorch CUDA 旗舰套件 | `ffmpeg-essentials`、`mpv-win64`、`silero-vad-v5`、`qwen3-asr-1.7b-hf`、`asr-env-torch-cuda`（可选 `qwen3-forced-aligner-0.6b-hf`） | 8–12 GB+ NVIDIA 显卡，高精度中文/方言/多语种与词级时间戳 |
 | `subtitle-studio-ja-anime` | 日语二次元专精套件 | `ffmpeg-essentials`、`mpv-win64`、`silero-vad-v5`、`anime-whisper-hf`、`asr-env-torch-cuda` | 日语动画、广播剧与生肉视频（MIT 开源 `litagin/anime-whisper`） |
+| `ai-workbench-local-gguf` | 本地大模型推荐权重 | `qwen3-4b-gguf-q4km`、`qwen3-8b-gguf-q4km`、`qwen2.5-7b-instruct-gguf-q4km`、`deepseek-r1-distill-qwen-7b-gguf-q4km`（按需单项或组合下载） | 官方 Apache-2.0 GGUF 权重下载与校验，配合本机回环兼容服务使用 |
+
+### 本地 GGUF 大模型下载、只读挂载与大模型工作台
+
+- **精选下载与 Hugging Face 量化选择**：在 **模型与组件中心** 切换至「大语言模型（GGUF）」或「大模型工作台」，可直接按官方 SHA-256 校验下载精选 GGUF 权重（支持多分片断点续传），也可在线搜索 Hugging Face GGUF 仓库并按显存估算选择具体量化变体（如 `Q4_K_M` / `Q5_K_M` / `Q8_0`，非宽松许可证会展示清晰提示）。
+- **只读挂载本机已有模型目录**：在「只读挂载本地模型目录」区添加本机已下载的 GGUF 目录后，Wield 会仅读取 GGUF v2/v3 文件头并自动归并分片纳入本地清单；外部挂载目录严格只读（`readonly = true`），移除挂载仅删除索引，绝不移动或删除你的原始模型文件。
+- **诚实的本地推理服务状态说明**：下载或挂载好的 GGUF 模型可由本机 OpenAI 兼容推理服务（如 `llama-server`、Ollama 或 LM Studio，在 **设置 → 大模型（LLM）服务** 添加 `127.0.0.1` 地址即可离线直连）加载提供推理；内嵌 `llama-server` 自动拉起与显存槽位托管规划于 V1。
+- **原生零 WebView 大模型工作台与本机 `/v1/*` 网关**：切换至左侧栏 **大模型工作台（`ai_workbench`）** 即可享受零 WebView 流式对话、`<think>` 思考链折叠、语法高亮代码块、原生矢量 LaTeX 公式（`ziamath`）与 SQLite FTS5 会话检索；在 **设置 → 大模型（LLM）服务 → 对外提供兼容 API（本机 127.0.0.1）** 生成 `wld-gw-` 密钥后，外部 OpenAI 客户端即可安全接入本机 `http://127.0.0.1:<port>/v1`。
 
 ### 关键安装提示
 

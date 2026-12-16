@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import FrozenInstanceError
 import importlib.util
 from pathlib import Path
+import subprocess
 import sys
 from typing import Any
 
@@ -35,9 +36,28 @@ def test_probe_module_imports_cleanly_without_qt_or_heavy_dependencies() -> None
     mod = _load_probe_module()
     assert hasattr(mod, "StreamingBlockSplitter")
     assert hasattr(mod, "normalize_latex_for_mathml")
-    # Importing the pure-Python core must never pull Qt, WebView, or ziamath at import time.
-    for heavy in ("PySide6", "PySide6.QtWebEngineWidgets", "ziamath", "latex2mathml", "markdown_it"):
-        assert heavy not in sys.modules
+    # Importing the pure-Python core in a fresh interpreter must never pull Qt, WebView, or heavy deps.
+    code = (
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('poc2_probe_check', {str(PROBE_PATH)!r})\n"
+        "assert spec is not None and spec.loader is not None\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['poc2_probe_check'] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "for heavy in ('PySide6', 'PySide6.QtWebEngineWidgets', 'ziamath', 'latex2mathml', 'markdown_it'):\n"
+        "    assert heavy not in sys.modules, f'eager heavy import: {heavy}'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Probe eager-import check failed:\n{proc.stdout}\n{proc.stderr}"
 
 
 def test_block_sealed_splits_all_block_types_and_preserves_immutability() -> None:

@@ -349,20 +349,35 @@ def _gui_case_markdown_blocks_e2e(_tmp_path: Path) -> None:
     think_w.toggle_collapse()
     assert think_w.is_collapsed is True
 
-    # 5. MarkdownMessageWidget: streaming delta coalescing + WA_StaticContents + zero QSS
+    # 5. MarkdownMessageWidget: streaming delta coalescing + inline math (unescaped <img>, escaped raw HTML) + zero QSS
+    from PySide6.QtCore import QThreadPool
+
+    from wield.ui_kit.markdown.blocks import ParagraphBlockWidget
+
     msg_w = MarkdownMessageWidget(dark_theme, compiler=compiler, clipboard_copier=copied.append)
     assert msg_w.styleSheet() == ""
     assert msg_w.testAttribute(Qt.WidgetAttribute.WA_StaticContents) is True
     msg_w.append_delta(reasoning_delta="先想一下", reasoning_duration_ms=800)
-    msg_w.append_delta("你好 **Wield**！\n\n```python\nprint(42)\n```\n")
+    msg_w.append_delta(
+        "你好 **Wield**！缩放因子 $\\sqrt{d_k}$ 与安全转义 <script>alert(1)</script>。\n\n```python\nprint(42)\n```\n"
+    )
     msg_w.flush_pending()
     msg_w.finish_stream(reasoning_duration_ms=1500)
-    QCoreApplication.processEvents()
+    QThreadPool.globalInstance().waitForDone(3000)
+    for _ in range(4):
+        QCoreApplication.processEvents()
 
     assert msg_w.thinking_widget is not None
     assert msg_w.thinking_widget.is_collapsed is True
     assert msg_w.sealed_block_count >= 2
     assert any(isinstance(w, CodeBlockWidget) for w in msg_w.block_widgets)
+    para_widgets = [w for w in msg_w.block_widgets if isinstance(w, ParagraphBlockWidget)]
+    assert para_widgets
+    plain_text = para_widgets[0].toPlainText()
+    html_text = para_widgets[0].toHtml()
+    assert "<img src=" not in plain_text, f"Inline math <img> leaked as raw text: {plain_text!r}"
+    assert "math://" in html_text, f"Expected inline math resource in HTML: {html_text!r}"
+    assert "&lt;script&gt;" in html_text, "Raw untrusted HTML must remain escaped"
 
     # Theme switch works cleanly
     msg_w.apply_theme(light_theme)
