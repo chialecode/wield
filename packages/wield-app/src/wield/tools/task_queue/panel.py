@@ -170,21 +170,22 @@ QPushButton#TaskQueuePauseButton:hover {{
 }}
 
 QPushButton#TaskQueuePauseButton[paused="true"] {{
-    background-color: {t.accent_primary};
-    color: {t.accent_text};
+    background-color: {t.accent_cta_bg};
+    color: {t.accent_cta_text};
     border: none;
+    border-bottom: 1px solid {t.accent_cta_border_bottom};
 }}
 
 QPushButton#TaskQueuePauseButton[paused="true"]:hover {{
-    background-color: {t.accent_hover};
+    background-color: {t.accent_cta_hover};
 }}
 
 QPushButton#TaskQueuePauseButton[paused="true"]:pressed {{
-    background-color: {t.accent_pressed};
+    background-color: {t.accent_cta_pressed};
 }}
 
 QPushButton#TaskQueuePauseButton[paused="true"]:focus {{
-    border: 2px solid {t.text_primary};
+    border: 2px solid {t.accent_primary};
     outline: none;
 }}
 

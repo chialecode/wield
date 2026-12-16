@@ -901,13 +901,12 @@ class CodeBlockWidget(_RoundedCardFrame):
 
     def _fit_height(self, line_count: int) -> None:
         fm = self.editor.fontMetrics()
-        line_h = max(18, fm.lineSpacing())
-        effective_lines = max(1, line_count)
-        if self._wrap_enabled:
-            doc = self.editor.document()
-            if doc.blockCount() > 0:
-                effective_lines = max(effective_lines, int(round(doc.size().height())))
-        body_h = min(480, max(48, effective_lines * line_h + 40))
+        line_h = max(19, fm.lineSpacing() + 1)
+        doc = self.editor.document()
+        effective_lines = max(1, line_count, doc.blockCount())
+        if self._wrap_enabled and doc.blockCount() > 0:
+            effective_lines = max(effective_lines, int(round(doc.size().height())))
+        body_h = min(480, max(48, effective_lines * line_h + 28))
         if self.editor.height() != body_h:
             self.editor.setFixedHeight(body_h)
         total_h = body_h + 38

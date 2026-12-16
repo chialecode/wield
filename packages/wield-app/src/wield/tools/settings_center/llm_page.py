@@ -218,7 +218,10 @@ def _compile_standalone_llm_qss(theme: WieldTheme) -> str:
     """Compile lightweight token-only QSS when `LlmSettingsPage` is hosted standalone in tests."""
     t = theme.tokens
     card_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_hairline}"
+    list_bg = t.surface_sidebar if theme.is_dark else t.surface_input
     list_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_hairline}"
+    list_sel_bg = t.surface_control_hover if theme.is_dark else t.surface_card
+    list_sel_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_control}"
     badge_border = f"1px solid {t.border_strong}" if theme.high_contrast else "none"
     return f"""
 QWidget#SettingsLlmPage {{
@@ -288,7 +291,7 @@ QLabel#SettingsVaultErrorBody {{
     background: transparent;
 }}
 QListWidget#SettingsLlmProviderList {{
-    background-color: {t.surface_input};
+    background-color: {list_bg};
     color: {t.text_primary};
     border: {list_border};
     border-radius: 10px;
@@ -298,13 +301,15 @@ QListWidget#SettingsLlmProviderList {{
 }}
 QListWidget#SettingsLlmProviderList::item {{
     padding: 8px 12px;
+    border: 1px solid transparent;
     border-radius: 8px;
 }}
 QListWidget#SettingsLlmProviderList::item:hover {{
     background-color: {t.surface_hover};
 }}
 QListWidget#SettingsLlmProviderList::item:selected {{
-    background-color: {t.accent_soft};
+    background-color: {list_sel_bg};
+    border: {list_sel_border};
     color: {t.text_primary};
     font-weight: 600;
 }}
