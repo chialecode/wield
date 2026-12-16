@@ -1181,7 +1181,16 @@ class SubtitleStudioController:
         changed = self._config.subtitle_studio.subtitle_display_mode != normalized
         self._config.subtitle_studio.subtitle_display_mode = normalized
         if persist_config and changed:
-            self._persist_config()
+            if self._config_manager is not None:
+
+                def _apply_display_mode(cfg: WieldConfig) -> WieldConfig:
+                    cfg.subtitle_studio.subtitle_display_mode = normalized
+                    return cfg
+
+                with contextlib.suppress(OSError):
+                    self._config_manager.update(_apply_display_mode)
+            else:
+                self._persist_config()
         if changed:
             for cb in list(self._display_mode_listeners):
                 cb(normalized)
@@ -1199,14 +1208,19 @@ class SubtitleStudioController:
         with self._lock:
             return self._llm_client
 
-    def set_llm_client(self, client: LlmGatewayClient | None) -> None:
-        """Inject or replace the L1 LLM gateway client (closes any previously owned client)."""
+    def set_llm_client(self, client: LlmGatewayClient | None, *, owned: bool = False) -> None:
+        """Inject or replace the L1 LLM gateway client (closes any previously owned client).
+
+        Pass `owned=True` when the controller should take lifecycle ownership of `client`
+        (e.g., an `HttpLlmGatewayClient` bound by `SubtitleStudioModule.set_gateway_base_url`)
+        so it is cleanly closed on replacement or `close()`.
+        """
         old_owned: LlmGatewayClient | None = None
         with self._lock:
             if self._llm_client is not None and not self._injected_llm_client and self._llm_client is not client:
                 old_owned = self._llm_client
             self._llm_client = client
-            self._injected_llm_client = client is not None
+            self._injected_llm_client = (client is not None) and (not owned)
         if old_owned is not None:
             with contextlib.suppress(Exception):
                 old_owned.close()

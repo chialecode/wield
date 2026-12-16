@@ -58,13 +58,12 @@ from wield.tools.subtitle_studio.gb_subtitle import (
     GB_DEFAULT_RES_Y,
     GB_HORIZONTAL_SAFE_MARGIN_RATIO,
     GB_PRIMARY_FILL_RGB,
-    GB_PRIMARY_FONT_FAMILY,
     GB_SECONDARY_FILL_RGB,
     GbSubtitleLayout,
     VideoFrameBox,
     build_mpv_gb_ass_overlay,
+    compute_gb_layout_for_segment,
     compute_gb_subtitle_layout,
-    resolve_gb_secondary_font,
 )
 from wield.tools.subtitle_studio.immersive_bar import BilibiliImmersiveBar
 from wield.ui_kit.icons import make_tinted_icon
@@ -882,64 +881,13 @@ class SubtitlePlayerPanel(QWidget):
         return (osd_w, osd_h, VideoFrameBox(*geom.as_frame_box()))
 
     def _refresh_video_subtitle(self) -> None:
-        primary_font_family = GB_PRIMARY_FONT_FAMILY
         if self._subtitles_enabled and self._active_segment is not None:
-            seg = self._active_segment
-            source_text = seg.effective_source_text.strip()
-            translated = seg.translated_text.strip()
-            src_lang = seg.language
-            mode = self._subtitle_display_mode
-
-            if mode == "original":
-                primary_text = source_text
-                secondary_text = ""
-                secondary_lang = ""
-                primary_font_family = resolve_gb_secondary_font(src_lang, source_text)
-            elif mode == "translation_only":
-                if translated:
-                    primary_text = translated
-                    secondary_text = ""
-                    secondary_lang = ""
-                    primary_font_family = GB_PRIMARY_FONT_FAMILY
-                else:
-                    primary_text = source_text
-                    secondary_text = ""
-                    secondary_lang = ""
-                    primary_font_family = resolve_gb_secondary_font(src_lang, source_text)
-            elif mode == "bilingual_src_top":
-                if translated:
-                    primary_text = source_text
-                    secondary_text = translated
-                    secondary_lang = "zh"
-                    primary_font_family = resolve_gb_secondary_font(src_lang, source_text)
-                else:
-                    primary_text = source_text
-                    secondary_text = ""
-                    secondary_lang = ""
-                    primary_font_family = resolve_gb_secondary_font(src_lang, source_text)
-            else:
-                # Default: `bilingual_tgt_top` (Chinese translation primary TOP, source secondary BOTTOM)
-                if translated:
-                    primary_text = translated
-                    secondary_text = source_text
-                    secondary_lang = src_lang
-                    primary_font_family = GB_PRIMARY_FONT_FAMILY
-                else:
-                    primary_text = source_text
-                    secondary_text = ""
-                    secondary_lang = ""
-                    primary_font_family = resolve_gb_secondary_font(src_lang, source_text)
+            layout = compute_gb_layout_for_segment(
+                self._active_segment,
+                mode=self._subtitle_display_mode,
+            )
         else:
-            primary_text = ""
-            secondary_text = ""
-            secondary_lang = ""
-
-        layout = compute_gb_subtitle_layout(
-            primary_text,
-            secondary_text=secondary_text,
-            secondary_lang=secondary_lang,
-            primary_font_family=primary_font_family,
-        )
+            layout = compute_gb_subtitle_layout("")
         native_mpv = self._is_real_native_mpv_active()
         self._video_surface.set_gb_subtitle_layout(layout, render_in_qt=not native_mpv)
 

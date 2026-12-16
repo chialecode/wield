@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 import contextlib
-import importlib
 import os
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -17,6 +16,11 @@ from wield.core.config import ConfigManager, WieldConfig
 from wield.core.glossary_store import GlossaryStore
 from wield.core.media_store import LibraryRoot, MediaStore
 from wield.core.paths import WieldPaths
+from wield.core.subtitle_translator import (
+    HttpLlmGatewayClient,
+    LlmGatewayClient,
+    TranslationOptions,
+)
 from wield.media.player_protocol import MediaPlayerBackend, VideoFrameGeometry
 from wield.platform import TrashResult, open_directory_in_file_manager
 from wield.sdk.llm_types import (
@@ -602,7 +606,7 @@ class SubtitleStudioModule(QObject):
         paths: WieldPaths | None = None,
         player: MediaPlayerBackend | None = None,
         gateway_client: AsrGatewayClient | None = None,
-        llm_client: object | None = None,
+        llm_client: LlmGatewayClient | None = None,
         gateway_base_url: str | None = None,
         vault: object | None = None,
         readiness_checker: Callable[[], DependencyReadiness] | None = None,
@@ -728,16 +732,12 @@ class SubtitleStudioModule(QObject):
         self._controller.add_asr_options_listener(self._bridge.asr_options_changed.emit)
         self._controller.add_glossary_bindings_listener(self._bridge.glossary_bindings_changed.emit)
         self._controller.add_error_listener(self._bridge.error_occurred.emit)
-        add_trans_listener = getattr(self._controller, "add_translation_state_listener", None)
-        if callable(add_trans_listener):
-            unsub_trans = add_trans_listener(self._bridge.translation_state_changed.emit)
-            if callable(unsub_trans):
-                self._unsubscribe_translation_state = cast(Callable[[], None], unsub_trans)
-        add_seg_upd = getattr(self._controller, "add_segments_updated_listener", None)
-        if callable(add_seg_upd):
-            unsub_seg = add_seg_upd(self._bridge.segments_updated.emit)
-            if callable(unsub_seg):
-                self._unsubscribe_segments_updated = cast(Callable[[], None], unsub_seg)
+        self._unsubscribe_translation_state = self._controller.add_translation_state_listener(
+            self._bridge.translation_state_changed.emit
+        )
+        self._unsubscribe_segments_updated = self._controller.add_segments_updated_listener(
+            self._bridge.segments_updated.emit
+        )
         self._unsubscribe_pointer = self._controller.add_player_pointer_listener(self._bridge.pointer_activity.emit)
         self._unsubscribe_frame_geometry = self._controller.player.add_frame_geometry_listener(
             self._bridge.frame_geometry_changed.emit
@@ -1010,56 +1010,39 @@ class SubtitleStudioModule(QObject):
             return None
         return self.copy_raw_path(str(target))
 
-    def set_llm_client(self, client: object) -> None:
-        """Attach an `LlmGatewayClient` implementation to the underlying controller."""
+    def set_llm_client(self, client: LlmGatewayClient) -> None:
+        """Attach an injected `LlmGatewayClient` implementation to the underlying controller."""
         self._uses_injected_llm_client = True
-        setter = getattr(self._controller, "set_llm_client", None)
-        if callable(setter):
-            setter(client)
+        self._controller.set_llm_client(client)
 
     def set_gateway_base_url(self, base_url: str) -> None:
-        """Bind a live L1 gateway URL to an `HttpLlmGatewayClient` lazily (zero top-level import)."""
+        """Bind a live L1 gateway URL to a controller-owned `HttpLlmGatewayClient`."""
         cleaned = base_url.strip().rstrip("/")
         if not cleaned:
             return
         self._gateway_base_url = cleaned
         if self._uses_injected_llm_client:
             return
-        setter = getattr(self._controller, "set_llm_client", None)
-        if not callable(setter):
+        existing = self._controller.llm_client
+        if isinstance(existing, HttpLlmGatewayClient) and existing.base_url == cleaned:
             return
-        try:
-            translator_mod = importlib.import_module("wield.core.subtitle_translator")
-            client_cls = getattr(translator_mod, "HttpLlmGatewayClient", None)
-            if callable(client_cls):
-                client = client_cls(base_url=cleaned, paths=self._controller.paths)
-                setter(client)
-        except ImportError:
-            pass
+        client = HttpLlmGatewayClient(base_url=cleaned, paths=self._controller.paths)
+        self._controller.set_llm_client(client, owned=True)
 
     def refresh_llm_config(self, config: WieldConfig | None = None) -> None:
-        """Sync bilingual display mode & default LLM translation mode onto player and sidebar."""
+        """Sync bilingual display mode & default LLM translation mode onto controller, player, and sidebar."""
+        if config is not None:
+            self._controller.refresh_config(config)
         cfg = config if config is not None else self._controller.config
-        ctrl_mode = getattr(self._controller, "subtitle_display_mode", None)
-        raw_mode = (
-            ctrl_mode
-            if isinstance(ctrl_mode, str) and ctrl_mode in VALID_SUBTITLE_DISPLAY_MODES
-            else cfg.subtitle_studio.subtitle_display_mode
-        )
+        raw_mode = self._controller.subtitle_display_mode
+        if raw_mode not in VALID_SUBTITLE_DISPLAY_MODES:
+            raw_mode = cfg.subtitle_studio.subtitle_display_mode
         self._player_panel.set_subtitle_display_mode(raw_mode)
         self._right_sidebar.set_display_mode(raw_mode, emit_signal=False)
         self._right_sidebar.set_translation_mode(cfg.llm.translation_mode, emit_signal=False)
 
-    def _build_translation_options(self, *, target_indices: tuple[int, ...] | None = None) -> object | None:
-        """Build `TranslationOptions` from `config.llm` + right-sidebar mode (returns None if core module absent)."""
-        try:
-            translator_mod = importlib.import_module("wield.core.subtitle_translator")
-            opts_cls = getattr(translator_mod, "TranslationOptions", None)
-        except ImportError:
-            return None
-        if not callable(opts_cls):
-            return None
-
+    def _build_translation_options(self, *, target_indices: tuple[int, ...] | None = None) -> TranslationOptions:
+        """Build `TranslationOptions` from `config.llm` + right-sidebar mode."""
         llm_cfg = self._controller.config.llm
         provider_id = llm_cfg.default_translation_provider_id.strip()
         model = ""
@@ -1072,7 +1055,9 @@ class SubtitleStudioModule(QObject):
             provider_id = selected_provider.provider_id
             model = selected_provider.model
 
-        return opts_cls(
+        eff_src_lang = self._controller.effective_asr_language.strip()
+        source_language = eff_src_lang if eff_src_lang and eff_src_lang != "auto" else "ja"
+        return TranslationOptions(
             provider_id=provider_id,
             model=model,
             mode=self._right_sidebar.translation_mode,
@@ -1082,7 +1067,7 @@ class SubtitleStudioModule(QObject):
             enable_reflection=bool(llm_cfg.enable_reflection),
             resume_unfinished=target_indices is None,
             target_indices=target_indices,
-            source_language=self._controller.effective_asr_language or "ja",
+            source_language=source_language,
             target_language="zh-CN",
         )
 
@@ -1245,43 +1230,29 @@ class SubtitleStudioModule(QObject):
         typed_mode = cast(SubtitleDisplayMode, mode)
         self._player_panel.set_subtitle_display_mode(typed_mode)
         self._right_sidebar.set_display_mode(typed_mode, emit_signal=False)
-        setter = getattr(self._controller, "set_subtitle_display_mode", None)
-        if callable(setter):
-            setter(typed_mode, persist_config=True)
-        else:
-            self._controller.config.subtitle_studio.subtitle_display_mode = typed_mode
+        self._controller.set_subtitle_display_mode(typed_mode, persist_config=True)
 
     def _on_start_translation(self) -> None:
         if self._controller.current_media is None:
             self._right_sidebar.set_notice("请先选择一条已识别字幕的录播再启动 AI 润色/翻译。")
             return
         has_provider = any(p.enabled for p in self._controller.config.llm.providers)
-        has_injected_client = (
-            getattr(self._controller, "llm_client", None) is not None and self._uses_injected_llm_client
-        )
+        has_injected_client = self._controller.llm_client is not None and self._uses_injected_llm_client
         if not has_provider and not has_injected_client:
             self._right_sidebar.set_notice(
                 "尚未配置可用的大模型（LLM）服务，请先在设置中心添加云端 API 或本机 Ollama。",
                 show_llm_settings_button=True,
             )
             return
-        start_fn = getattr(self._controller, "start_translation", None)
-        if not callable(start_fn):
-            self._right_sidebar.set_notice("当前版本暂未挂载字幕翻译引擎。")
-            return
         self._right_sidebar.clear_notice()
-        start_fn(None, options=self._build_translation_options())
+        self._controller.start_translation(None, options=self._build_translation_options())
 
     def _on_cancel_translation(self) -> None:
-        cancel_fn = getattr(self._controller, "cancel_translation", None)
-        if callable(cancel_fn):
-            cancel_fn()
+        self._controller.cancel_translation()
 
     def _on_retry_failed_translation(self) -> None:
-        retry_fn = getattr(self._controller, "retry_failed_translation_batches", None)
-        if callable(retry_fn):
-            self._right_sidebar.clear_notice()
-            retry_fn(None)
+        self._right_sidebar.clear_notice()
+        self._controller.retry_failed_translation_batches(None)
 
     def _on_retranslate_segments(self, indices_obj: object) -> None:
         if not isinstance(indices_obj, Sequence) or isinstance(indices_obj, str | bytes):
@@ -1289,11 +1260,8 @@ class SubtitleStudioModule(QObject):
         indices = tuple(int(i) for i in indices_obj)
         if not indices:
             return
-        retrans_fn = getattr(self._controller, "retranslate_segments", None)
-        if not callable(retrans_fn):
-            return
         self._right_sidebar.clear_notice()
-        retrans_fn(indices, options=self._build_translation_options(target_indices=indices))
+        self._controller.retranslate_segments(indices, options=self._build_translation_options(target_indices=indices))
 
     def _on_edit_segment_requested(
         self,
@@ -1301,12 +1269,13 @@ class SubtitleStudioModule(QObject):
         polished_obj: object,
         translated_obj: object,
     ) -> None:
-        edit_fn = getattr(self._controller, "edit_segment_text", None)
-        if not callable(edit_fn):
-            return
         polished = polished_obj if isinstance(polished_obj, str) else None
         translated = translated_obj if isinstance(translated_obj, str) else None
-        updated = edit_fn(int(segment_index), polished_text=polished, translated_text=translated)
+        updated = self._controller.edit_segment_text(
+            int(segment_index),
+            polished_text=polished,
+            translated_text=translated,
+        )
         if isinstance(updated, TranscriptSegment):
             self._right_sidebar.append_streaming_segment(updated)
             active_idx = self._controller.active_segment_index
@@ -1316,10 +1285,7 @@ class SubtitleStudioModule(QObject):
             self._right_sidebar.set_notice(f"已更新第 {segment_index + 1} 句字幕文本。")
 
     def _on_revert_segment_requested(self, segment_index: int) -> None:
-        revert_fn = getattr(self._controller, "revert_segment_to_raw", None)
-        if not callable(revert_fn):
-            return
-        reverted = revert_fn(int(segment_index))
+        reverted = self._controller.revert_segment_to_raw(int(segment_index))
         if isinstance(reverted, TranscriptSegment):
             self._right_sidebar.append_streaming_segment(reverted)
             active_idx = self._controller.active_segment_index
@@ -1367,7 +1333,16 @@ class SubtitleStudioModule(QObject):
             or "asr-torch-cuda" in lower_msg
             or "asr-env-" in lower_msg
         )
-        needs_llm = "llm" in lower_msg or "vault" in lower_msg or "大模型" in message or "密钥" in message
+        needs_llm = (
+            "llm" in lower_msg
+            or "provider" in lower_msg
+            or "vault" in lower_msg
+            or "api" in lower_msg
+            or "offline_privacy_lock" in lower_msg
+            or "大模型" in message
+            or "密钥" in message
+            or "未配置" in message
+        )
         self._right_sidebar.set_notice(
             message,
             show_model_hub_button=needs_hub,

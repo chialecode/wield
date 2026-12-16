@@ -9,8 +9,8 @@ process (100% executed on Windows; skipped on Linux only if `libEGL.so.1` / `lib
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
@@ -827,6 +827,7 @@ def _gui_case_subtitle_studio_bilingual_widgets_and_compact_layout(tmp_path: Pat
 
 def _gui_case_module_wiring_and_app_shell_vault_integration(tmp_path: Path) -> None:
     from wield.core.media_store import MediaStore
+    from wield.core.subtitle_translator import TranslationOptions, TranslationStateSnapshot
     from wield.sdk.gateway_types import GatewayDiscovery
     from wield.tools.subtitle_studio.controller import SubtitleStudioController
     from wield.tools.subtitle_studio.module import SubtitleStudioModule
@@ -841,25 +842,12 @@ def _gui_case_module_wiring_and_app_shell_vault_integration(tmp_path: Path) -> N
     theme.apply_to_application(qapp)
 
     # 1. Verify SubtitleStudioModule binds all #36 contract hooks on a controller subclass cleanly!
-    @dataclass(frozen=True)
-    class _FakeTranslationState:
-        active: bool = False
-        media_key: str = ""
-        mode: str = "polish_and_translate"
-        total_segments: int = 0
-        completed_segments: int = 0
-        failed_segments: int = 0
-        status_text: str = ""
-        provider_name: str = ""
-        error_text: str = ""
-        failed_indices: tuple[int, ...] = field(default_factory=tuple)
-
     class _BilingualContractController(SubtitleStudioController):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
             self._display_mode: SubtitleDisplayMode = "bilingual_tgt_top"
-            self._translation_state = _FakeTranslationState()
-            self._trans_listeners: list[Callable[[object], None]] = []
+            self._translation_state = TranslationStateSnapshot()
+            self._trans_listeners: list[Callable[[TranslationStateSnapshot], None]] = []
             self._seg_upd_listeners: list[Callable[[str, list[TranscriptSegment]], None]] = []
             self.calls: list[tuple[str, Any]] = []
 
@@ -878,24 +866,32 @@ def _gui_case_module_wiring_and_app_shell_vault_integration(tmp_path: Path) -> N
             return mode
 
         @property
-        def translation_state(self) -> _FakeTranslationState:
+        def translation_state(self) -> TranslationStateSnapshot:
             return self._translation_state
 
-        def add_translation_state_listener(self, callback: Callable[[object], None]) -> Callable[[], None]:
-            self._trans_listeners.append(callback)
-            return lambda: self._trans_listeners.remove(callback) if callback in self._trans_listeners else None
+        def add_translation_state_listener(
+            self,
+            cb: Callable[[TranslationStateSnapshot], None],
+        ) -> Callable[[], None]:
+            self._trans_listeners.append(cb)
+            return lambda: self._trans_listeners.remove(cb) if cb in self._trans_listeners else None
 
         def add_segments_updated_listener(
             self,
-            callback: Callable[[str, list[TranscriptSegment]], None],
+            cb: Callable[[str, list[TranscriptSegment]], None],
         ) -> Callable[[], None]:
-            self._seg_upd_listeners.append(callback)
-            return lambda: self._seg_upd_listeners.remove(callback) if callback in self._seg_upd_listeners else None
+            self._seg_upd_listeners.append(cb)
+            return lambda: self._seg_upd_listeners.remove(cb) if cb in self._seg_upd_listeners else None
 
-        def start_translation(self, media_key: str | None = None, *, options: object = None) -> bool:
+        def start_translation(
+            self,
+            media_key: str | None = None,
+            *,
+            options: TranslationOptions | None = None,
+        ) -> bool:
             self.calls.append(("start_translation", (media_key, options)))
             mk = media_key or (self.current_media.media_key if self.current_media is not None else "m1")
-            self._translation_state = _FakeTranslationState(
+            self._translation_state = TranslationStateSnapshot(
                 active=True,
                 media_key=mk,
                 total_segments=2,
@@ -916,12 +912,11 @@ def _gui_case_module_wiring_and_app_shell_vault_integration(tmp_path: Path) -> N
 
         def retranslate_segments(
             self,
-            segment_indices: tuple[int, ...],
+            segment_indices: Sequence[int],
             *,
-            options: object = None,
-            media_key: str | None = None,
+            options: TranslationOptions | None = None,
         ) -> bool:
-            self.calls.append(("retranslate_segments", (tuple(segment_indices), options, media_key)))
+            self.calls.append(("retranslate_segments", (tuple(segment_indices), options)))
             return True
 
         def edit_segment_text(
@@ -930,9 +925,8 @@ def _gui_case_module_wiring_and_app_shell_vault_integration(tmp_path: Path) -> N
             *,
             polished_text: str | None = None,
             translated_text: str | None = None,
-            media_key: str | None = None,
         ) -> TranscriptSegment:
-            self.calls.append(("edit_segment", (segment_index, polished_text, translated_text, media_key)))
+            self.calls.append(("edit_segment", (segment_index, polished_text, translated_text)))
             updated = TranscriptSegment(
                 index=segment_index,
                 start_ms=0,
@@ -941,13 +935,13 @@ def _gui_case_module_wiring_and_app_shell_vault_integration(tmp_path: Path) -> N
                 polished_text=polished_text or "",
                 translated_text=translated_text or "",
             )
-            mk = media_key or (self.current_media.media_key if self.current_media is not None else "m1")
+            mk = self.current_media.media_key if self.current_media is not None else "m1"
             for cb in list(self._seg_upd_listeners):
                 cb(mk, [updated])
             return updated
 
-        def revert_segment_to_raw(self, segment_index: int, *, media_key: str | None = None) -> TranscriptSegment:
-            self.calls.append(("revert_segment", (segment_index, media_key)))
+        def revert_segment_to_raw(self, segment_index: int) -> TranscriptSegment:
+            self.calls.append(("revert_segment", segment_index))
             return TranscriptSegment(index=segment_index, start_ms=0, end_ms=2000, text="raw")
 
     from wield.sdk.media_types import MediaFileEntry
@@ -1054,6 +1048,417 @@ def _gui_case_module_wiring_and_app_shell_vault_integration(tmp_path: Path) -> N
         shell.close_all()
 
 
+def _gui_case_e2e_vault_l1_gateway_bilingual_translation_fts5_ui_and_export(tmp_path: Path) -> None:
+    """True loopback E2E: L0 SecretVault -> real FastAPI L1 Gateway -> HttpLlmGatewayClient ->
+    real SubtitleStudioController & SubtitleStudioModule -> workspace.db v3 FTS5 -> SRT/ASS export
+    + Privacy Lock 403 cloud block / loopback Ollama allow!
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    import threading
+
+    import uvicorn
+
+    from wield.core.media_store import MediaStore, ScannedMediaRecord
+    from wield.core.subtitle_translator import (
+        HttpLlmGatewayClient,
+        OfflinePrivacyLockError,
+    )
+    from wield.core.vault import LocalFileMasterKeyProvider
+    from wield.gateway import GatewayConfig, create_gateway_app
+    from wield.gateway.__main__ import bind_loopback_socket
+    from wield.media.player_protocol import MockMediaPlayerBackend
+    from wield.sdk.gateway_types import GATEWAY_HEALTH_PATH, GATEWAY_PRIVACY_LOCK_PATH
+    from wield.sdk.glossary_types import GlossaryCategory
+    from wield.sdk.llm_types import LlmChatMessage, LlmChatRequest, LlmTestRequest
+    from wield.sdk.media_types import AsrEngineKind, TranscriptStatus
+    from wield.tools.settings_center.llm_page import LlmSettingsPage
+    from wield.tools.subtitle_studio.module import SubtitleStudioModule
+    from wield.ui_kit.theme import WieldTheme
+
+    qapp = _create_offscreen_qapp()
+    paths = _make_paths(tmp_path / "e2e")
+    secret_key = _synthetic_api_key("e2e-loopback")
+
+    # 1. Local file master key provider + real AES-256-GCM SecretVault writing vault.enc on disk
+    local_kp = LocalFileMasterKeyProvider(paths.secrets)
+    vault = SecretVault(paths.secrets, channel=paths.channel, key_provider=local_kp)
+    vault.set_secret("llm:stub-openai", secret_key)
+    assert (paths.secrets / "vault.enc").is_file()
+
+    # 2. Local stub OpenAI / Ollama HTTP server recording every received request & Authorization header
+    recorded_requests: list[dict[str, Any]] = []
+
+    class _StubLlmHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            auth = self.headers.get("Authorization", "")
+            recorded_requests.append({"method": "GET", "path": self.path, "auth": auth})
+            if self.path.endswith("/models"):
+                payload = {"object": "list", "data": [{"id": "stub-jp-translator-v1"}, {"id": "qwen2.5:14b"}]}
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw_body = self.rfile.read(length).decode("utf-8")
+            parsed = json.loads(raw_body)
+            auth = self.headers.get("Authorization", "")
+            recorded_requests.append({"method": "POST", "path": self.path, "auth": auth, "body": parsed})
+
+            msgs = parsed.get("messages", [])
+            sys_prompt = str(msgs[0].get("content", "")) if msgs else ""
+            is_polish = '"polished"' in sys_prompt
+            if is_polish:
+                content = json.dumps(
+                    {
+                        "items": [
+                            {"id": 0, "polished": "おはようございます、青山吉能です！"},
+                            {"id": 1, "polished": "今日はぼっち・ざ・ろっく！ラジオ特別回です。"},
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+            else:
+                content = json.dumps(
+                    {
+                        "items": [
+                            {"id": 0, "translated": "大家早上好，我是青山吉能！"},
+                            {"id": 1, "translated": "今天是《孤独摇滚！》广播特别回。"},
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+
+            reply = {
+                "id": "chatcmpl-e2e-1",
+                "object": "chat.completion",
+                "model": parsed.get("model", "stub-jp-translator-v1"),
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 48, "total_tokens": 168},
+            }
+            out = json.dumps(reply, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    stub_server = ThreadingHTTPServer(("127.0.0.1", 0), _StubLlmHandler)
+    stub_port = int(stub_server.server_address[1])
+    stub_base_url = f"http://127.0.0.1:{stub_port}/v1"
+    stub_thread = threading.Thread(target=stub_server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    stub_thread.start()
+
+    # 3. Real FastAPI L1 Gateway over real 127.0.0.1:0 loopback socket reading real vault.enc!
+    gw_sock, gw_port = bind_loopback_socket("127.0.0.1", 0)
+    gw_url = f"http://127.0.0.1:{gw_port}"
+    gw_app = create_gateway_app(
+        GatewayConfig(
+            host="127.0.0.1",
+            port=gw_port,
+            channel=paths.channel,
+            privacy_lock=False,
+            secrets_dir=paths.secrets,
+            config_file=config_path_for(paths),
+        )
+    )
+    uv_cfg = uvicorn.Config(gw_app, host="127.0.0.1", port=gw_port, log_level="error", lifespan="on")
+    uv_server = uvicorn.Server(uv_cfg)
+    uv_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+    gw_thread = threading.Thread(target=uv_server.run, kwargs={"sockets": [gw_sock]}, daemon=True)
+    gw_thread.start()
+
+    # Wait for L1 /healthz ready
+    ready = False
+    deadline = time.monotonic() + 8.0
+    with httpx.Client(trust_env=False, timeout=1.0) as probe_client:
+        while time.monotonic() < deadline:
+            try:
+                r = probe_client.get(f"{gw_url}{GATEWAY_HEALTH_PATH}")
+                if r.status_code == 200:
+                    ready = True
+                    break
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.05)
+    assert ready, "Real FastAPI L1 gateway failed to bind and respond on /healthz"
+
+    media_store = MediaStore(paths.workspace / "workspace.db")
+    glossary_store = GlossaryStore(paths.workspace / "workspace.db")
+    studio: SubtitleStudioModule | None = None
+    llm_page: LlmSettingsPage | None = None
+    try:
+        # 4. Seed real media file + raw Japanese ASR segments + bound GlossaryStore (角色↔声优 note)
+        media_dir = tmp_path / "recordings"
+        media_dir.mkdir(parents=True, exist_ok=True)
+        vid = media_dir / "btr_radio_ep01.mp4"
+        vid.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+        media_store.register_library_root(media_dir, label="声优电台")
+        media_store.sync_scanned_records(
+            media_dir,
+            [
+                ScannedMediaRecord(
+                    abs_path=str(vid),
+                    rel_path="btr_radio_ep01.mp4",
+                    display_name="btr_radio_ep01.mp4",
+                    ext=".mp4",
+                    size_bytes=vid.stat().st_size,
+                    mtime_ns=vid.stat().st_mtime_ns,
+                    duration_ms=10_000,
+                )
+            ],
+        )
+        entries = media_store.query_media_files()
+        assert len(entries) == 1
+        media_key = entries[0].media_key
+        media_store.begin_transcription(media_key, AsrEngineKind.QWEN3_ASR_TORCH, "qwen3-asr-1.7b-hf")
+        media_store.append_segments(
+            media_key,
+            [
+                TranscriptSegment(
+                    index=0, start_ms=0, end_ms=4000, text="おはよう ございます 青山よしの です", language="ja"
+                ),
+                TranscriptSegment(
+                    index=1,
+                    start_ms=4200,
+                    end_ms=9000,
+                    text="きょうは ぼっちざろっく ラジオ とくべつかい",
+                    language="ja",
+                ),
+            ],
+        )
+        media_store.finish_transcription(media_key, TranscriptStatus.COMPLETED, duration_ms=10_000)
+
+        gset = glossary_store.create_glossary("孤独摇滚！声优电台", source_language="ja", target_language="zh-CN")
+        glossary_store.add_entry(
+            gset.glossary_id,
+            source_term="後藤ひとり",
+            target_term="后藤一里",
+            category=GlossaryCategory.CHARACTER,
+            aliases=("ぼっちちゃん", "小孤独"),
+            notes="CV：青山吉能（角色↔声优）",
+        )
+        glossary_store.add_entry(
+            gset.glossary_id,
+            source_term="青山吉能",
+            target_term="青山吉能",
+            category=GlossaryCategory.SEIYUU,
+            aliases=("よっぴー",),
+            notes="配音角色：後藤ひとり",
+        )
+        glossary_store.bind_glossary("media", media_key, gset.glossary_id)
+
+        # 5. Save LLM config referencing secret_id ONLY (zero plaintext key in config.toml!)
+        cfg_mgr = ConfigManager(config_path_for(paths))
+        cfg = WieldConfig(
+            llm=LlmConfig(
+                default_translation_provider_id="stub-openai",
+                batch_size=10,
+                context_window=2,
+                translation_mode="polish_and_translate",
+                prompt_style="anime_radio",
+                providers=[
+                    LlmProviderEntry(
+                        provider_id="stub-openai",
+                        display_name="E2E OpenAI 兼容",
+                        kind="openai_compat",
+                        base_url=stub_base_url,
+                        model="stub-jp-translator-v1",
+                        secret_id="llm:stub-openai",
+                        enabled=True,
+                    ),
+                    LlmProviderEntry(
+                        provider_id="stub-ollama",
+                        display_name="E2E 本机 Ollama",
+                        kind="ollama",
+                        base_url=stub_base_url,
+                        model="qwen2.5:14b",
+                        secret_id="",
+                        enabled=True,
+                    ),
+                ],
+            )
+        )
+        cfg_mgr.save(cfg)
+        assert secret_key not in cfg_mgr.path.read_text(encoding="utf-8")
+
+        # 6. Verify LlmSettingsPage -> live L1 POST /internal/llm/test reads vault.enc & discovers models
+        theme = WieldTheme(mode="light", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+        theme.apply_to_application(qapp)
+        llm_page = LlmSettingsPage(paths=paths, theme=theme, vault=vault)
+        llm_page.set_gateway_base_url(gw_url)
+        llm_page.load_from_config(cfg)
+        assert llm_page.start_connection_test() is True
+        test_deadline = time.monotonic() + 5.0
+        while llm_page._test_busy and time.monotonic() < test_deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+        qapp.processEvents()
+        assert "连通正常" in llm_page.test_result_label.text()
+        assert secret_key not in llm_page.test_result_label.text()
+        get_reqs = [r for r in recorded_requests if r["method"] == "GET"]
+        assert any(r["auth"] == f"Bearer {secret_key}" for r in get_reqs)
+
+        # 7. Real SubtitleStudioModule + real SubtitleStudioController + real HttpLlmGatewayClient!
+        studio = SubtitleStudioModule(
+            media_store=media_store,
+            glossary_store=glossary_store,
+            theme=theme,
+            config=cfg,
+            config_manager=cfg_mgr,
+            paths=paths,
+            player=MockMediaPlayerBackend(default_duration_ms=10_000),
+            gateway_base_url=gw_url,
+            vault=vault,
+        )
+        assert isinstance(studio.controller.llm_client, HttpLlmGatewayClient)
+        opened = studio.open_media(media_key, autoplay=False)
+        assert opened is not None
+        qapp.processEvents()
+        studio.controller.seek_ms(500)
+        qapp.processEvents()
+
+        # Trigger real 2-stage translation via UI signal!
+        studio.right_sidebar.translate_clicked.emit()
+        assert studio.controller.wait_for_translation(timeout_sec=10.0) is True
+        for _ in range(10):
+            qapp.processEvents()
+            time.sleep(0.01)
+
+        # Verify L1 gateway injected Authorization from vault.enc AND glossary 角色↔声优 prompt arrived!
+        post_reqs = [r for r in recorded_requests if r["method"] == "POST"]
+        assert len(post_reqs) == 2
+        assert all(r["auth"] == f"Bearer {secret_key}" for r in post_reqs)
+        combined_prompts = "\n".join(str(r["body"]["messages"][0]["content"]) for r in post_reqs)
+        assert "青山吉能" in combined_prompts and "後藤ひとり" in combined_prompts
+
+        # Verify workspace.db v3 bilingual persistence + bilingual FTS5 search (both JP & ZH)!
+        db_segs = media_store.get_segments(media_key)
+        assert len(db_segs) == 2
+        assert db_segs[0].polished_text == "おはようございます、青山吉能です！"
+        assert db_segs[0].translated_text == "大家早上好，我是青山吉能！"
+        assert db_segs[1].translated_text == "今天是《孤独摇滚！》广播特别回。"
+
+        zh_hits = media_store.search_subtitles("孤独摇滚")
+        assert len(zh_hits) == 1
+        assert zh_hits[0].segment_index == 1
+        assert zh_hits[0].translated_text == "今天是《孤独摇滚！》广播特别回。"
+        jp_hits = media_store.search_subtitles("ぼっち・ざ・ろっく")
+        assert len(jp_hits) == 1
+        assert jp_hits[0].polished_text == "今日はぼっち・ざ・ろっく！ラジオ特別回です。"
+
+        # Verify UI right-sidebar timeline cards AND player GB bilingual overlay updated automatically!
+        ui_seg0 = studio.right_sidebar.subtitle_model.segment_at_row(0)
+        assert ui_seg0 is not None
+        assert ui_seg0.translated_text == "大家早上好，我是青山吉能！"
+        gb_layout = studio.main_widget.active_gb_subtitle_layout
+        assert gb_layout.is_bilingual is True
+        assert "".join(gb_layout.lines) == "大家早上好，我是青山吉能！"
+        assert "".join(gb_layout.secondary_lines) == "おはようございます、青山吉能です！"
+
+        # Verify real bilingual SRT & ASS export to disk
+        srt_path = studio.export_subtitles(
+            fmt="bilingual_srt_tgt_top",
+            output_path=tmp_path / "e2e_bilingual.srt",
+        )
+        srt_text = srt_path.read_text(encoding="utf-8")
+        assert "大家早上好，我是青山吉能！\nおはようございます、青山吉能です！" in srt_text
+
+        ass_path = studio.export_subtitles(
+            fmt="bilingual_ass_tgt_top",
+            output_path=tmp_path / "e2e_bilingual.ass",
+        )
+        ass_text = ass_path.read_text(encoding="utf-8")
+        assert "Style: Primary," in ass_text and "Style: Secondary," in ass_text
+        assert "今天是《孤独摇滚！》广播特别回。" in ass_text
+
+        # 8. Enable live Privacy Lock on L1 Gateway: cloud blocked (403), loopback Ollama succeeds!
+        with httpx.Client(trust_env=False, timeout=2.0) as lock_client:
+            lock_resp = lock_client.post(
+                f"{gw_url}{GATEWAY_PRIVACY_LOCK_PATH}",
+                json={"enabled": True, "reason": "e2e_test"},
+            )
+            assert lock_resp.status_code == 200
+            assert lock_resp.json()["enabled"] is True
+
+        gw_http_client = HttpLlmGatewayClient(base_url=gw_url)
+        try:
+            with pytest.raises(OfflinePrivacyLockError) as exc_info:
+                gw_http_client.test_connection(
+                    LlmTestRequest(
+                        base_url="https://api.openai.com/v1",
+                        kind="openai_compat",
+                        provider_id="cloud-blocked",
+                        secret_id="llm:stub-openai",
+                    )
+                )
+            assert exc_info.value.status_code == 403
+            assert exc_info.value.error_code == "offline_privacy_lock_active"
+
+            with pytest.raises(OfflinePrivacyLockError):
+                gw_http_client.chat(
+                    LlmChatRequest(
+                        base_url="https://api.openai.com/v1",
+                        model="gpt-4o-mini",
+                        messages=(LlmChatMessage(role="user", content="hello"),),
+                        provider_id="cloud-blocked",
+                        secret_id="llm:stub-openai",
+                    )
+                )
+
+            # Loopback Ollama (empty secret_id, zero Authorization header!) still succeeds under Privacy Lock!
+            before_count = len(recorded_requests)
+            ollama_resp = gw_http_client.chat(
+                LlmChatRequest(
+                    base_url=stub_base_url,
+                    model="qwen2.5:14b",
+                    kind="ollama",
+                    provider_id="stub-ollama",
+                    secret_id="",
+                    messages=(
+                        LlmChatMessage(role="system", content='Return {"items":[{"id":0,"translated":"..."}]}'),
+                        LlmChatMessage(role="user", content="hi"),
+                    ),
+                )
+            )
+            assert "大家早上好" in ollama_resp.content
+            assert recorded_requests[before_count]["auth"] == ""
+        finally:
+            gw_http_client.close()
+
+        # Verify closing SubtitleStudioModule also closes its owned HttpLlmGatewayClient cleanly!
+        owned_client = studio.controller.llm_client
+        assert isinstance(owned_client, HttpLlmGatewayClient)
+        studio.close()
+        studio = None
+        assert owned_client._closed is True
+    finally:
+        if llm_page is not None:
+            llm_page.close()
+            llm_page.deleteLater()
+        if studio is not None:
+            studio.close()
+        glossary_store.close()
+        media_store.close()
+        uv_server.should_exit = True
+        gw_thread.join(timeout=4.0)
+        stub_server.shutdown()
+        stub_server.server_close()
+        stub_thread.join(timeout=2.0)
+
+
 @pytest.mark.gui
 def test_gui_llm_settings_page_crud_vault_test_and_audit(tmp_path: Path) -> None:
     _exec_gui_case_in_subprocess("_gui_case_llm_settings_page_crud_vault_test_and_audit", tmp_path)
@@ -1072,3 +1477,8 @@ def test_gui_subtitle_studio_bilingual_widgets_and_compact_layout(tmp_path: Path
 @pytest.mark.gui
 def test_gui_module_wiring_and_app_shell_vault_integration(tmp_path: Path) -> None:
     _exec_gui_case_in_subprocess("_gui_case_module_wiring_and_app_shell_vault_integration", tmp_path)
+
+
+@pytest.mark.gui
+def test_gui_e2e_vault_l1_gateway_bilingual_translation_fts5_ui_and_export(tmp_path: Path) -> None:
+    _exec_gui_case_in_subprocess("_gui_case_e2e_vault_l1_gateway_bilingual_translation_fts5_ui_and_export", tmp_path)
