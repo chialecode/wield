@@ -27,7 +27,7 @@ from wield.core.paths import WieldPaths
 
 DEFAULT_WORKSPACE_DB_FILENAME = "workspace.db"
 DEFAULT_BUSY_TIMEOUT_MS = 5000
-LATEST_SCHEMA_VERSION = 2
+LATEST_SCHEMA_VERSION = 3
 
 SQLITE_BUSY_CODE = 5
 SQLITE_LOCKED_CODE = 6
@@ -203,6 +203,16 @@ SCHEMA_V2_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+SCHEMA_V3_STATEMENTS: tuple[str, ...] = (
+    "ALTER TABLE transcript_segments ADD COLUMN polished_text TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE transcript_segments ADD COLUMN translated_text TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE transcript_segments ADD COLUMN segment_language TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE transcript_segments ADD COLUMN translation_status TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE media_files ADD COLUMN source_language TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE media_files ADD COLUMN translation_status TEXT NOT NULL DEFAULT 'none'",
+    "ALTER TABLE media_files ADD COLUMN translation_model TEXT NOT NULL DEFAULT ''",
+)
+
 WORKSPACE_MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version=1,
@@ -213,6 +223,11 @@ WORKSPACE_MIGRATIONS: tuple[SchemaMigration, ...] = (
         version=2,
         description="Add shared glossaries, glossary_entries, and media_glossary_bindings tables",
         statements=SCHEMA_V2_STATEMENTS,
+    ),
+    SchemaMigration(
+        version=3,
+        description="Add bilingual polish/translation metadata columns to transcript_segments and media_files",
+        statements=SCHEMA_V3_STATEMENTS,
     ),
 )
 
@@ -569,6 +584,7 @@ __all__ = [
     "SQLITE_LOCKED_CODE",
     "SCHEMA_V1_STATEMENTS",
     "SCHEMA_V2_STATEMENTS",
+    "SCHEMA_V3_STATEMENTS",
     "SchemaMigration",
     "SchemaMigrationError",
     "WORKSPACE_MIGRATIONS",

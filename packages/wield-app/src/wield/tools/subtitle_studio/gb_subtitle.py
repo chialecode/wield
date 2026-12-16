@@ -27,6 +27,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 import unicodedata
 
+from wield.sdk.llm_types import SubtitleDisplayMode
+from wield.sdk.media_types import TranscriptSegment
+
 GB_DEFAULT_RES_X = 1920
 GB_DEFAULT_RES_Y = 1080
 
@@ -130,6 +133,7 @@ class GbSubtitleLayout:
     secondary_font_family: str = GB_SECONDARY_JA_FONT_FAMILY
     secondary_language: str = ""
     inter_lang_gap_ratio: float = GB_BILINGUAL_INTER_LANG_GAP_RATIO
+    primary_language: str = ""
 
     @property
     def is_empty(self) -> bool:
@@ -351,15 +355,59 @@ def _compute_single_font_px_1080p(lines: tuple[str, ...], max_cjk_per_line: floa
     return int(round(GB_TWO_LINE_FONT_RATIO * GB_DEFAULT_RES_Y))
 
 
+def resolve_gb_primary_font(lang: str = "", text: str = "") -> str:
+    """Resolve the broadcast primary-subtitle font family from language tag or script auto-detection."""
+    return resolve_gb_secondary_font(lang=lang, text=text)
+
+
+def resolve_segment_display_texts(
+    segment: TranscriptSegment | None,
+    mode: SubtitleDisplayMode = "bilingual_tgt_top",
+    *,
+    default_source_lang: str = "",
+) -> tuple[str, str, str, str]:
+    """Resolve `(primary_text, primary_lang, secondary_text, secondary_lang)` for `SubtitleDisplayMode`.
+
+    Cleanly falls back to `effective_source_text` (polished text when present, else raw ASR text)
+    whenever a cue has no translated text yet.
+    """
+    if segment is None:
+        return ("", "", "", "")
+
+    src = segment.effective_source_text.strip()
+    tgt = segment.translated_text.strip()
+    src_lang = segment.language.strip() or default_source_lang.strip()
+
+    if mode == "original":
+        return (src, src_lang, "", "")
+    if mode == "translation_only":
+        if tgt:
+            return (tgt, "zh", "", "")
+        return (src, src_lang, "", "")
+    if mode == "bilingual_src_top":
+        if src and tgt and src != tgt:
+            return (src, src_lang, tgt, "zh")
+        if src:
+            return (src, src_lang, "", "")
+        return (tgt, "zh", "", "")
+    # Default: "bilingual_tgt_top" (Chinese TOP, Japanese/Original BOTTOM)
+    if tgt and src and tgt != src:
+        return (tgt, "zh", src, src_lang)
+    if tgt:
+        return (tgt, "zh", "", "")
+    return (src, src_lang, "", "")
+
+
 def compute_gb_subtitle_layout(
     text: str,
     *,
     secondary_text: str = "",
     secondary_lang: str = "",
+    primary_lang: str = "",
     controls_visible: bool = False,
     max_cjk_per_line: float = GB_MAX_CJK_PER_LINE,
     controls_margin_ratio: float | None = None,
-    primary_font_family: str = GB_PRIMARY_FONT_FAMILY,
+    primary_font_family: str | None = None,
 ) -> GbSubtitleLayout:
     """Compute frame-anchored single-language or bilingual GB subtitle layout and typography metrics.
 
@@ -371,7 +419,15 @@ def compute_gb_subtitle_layout(
 
     lines = format_gb_subtitle_lines(text, max_cjk_per_line=max_cjk_per_line, max_lines=GB_MAX_LINES)
     sec_cleaned = " ".join(str(secondary_text or "").split()).strip()
+    norm_prim_lang = str(primary_lang or "").strip().lower()
     norm_sec_lang = str(secondary_lang or "").strip().lower()
+
+    if primary_font_family:
+        eff_primary_font = primary_font_family
+    elif norm_prim_lang:
+        eff_primary_font = resolve_gb_primary_font(norm_prim_lang, text)
+    else:
+        eff_primary_font = GB_PRIMARY_FONT_FAMILY
 
     if not sec_cleaned:
         font_px = _compute_single_font_px_1080p(lines, max_cjk_per_line)
@@ -381,10 +437,11 @@ def compute_gb_subtitle_layout(
             bottom_margin_ratio=GB_BOTTOM_MARGIN_RATIO,
             secondary_lines=(),
             secondary_font_px_1080p=int(round(GB_BILINGUAL_SECONDARY_RATIO * GB_DEFAULT_RES_Y)),
-            primary_font_family=primary_font_family,
+            primary_font_family=eff_primary_font,
             secondary_font_family=GB_SECONDARY_JA_FONT_FAMILY,
             secondary_language="",
             inter_lang_gap_ratio=GB_BILINGUAL_INTER_LANG_GAP_RATIO,
+            primary_language=norm_prim_lang,
         )
 
     # Bilingual mode: total line budget strictly <= 3 (primary <= 2; if primary == 2 then secondary <= 1).
@@ -411,10 +468,35 @@ def compute_gb_subtitle_layout(
         bottom_margin_ratio=GB_BOTTOM_MARGIN_RATIO,
         secondary_lines=sec_lines,
         secondary_font_px_1080p=secondary_font_px,
-        primary_font_family=primary_font_family,
+        primary_font_family=eff_primary_font,
         secondary_font_family=sec_font_family,
         secondary_language=norm_sec_lang,
         inter_lang_gap_ratio=GB_BILINGUAL_INTER_LANG_GAP_RATIO,
+        primary_language=norm_prim_lang,
+    )
+
+
+def compute_gb_layout_for_segment(
+    segment: TranscriptSegment | None,
+    *,
+    mode: SubtitleDisplayMode = "bilingual_tgt_top",
+    default_source_lang: str = "",
+    max_cjk_per_line: float = GB_MAX_CJK_PER_LINE,
+) -> GbSubtitleLayout:
+    """Resolve display mode & language-aware fonts for `segment` and build its `GbSubtitleLayout`."""
+    prim_text, prim_lang, sec_text, sec_lang = resolve_segment_display_texts(
+        segment,
+        mode=mode,
+        default_source_lang=default_source_lang,
+    )
+    prim_font = resolve_gb_primary_font(prim_lang, prim_text) if prim_text else GB_PRIMARY_FONT_FAMILY
+    return compute_gb_subtitle_layout(
+        prim_text,
+        secondary_text=sec_text,
+        secondary_lang=sec_lang,
+        primary_lang=prim_lang,
+        max_cjk_per_line=max_cjk_per_line,
+        primary_font_family=prim_font,
     )
 
 
@@ -459,6 +541,7 @@ def build_mpv_gb_ass_overlay(
     *,
     secondary_text: str = "",
     secondary_lang: str = "",
+    primary_lang: str = "",
     controls_visible: bool = False,
     controls_margin_ratio: float | None = None,
     font_family: str | None = None,
@@ -483,7 +566,8 @@ def build_mpv_gb_ass_overlay(
             text_or_lines,
             secondary_text=secondary_text,
             secondary_lang=secondary_lang,
-            primary_font_family=font_family or GB_PRIMARY_FONT_FAMILY,
+            primary_lang=primary_lang,
+            primary_font_family=font_family,
         )
     else:
         prim_lines = tuple(line.strip() for line in text_or_lines if line and line.strip())[:GB_MAX_LINES]
@@ -653,9 +737,12 @@ __all__ = [
     "VideoFrameBox",
     "build_mpv_gb_ass_overlay",
     "char_visual_width",
+    "compute_gb_layout_for_segment",
     "compute_gb_subtitle_layout",
     "escape_ass_text",
     "format_gb_subtitle_lines",
+    "resolve_gb_primary_font",
     "resolve_gb_secondary_font",
+    "resolve_segment_display_texts",
     "text_visual_width",
 ]

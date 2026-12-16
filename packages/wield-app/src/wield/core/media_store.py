@@ -287,8 +287,30 @@ def _serialize_tokens(tokens: Sequence[TranscriptToken]) -> str:
     return json.dumps([token.to_dict() for token in tokens], ensure_ascii=False, separators=(",", ":"))
 
 
+def _combine_bilingual_search_text(text: str, polished_text: str = "", translated_text: str = "") -> str:
+    """Join distinct non-empty source/polished/translated layers with LF for cross-lingual FTS5."""
+    parts: list[str] = []
+    for raw in (text, polished_text, translated_text):
+        cleaned = str(raw or "").strip()
+        if cleaned and cleaned not in parts:
+            parts.append(cleaned)
+    return "\n".join(parts)
+
+
+def _compute_segment_translation_status(polished_text: str, translated_text: str) -> str:
+    if translated_text.strip():
+        return "translated"
+    if polished_text.strip():
+        return "polished"
+    return ""
+
+
 def _row_to_segment(row: sqlite3.Row) -> TranscriptSegment:
     raw_conf = row["confidence"]
+    keys = set(row.keys())
+    raw_polished = row["polished_text"] if "polished_text" in keys else ""
+    raw_translated = row["translated_text"] if "translated_text" in keys else ""
+    raw_language = row["segment_language"] if "segment_language" in keys else ""
     return TranscriptSegment(
         index=int(row["segment_index"]),
         start_ms=int(row["start_ms"]),
@@ -296,6 +318,9 @@ def _row_to_segment(row: sqlite3.Row) -> TranscriptSegment:
         text=str(row["text"]),
         confidence=float(raw_conf) if raw_conf is not None else None,
         tokens=_deserialize_tokens(str(row["tokens_json"])),
+        translated_text="" if raw_translated is None else str(raw_translated),
+        language="" if raw_language is None else str(raw_language),
+        polished_text="" if raw_polished is None else str(raw_polished),
     )
 
 
@@ -459,6 +484,40 @@ class MediaStore:
             )
             self._owns_connection = True if owns_connection is None else owns_connection
         self._closed = False
+        self._schema_v3_ready: bool = False
+
+    def _has_v3_schema(self) -> bool:
+        if self._schema_v3_ready:
+            return True
+        if get_schema_version(self._conn) >= 3:
+            self._schema_v3_ready = True
+            return True
+        return False
+
+    def _require_v3_schema(self) -> None:
+        if not self._has_v3_schema():
+            raise RuntimeError("workspace.db schema v3 is required for bilingual subtitle operations")
+
+    @staticmethod
+    def _reindex_segment_fts(
+        cur: sqlite3.Cursor,
+        *,
+        row_id: int,
+        media_key: str,
+        segment_index: int,
+        text: str,
+        polished_text: str = "",
+        translated_text: str = "",
+    ) -> None:
+        tokenized = tokenize_for_fts5(_combine_bilingual_search_text(text, polished_text, translated_text))
+        cur.execute("DELETE FROM transcript_segments_fts WHERE rowid = ?", (row_id,))
+        cur.execute(
+            """
+            INSERT INTO transcript_segments_fts (rowid, text, media_key, segment_index)
+            VALUES (?, ?, ?, ?)
+            """,
+            (row_id, tokenized, media_key, segment_index),
+        )
 
     @property
     def connection(self) -> sqlite3.Connection:
@@ -1109,91 +1168,178 @@ class MediaStore:
         media_key: str,
         engine: AsrEngineKind | str,
         model_id: str,
+        *,
+        source_language: str | None = None,
     ) -> None:
         """Start a fresh streaming transcription session, replacing prior segments atomically."""
         engine_str = engine.value if isinstance(engine, AsrEngineKind) else str(engine).strip()
         now_utc = _utc_now_iso()
+        has_v3 = self._has_v3_schema()
 
         with write_transaction(self._conn) as cur:
             self._require_media_exists(cur, media_key)
             # Trigger automatically removes matching rows from transcript_segments_fts.
             cur.execute("DELETE FROM transcript_segments WHERE media_key = ?", (media_key,))
-            cur.execute(
-                """
-                UPDATE media_files
-                SET transcript_status = ?, segment_count = 0, engine = ?, model_id = ?, updated_at = ?
-                WHERE media_key = ?
-                """,
-                (TranscriptStatus.RUNNING.value, engine_str, model_id, now_utc, media_key),
-            )
+            if has_v3:
+                if source_language is not None:
+                    cur.execute(
+                        """
+                        UPDATE media_files
+                        SET transcript_status = ?, segment_count = 0, engine = ?, model_id = ?,
+                            source_language = ?, translation_status = 'none', translation_model = '',
+                            updated_at = ?
+                        WHERE media_key = ?
+                        """,
+                        (
+                            TranscriptStatus.RUNNING.value,
+                            engine_str,
+                            model_id,
+                            source_language.strip(),
+                            now_utc,
+                            media_key,
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE media_files
+                        SET transcript_status = ?, segment_count = 0, engine = ?, model_id = ?,
+                            translation_status = 'none', translation_model = '', updated_at = ?
+                        WHERE media_key = ?
+                        """,
+                        (TranscriptStatus.RUNNING.value, engine_str, model_id, now_utc, media_key),
+                    )
+            else:
+                cur.execute(
+                    """
+                    UPDATE media_files
+                    SET transcript_status = ?, segment_count = 0, engine = ?, model_id = ?, updated_at = ?
+                    WHERE media_key = ?
+                    """,
+                    (TranscriptStatus.RUNNING.value, engine_str, model_id, now_utc, media_key),
+                )
 
     def append_segments(
         self,
         media_key: str,
         segments: Sequence[TranscriptSegment],
     ) -> int:
-        """Incrementally persist streaming ASR segments to `transcript_segments` and FTS5."""
+        """Incrementally persist streaming ASR segments to `transcript_segments` and bilingual FTS5."""
         now_utc = _utc_now_iso()
+        has_v3 = self._has_v3_schema()
         with write_transaction(self._conn) as cur:
             self._require_media_exists(cur, media_key)
             for seg in segments:
                 tokens_json = _serialize_tokens(seg.tokens)
-                tokenized_text = tokenize_for_fts5(seg.text)
+                seg_idx = int(seg.index)
+                seg_polished = str(seg.polished_text or "")
+                seg_translated = str(seg.translated_text or "")
+                seg_language = str(seg.language or "")
+                seg_trans_status = _compute_segment_translation_status(seg_polished, seg_translated)
                 existing = cur.execute(
                     "SELECT id FROM transcript_segments WHERE media_key = ? AND segment_index = ?",
-                    (media_key, int(seg.index)),
+                    (media_key, seg_idx),
                 ).fetchone()
                 if existing is not None:
                     row_id = int(existing["id"])
-                    cur.execute(
-                        """
-                        UPDATE transcript_segments
-                        SET start_ms = ?, end_ms = ?, text = ?, confidence = ?, tokens_json = ?
-                        WHERE id = ?
-                        """,
-                        (
-                            int(seg.start_ms),
-                            int(seg.end_ms),
-                            seg.text,
-                            seg.confidence,
-                            tokens_json,
-                            row_id,
-                        ),
-                    )
-                    cur.execute("DELETE FROM transcript_segments_fts WHERE rowid = ?", (row_id,))
-                    cur.execute(
-                        """
-                        INSERT INTO transcript_segments_fts (rowid, text, media_key, segment_index)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        (row_id, tokenized_text, media_key, int(seg.index)),
+                    if has_v3:
+                        cur.execute(
+                            """
+                            UPDATE transcript_segments
+                            SET start_ms = ?, end_ms = ?, text = ?, confidence = ?, tokens_json = ?,
+                                polished_text = ?, translated_text = ?, segment_language = ?, translation_status = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                int(seg.start_ms),
+                                int(seg.end_ms),
+                                seg.text,
+                                seg.confidence,
+                                tokens_json,
+                                seg_polished,
+                                seg_translated,
+                                seg_language,
+                                seg_trans_status,
+                                row_id,
+                            ),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            UPDATE transcript_segments
+                            SET start_ms = ?, end_ms = ?, text = ?, confidence = ?, tokens_json = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                int(seg.start_ms),
+                                int(seg.end_ms),
+                                seg.text,
+                                seg.confidence,
+                                tokens_json,
+                                row_id,
+                            ),
+                        )
+                    self._reindex_segment_fts(
+                        cur,
+                        row_id=row_id,
+                        media_key=media_key,
+                        segment_index=seg_idx,
+                        text=seg.text,
+                        polished_text=seg_polished if has_v3 else "",
+                        translated_text=seg_translated if has_v3 else "",
                     )
                 else:
-                    cur.execute(
-                        """
-                        INSERT INTO transcript_segments (
-                            media_key, segment_index, start_ms, end_ms, text, confidence, tokens_json
+                    if has_v3:
+                        cur.execute(
+                            """
+                            INSERT INTO transcript_segments (
+                                media_key, segment_index, start_ms, end_ms, text, confidence, tokens_json,
+                                polished_text, translated_text, segment_language, translation_status
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                media_key,
+                                seg_idx,
+                                int(seg.start_ms),
+                                int(seg.end_ms),
+                                seg.text,
+                                seg.confidence,
+                                tokens_json,
+                                seg_polished,
+                                seg_translated,
+                                seg_language,
+                                seg_trans_status,
+                            ),
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            media_key,
-                            int(seg.index),
-                            int(seg.start_ms),
-                            int(seg.end_ms),
-                            seg.text,
-                            seg.confidence,
-                            tokens_json,
-                        ),
-                    )
+                    else:
+                        cur.execute(
+                            """
+                            INSERT INTO transcript_segments (
+                                media_key, segment_index, start_ms, end_ms, text, confidence, tokens_json
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                media_key,
+                                seg_idx,
+                                int(seg.start_ms),
+                                int(seg.end_ms),
+                                seg.text,
+                                seg.confidence,
+                                tokens_json,
+                            ),
+                        )
                     row_id = cur.lastrowid
                     assert row_id is not None
-                    cur.execute(
-                        """
-                        INSERT INTO transcript_segments_fts (rowid, text, media_key, segment_index)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        (int(row_id), tokenized_text, media_key, int(seg.index)),
+                    self._reindex_segment_fts(
+                        cur,
+                        row_id=int(row_id),
+                        media_key=media_key,
+                        segment_index=seg_idx,
+                        text=seg.text,
+                        polished_text=seg_polished if has_v3 else "",
+                        translated_text=seg_translated if has_v3 else "",
                     )
 
             count_row = cur.execute(
@@ -1244,33 +1390,334 @@ class MediaStore:
                 )
 
     # ------------------------------------------------------------------
-    # Single-file lookup & cross-file Mandarin FTS5 search
+    # Bilingual Polish & Translation Persistence (Schema v3)
+    # ------------------------------------------------------------------
+
+    def update_segment_bilingual_batch(
+        self,
+        media_key: str,
+        updates: Sequence[tuple[int, str | None, str | None]],
+        *,
+        translation_status: str | None = None,
+        translation_model: str | None = None,
+    ) -> int:
+        """Atomically persist polished/translated layers for a batch of segments and re-index FTS5."""
+        self._require_v3_schema()
+        now_utc = _utc_now_iso()
+        updated_count = 0
+
+        with write_transaction(self._conn) as cur:
+            self._require_media_exists(cur, media_key)
+            for segment_index, new_polished, new_translated in updates:
+                seg_idx = int(segment_index)
+                row = cur.execute(
+                    """
+                    SELECT id, text, polished_text, translated_text
+                    FROM transcript_segments
+                    WHERE media_key = ? AND segment_index = ?
+                    """,
+                    (media_key, seg_idx),
+                ).fetchone()
+                if row is None:
+                    continue
+                row_id = int(row["id"])
+                raw_text = str(row["text"])
+                eff_polished = str(row["polished_text"]) if new_polished is None else str(new_polished)
+                eff_translated = str(row["translated_text"]) if new_translated is None else str(new_translated)
+                seg_status = _compute_segment_translation_status(eff_polished, eff_translated)
+                cur.execute(
+                    """
+                    UPDATE transcript_segments
+                    SET polished_text = ?, translated_text = ?, translation_status = ?
+                    WHERE id = ?
+                    """,
+                    (eff_polished, eff_translated, seg_status, row_id),
+                )
+                self._reindex_segment_fts(
+                    cur,
+                    row_id=row_id,
+                    media_key=media_key,
+                    segment_index=seg_idx,
+                    text=raw_text,
+                    polished_text=eff_polished,
+                    translated_text=eff_translated,
+                )
+                updated_count += 1
+
+            set_clauses: list[str] = []
+            params: list[object] = []
+            if translation_status is not None:
+                set_clauses.append("translation_status = ?")
+                params.append(str(translation_status).strip() or "none")
+            if translation_model is not None:
+                set_clauses.append("translation_model = ?")
+                params.append(str(translation_model).strip())
+            if set_clauses or updated_count > 0:
+                set_clauses.append("updated_at = ?")
+                params.append(now_utc)
+                params.append(media_key)
+                cur.execute(
+                    f"UPDATE media_files SET {', '.join(set_clauses)} WHERE media_key = ?",
+                    params,
+                )
+        return updated_count
+
+    def update_single_segment_text(
+        self,
+        media_key: str,
+        segment_index: int,
+        *,
+        text: str | None = None,
+        polished_text: str | None = None,
+        translated_text: str | None = None,
+    ) -> TranscriptSegment | None:
+        """Edit one segment's raw/polished/translated text, refresh FTS5, and return the updated segment."""
+        self._require_v3_schema()
+        seg_idx = int(segment_index)
+        now_utc = _utc_now_iso()
+
+        with write_transaction(self._conn) as cur:
+            row = cur.execute(
+                """
+                SELECT id, segment_index, start_ms, end_ms, text, confidence, tokens_json,
+                       polished_text, translated_text, segment_language, translation_status
+                FROM transcript_segments
+                WHERE media_key = ? AND segment_index = ?
+                """,
+                (media_key, seg_idx),
+            ).fetchone()
+            if row is None:
+                return None
+
+            row_id = int(row["id"])
+            eff_text = str(row["text"]) if text is None else str(text)
+            eff_polished = str(row["polished_text"]) if polished_text is None else str(polished_text)
+            eff_translated = str(row["translated_text"]) if translated_text is None else str(translated_text)
+            seg_status = _compute_segment_translation_status(eff_polished, eff_translated)
+
+            cur.execute(
+                """
+                UPDATE transcript_segments
+                SET text = ?, polished_text = ?, translated_text = ?, translation_status = ?
+                WHERE id = ?
+                """,
+                (eff_text, eff_polished, eff_translated, seg_status, row_id),
+            )
+            self._reindex_segment_fts(
+                cur,
+                row_id=row_id,
+                media_key=media_key,
+                segment_index=seg_idx,
+                text=eff_text,
+                polished_text=eff_polished,
+                translated_text=eff_translated,
+            )
+            cur.execute(
+                "UPDATE media_files SET updated_at = ? WHERE media_key = ?",
+                (now_utc, media_key),
+            )
+            updated_row = cur.execute(
+                """
+                SELECT segment_index, start_ms, end_ms, text, confidence, tokens_json,
+                       polished_text, translated_text, segment_language, translation_status
+                FROM transcript_segments
+                WHERE id = ?
+                """,
+                (row_id,),
+            ).fetchone()
+            assert updated_row is not None
+            return _row_to_segment(updated_row)
+
+    def revert_segments_to_raw(
+        self,
+        media_key: str,
+        segment_indices: Sequence[int] | None = None,
+    ) -> int:
+        """Clear polished/translated layers for selected (or all) segments and re-index raw text in FTS5."""
+        self._require_v3_schema()
+        now_utc = _utc_now_iso()
+        reverted = 0
+
+        with write_transaction(self._conn) as cur:
+            rows: list[sqlite3.Row] = []
+            if segment_indices is None:
+                rows = cur.execute(
+                    """
+                    SELECT id, segment_index, text
+                    FROM transcript_segments
+                    WHERE media_key = ?
+                    ORDER BY segment_index ASC
+                    """,
+                    (media_key,),
+                ).fetchall()
+            else:
+                unique_indices = list(dict.fromkeys(int(i) for i in segment_indices))
+                if not unique_indices:
+                    return 0
+                for start in range(0, len(unique_indices), 500):
+                    chunk = unique_indices[start : start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows.extend(
+                        cur.execute(
+                            f"""
+                            SELECT id, segment_index, text
+                            FROM transcript_segments
+                            WHERE media_key = ? AND segment_index IN ({placeholders})
+                            ORDER BY segment_index ASC
+                            """,
+                            [media_key, *chunk],
+                        ).fetchall()
+                    )
+
+            for row in rows:
+                row_id = int(row["id"])
+                seg_idx = int(row["segment_index"])
+                raw_text = str(row["text"])
+                cur.execute(
+                    """
+                    UPDATE transcript_segments
+                    SET polished_text = '', translated_text = '', translation_status = ''
+                    WHERE id = ?
+                    """,
+                    (row_id,),
+                )
+                self._reindex_segment_fts(
+                    cur,
+                    row_id=row_id,
+                    media_key=media_key,
+                    segment_index=seg_idx,
+                    text=raw_text,
+                    polished_text="",
+                    translated_text="",
+                )
+                reverted += 1
+
+            if reverted > 0:
+                rem_row = cur.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM transcript_segments
+                    WHERE media_key = ?
+                      AND (TRIM(polished_text) != '' OR TRIM(translated_text) != '')
+                    """,
+                    (media_key,),
+                ).fetchone()
+                remaining = int(rem_row[0]) if rem_row is not None else 0
+                if remaining == 0:
+                    cur.execute(
+                        """
+                        UPDATE media_files
+                        SET translation_status = 'none', translation_model = '', updated_at = ?
+                        WHERE media_key = ?
+                        """,
+                        (now_utc, media_key),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE media_files SET updated_at = ? WHERE media_key = ?",
+                        (now_utc, media_key),
+                    )
+        return reverted
+
+    def set_media_translation_status(
+        self,
+        media_key: str,
+        status: str,
+        *,
+        model: str | None = None,
+        source_language: str | None = None,
+    ) -> None:
+        """Persist media-level translation lifecycle status, optional model ID, and optional source language."""
+        self._require_v3_schema()
+        now_utc = _utc_now_iso()
+        set_clauses = ["translation_status = ?"]
+        params: list[object] = [str(status).strip() or "none"]
+        if model is not None:
+            set_clauses.append("translation_model = ?")
+            params.append(str(model).strip())
+        if source_language is not None:
+            set_clauses.append("source_language = ?")
+            params.append(str(source_language).strip())
+        set_clauses.append("updated_at = ?")
+        params.append(now_utc)
+        params.append(media_key)
+
+        with write_transaction(self._conn) as cur:
+            cur.execute(
+                f"UPDATE media_files SET {', '.join(set_clauses)} WHERE media_key = ?",
+                params,
+            )
+
+    def get_media_translation_meta(self, media_key: str) -> tuple[str, str, str]:
+        """Return `(source_language, translation_status, translation_model)` for `media_key`."""
+        if not self._has_v3_schema():
+            return ("", "none", "")
+        row = self._conn.execute(
+            """
+            SELECT source_language, translation_status, translation_model
+            FROM media_files
+            WHERE media_key = ?
+            """,
+            (media_key,),
+        ).fetchone()
+        if row is None:
+            return ("", "none", "")
+        return (
+            str(row["source_language"] or ""),
+            str(row["translation_status"] or "none"),
+            str(row["translation_model"] or ""),
+        )
+
+    # ------------------------------------------------------------------
+    # Single-file lookup & cross-file Bilingual FTS5 search
     # ------------------------------------------------------------------
 
     def get_segments(self, media_key: str) -> list[TranscriptSegment]:
         """Return all persisted subtitle segments for `media_key` in timeline order."""
-        rows = self._conn.execute(
-            """
-            SELECT segment_index, start_ms, end_ms, text, confidence, tokens_json
-            FROM transcript_segments
-            WHERE media_key = ?
-            ORDER BY segment_index ASC
-            """,
-            (media_key,),
-        ).fetchall()
+        if self._has_v3_schema():
+            rows = self._conn.execute(
+                """
+                SELECT segment_index, start_ms, end_ms, text, confidence, tokens_json,
+                       polished_text, translated_text, segment_language, translation_status
+                FROM transcript_segments
+                WHERE media_key = ?
+                ORDER BY segment_index ASC
+                """,
+                (media_key,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT segment_index, start_ms, end_ms, text, confidence, tokens_json
+                FROM transcript_segments
+                WHERE media_key = ?
+                ORDER BY segment_index ASC
+                """,
+                (media_key,),
+            ).fetchall()
         return [_row_to_segment(row) for row in rows]
 
     def get_transcript_document(
         self,
         media_key: str,
         *,
-        language: str = "zh",
+        language: str | None = None,
     ) -> TranscriptDocument | None:
         """Reconstruct a `TranscriptDocument` snapshot for `media_key`, if indexed."""
-        row = self._conn.execute(
-            "SELECT engine, model_id, duration_ms, updated_at FROM media_files WHERE media_key = ?",
-            (media_key,),
-        ).fetchone()
+        if self._has_v3_schema():
+            row = self._conn.execute(
+                """
+                SELECT engine, model_id, duration_ms, source_language, updated_at
+                FROM media_files
+                WHERE media_key = ?
+                """,
+                (media_key,),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT engine, model_id, duration_ms, updated_at FROM media_files WHERE media_key = ?",
+                (media_key,),
+            ).fetchone()
         if row is None:
             return None
         raw_engine = str(row["engine"]).strip()
@@ -1279,9 +1726,11 @@ class MediaStore:
         except ValueError:
             engine = AsrEngineKind.SENSEVOICE
         segments = tuple(self.get_segments(media_key))
+        db_source_lang = str(row["source_language"]).strip() if "source_language" in row.keys() else ""
+        resolved_lang = language if language is not None else (db_source_lang or "zh")
         return TranscriptDocument(
             media_key=media_key,
-            language=language,
+            language=resolved_lang,
             engine=engine,
             model_id=str(row["model_id"]),
             duration_ms=int(row["duration_ms"]),
@@ -1292,16 +1741,29 @@ class MediaStore:
     def find_segment_at_ms(self, media_key: str, position_ms: int) -> TranscriptSegment | None:
         """Locate the active subtitle segment covering `position_ms` via `(media_key, start_ms)` index."""
         pos = int(position_ms)
-        row = self._conn.execute(
-            """
-            SELECT segment_index, start_ms, end_ms, text, confidence, tokens_json
-            FROM transcript_segments
-            WHERE media_key = ? AND start_ms <= ?
-            ORDER BY start_ms DESC, segment_index DESC
-            LIMIT 1
-            """,
-            (media_key, pos),
-        ).fetchone()
+        if self._has_v3_schema():
+            row = self._conn.execute(
+                """
+                SELECT segment_index, start_ms, end_ms, text, confidence, tokens_json,
+                       polished_text, translated_text, segment_language, translation_status
+                FROM transcript_segments
+                WHERE media_key = ? AND start_ms <= ?
+                ORDER BY start_ms DESC, segment_index DESC
+                LIMIT 1
+                """,
+                (media_key, pos),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                """
+                SELECT segment_index, start_ms, end_ms, text, confidence, tokens_json
+                FROM transcript_segments
+                WHERE media_key = ? AND start_ms <= ?
+                ORDER BY start_ms DESC, segment_index DESC
+                LIMIT 1
+                """,
+                (media_key, pos),
+            ).fetchone()
         if row is None:
             return None
         start_ms = int(row["start_ms"])
@@ -1318,13 +1780,14 @@ class MediaStore:
         root_id: str | None = None,
         limit: int = 200,
     ) -> list[SubtitleSearchHit]:
-        """Search Mandarin & multilingual subtitles across one file, one root, or all recordings."""
+        """Search raw, polished, and translated subtitles across one file, one root, or all recordings."""
         if limit <= 0:
             return []
         match_expr = build_fts5_match_query(query)
         if not match_expr:
             return []
         mixed_terms = extract_contiguous_mixed_terms(query)
+        has_v3 = self._has_v3_schema()
 
         where_clauses = ["transcript_segments_fts MATCH ?"]
         params: list[object] = [match_expr]
@@ -1335,6 +1798,7 @@ class MediaStore:
             where_clauses.append("m.root_id = ?")
             params.append(root_id)
 
+        extra_cols = ", s.polished_text, s.translated_text" if has_v3 else ""
         sql = f"""
             SELECT
                 s.media_key,
@@ -1342,7 +1806,7 @@ class MediaStore:
                 s.segment_index,
                 s.start_ms,
                 s.end_ms,
-                s.text
+                s.text{extra_cols}
             FROM transcript_segments_fts
             JOIN transcript_segments AS s ON s.id = transcript_segments_fts.rowid
             JOIN media_files AS m ON m.media_key = s.media_key
@@ -1358,8 +1822,11 @@ class MediaStore:
         try:
             for row in cur:
                 raw_text = str(row["text"])
+                polished = str(row["polished_text"] or "") if has_v3 else ""
+                translated = str(row["translated_text"] or "") if has_v3 else ""
                 if mixed_terms:
-                    normalized_lower = unicodedata.normalize("NFKC", raw_text).lower()
+                    combined = _combine_bilingual_search_text(raw_text, polished, translated)
+                    normalized_lower = unicodedata.normalize("NFKC", combined).lower()
                     if not all(term in normalized_lower for term in mixed_terms):
                         continue
                 hits.append(
@@ -1370,6 +1837,8 @@ class MediaStore:
                         start_ms=int(row["start_ms"]),
                         end_ms=int(row["end_ms"]),
                         text=raw_text,
+                        polished_text=polished,
+                        translated_text=translated,
                     )
                 )
                 if len(hits) >= limit:
@@ -1430,8 +1899,14 @@ class MediaStore:
         db_bytes = _sqlite_storage_bytes(db_path)
         cache_bytes = _safe_dir_bytes(cache_dir) if cache_dir is not None else 0
 
+        text_bytes_expr = (
+            "SUM(LENGTH(CAST(text AS BLOB)) + LENGTH(CAST(tokens_json AS BLOB)) "
+            "+ LENGTH(CAST(polished_text AS BLOB)) + LENGTH(CAST(translated_text AS BLOB)))"
+            if self._has_v3_schema()
+            else "SUM(LENGTH(CAST(text AS BLOB)) + LENGTH(CAST(tokens_json AS BLOB)))"
+        )
         rows = self._conn.execute(
-            """
+            f"""
             SELECT
                 m.media_key,
                 m.display_name,
@@ -1450,7 +1925,7 @@ class MediaStore:
                 SELECT
                     media_key,
                     COUNT(*) AS seg_count,
-                    SUM(LENGTH(CAST(text AS BLOB)) + LENGTH(CAST(tokens_json AS BLOB))) AS text_bytes
+                    {text_bytes_expr} AS text_bytes
                 FROM transcript_segments
                 GROUP BY media_key
             ) AS seg ON seg.media_key = m.media_key
@@ -1545,17 +2020,29 @@ class MediaStore:
     def clear_transcript(self, media_key: str) -> int:
         """Delete cached transcript segments & FTS5 entries for `media_key`, keeping its `media_files` row."""
         now_utc = _utc_now_iso()
+        has_v3 = self._has_v3_schema()
         with write_transaction(self._conn) as cur:
             cur.execute("DELETE FROM transcript_segments WHERE media_key = ?", (media_key,))
             deleted_segments = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
-            cur.execute(
-                """
-                UPDATE media_files
-                SET transcript_status = ?, segment_count = 0, engine = '', model_id = '', updated_at = ?
-                WHERE media_key = ?
-                """,
-                (TranscriptStatus.UNTRANSCRIBED.value, now_utc, media_key),
-            )
+            if has_v3:
+                cur.execute(
+                    """
+                    UPDATE media_files
+                    SET transcript_status = ?, segment_count = 0, engine = '', model_id = '',
+                        translation_status = 'none', translation_model = '', updated_at = ?
+                    WHERE media_key = ?
+                    """,
+                    (TranscriptStatus.UNTRANSCRIBED.value, now_utc, media_key),
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE media_files
+                    SET transcript_status = ?, segment_count = 0, engine = '', model_id = '', updated_at = ?
+                    WHERE media_key = ?
+                    """,
+                    (TranscriptStatus.UNTRANSCRIBED.value, now_utc, media_key),
+                )
             return deleted_segments
 
     def delete_media_entries(self, media_keys: Sequence[str]) -> int:

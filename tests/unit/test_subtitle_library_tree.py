@@ -19,7 +19,7 @@ from typing import Any, cast
 import pytest
 
 from wield.core.config import ConfigManager
-from wield.core.db import get_schema_version
+from wield.core.db import LATEST_SCHEMA_VERSION, get_schema_version
 from wield.core.media_store import (
     DirectoryFileCount,
     MediaStore,
@@ -128,8 +128,7 @@ def test_subtitle_studio_zero_hex_11_files_and_no_ctypes_guardrail() -> None:
 def test_sqlite_directory_queries_10k_perf_prefix_bounds_and_unicode_paths(tmp_path: Path) -> None:
     store = MediaStore(tmp_path / "workspace.db")
     try:
-        # Schema stays strictly at v2 (zero migration bump).
-        assert get_schema_version(store.connection) == 2
+        assert get_schema_version(store.connection) == LATEST_SCHEMA_VERSION
 
         root_dir = tmp_path / "recordings"
         root_dir.mkdir()

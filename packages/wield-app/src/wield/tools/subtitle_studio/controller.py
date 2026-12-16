@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 import contextlib
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -27,7 +27,7 @@ import uuid
 
 import httpx
 
-from wield.core.config import ConfigManager, LibraryViewMode, WieldConfig
+from wield.core.config import ConfigManager, LibraryViewMode, LlmConfig, LlmProviderEntry, WieldConfig
 from wield.core.glossary_store import GlossaryStore, resolve_glossary_store_db_path
 from wield.core.media_store import (
     DEFAULT_MEDIA_EXTENSIONS,
@@ -38,11 +38,19 @@ from wield.core.media_store import (
     ScannedMediaRecord,
     ScanResult,
     SubtitleCacheSummary,
-    export_srt,
-    export_txt,
     find_segment_in_list,
 )
 from wield.core.paths import WieldPaths, atomic_write_text
+from wield.core.subtitle_export import export_subtitles_variant
+from wield.core.subtitle_translator import (
+    HttpLlmGatewayClient,
+    LlmGatewayClient,
+    LlmGatewayError,
+    OfflinePrivacyLockError,
+    SubtitleTranslator,
+    TranslationOptions,
+    TranslationStateSnapshot,
+)
 from wield.media.asset_catalog import (
     MANAGED_ASSETS,
     make_custom_hf_asset_spec,
@@ -78,10 +86,17 @@ from wield.sdk.gateway_types import (
 from wield.sdk.glossary_types import (
     DEFAULT_ASR_HOTWORDS_MAX_CHARS,
     GlossaryBinding,
+    GlossaryEntry,
     GlossaryScopeKind,
     GlossarySet,
     build_asr_hotwords_prompt,
     normalize_glossary_term_key,
+)
+from wield.sdk.llm_types import (
+    VALID_SUBTITLE_DISPLAY_MODES,
+    SubtitleDisplayMode,
+    SubtitleExportVariant,
+    SubtitleTranslationMode,
 )
 from wield.sdk.media_types import (
     AsrEngineKind,
@@ -248,7 +263,7 @@ def describe_active_asr_model(config: WieldConfig) -> tuple[str, str, str]:
     return model_id, (model_id or engine_label), engine_label
 
 
-ExportFormat = Literal["srt", "txt"]
+ExportFormat = SubtitleExportVariant
 
 
 def format_time_hms(ms: int) -> str:
@@ -996,6 +1011,7 @@ class SubtitleStudioController:
         paths: WieldPaths | None = None,
         player: MediaPlayerBackend | None = None,
         gateway_client: AsrGatewayClient | None = None,
+        llm_client: LlmGatewayClient | None = None,
         readiness_checker: Callable[[], DependencyReadiness] | None = None,
         owns_player: bool | None = None,
     ) -> None:
@@ -1006,12 +1022,16 @@ class SubtitleStudioController:
         self._glossary_db_path: Path | None = (
             resolve_glossary_store_db_path(glossary_store) if glossary_store is not None else None
         )
+        self._memory_store_lock = threading.RLock()
         self._config_manager = config_manager
         self._config = config if config is not None else (config_manager.load() if config_manager else WieldConfig())
         self._paths = paths
         self._readiness_checker = readiness_checker
         self._injected_gateway = gateway_client is not None
         self._gateway_client: AsrGatewayClient | None = gateway_client
+        self._injected_llm_client = llm_client is not None
+        self._llm_client: LlmGatewayClient | None = llm_client
+        self._translator = SubtitleTranslator()
         self._injected_player = player is not None
 
         if player is not None:
@@ -1059,6 +1079,11 @@ class SubtitleStudioController:
 
         self._sse_stop = threading.Event()
         self._sse_thread: threading.Thread | None = None
+        self._translation_state = TranslationStateSnapshot()
+        self._translation_cancel: threading.Event | None = None
+        self._translation_thread: threading.Thread | None = None
+        self._last_translation_options: dict[str, TranslationOptions] = {}
+        self._failed_translation_batches: dict[str, tuple[int, ...]] = {}
         self._closed = False
 
         # Observer lists (all safe to subscribe from UI signal bridges or tests)
@@ -1067,7 +1092,10 @@ class SubtitleStudioController:
         self._media_loaded_listeners: list[Callable[[MediaFileEntry, Path | None, list[TranscriptSegment]], None]] = []
         self._playback_listeners: list[Callable[[PlaybackSnapshot, int, TranscriptSegment | None], None]] = []
         self._segment_appended_listeners: list[Callable[[str, TranscriptSegment, float, int, int], None]] = []
+        self._segments_updated_listeners: list[Callable[[str, list[TranscriptSegment]], None]] = []
         self._asr_state_listeners: list[Callable[[AsrStateSnapshot], None]] = []
+        self._translation_state_listeners: list[Callable[[TranslationStateSnapshot], None]] = []
+        self._display_mode_listeners: list[Callable[[SubtitleDisplayMode], None]] = []
         self._asr_options_listeners: list[Callable[[str, str], None]] = []
         self._glossary_bindings_listeners: list[Callable[[], None]] = []
         self._error_listeners: list[Callable[[str], None]] = []
@@ -1116,6 +1144,84 @@ class SubtitleStudioController:
         if persist_config and changed:
             self._persist_config()
         return normalized
+
+    @property
+    def subtitle_display_mode(self) -> SubtitleDisplayMode:
+        """Current persisted bilingual subtitle overlay/list display mode."""
+        raw = str(getattr(self._config.subtitle_studio, "subtitle_display_mode", "bilingual_tgt_top")).strip()
+        if raw == "original":
+            return "original"
+        if raw == "translation_only":
+            return "translation_only"
+        if raw == "bilingual_src_top":
+            return "bilingual_src_top"
+        return "bilingual_tgt_top"
+
+    def set_subtitle_display_mode(
+        self,
+        mode: SubtitleDisplayMode,
+        *,
+        persist_config: bool = True,
+    ) -> SubtitleDisplayMode:
+        """Update and persist the Subtitle Studio subtitle display mode."""
+        cleaned = str(mode).strip()
+        if cleaned not in VALID_SUBTITLE_DISPLAY_MODES:
+            raise ValueError(
+                f"Unsupported subtitle_display_mode: {mode!r}; expected one of {sorted(VALID_SUBTITLE_DISPLAY_MODES)}"
+            )
+        normalized: SubtitleDisplayMode
+        if cleaned == "original":
+            normalized = "original"
+        elif cleaned == "translation_only":
+            normalized = "translation_only"
+        elif cleaned == "bilingual_src_top":
+            normalized = "bilingual_src_top"
+        else:
+            normalized = "bilingual_tgt_top"
+        changed = self._config.subtitle_studio.subtitle_display_mode != normalized
+        self._config.subtitle_studio.subtitle_display_mode = normalized
+        if persist_config and changed:
+            self._persist_config()
+        if changed:
+            for cb in list(self._display_mode_listeners):
+                cb(normalized)
+        return normalized
+
+    @property
+    def translation_state(self) -> TranslationStateSnapshot:
+        """Current point-in-time snapshot of the AI subtitle polish/translation job."""
+        with self._lock:
+            return self._translation_state
+
+    @property
+    def llm_client(self) -> LlmGatewayClient | None:
+        """Configured or lazily constructed L1 LLM gateway client."""
+        with self._lock:
+            return self._llm_client
+
+    def set_llm_client(self, client: LlmGatewayClient | None) -> None:
+        """Inject or replace the L1 LLM gateway client (closes any previously owned client)."""
+        old_owned: LlmGatewayClient | None = None
+        with self._lock:
+            if self._llm_client is not None and not self._injected_llm_client and self._llm_client is not client:
+                old_owned = self._llm_client
+            self._llm_client = client
+            self._injected_llm_client = client is not None
+        if old_owned is not None:
+            with contextlib.suppress(Exception):
+                old_owned.close()
+
+    def refresh_config(self, config: WieldConfig | None = None) -> WieldConfig:
+        """Refresh in-memory `WieldConfig` snapshot (e.g. after Settings Center saves `[llm]`)."""
+        if config is not None:
+            updated = config
+        elif self._config_manager is not None:
+            updated = self._config_manager.load()
+        else:
+            updated = self._config
+        with self._lock:
+            self._config = updated
+        return updated
 
     @property
     def player(self) -> MediaPlayerBackend:
@@ -1226,7 +1332,11 @@ class SubtitleStudioController:
         a short-lived `MediaStore(db_path)` closed with `checkpoint=False` so default
         `check_same_thread=True` never raises `sqlite3.ProgrammingError`.
         """
-        if threading.get_ident() == self._store_owner_thread_id or self._store_db_path is None:
+        if self._store_db_path is None:
+            with self._memory_store_lock:
+                yield self._media_store
+            return
+        if threading.get_ident() == self._store_owner_thread_id:
             yield self._media_store
             return
         worker_store = MediaStore(self._store_db_path)
@@ -1283,6 +1393,45 @@ class SubtitleStudioController:
 
         return _unsubscribe
 
+    def add_translation_state_listener(
+        self,
+        cb: Callable[[TranslationStateSnapshot], None],
+    ) -> Callable[[], None]:
+        """Subscribe to AI polish/translation progress and failure snapshots."""
+        self._translation_state_listeners.append(cb)
+
+        def _unsubscribe() -> None:
+            with contextlib.suppress(ValueError):
+                self._translation_state_listeners.remove(cb)
+
+        return _unsubscribe
+
+    def add_segments_updated_listener(
+        self,
+        cb: Callable[[str, list[TranscriptSegment]], None],
+    ) -> Callable[[], None]:
+        """Subscribe to full `(media_key, segments)` refreshes after batch translation, edit, or revert."""
+        self._segments_updated_listeners.append(cb)
+
+        def _unsubscribe() -> None:
+            with contextlib.suppress(ValueError):
+                self._segments_updated_listeners.remove(cb)
+
+        return _unsubscribe
+
+    def add_display_mode_listener(
+        self,
+        cb: Callable[[SubtitleDisplayMode], None],
+    ) -> Callable[[], None]:
+        """Subscribe to `SubtitleDisplayMode` changes."""
+        self._display_mode_listeners.append(cb)
+
+        def _unsubscribe() -> None:
+            with contextlib.suppress(ValueError):
+                self._display_mode_listeners.remove(cb)
+
+        return _unsubscribe
+
     def add_asr_options_listener(self, cb: Callable[[str, str], None]) -> None:
         """Subscribe to `(effective_language, prompt)` updates triggered by UI or glossary hub."""
         self._asr_options_listeners.append(cb)
@@ -1315,6 +1464,30 @@ class SubtitleStudioController:
             snap = self._asr_state
         for cb in list(self._asr_state_listeners):
             cb(snap)
+
+    def _emit_translation_state(self) -> None:
+        with self._lock:
+            snap = self._translation_state
+        for cb in list(self._translation_state_listeners):
+            cb(snap)
+
+    def _emit_segments_updated(self, media_key: str, segments: Sequence[TranscriptSegment]) -> None:
+        copied = list(segments)
+        for cb in list(self._segments_updated_listeners):
+            cb(media_key, list(copied))
+
+    def _notify_active_playback_caption_if_current(self, media_key: str) -> None:
+        with self._lock:
+            if media_key != self._current_media_key:
+                return
+            snap = self._playback_snapshot
+            idx = self._active_segment_index
+            if not (0 <= idx < len(self._current_segments)):
+                idx = find_active_segment_index(self._current_segments, snap.position_ms)
+                self._active_segment_index = idx
+            seg = self._current_segments[idx] if 0 <= idx < len(self._current_segments) else None
+        for cb in list(self._playback_listeners):
+            cb(snap, idx, seg)
 
     def _emit_asr_options(self) -> None:
         with self._lock:
@@ -1506,6 +1679,13 @@ class SubtitleStudioController:
             self._gateway_client = HttpAsrGatewayClient(paths=self._paths)
         return self._gateway_client
 
+    def _ensure_llm_client(self) -> LlmGatewayClient:
+        with self._lock:
+            if self._llm_client is None:
+                self._llm_client = HttpLlmGatewayClient(paths=self._paths)
+                self._injected_llm_client = False
+            return self._llm_client
+
     # ------------------------------------------------------------------
     # Library Roots & Media Queries
     # ------------------------------------------------------------------
@@ -1532,6 +1712,11 @@ class SubtitleStudioController:
 
     def remove_library_root(self, root_id: str, *, delete_media: bool = True) -> bool:
         existing = self._media_store.get_library_root(root_id)
+        if delete_media:
+            with self._lock:
+                trans_key = self._translation_state.media_key if self._translation_state.active else ""
+            if trans_key and self.media_root_id_for(trans_key) == root_id:
+                self._cancel_translation_if_targeted((trans_key,))
         removed = self._media_store.remove_library_root(root_id, delete_media=delete_media)
         if existing is not None:
             self._config.subtitle_studio.library_roots = [
@@ -2058,27 +2243,25 @@ class SubtitleStudioController:
         self,
         output_path: Path | None = None,
         *,
-        fmt: ExportFormat = "srt",
+        fmt: SubtitleExportVariant = "srt",
         include_timestamps: bool = False,
     ) -> Path:
-        """Export the currently loaded recording's subtitles atomically to `.srt` or `.txt`."""
+        """Export the active recording's subtitles atomically to `.srt`, `.txt`, or bilingual `.srt`/`.ass`."""
         with self._lock:
             segments = list(self._current_segments)
             current = self._current_media
 
-        if fmt == "srt":
-            content = export_srt(segments)
-            suffix = ".srt"
-        elif fmt == "txt":
-            content = export_txt(segments, include_timestamps=include_timestamps)
-            suffix = ".txt"
-        else:
-            raise ValueError(f"Unsupported subtitle export format: {fmt!r}")
+        title = Path(current.display_name).stem if current is not None else "subtitles"
+        content, suffix = export_subtitles_variant(
+            segments,
+            fmt=fmt,
+            include_timestamps=include_timestamps,
+            title=title,
+        )
 
         if output_path is None:
             out_dir = default_export_dir(self._paths)
-            stem = Path(current.display_name).stem if current is not None else "subtitles"
-            target = out_dir / f"{stem}{suffix}"
+            target = out_dir / f"{title}{suffix}"
         else:
             target = Path(output_path)
 
@@ -2090,29 +2273,419 @@ class SubtitleStudioController:
         media_key: str,
         output_path: Path | None = None,
         *,
-        fmt: ExportFormat = "srt",
+        fmt: SubtitleExportVariant = "srt",
         include_timestamps: bool = False,
     ) -> Path:
         """Export any indexed recording's cached subtitles (works even if its source video was deleted)."""
         with self._borrow_media_store() as store:
             entry = store.get_media_file(media_key)
             segments = store.get_segments(media_key)
-        if fmt == "srt":
-            content = export_srt(segments)
-            suffix = ".srt"
-        elif fmt == "txt":
-            content = export_txt(segments, include_timestamps=include_timestamps)
-            suffix = ".txt"
-        else:
-            raise ValueError(f"Unsupported subtitle export format: {fmt!r}")
+        title = Path(entry.display_name).stem if entry is not None else "subtitles"
+        content, suffix = export_subtitles_variant(
+            segments,
+            fmt=fmt,
+            include_timestamps=include_timestamps,
+            title=title,
+        )
         if output_path is None:
             out_dir = default_export_dir(self._paths)
-            stem = Path(entry.display_name).stem if entry is not None else "subtitles"
-            target = out_dir / f"{stem}{suffix}"
+            target = out_dir / f"{title}{suffix}"
         else:
             target = Path(output_path)
         atomic_write_text(target, content)
         return target
+
+    # ------------------------------------------------------------------
+    # Bilingual AI Polish & Translation, Inline Edit & Revert
+    # ------------------------------------------------------------------
+
+    def is_media_actively_translating(self, media_key: str) -> bool:
+        """Return True iff an AI polish/translation task is currently running for `media_key`."""
+        with self._lock:
+            return bool(media_key and self._translation_state.active and self._translation_state.media_key == media_key)
+
+    def _effective_llm_config(self) -> LlmConfig:
+        cfg_llm = self._config.llm
+        if not cfg_llm.providers and self._config_manager is not None:
+            with contextlib.suppress(Exception):
+                loaded = self._config_manager.load()
+                if loaded.llm.providers:
+                    self._config.llm = loaded.llm
+                    return loaded.llm
+        return cfg_llm
+
+    def _resolve_translation_provider_and_options(
+        self,
+        options: TranslationOptions | None,
+    ) -> tuple[LlmProviderEntry | None, TranslationOptions, str]:
+        llm_cfg = self._effective_llm_config()
+        enabled_providers = [p for p in llm_cfg.providers if p.enabled]
+        if not enabled_providers:
+            return (
+                None,
+                options or TranslationOptions(),
+                "尚未配置可用的大模型（LLM）服务，请前往「设置中心 → 大模型（LLM）服务」添加提供商",
+            )
+
+        requested_pid = (
+            options.provider_id.strip()
+            if options is not None and options.provider_id.strip()
+            else llm_cfg.default_translation_provider_id.strip()
+        )
+        provider: LlmProviderEntry | None = None
+        if requested_pid:
+            for cand in enabled_providers:
+                if cand.provider_id == requested_pid:
+                    provider = cand
+                    break
+            if provider is None:
+                return (
+                    None,
+                    options or TranslationOptions(),
+                    f"未找到已启用的 LLM 提供商「{requested_pid}」，请检查「设置中心 → 大模型（LLM）服务」配置",
+                )
+        else:
+            provider = enabled_providers[0]
+
+        eff_model = options.model.strip() if options is not None and options.model.strip() else provider.model.strip()
+        if not eff_model:
+            return (
+                None,
+                options or TranslationOptions(),
+                f"LLM 提供商「{provider.display_name}」尚未指定模型名称，请在设置中填写模型 ID",
+            )
+
+        eff_src_lang = self.effective_asr_language
+        default_src_lang = eff_src_lang if eff_src_lang and eff_src_lang != "auto" else "ja"
+        if options is None:
+            resolved_opts = TranslationOptions(
+                provider_id=provider.provider_id,
+                model=eff_model,
+                mode=llm_cfg.translation_mode,
+                prompt_style=llm_cfg.prompt_style,
+                batch_size=llm_cfg.batch_size,
+                context_window=llm_cfg.context_window,
+                enable_reflection=llm_cfg.enable_reflection,
+                resume_unfinished=True,
+                target_indices=None,
+                source_language=default_src_lang,
+                target_language="zh-CN",
+            )
+        else:
+            resolved_opts = TranslationOptions(
+                provider_id=provider.provider_id,
+                model=eff_model,
+                mode=options.mode,
+                prompt_style=options.prompt_style,
+                batch_size=max(1, int(options.batch_size)),
+                context_window=max(0, int(options.context_window)),
+                enable_reflection=bool(options.enable_reflection),
+                resume_unfinished=bool(options.resume_unfinished),
+                target_indices=options.target_indices,
+                source_language=options.source_language.strip() or default_src_lang,
+                target_language=options.target_language.strip() or "zh-CN",
+            )
+        return provider, resolved_opts, ""
+
+    def _effective_glossary_entries_for_media(self, media_key: str) -> list[GlossaryEntry]:
+        with self._borrow_glossary_store() as gstore:
+            if gstore is None:
+                return []
+            root_id = self.media_root_id_for(media_key)
+            return gstore.get_effective_entries_for_media(media_key, root_id=root_id, only_enabled=True)
+
+    def _start_translation_run(
+        self,
+        *,
+        media_key: str | None,
+        options: TranslationOptions | None,
+        only_batch_indices: Sequence[int] | None = None,
+    ) -> bool:
+        target_key = media_key if media_key is not None else self.current_media_key
+        if not target_key:
+            self._emit_error("请先从左侧录播目录选择一个音视频文件")
+            return False
+
+        if self.is_media_actively_transcribing(target_key):
+            self._emit_error("该录播正在进行离线字幕识别，请等待转写完成后再执行 AI 润色与翻译")
+            return False
+
+        with self._lock:
+            if self._closed:
+                return False
+            if self._translation_state.active or (
+                self._translation_thread is not None and self._translation_thread.is_alive()
+            ):
+                self._emit_error("已有正在进行的 AI 润色与翻译任务，请等待完成或先取消当前任务")
+                return False
+
+        with self._borrow_media_store() as store:
+            existing_segments = store.get_segments(target_key)
+        if not existing_segments:
+            self._emit_error("当前录播尚未生成字幕，请先执行离线语音识别")
+            return False
+
+        provider, resolved_opts, err_msg = self._resolve_translation_provider_and_options(options)
+        if provider is None:
+            self._emit_error(err_msg)
+            return False
+
+        client = self._ensure_llm_client()
+        glossary_entries = self._effective_glossary_entries_for_media(target_key)
+        cancel_event = threading.Event()
+        batch_filter = tuple(int(i) for i in only_batch_indices) if only_batch_indices is not None else None
+
+        initial_snapshot = TranslationStateSnapshot(
+            active=True,
+            media_key=target_key,
+            mode=resolved_opts.mode,
+            completed_batches=0,
+            total_batches=0,
+            completed_segments=0,
+            total_segments=len(existing_segments),
+            failed_batch_indices=(),
+            status_text="正在启动 AI 润色与翻译...",
+        )
+
+        with self._lock:
+            if self._closed or self._translation_state.active:
+                return False
+            self._translation_cancel = cancel_event
+            self._translation_state = initial_snapshot
+            self._last_translation_options[target_key] = resolved_opts
+
+            def _on_state(snap: TranslationStateSnapshot) -> None:
+                with self._lock:
+                    self._translation_state = snap
+                    if not snap.active:
+                        self._failed_translation_batches[target_key] = snap.failed_batch_indices
+                self._emit_translation_state()
+
+            def _on_segments(updated_key: str, updated_segs: list[TranscriptSegment]) -> None:
+                is_current = False
+                with self._lock:
+                    if updated_key == self._current_media_key:
+                        self._current_segments = list(updated_segs)
+                        is_current = True
+                self._emit_segments_updated(updated_key, updated_segs)
+                if is_current:
+                    self._notify_active_playback_caption_if_current(updated_key)
+
+            def _worker() -> None:
+                final_snap: TranslationStateSnapshot | None = None
+                try:
+                    final_snap = self._translator.translate_media(
+                        media_key=target_key,
+                        provider=provider,
+                        options=resolved_opts,
+                        client=client,
+                        store_context=self._borrow_media_store,
+                        glossary_entries=glossary_entries,
+                        cancel_event=cancel_event,
+                        on_state_change=_on_state,
+                        on_segments_updated=_on_segments,
+                        only_batch_indices=batch_filter,
+                    )
+                except Exception as exc:
+                    err = f"AI 润色与翻译任务异常中止：{exc}"
+                    final_snap = TranslationStateSnapshot(
+                        active=False,
+                        media_key=target_key,
+                        mode=resolved_opts.mode,
+                        status_text=err,
+                        error_message=err,
+                    )
+                    _on_state(final_snap)
+                finally:
+                    with self._lock:
+                        if self._translation_cancel is cancel_event:
+                            self._translation_cancel = None
+                        if self._translation_thread is threading.current_thread():
+                            self._translation_thread = None
+                    self._emit_library_changed()
+                    if final_snap is not None and final_snap.error_message and not final_snap.cancelled:
+                        self._emit_error(final_snap.error_message)
+
+            worker = threading.Thread(
+                target=_worker,
+                name="wield-subtitle-translation",
+                daemon=True,
+            )
+            self._translation_thread = worker
+
+        self._emit_translation_state()
+        worker.start()
+        return True
+
+    def start_translation(
+        self,
+        media_key: str | None = None,
+        *,
+        options: TranslationOptions | None = None,
+    ) -> bool:
+        """Start background 2-stage AI Japanese polish & anime-radio Chinese translation."""
+        return self._start_translation_run(media_key=media_key, options=options)
+
+    def cancel_translation(self) -> bool:
+        """Request graceful cancellation of the currently active subtitle translation run."""
+        with self._lock:
+            cancel_event = self._translation_cancel
+            active = self._translation_state.active
+            if cancel_event is None and not active:
+                return False
+            if cancel_event is not None:
+                cancel_event.set()
+            self._translation_state = replace(
+                self._translation_state,
+                cancelled=True,
+                status_text="正在取消 AI 润色与翻译...",
+            )
+        self._emit_translation_state()
+        return True
+
+    def wait_for_translation(self, timeout_sec: float = 10.0) -> bool:
+        """Wait up to `timeout_sec` for any active background translation thread to finish."""
+        with self._lock:
+            thread = self._translation_thread
+        if thread is None or thread is threading.current_thread():
+            return True
+        thread.join(timeout=max(0.0, float(timeout_sec)))
+        return not thread.is_alive()
+
+    def _cancel_translation_if_targeted(
+        self,
+        media_keys: Collection[str],
+        *,
+        wait_timeout_sec: float = 1.5,
+    ) -> bool:
+        target_set = {k for k in media_keys if k}
+        if not target_set:
+            return False
+        with self._lock:
+            active_key = self._translation_state.media_key if self._translation_state.active else ""
+            is_targeted = bool(active_key and active_key in target_set)
+            for k in target_set:
+                self._failed_translation_batches.pop(k, None)
+                self._last_translation_options.pop(k, None)
+        if not is_targeted:
+            return False
+        self.cancel_translation()
+        self.wait_for_translation(timeout_sec=wait_timeout_sec)
+        return True
+
+    def retry_failed_translation_batches(self, media_key: str | None = None) -> bool:
+        """Re-run only the failed batch indices from the most recent translation attempt."""
+        with self._lock:
+            target_key = (
+                media_key if media_key is not None else (self._translation_state.media_key or self._current_media_key)
+            )
+            if not target_key:
+                return False
+            failed_indices = self._failed_translation_batches.get(target_key, ())
+            if not failed_indices and self._translation_state.media_key == target_key:
+                failed_indices = self._translation_state.failed_batch_indices
+            saved_opts = self._last_translation_options.get(target_key)
+        if not failed_indices:
+            return False
+
+        retry_opts = (
+            replace(saved_opts, resume_unfinished=False)
+            if saved_opts is not None
+            else TranslationOptions(resume_unfinished=False)
+        )
+        return self._start_translation_run(
+            media_key=target_key,
+            options=retry_opts,
+            only_batch_indices=failed_indices,
+        )
+
+    def retranslate_segments(
+        self,
+        segment_indices: Sequence[int],
+        *,
+        options: TranslationOptions | None = None,
+    ) -> bool:
+        """Re-polish / re-translate a specific subset of `segment_indices` on the current media."""
+        cleaned_indices = tuple(sorted({int(idx) for idx in segment_indices}))
+        if not cleaned_indices:
+            return False
+        target_key = self.current_media_key
+        if not target_key:
+            self._emit_error("请先从左侧录播目录选择一个音视频文件")
+            return False
+
+        llm_cfg = self._effective_llm_config()
+        base_opts = (
+            options
+            if options is not None
+            else TranslationOptions(
+                provider_id=llm_cfg.default_translation_provider_id,
+                mode=llm_cfg.translation_mode,
+                prompt_style=llm_cfg.prompt_style,
+                batch_size=llm_cfg.batch_size,
+                context_window=llm_cfg.context_window,
+                enable_reflection=llm_cfg.enable_reflection,
+            )
+        )
+        targeted_opts = replace(
+            base_opts,
+            target_indices=cleaned_indices,
+            resume_unfinished=False,
+        )
+        return self._start_translation_run(media_key=target_key, options=targeted_opts)
+
+    def edit_segment_text(
+        self,
+        segment_index: int,
+        *,
+        polished_text: str | None = None,
+        translated_text: str | None = None,
+    ) -> TranscriptSegment | None:
+        """Persist manual inline edits to one segment's polished/translated text and refresh UI & FTS5."""
+        target_key = self.current_media_key
+        if not target_key:
+            return None
+        with self._borrow_media_store() as store:
+            updated = store.update_single_segment_text(
+                target_key,
+                int(segment_index),
+                polished_text=polished_text,
+                translated_text=translated_text,
+            )
+            if updated is None:
+                return None
+            all_segments = store.get_segments(target_key)
+
+        with self._lock:
+            if target_key == self._current_media_key:
+                self._current_segments = list(all_segments)
+        self._emit_segments_updated(target_key, all_segments)
+        self._notify_active_playback_caption_if_current(target_key)
+        return updated
+
+    def revert_segment_to_raw(self, segment_index: int) -> TranscriptSegment | None:
+        """Revert one segment back to raw ASR text (clearing polish/translation & re-indexing FTS5)."""
+        target_key = self.current_media_key
+        if not target_key:
+            return None
+        seg_idx = int(segment_index)
+        with self._borrow_media_store() as store:
+            reverted_count = store.revert_segments_to_raw(target_key, [seg_idx])
+            if reverted_count <= 0:
+                return None
+            all_segments = store.get_segments(target_key)
+
+        reverted_seg: TranscriptSegment | None = None
+        for seg in all_segments:
+            if seg.index == seg_idx:
+                reverted_seg = seg
+                break
+        with self._lock:
+            if target_key == self._current_media_key:
+                self._current_segments = list(all_segments)
+        self._emit_segments_updated(target_key, all_segments)
+        self._notify_active_playback_caption_if_current(target_key)
+        return reverted_seg
 
     # ------------------------------------------------------------------
     # Subtitle Cache Inspection, Orphan Cleanup & Database Compaction
@@ -2154,6 +2727,7 @@ class SubtitleStudioController:
         """
         if self.is_media_actively_transcribing(media_key):
             return 0
+        self._cancel_translation_if_targeted((media_key,))
         with self._borrow_media_store() as store:
             deleted = store.clear_transcript(media_key)
             refreshed = store.get_media_file(media_key)
@@ -2178,6 +2752,7 @@ class SubtitleStudioController:
         target_set = {k for k in media_keys if k and k != active_key}
         if not target_set:
             return 0
+        self._cancel_translation_if_targeted(target_set)
         queue_changed = False
         with self._lock:
             before_q = len(self._asr_queue)
@@ -2319,6 +2894,9 @@ class SubtitleStudioController:
                         status_text=next_status,
                     )
                     queue_changed = True
+
+        if non_active_set := {k for k in dedup_keys if k not in active_asr_keys}:
+            self._cancel_translation_if_targeted(non_active_set)
 
         effective_trash: Callable[[Path], TrashResult] = (
             trash_handler if trash_handler is not None else move_path_to_trash
@@ -2929,8 +3507,20 @@ class SubtitleStudioController:
             if _is_job_aborted_locked():
                 return None
 
+        self._cancel_translation_if_targeted((target_key,))
+        eff_language = (
+            language.strip().lower() if language is not None and language.strip() else self.effective_asr_language
+        )
+
         with self._borrow_media_store() as store:
             store.begin_transcription(target_key, eff_engine, eff_model_id)
+            with contextlib.suppress(RuntimeError, KeyError):
+                store.set_media_translation_status(
+                    target_key,
+                    "none",
+                    model="",
+                    source_language=eff_language or "zh",
+                )
             refreshed_entry = store.get_media_file(target_key)
 
         aborted_before_submit = False
@@ -2982,9 +3572,6 @@ class SubtitleStudioController:
                 cb(reloaded_current[0], reloaded_current[1], [])
 
         client = self._ensure_gateway_client()
-        eff_language = (
-            language.strip().lower() if language is not None and language.strip() else self.effective_asr_language
-        )
         eff_prompt = (
             normalize_session_asr_prompt(prompt) if prompt is not None else self.effective_asr_prompt_for(target_key)
         )
@@ -3514,6 +4101,16 @@ class SubtitleStudioController:
         self._closed = True
         with self._lock:
             self._clear_seek_guard_locked()
+            trans_cancel = self._translation_cancel
+        if trans_cancel is not None:
+            trans_cancel.set()
+        self.wait_for_translation(timeout_sec=1.5)
+        with self._lock:
+            llm_client = self._llm_client
+            close_llm = llm_client is not None and not self._injected_llm_client
+        if close_llm and llm_client is not None:
+            with contextlib.suppress(Exception):
+                llm_client.close()
         self._sse_stop.set()
         if self._gateway_client is not None and not self._injected_gateway:
             with contextlib.suppress(Exception):
@@ -3537,7 +4134,11 @@ __all__ = [
     "DependencyReadiness",
     "ExportFormat",
     "HttpAsrGatewayClient",
+    "HttpLlmGatewayClient",
+    "LlmGatewayClient",
+    "LlmGatewayError",
     "MAX_ASR_PROMPT_CHARS",
+    "OfflinePrivacyLockError",
     "PROMPT_CAPABLE_ASR_ENGINES",
     "QUICK_ASR_LANGUAGE_OPTIONS",
     "SEEK_GUARD_TOLERANCE_MS",
@@ -3545,7 +4146,13 @@ __all__ = [
     "SPEED_PRESETS",
     "SourceFileDeleteItemResult",
     "SourceFileDeleteSummary",
+    "SubtitleDisplayMode",
+    "SubtitleExportVariant",
     "SubtitleStudioController",
+    "SubtitleTranslationMode",
+    "SubtitleTranslator",
+    "TranslationOptions",
+    "TranslationStateSnapshot",
     "asr_engine_display_name",
     "default_export_dir",
     "describe_active_asr_model",
