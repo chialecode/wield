@@ -6,6 +6,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import threading
@@ -26,11 +27,14 @@ from wield.sdk.gateway_types import (
     LaunchOrigin,
 )
 from wield.sdk.llm_types import (
+    DEFAULT_LLM_PROVIDER_TIMEOUT_SEC,
     AddrInfoResolver,
+    LlmProviderKind,
     is_loopback_host,
     is_private_lan_ip,
     should_bypass_proxy,
     strip_url_sensitive_parts,
+    validate_llm_base_url,
 )
 
 GATEWAY_VERSION = "0.1.0.dev0"
@@ -47,6 +51,32 @@ class GatewayNetworkSettings:
     proxy_mode: GatewayProxyMode = "system"
     proxy_url: str = ""
     no_proxy: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayApiSettings:
+    """Exposed loopback OpenAI-compatible API settings lazily read from `[gateway]` in `config.toml`."""
+
+    expose_openai_api: bool = True
+    require_api_key: bool = True
+    default_provider_id: str = ""
+    default_model: str = ""
+    exposed_provider_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayLlmProvider:
+    """Configured cloud or loopback LLM provider profile lazily read from `[[llm.providers]]`."""
+
+    provider_id: str
+    display_name: str = ""
+    kind: LlmProviderKind = "openai_compat"
+    base_url: str = ""
+    model: str = ""
+    secret_id: str = ""
+    enabled: bool = True
+    timeout_sec: float = DEFAULT_LLM_PROVIDER_TIMEOUT_SEC
+    temperature: float = 0.2
 
 
 class GatewayConfig(BaseModel):
@@ -87,6 +117,11 @@ class RuntimeConfigOverrides:
     privacy_lock: bool | None = None
     custom_asr_targets: Mapping[str, str] = field(default_factory=dict)
     network: GatewayNetworkSettings = field(default_factory=GatewayNetworkSettings)
+    gateway_api: GatewayApiSettings = field(default_factory=GatewayApiSettings)
+    llm_providers: tuple[GatewayLlmProvider, ...] = ()
+    llm_default_chat_provider_id: str = ""
+    llm_default_chat_model: str = ""
+    llm_default_translation_provider_id: str = ""
 
 
 def _validate_gateway_proxy_url(raw: str) -> str:
@@ -277,6 +312,119 @@ def read_runtime_config_overrides(config_file: Path | None) -> RuntimeConfigOver
         if isinstance(raw_no_proxy, str):
             no_proxy = raw_no_proxy.strip()
 
+    expose_openai_api = True
+    require_api_key = True
+    gw_default_provider_id = ""
+    gw_default_model = ""
+    exposed_provider_ids: list[str] = []
+    raw_gateway = parsed.get("gateway")
+    if isinstance(raw_gateway, dict):
+        raw_expose = raw_gateway.get("expose_openai_api")
+        if isinstance(raw_expose, bool):
+            expose_openai_api = raw_expose
+        raw_require_key = raw_gateway.get("require_api_key")
+        if isinstance(raw_require_key, bool):
+            require_api_key = raw_require_key
+        raw_gw_pid = raw_gateway.get("default_provider_id")
+        if isinstance(raw_gw_pid, str):
+            gw_default_provider_id = raw_gw_pid.strip()
+        raw_gw_model = raw_gateway.get("default_model")
+        if isinstance(raw_gw_model, str):
+            gw_default_model = raw_gw_model.strip()
+        raw_exposed = raw_gateway.get("exposed_provider_ids")
+        if isinstance(raw_exposed, list):
+            seen_exposed: set[str] = set()
+            for item in raw_exposed:
+                if isinstance(item, str):
+                    cleaned_item = item.strip()
+                    if cleaned_item and cleaned_item not in seen_exposed:
+                        seen_exposed.add(cleaned_item)
+                        exposed_provider_ids.append(cleaned_item)
+
+    llm_providers: list[GatewayLlmProvider] = []
+    llm_default_chat_provider_id = ""
+    llm_default_chat_model = ""
+    llm_default_translation_provider_id = ""
+    raw_llm = parsed.get("llm")
+    if isinstance(raw_llm, dict):
+        raw_chat_pid = raw_llm.get("default_chat_provider_id")
+        if isinstance(raw_chat_pid, str):
+            llm_default_chat_provider_id = raw_chat_pid.strip()
+        raw_chat_model = raw_llm.get("default_chat_model")
+        if isinstance(raw_chat_model, str):
+            llm_default_chat_model = raw_chat_model.strip()
+        raw_trans_pid = raw_llm.get("default_translation_provider_id")
+        if isinstance(raw_trans_pid, str):
+            llm_default_translation_provider_id = raw_trans_pid.strip()
+        raw_providers = raw_llm.get("providers")
+        if isinstance(raw_providers, list):
+            seen_provider_ids: set[str] = set()
+            for entry in raw_providers:
+                if not isinstance(entry, dict):
+                    continue
+                raw_pid = entry.get("provider_id")
+                if not isinstance(raw_pid, str):
+                    continue
+                pid = raw_pid.strip()
+                if (
+                    not pid
+                    or pid in seen_provider_ids
+                    or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in pid)
+                ):
+                    continue
+                raw_base = entry.get("base_url")
+                if not isinstance(raw_base, str):
+                    continue
+                try:
+                    valid_base = validate_llm_base_url(raw_base)
+                except ValueError:
+                    continue
+                raw_display = entry.get("display_name")
+                display_name = raw_display.strip() if isinstance(raw_display, str) and raw_display.strip() else pid
+                raw_kind = entry.get("kind")
+                kind: LlmProviderKind
+                if raw_kind == "ollama":
+                    kind = "ollama"
+                elif raw_kind == "lm_studio":
+                    kind = "lm_studio"
+                else:
+                    kind = "openai_compat"
+                raw_model = entry.get("model")
+                model_name = raw_model.strip() if isinstance(raw_model, str) else ""
+                raw_secret_id = entry.get("secret_id")
+                secret_id = raw_secret_id.strip() if isinstance(raw_secret_id, str) else ""
+                raw_enabled = entry.get("enabled")
+                enabled = raw_enabled if isinstance(raw_enabled, bool) else True
+
+                timeout_sec = DEFAULT_LLM_PROVIDER_TIMEOUT_SEC
+                raw_timeout = entry.get("timeout_sec")
+                if isinstance(raw_timeout, int | float) and not isinstance(raw_timeout, bool):
+                    val = float(raw_timeout)
+                    if math.isfinite(val):
+                        timeout_sec = max(1.0, min(600.0, val))
+
+                temperature = 0.2
+                raw_temp = entry.get("temperature")
+                if isinstance(raw_temp, int | float) and not isinstance(raw_temp, bool):
+                    val = float(raw_temp)
+                    if math.isfinite(val):
+                        temperature = max(0.0, min(2.0, val))
+
+                seen_provider_ids.add(pid)
+                llm_providers.append(
+                    GatewayLlmProvider(
+                        provider_id=pid,
+                        display_name=display_name,
+                        kind=kind,
+                        base_url=valid_base,
+                        model=model_name,
+                        secret_id=secret_id,
+                        enabled=enabled,
+                        timeout_sec=timeout_sec,
+                        temperature=temperature,
+                    )
+                )
+
     return RuntimeConfigOverrides(
         models_dir=models_dir,
         ffmpeg_path=ffmpeg_path,
@@ -289,6 +437,17 @@ def read_runtime_config_overrides(config_file: Path | None) -> RuntimeConfigOver
             proxy_url=proxy_url,
             no_proxy=no_proxy,
         ),
+        gateway_api=GatewayApiSettings(
+            expose_openai_api=expose_openai_api,
+            require_api_key=require_api_key,
+            default_provider_id=gw_default_provider_id,
+            default_model=gw_default_model,
+            exposed_provider_ids=tuple(exposed_provider_ids),
+        ),
+        llm_providers=tuple(llm_providers),
+        llm_default_chat_provider_id=llm_default_chat_provider_id,
+        llm_default_chat_model=llm_default_chat_model,
+        llm_default_translation_provider_id=llm_default_translation_provider_id,
     )
 
 

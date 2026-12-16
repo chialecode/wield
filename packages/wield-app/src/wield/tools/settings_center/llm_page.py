@@ -17,6 +17,7 @@ import contextlib
 from dataclasses import dataclass
 import json
 import os
+from pathlib import Path
 import threading
 import time
 from urllib.parse import urlsplit
@@ -44,12 +45,15 @@ from PySide6.QtWidgets import (
 import shiboken6
 
 from wield.core.config import (
+    GatewayApiConfig,
     LlmConfig,
     LlmPromptStyle,
     LlmProviderEntry,
     LlmProviderKind,
     SubtitleTranslationMode,
     WieldConfig,
+    config_path_for,
+    update_config,
 )
 from wield.core.paths import WieldPaths
 from wield.core.vault import SecretVault, create_default_vault
@@ -66,6 +70,7 @@ from wield.sdk.llm_types import (
 )
 from wield.sdk.vault_types import (
     BANGUMI_TOKEN_SECRET_ID,
+    GATEWAY_API_KEY_SECRET_ID,
     SecretEntryMeta,
     VaultCorruptedError,
     VaultError,
@@ -82,6 +87,7 @@ from wield.tools.settings_center import (
     make_llm_secret_id,
     validate_llm_base_url_input,
 )
+from wield.tools.settings_center.gateway_api_section import ClipboardWriter, GatewayApiSectionWidget
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
 from wield.ui_kit.widgets import repolish_widget
@@ -425,6 +431,7 @@ class LlmSettingsPage(QWidget):
         gateway_base_url_getter: Callable[[], str] | None = None,
         llm_test_handler: LlmTestHandler | None = None,
         confirm_vault_reset_handler: VaultResetConfirmer | None = None,
+        clipboard_writer: ClipboardWriter | None = None,
         privacy_lock: bool = False,
         parent: QWidget | None = None,
     ) -> None:
@@ -439,6 +446,7 @@ class LlmSettingsPage(QWidget):
         self._override_gateway_url: str = ""
         self._llm_test_handler = llm_test_handler
         self._confirm_vault_reset_handler = confirm_vault_reset_handler
+        self._clipboard_writer = clipboard_writer
         self._privacy_lock: bool = bool(privacy_lock)
 
         self._providers: list[_DraftProvider] = []
@@ -450,6 +458,14 @@ class LlmSettingsPage(QWidget):
         self._test_req_id: int = 0
         self._test_busy: bool = False
         self._preset_buttons: dict[str, QPushButton] = {}
+        # Preserve chat workbench `[llm]` fields untouched by this settings form.
+        self._loaded_chat_provider_id: str = ""
+        self._loaded_chat_model: str = ""
+        self._loaded_llm_model_id: str = ""
+        self._loaded_chat_system_prompt: str = ""
+        self._loaded_chat_temperature: float = 0.7
+        self._loaded_chat_max_tokens: int = 0
+        self._loaded_chat_context_turns: int = 20
 
         self._llm_test_finished.connect(self._on_llm_test_finished)
         self._build_ui()
@@ -592,6 +608,14 @@ class LlmSettingsPage(QWidget):
     @property
     def clear_bangumi_token_button(self) -> QPushButton:
         return self._clear_bangumi_btn
+
+    @property
+    def gateway_api_section(self) -> GatewayApiSectionWidget:
+        return self._gateway_api_section
+
+    def set_clipboard_writer(self, writer: ClipboardWriter | None) -> None:
+        self._clipboard_writer = writer
+        self._gateway_api_section.set_clipboard_writer(writer)
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -1038,6 +1062,22 @@ class LlmSettingsPage(QWidget):
 
         root.addWidget(self._divider(self))
 
+        # 5b. Exposed Local OpenAI-Compatible API (`/v1/*` on 127.0.0.1)
+        self._gateway_api_section = GatewayApiSectionWidget(
+            theme=self._theme,
+            vault=self._vault,
+            gateway_base_url=self._resolve_gateway_base_url(),
+            clipboard_writer=self._clipboard_writer,
+            parent=self,
+        )
+        self._gateway_api_section.draft_changed.connect(self.draft_changed.emit)
+        self._gateway_api_section.vault_changed.connect(self._on_gateway_api_vault_changed)
+        self._gateway_api_section.vault_error.connect(self._on_gateway_api_vault_error)
+        self._gateway_api_section.status_feedback.connect(self.status_feedback.emit)
+        root.addWidget(self._gateway_api_section)
+
+        root.addWidget(self._divider(self))
+
         # 6. Optional Bangumi Personal Access Token (stored in vault.enc under BANGUMI_TOKEN_SECRET_ID)
         bgm_section = QVBoxLayout()
         bgm_section.setContentsMargins(0, 0, 0, 0)
@@ -1107,12 +1147,14 @@ class LlmSettingsPage(QWidget):
 
     def _on_theme_changed(self, _resolved: str) -> None:
         self._apply_theme_qss()
+        self._gateway_api_section.apply_theme()
 
     def set_privacy_lock(self, enabled: bool) -> None:
         self._privacy_lock = bool(enabled)
 
     def set_gateway_base_url(self, base_url: str) -> None:
         self._override_gateway_url = base_url.strip().rstrip("/")
+        self._gateway_api_section.set_gateway_base_url(self._resolve_gateway_base_url())
 
     def _resolve_gateway_base_url(self) -> str:
         if self._override_gateway_url:
@@ -1127,6 +1169,19 @@ class LlmSettingsPage(QWidget):
     # Vault State & Explicit Recovery
     # ------------------------------------------------------------------
 
+    def _on_gateway_api_vault_changed(self) -> None:
+        self.refresh_vault_state()
+        self.vault_changed.emit()
+
+    def _on_gateway_api_vault_error(self, exc: object) -> None:
+        if isinstance(exc, BaseException):
+            self._show_vault_error(exc)
+
+    def _gateway_provider_tuples(self) -> list[tuple[str, str, bool]]:
+        return [
+            (draft.provider_id, draft.display_name, _is_draft_loopback(draft.base_url)) for draft in self._providers
+        ]
+
     def refresh_vault_state(self) -> bool:
         """Read masked secret metadata from `SecretVault` without touching plaintext secrets."""
         try:
@@ -1136,6 +1191,7 @@ class LlmSettingsPage(QWidget):
             self._show_vault_error(exc)
             self._refresh_api_key_ui()
             self._refresh_bangumi_token_ui()
+            self._gateway_api_section.refresh_key_metadata(None)
             self._rebuild_provider_list_labels()
             return False
 
@@ -1143,6 +1199,7 @@ class LlmSettingsPage(QWidget):
         self._clear_vault_error()
         self._refresh_api_key_ui()
         self._refresh_bangumi_token_ui()
+        self._gateway_api_section.refresh_key_metadata(self._secret_meta_by_id.get(GATEWAY_API_KEY_SECRET_ID))
         self._rebuild_provider_list_labels()
         return True
 
@@ -1212,6 +1269,13 @@ class LlmSettingsPage(QWidget):
         self._pending_deleted_secret_ids.clear()
         self._privacy_lock = bool(config.privacy_lock)
         llm_cfg = config.llm
+        self._loaded_chat_provider_id = llm_cfg.default_chat_provider_id
+        self._loaded_chat_model = llm_cfg.default_chat_model
+        self._loaded_llm_model_id = llm_cfg.default_llm_model_id
+        self._loaded_chat_system_prompt = llm_cfg.chat_system_prompt
+        self._loaded_chat_temperature = float(llm_cfg.chat_temperature)
+        self._loaded_chat_max_tokens = int(llm_cfg.chat_max_tokens)
+        self._loaded_chat_context_turns = int(llm_cfg.chat_context_turns)
         self._providers = [_DraftProvider.from_entry(entry) for entry in llm_cfg.providers]
 
         if self._selected_provider_id and any(p.provider_id == self._selected_provider_id for p in self._providers):
@@ -1251,6 +1315,12 @@ class LlmSettingsPage(QWidget):
         self._reflection_check.blockSignals(True)
         self._reflection_check.setChecked(bool(llm_cfg.enable_reflection))
         self._reflection_check.blockSignals(False)
+
+        self._gateway_api_section.load_from_config(
+            config.gateway,
+            providers=self._gateway_provider_tuples(),
+            gateway_base_url=self._resolve_gateway_base_url(),
+        )
 
     def validate_and_build_config(self) -> tuple[LlmConfig | None, str | None]:
         """Validate all draft provider profiles and translation defaults without mutating disk."""
@@ -1308,6 +1378,13 @@ class LlmSettingsPage(QWidget):
         try:
             cfg = LlmConfig(
                 default_translation_provider_id=default_pid,
+                default_chat_provider_id=self._loaded_chat_provider_id,
+                default_chat_model=self._loaded_chat_model,
+                default_llm_model_id=self._loaded_llm_model_id,
+                chat_system_prompt=self._loaded_chat_system_prompt,
+                chat_temperature=self._loaded_chat_temperature,
+                chat_max_tokens=self._loaded_chat_max_tokens,
+                chat_context_turns=self._loaded_chat_context_turns,
                 batch_size=int(self._batch_size_spin.value()),
                 context_window=int(self._context_window_spin.value()),
                 translation_mode=trans_mode,
@@ -1318,6 +1395,32 @@ class LlmSettingsPage(QWidget):
         except ValueError as exc:
             return None, f"LLM 默认配置校验失败：{redact_secrets_in_text(str(exc))}"
         return cfg, None
+
+    def validate_and_build_gateway_config(
+        self,
+        *,
+        valid_provider_ids: set[str] | None = None,
+    ) -> GatewayApiConfig:
+        """Build validated `[gateway]` settings from the exposed loopback API section."""
+        ids = valid_provider_ids if valid_provider_ids is not None else {p.provider_id.strip() for p in self._providers}
+        return self._gateway_api_section.build_gateway_config(valid_provider_ids=ids)
+
+    def save_gateway_config(
+        self,
+        *,
+        config_path: Path | None = None,
+        valid_provider_ids: set[str] | None = None,
+    ) -> GatewayApiConfig:
+        """Atomically persist `[gateway]` settings into `config.toml` (zero secrets written)."""
+        gateway_cfg = self.validate_and_build_gateway_config(valid_provider_ids=valid_provider_ids)
+        target_path = config_path if config_path is not None else config_path_for(self._paths)
+
+        def _apply_gateway(cfg: WieldConfig) -> WieldConfig:
+            cfg.gateway = GatewayApiConfig.model_validate(gateway_cfg.model_dump(mode="python"))
+            return cfg
+
+        updated = update_config(target_path, _apply_gateway)
+        return updated.gateway
 
     def commit_pending_secrets(self, llm_config: LlmConfig) -> LlmConfig:
         """Persist any unsaved draft API key / Bangumi token to `SecretVault` and update `secret_id`."""
@@ -1370,6 +1473,10 @@ class LlmSettingsPage(QWidget):
             self.refresh_vault_state()
             self.vault_changed.emit()
 
+        # Persist `[gateway]` exposed API toggles & default provider before SettingsCenterPanel writes `[llm]`.
+        valid_ids = {entry.provider_id for entry in updated_cfg.providers}
+        self.save_gateway_config(valid_provider_ids=valid_ids)
+
         return updated_cfg
 
     # ------------------------------------------------------------------
@@ -1396,6 +1503,7 @@ class LlmSettingsPage(QWidget):
         self._rebuild_provider_list(select_id=draft.provider_id)
         prev_default = str(self._default_provider_combo.currentData() or "")
         self._rebuild_default_provider_combo(selected_id=prev_default or draft.provider_id)
+        self._gateway_api_section.set_provider_options(self._gateway_provider_tuples())
         self._set_test_result("", tone="idle")
         self.draft_changed.emit()
         return entry
@@ -1419,6 +1527,7 @@ class LlmSettingsPage(QWidget):
         if prev_default == removed_id:
             prev_default = ""
         self._rebuild_default_provider_combo(selected_id=prev_default)
+        self._gateway_api_section.set_provider_options(self._gateway_provider_tuples())
         self._set_test_result("", tone="idle")
         self.draft_changed.emit()
         return True
@@ -1579,6 +1688,7 @@ class LlmSettingsPage(QWidget):
         self._rebuild_provider_list_labels()
         cur_default = str(self._default_provider_combo.currentData() or "")
         self._rebuild_default_provider_combo(selected_id=cur_default)
+        self._gateway_api_section.set_provider_options(self._gateway_provider_tuples())
         self.draft_changed.emit()
 
     # ------------------------------------------------------------------

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+import json
 import os
 from pathlib import Path
 
@@ -30,12 +31,14 @@ from wield.gateway.config import (
     GatewayConfig,
     OfflinePrivacyBlockedError,
     PrivacyLockController,
+    RuntimeConfigOverrides,
     create_guarded_async_client,
     read_runtime_config_overrides,
 )
 from wield.gateway.env_manager import ComponentEnvManager
 from wield.gateway.events_sse import GatewayEventBus, format_sse_comment, format_sse_event
 from wield.gateway.llm_service import LlmGatewayService, LlmServiceError
+from wield.gateway.openai_compat import create_openai_compat_router
 from wield.gateway.telemetry import HardwareTelemetryProvider, TelemetryBackend, utc_now_iso
 from wield.gateway.vault import VaultSecretReader
 from wield.gateway.vram_arbitrator import PerSlotJobManager, VramArbitrator
@@ -50,6 +53,9 @@ from wield.sdk.gateway_types import (
     GATEWAY_EVENTS_PATH,
     GATEWAY_HEALTH_PATH,
     GATEWAY_LLM_CHAT_PATH,
+    GATEWAY_LLM_CHAT_STREAM_PATH,
+    GATEWAY_LLM_EMBEDDINGS_PATH,
+    GATEWAY_LLM_MODELS_PATH,
     GATEWAY_LLM_TEST_PATH,
     GATEWAY_PRIVACY_LOCK_PATH,
     GATEWAY_VRAM_PANIC_FREE_PATH,
@@ -63,6 +69,8 @@ from wield.sdk.llm_types import (
     LlmChatMessage,
     LlmChatRequest,
     LlmChatRole,
+    LlmEmbeddingRequest,
+    LlmModelsRequest,
     LlmProviderKind,
     LlmTestRequest,
     validate_llm_base_url,
@@ -177,6 +185,44 @@ class LlmTestHttpRequest(BaseModel):
         return validate_llm_base_url(value)
 
 
+class LlmModelsHttpRequest(BaseModel):
+    """HTTP request schema for `POST /internal/llm/models`."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    provider_id: str = ""
+    kind: LlmProviderKind = "openai_compat"
+    base_url: str = Field(min_length=1)
+    secret_id: str = ""
+    api_key_override: str = ""
+    timeout_sec: float = Field(default=DEFAULT_LLM_TEST_TIMEOUT_SEC, ge=1.0, le=120.0)
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, value: str) -> str:
+        return validate_llm_base_url(value)
+
+
+class LlmEmbeddingHttpRequest(BaseModel):
+    """HTTP request schema for `POST /internal/llm/embeddings` (strictly forbids plaintext API keys)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    provider_id: str = ""
+    kind: LlmProviderKind = "openai_compat"
+    base_url: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    inputs: list[str] = Field(min_length=1)
+    secret_id: str = ""
+    dimensions: int | None = Field(default=None, ge=1)
+    timeout_sec: float = Field(default=DEFAULT_LLM_PROVIDER_TIMEOUT_SEC, ge=1.0, le=600.0)
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, value: str) -> str:
+        return validate_llm_base_url(value)
+
+
 def _parse_last_event_id(header_val: str | None, query_val: int | None) -> int | None:
     if query_val is not None:
         return query_val
@@ -215,6 +261,7 @@ def create_gateway_app(
     vault_reader: VaultSecretReader | None = None,
     llm_service: LlmGatewayService | None = None,
     guarded_transport: httpx.AsyncBaseTransport | None = None,
+    runtime_overrides_getter: Callable[[], RuntimeConfigOverrides] | None = None,
     on_shutdown_requested: Callable[[], None] | None = None,
 ) -> FastAPI:
     """Create the headless L1 gateway FastAPI application without binding a socket."""
@@ -260,9 +307,14 @@ def create_gateway_app(
         )
     )
     asr_service = AsrService(event_bus=bus, worker_runner=runner)
+    resolved_overrides_getter: Callable[[], RuntimeConfigOverrides] = (
+        runtime_overrides_getter
+        if runtime_overrides_getter is not None
+        else (lambda: read_runtime_config_overrides(effective_config.config_file))
+    )
     network_getter = (
-        (lambda: read_runtime_config_overrides(effective_config.config_file).network)
-        if effective_config.config_file is not None
+        (lambda: resolved_overrides_getter().network)
+        if (runtime_overrides_getter is not None or effective_config.config_file is not None)
         else None
     )
     guarded_client = create_guarded_async_client(
@@ -505,6 +557,69 @@ def create_gateway_app(
         response = await resolved_llm_service.chat(req)
         return response.to_dict()
 
+    @app.post(GATEWAY_LLM_CHAT_STREAM_PATH)
+    async def llm_chat_stream(request: Request, body: LlmChatHttpRequest) -> StreamingResponse:
+        req = LlmChatRequest(
+            base_url=body.base_url,
+            model=body.model,
+            messages=tuple(LlmChatMessage(role=m.role, content=m.content) for m in body.messages),
+            provider_id=body.provider_id,
+            kind=body.kind,
+            secret_id=body.secret_id,
+            temperature=body.temperature,
+            max_tokens=body.max_tokens,
+            timeout_sec=body.timeout_sec,
+            response_format_json=body.response_format_json,
+        )
+        opened = await resolved_llm_service.open_chat_stream(req)
+
+        async def _delta_stream() -> AsyncIterator[str]:
+            try:
+                async for delta in opened.iter_deltas():
+                    if await request.is_disconnected():
+                        break
+                    yield f"data: {json.dumps(delta.to_dict(), ensure_ascii=False)}\n\n"
+            finally:
+                await opened.aclose()
+
+        return StreamingResponse(
+            _delta_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.post(GATEWAY_LLM_MODELS_PATH)
+    async def llm_models(body: LlmModelsHttpRequest) -> dict[str, object]:
+        req = LlmModelsRequest(
+            base_url=body.base_url,
+            kind=body.kind,
+            provider_id=body.provider_id,
+            secret_id=body.secret_id,
+            api_key_override=body.api_key_override,
+            timeout_sec=body.timeout_sec,
+        )
+        response = await resolved_llm_service.list_models(req)
+        return response.to_dict()
+
+    @app.post(GATEWAY_LLM_EMBEDDINGS_PATH)
+    async def llm_embeddings(body: LlmEmbeddingHttpRequest) -> dict[str, object]:
+        req = LlmEmbeddingRequest(
+            base_url=body.base_url,
+            model=body.model,
+            inputs=tuple(body.inputs),
+            provider_id=body.provider_id,
+            kind=body.kind,
+            secret_id=body.secret_id,
+            dimensions=body.dimensions,
+            timeout_sec=body.timeout_sec,
+        )
+        response = await resolved_llm_service.embeddings(req)
+        return response.to_dict()
+
     @app.post(GATEWAY_LLM_TEST_PATH)
     async def llm_test(body: LlmTestHttpRequest) -> dict[str, object]:
         req = LlmTestRequest(
@@ -518,6 +633,16 @@ def create_gateway_app(
         )
         response = await resolved_llm_service.test_connection(req)
         return response.to_dict()
+
+    app.include_router(
+        create_openai_compat_router(
+            llm_service=resolved_llm_service,
+            vault_reader=resolved_vault_reader,
+            privacy_lock_getter=privacy_lock.is_enabled,
+            overrides_getter=resolved_overrides_getter,
+            allowed_lan_ips=effective_config.allowed_lan_ips,
+        )
+    )
 
     @app.post("/internal/shutdown")
     async def request_shutdown(body: ShutdownRequest | None = None) -> dict[str, object]:
