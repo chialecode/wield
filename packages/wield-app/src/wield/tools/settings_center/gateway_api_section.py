@@ -17,8 +17,8 @@ from collections.abc import Callable, Sequence
 import os
 import secrets
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QHideEvent, QPainter, QPainterPath, QPaintEvent, QPen
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QGuiApplication, QHideEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -45,7 +45,16 @@ from wield.sdk.vault_types import (
 )
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
-from wield.ui_kit.widgets import repolish_widget
+from wield.ui_kit.widgets import (
+    ButtonSize,
+    ButtonVariant,
+    WieldCheckBox,
+    WieldComboBox,
+    WieldInfoTip,
+    apply_button_variant,
+    make_info_tip_button,
+    repolish_widget,
+)
 
 ClipboardWriter = Callable[[str], None]
 _GATEWAY_KEY_RANDOM_BYTES = 32
@@ -95,93 +104,73 @@ def _format_v1_base_url(gateway_base_url: str) -> str:
 def _make_section_btn(
     text: str,
     *,
-    object_name: str,
+    variant: ButtonVariant = "secondary",
+    size: ButtonSize = "md",
     accessible_name: str,
     tooltip: str,
     parent: QWidget,
 ) -> QPushButton:
     btn = QPushButton(text, parent)
-    btn.setObjectName(object_name)
-    btn.setMinimumSize(32, 34)
     btn.setCursor(Qt.CursorShape.PointingHandCursor)
     btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
     btn.setAccessibleName(accessible_name)
     btn.setAccessibleDescription(tooltip)
     btn.setToolTip(tooltip)
+    apply_button_variant(btn, variant, size=size)
+    btn.setMinimumSize(32, 34 if size == "md" else 32)
     return btn
 
 
-class _GatewayCheckBox(QCheckBox):
-    """Token-driven rounded checkbox matching `SettingsCenterPanel` with zero hardcoded colors."""
-
-    def __init__(self, text: str, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
-        super().__init__(text, parent)
-        self._theme = theme
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        super().paintEvent(event)
-        t = self._theme.tokens
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        size = 18.0
-        y = (float(self.height()) - size) / 2.0
-        box = QRectF(1.0, y, size, size)
-        if self.isChecked():
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(t.accent_primary))
-            painter.drawRoundedRect(box, 5.0, 5.0)
-            check_pen = QPen(QColor(t.accent_text), 2.0)
-            check_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            check_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(check_pen)
-            check = QPainterPath(QPointF(box.left() + 4.5, box.top() + 9.2))
-            check.lineTo(QPointF(box.left() + 7.8, box.top() + 12.6))
-            check.lineTo(QPointF(box.left() + 13.8, box.top() + 5.8))
-            painter.drawPath(check)
-        else:
-            border_color = QColor(t.text_muted if self.isEnabled() else t.border_hairline)
-            painter.setPen(QPen(border_color, 1.5))
-            painter.setBrush(QColor(t.surface_elevated if self._theme.is_dark else t.surface_canvas))
-            painter.drawRoundedRect(box.adjusted(0.75, 0.75, -0.75, -0.75), 4.5, 4.5)
-        painter.end()
-
-
-class _GatewayComboBox(QComboBox):
-    """Borderless `QComboBox` painting a theme-tinted chevron."""
-
-    def __init__(self, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._theme = theme
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pen = QPen(QColor(self._theme.tokens.text_secondary), 1.5)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        cx = float(self.width() - 15)
-        cy = float(self.height()) / 2.0
-        path = QPainterPath(QPointF(cx - 4.0, cy - 2.0))
-        path.lineTo(QPointF(cx, cy + 2.2))
-        path.lineTo(QPointF(cx + 4.0, cy - 2.0))
-        painter.drawPath(path)
-        painter.end()
+def _make_info_tip(
+    tooltip: str,
+    *,
+    theme: WieldTheme,
+    accessible_name: str = "说明",
+    parent: QWidget | None = None,
+) -> WieldInfoTip:
+    tip = make_info_tip_button(tooltip, theme=theme, accessible_name=accessible_name, parent=parent)
+    tip.setFixedSize(32, 32)
+    tip.setIconSize(QSize(14, 14))
+    return tip
 
 
 def _compile_gateway_section_qss(theme: WieldTheme) -> str:
     t = theme.tokens
+    hc_border = f"1px solid {t.border_strong}" if theme.high_contrast else "none"
+    card_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_hairline}"
     return f"""
 QFrame#SettingsGatewayApiSection {{
-    background-color: {t.surface_subtle};
-    border: 1px solid {t.border_hairline};
+    background-color: {t.surface_card};
+    border: {card_border};
+    border-radius: 12px;
+}}
+QLabel#SettingsGatewayLoopbackPill {{
+    font-size: 11px;
+    font-weight: 600;
+    color: {t.text_secondary};
+    background-color: {t.surface_input};
+    border: {hc_border};
     border-radius: 10px;
+    padding: 3px 10px;
+}}
+QLabel#SettingsKeyStatusBadge {{
+    font-family: {MONO_FONT_FAMILY};
+    font-size: 11px;
+    font-weight: 600;
+    color: {t.text_secondary};
+    background-color: {t.surface_subtle};
+    border: none;
+    border-radius: 10px;
+    padding: 3px 10px;
+}}
+QLabel#SettingsKeyStatusBadge[configured="true"] {{
+    color: {t.status_ok};
+    background-color: {t.status_ok_bg};
 }}
 QFrame#SettingsGatewayNewKeyBanner {{
-    background-color: {t.surface_elevated};
-    border: 1px solid {t.accent_primary};
-    border-radius: 8px;
+    background-color: {t.accent_soft};
+    border: {hc_border};
+    border-radius: 10px;
 }}
 QLabel#SettingsGatewayNewKeyHint {{
     font-size: 12px;
@@ -190,20 +179,20 @@ QLabel#SettingsGatewayNewKeyHint {{
     background: transparent;
 }}
 QLineEdit#SettingsGatewayReadonly {{
-    background-color: {t.surface_elevated};
-    color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
+    background-color: {t.surface_subtle};
+    color: {t.text_secondary};
+    border: {hc_border};
     border-radius: 8px;
     padding: 6px 10px;
     font-family: {MONO_FONT_FAMILY};
     font-size: 12px;
 }}
 QPlainTextEdit#SettingsGatewaySnippet {{
-    background-color: {t.surface_elevated};
+    background-color: {t.surface_subtle};
     color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 8px;
-    padding: 8px 10px;
+    border: {hc_border};
+    border-radius: 10px;
+    padding: 10px 12px;
     font-family: {MONO_FONT_FAMILY};
     font-size: 12px;
 }}
@@ -313,24 +302,41 @@ class GatewayApiSectionWidget(QFrame):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(12)
 
-        heading = QLabel("对外提供兼容 API（本机 127.0.0.1）", self)
+        head_row = QHBoxLayout()
+        head_row.setContentsMargins(0, 0, 0, 0)
+        head_row.setSpacing(6)
+
+        heading = QLabel("对外提供兼容 API", self)
         heading.setObjectName("SettingsGroupHeading")
-        root.addWidget(heading)
+        head_row.addWidget(heading, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        subtitle = QLabel(
-            "仅在本机回环 127.0.0.1 暴露标准 OpenAI 兼容接口（/v1/models、/v1/chat/completions、/v1/embeddings），"
-            "不监听局域网也不开放跨域，修改配置后无需重启网关即刻生效；开启「纯离线隐私锁」时自动拦截云端转发。",
-            self,
+        loopback_pill = QLabel("本机回环", self)
+        loopback_pill.setObjectName("SettingsGatewayLoopbackPill")
+        head_row.addWidget(loopback_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        head_row.addWidget(
+            _make_info_tip(
+                "仅在本机回环 127.0.0.1 暴露标准 OpenAI 兼容接口（/v1/models、/v1/chat/completions、/v1/embeddings），"
+                "不监听局域网也不开放跨域，修改配置后即刻生效；开启「纯离线隐私锁」时自动拦截云端转发。",
+                theme=self._theme,
+                accessible_name="对外兼容 API 安全说明",
+                parent=self,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
         )
-        subtitle.setObjectName("SettingsFieldHint")
-        subtitle.setWordWrap(True)
-        root.addWidget(subtitle)
+        head_row.addStretch(1)
+        root.addLayout(head_row)
 
         # Toggles
-        self._expose_api_check = _GatewayCheckBox(
+        toggles_col = QVBoxLayout()
+        toggles_col.setContentsMargins(0, 0, 0, 0)
+        toggles_col.setSpacing(6)
+
+        self._expose_api_check = WieldCheckBox(
             "启用本机 OpenAI 兼容接口（/v1/*）",
             theme=self._theme,
             parent=self,
@@ -341,10 +347,13 @@ class GatewayApiSectionWidget(QFrame):
         self._expose_api_check.setAccessibleName("启用本机 OpenAI 兼容接口")
         self._expose_api_check.setToolTip("允许本机其他客户端通过 127.0.0.1 的 /v1/* 接口调用 Wield 网关")
         self._expose_api_check.toggled.connect(self._on_setting_changed)
-        root.addWidget(self._expose_api_check)
+        toggles_col.addWidget(self._expose_api_check)
 
-        self._require_api_key_check = _GatewayCheckBox(
-            "要求 Bearer API Key 鉴权（推荐保持开启）",
+        auth_row = QHBoxLayout()
+        auth_row.setContentsMargins(0, 0, 0, 0)
+        auth_row.setSpacing(4)
+        self._require_api_key_check = WieldCheckBox(
+            "要求 Bearer API Key 鉴权",
             theme=self._theme,
             parent=self,
         )
@@ -356,13 +365,26 @@ class GatewayApiSectionWidget(QFrame):
             "开启后所有 /v1/* 请求必须携带有效 Authorization: Bearer 密钥，未生成或错误密钥默认拒绝（401）"
         )
         self._require_api_key_check.toggled.connect(self._on_setting_changed)
-        root.addWidget(self._require_api_key_check)
+        auth_row.addWidget(self._require_api_key_check, 0, Qt.AlignmentFlag.AlignVCenter)
+        auth_row.addWidget(
+            _make_info_tip(
+                "推荐保持开启：所有 /v1/* 请求须携带有效 Authorization: Bearer 密钥，未生成或错误密钥将返回 401。",
+                theme=self._theme,
+                accessible_name="Bearer 鉴权说明",
+                parent=self,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        auth_row.addStretch(1)
+        toggles_col.addLayout(auth_row)
+        root.addLayout(toggles_col)
 
         # Live loopback Base URL row
         url_col = QVBoxLayout()
         url_col.setContentsMargins(0, 2, 0, 0)
-        url_col.setSpacing(4)
-        url_lbl = QLabel("本机 API 根地址（Base URL）", self)
+        url_col.setSpacing(6)
+        url_lbl = QLabel("本机 API 根地址", self)
         url_lbl.setObjectName("SettingsFieldLabel")
         url_col.addWidget(url_lbl)
 
@@ -380,7 +402,8 @@ class GatewayApiSectionWidget(QFrame):
 
         self._copy_url_btn = _make_section_btn(
             "复制地址",
-            object_name="SettingsGhostBtn",
+            variant="ghost",
+            size="md",
             accessible_name="复制本机兼容 API 根地址",
             tooltip="将本机 127.0.0.1 OpenAI 兼容 API 根地址复制到剪贴板",
             parent=self,
@@ -393,19 +416,31 @@ class GatewayApiSectionWidget(QFrame):
         # Gateway API Key management row
         key_col = QVBoxLayout()
         key_col.setContentsMargins(0, 2, 0, 0)
-        key_col.setSpacing(6)
+        key_col.setSpacing(8)
 
         key_header = QHBoxLayout()
         key_header.setContentsMargins(0, 0, 0, 0)
-        key_header.setSpacing(8)
-        key_lbl = QLabel("网关访问密钥（加密托管于 vault.enc）", self)
+        key_header.setSpacing(6)
+        key_lbl = QLabel("网关访问密钥", self)
         key_lbl.setObjectName("SettingsFieldLabel")
-        key_header.addWidget(key_lbl, 0)
+        key_header.addWidget(key_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        key_header.addWidget(
+            _make_info_tip(
+                "高熵 wld-gw- 网关密钥仅经 AES-256-GCM 加密写入本通道 vault.enc，绝不写入 config.toml；"
+                "轮换后原密钥立即失效，新密钥明文仅展示一次。",
+                theme=self._theme,
+                accessible_name="网关密钥安全说明",
+                parent=self,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        key_header.addStretch(1)
 
         self._api_key_status_label = QLabel("未生成", self)
         self._api_key_status_label.setObjectName("SettingsKeyStatusBadge")
         self._api_key_status_label.setProperty("configured", "false")
-        key_header.addWidget(self._api_key_status_label, 1)
+        key_header.addWidget(self._api_key_status_label, 0, Qt.AlignmentFlag.AlignVCenter)
         key_col.addLayout(key_header)
 
         key_actions = QHBoxLayout()
@@ -414,7 +449,8 @@ class GatewayApiSectionWidget(QFrame):
 
         self._generate_key_btn = _make_section_btn(
             "生成密钥",
-            object_name="SettingsTonalBtn",
+            variant="secondary",
+            size="md",
             accessible_name="生成或轮换本机网关 API Key",
             tooltip="生成新的高熵 wld-gw- 网关密钥并加密写入 vault.enc（原密钥将立即失效，仅展示一次）",
             parent=self,
@@ -424,7 +460,8 @@ class GatewayApiSectionWidget(QFrame):
 
         self._clear_key_btn = _make_section_btn(
             "清除密钥",
-            object_name="SettingsGhostBtn",
+            variant="danger-ghost",
+            size="md",
             accessible_name="清除本机网关 API Key",
             tooltip="从本地 vault.enc 删除网关 API Key（开启鉴权时 /v1/* 将拒绝全部请求）",
             parent=self,
@@ -440,11 +477,11 @@ class GatewayApiSectionWidget(QFrame):
         self._new_key_banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._new_key_banner.setVisible(False)
         nk_layout = QVBoxLayout(self._new_key_banner)
-        nk_layout.setContentsMargins(10, 8, 10, 8)
-        nk_layout.setSpacing(6)
+        nk_layout.setContentsMargins(12, 10, 12, 10)
+        nk_layout.setSpacing(8)
 
         nk_hint = QLabel(
-            "新密钥仅展示这一次，请立即复制保存（已加密写入 vault.enc，绝不写入 config.toml）：",
+            "新密钥仅展示这一次，请立即复制保存（已加密写入 vault.enc）：",
             self._new_key_banner,
         )
         nk_hint.setObjectName("SettingsGatewayNewKeyHint")
@@ -465,7 +502,8 @@ class GatewayApiSectionWidget(QFrame):
 
         self._copy_new_key_btn = _make_section_btn(
             "复制新密钥",
-            object_name="SettingsTonalBtn",
+            variant="tonal",
+            size="md",
             accessible_name="复制新生成的网关 API Key",
             tooltip="将本次新生成的网关 API Key 复制到剪贴板",
             parent=self._new_key_banner,
@@ -475,7 +513,8 @@ class GatewayApiSectionWidget(QFrame):
 
         self._dismiss_new_key_btn = _make_section_btn(
             "隐藏",
-            object_name="SettingsGhostBtn",
+            variant="ghost",
+            size="md",
             accessible_name="隐藏一次性网关密钥展示区",
             tooltip="从界面清除本次新密钥明文展示（密文仍保留在 vault.enc）",
             parent=self._new_key_banner,
@@ -490,14 +529,29 @@ class GatewayApiSectionWidget(QFrame):
         # Default gateway provider selector
         prov_col = QVBoxLayout()
         prov_col.setContentsMargins(0, 2, 0, 0)
-        prov_col.setSpacing(4)
-        prov_lbl = QLabel("默认转发服务（用于 wield/default 别名）", self)
+        prov_col.setSpacing(6)
+        prov_head = QHBoxLayout()
+        prov_head.setContentsMargins(0, 0, 0, 0)
+        prov_head.setSpacing(4)
+        prov_lbl = QLabel("默认转发服务", self)
         prov_lbl.setObjectName("SettingsFieldLabel")
-        prov_col.addWidget(prov_lbl)
+        prov_head.addWidget(prov_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        prov_head.addWidget(
+            _make_info_tip(
+                "当外部客户端请求模型名为 wield/default 时，自动路由到此 LLM 服务配置。",
+                theme=self._theme,
+                accessible_name="默认转发服务说明",
+                parent=self,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        prov_head.addStretch(1)
+        prov_col.addLayout(prov_head)
 
-        self._default_provider_combo = _GatewayComboBox(theme=self._theme, parent=self)
+        self._default_provider_combo = WieldComboBox(theme=self._theme, parent=self)
         self._default_provider_combo.setObjectName("SettingsCombo")
-        self._default_provider_combo.setMinimumHeight(34)
+        self._default_provider_combo.setMinimumHeight(36)
         self._default_provider_combo.setAccessibleName("对外网关默认转发 LLM 服务")
         self._default_provider_combo.setToolTip("当外部客户端请求模型名为 wield/default 时默认路由到的 LLM 服务配置")
         self._default_provider_combo.addItem("自动选择（跟随首个已启用服务）", "")
@@ -508,18 +562,30 @@ class GatewayApiSectionWidget(QFrame):
         # Read-only OpenAI client config snippet
         snip_col = QVBoxLayout()
         snip_col.setContentsMargins(0, 2, 0, 0)
-        snip_col.setSpacing(4)
+        snip_col.setSpacing(6)
 
         snip_head = QHBoxLayout()
         snip_head.setContentsMargins(0, 0, 0, 0)
-        snip_head.setSpacing(8)
-        snip_lbl = QLabel("客户端接入示例（只读 · 密钥已脱敏占位）", self)
+        snip_head.setSpacing(4)
+        snip_lbl = QLabel("客户端接入示例", self)
         snip_lbl.setObjectName("SettingsFieldLabel")
-        snip_head.addWidget(snip_lbl, 1)
+        snip_head.addWidget(snip_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        snip_head.addWidget(
+            _make_info_tip(
+                "只读 OpenAI Python SDK 接入示例，密钥已自动脱敏为占位符，绝不直接暴露明文密钥。",
+                theme=self._theme,
+                accessible_name="接入示例说明",
+                parent=self,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        snip_head.addStretch(1)
 
         self._copy_snippet_btn = _make_section_btn(
             "复制示例",
-            object_name="SettingsGhostBtn",
+            variant="ghost",
+            size="md",
             accessible_name="复制 OpenAI 客户端接入示例",
             tooltip="复制包含本机地址与脱敏密钥占位符的 OpenAI 客户端接入代码片段",
             parent=self,
@@ -531,8 +597,8 @@ class GatewayApiSectionWidget(QFrame):
         self._snippet_viewer = QPlainTextEdit(self)
         self._snippet_viewer.setObjectName("SettingsGatewaySnippet")
         self._snippet_viewer.setReadOnly(True)
-        self._snippet_viewer.setMinimumHeight(112)
-        self._snippet_viewer.setMaximumHeight(136)
+        self._snippet_viewer.setMinimumHeight(118)
+        self._snippet_viewer.setMaximumHeight(140)
         self._snippet_viewer.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self._snippet_viewer.setAccessibleName("OpenAI 兼容客户端配置示例")
         self._snippet_viewer.setToolTip("仅展示脱敏密钥占位符，绝不直接明文泄露密钥")
@@ -652,7 +718,7 @@ class GatewayApiSectionWidget(QFrame):
     def _refresh_key_ui(self) -> None:
         if self._key_meta.configured:
             hint = self._key_meta.masked_hint or "••••"
-            self._api_key_status_label.setText(f"已加密存储（{hint}）")
+            self._api_key_status_label.setText(f"已加密 · {hint}")
             self._api_key_status_label.setProperty("configured", "true")
             self._generate_key_btn.setText("轮换密钥")
             self._clear_key_btn.setEnabled(True)

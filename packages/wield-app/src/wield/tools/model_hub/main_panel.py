@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Literal
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent
+from PySide6.QtGui import QFont, QFontMetrics, QMouseEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -76,7 +76,15 @@ from wield.tools.model_hub.controller import (
 from wield.ui_kit.icons import make_tinted_icon
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
-from wield.ui_kit.widgets import repolish_widget
+from wield.ui_kit.widgets import (
+    ButtonSize,
+    ButtonVariant,
+    WieldComboBox,
+    WieldInfoTip,
+    apply_button_variant,
+    make_info_tip_button,
+    repolish_widget,
+)
 
 MainViewMode = Literal["catalog", "hf_search"]
 
@@ -85,41 +93,6 @@ _HF_SORT_OPTIONS: tuple[tuple[str, str], ...] = (
     ("按点赞数", "likes"),
     ("最近更新", "lastModified"),
 )
-
-
-def _alpha_tint(color_str: str, alpha: float) -> str:
-    color = QColor(color_str)
-    if not color.isValid():
-        return color_str
-    return f"rgba({color.red()}, {color.green()}, {color.blue()}, {alpha:.3f})"
-
-
-def _surface_hover(theme: WieldTheme) -> str:
-    raw: object = getattr(theme.tokens, "surface_hover", None)
-    if isinstance(raw, str) and raw:
-        return raw
-    return _alpha_tint(theme.tokens.text_primary, 0.06 if theme.is_dark else 0.045)
-
-
-def _surface_selected(theme: WieldTheme) -> str:
-    raw: object = getattr(theme.tokens, "surface_selected", None)
-    if isinstance(raw, str) and raw:
-        return raw
-    return _alpha_tint(theme.tokens.text_primary, 0.10 if theme.is_dark else 0.075)
-
-
-def _danger_text(theme: WieldTheme) -> str:
-    raw: object = getattr(theme.tokens, "status_err_muted", None)
-    if isinstance(raw, str) and raw:
-        return raw
-    return theme.tokens.status_err
-
-
-def _danger_hover_bg(theme: WieldTheme) -> str:
-    raw: object = getattr(theme.tokens, "status_err_hover_bg", None)
-    if isinstance(raw, str) and raw:
-        return raw
-    return _alpha_tint(theme.tokens.status_err, 0.12 if theme.is_dark else 0.10)
 
 
 class _ChipButton(QPushButton):
@@ -213,13 +186,15 @@ class _FlowLayout(QLayout):
 
 def _compile_main_panel_qss(theme: WieldTheme) -> str:
     t = theme.tokens
-    hover_bg = _surface_hover(theme)
-    selected_bg = _surface_selected(theme)
-    danger_fg = _danger_text(theme)
-    danger_bg = _danger_hover_bg(theme)
-    hc_border = f"1px solid {t.border_hairline}" if theme.high_contrast else "none"
-    hc_selected_border = f"1px solid {t.border_strong}" if theme.high_contrast else "none"
-    input_rest_border = f"1px solid {t.border_strong}" if theme.high_contrast else "1px solid transparent"
+    card_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_hairline}"
+    card_hover_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_control}"
+    hc_border = f"1px solid {t.border_strong}" if theme.high_contrast else "none"
+    chip_checked_bg = t.surface_control_hover if theme.is_dark else t.surface_card
+    chip_checked_fg = t.text_primary
+    chip_checked_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_control}"
+    chip_checked_bottom = (
+        f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_control_bottom}"
+    )
 
     return f"""
 QWidget#ModelHubMainPanel {{
@@ -239,7 +214,7 @@ QFrame#ModelHubHeaderFrame {{
     border: none;
 }}
 QLabel#ModelHubPageTitle {{
-    font-size: 18px;
+    font-size: 20px;
     font-weight: 600;
     color: {t.text_primary};
     background: transparent;
@@ -251,8 +226,8 @@ QLabel#ModelHubPageSubtitle {{
 }}
 QFrame#ModelHubPrivacyBanner {{
     background-color: {t.status_offline_lock_bg};
-    border: {hc_border};
-    border-radius: 10px;
+    border: 1px solid {t.status_offline_lock_border};
+    border-radius: 12px;
 }}
 QLabel#ModelHubPrivacyBannerText {{
     font-size: 12px;
@@ -260,20 +235,51 @@ QLabel#ModelHubPrivacyBannerText {{
     color: {t.status_offline_lock};
     background: transparent;
 }}
+QFrame#ModelHubFilterTray {{
+    background-color: {t.surface_input};
+    border: {card_border};
+    border-radius: 11px;
+}}
+QPushButton#ModelHubKindChip {{
+    background: transparent;
+    color: {t.text_secondary};
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QPushButton#ModelHubKindChip:hover {{
+    background-color: {t.surface_hover};
+    color: {t.text_primary};
+}}
+QPushButton#ModelHubKindChip:checked {{
+    background-color: {chip_checked_bg};
+    color: {chip_checked_fg};
+    border: {chip_checked_border};
+    border-bottom: {chip_checked_bottom};
+    font-weight: 600;
+}}
+QPushButton#ModelHubKindChip:focus {{
+    border: 2px solid {t.accent_primary};
+    outline: none;
+}}
 QFrame#ModelHubAssetCard,
-QFrame#ModelHubHfCard {{
-    background-color: {t.surface_subtle};
-    border: {hc_border};
-    border-radius: 10px;
+QFrame#ModelHubHfCard,
+QFrame#ModelHubMountedCard {{
+    background-color: {t.surface_card};
+    border: {card_border};
+    border-radius: 12px;
 }}
 QFrame#ModelHubAssetCard:hover,
-QFrame#ModelHubHfCard:hover {{
-    background-color: {hover_bg};
+QFrame#ModelHubHfCard:hover,
+QFrame#ModelHubMountedCard:hover {{
+    border: {card_hover_border};
 }}
 QFrame#ModelHubAssetCard[selected="true"],
 QFrame#ModelHubHfCard[selected="true"] {{
-    background-color: {selected_bg};
-    border: {hc_selected_border};
+    background-color: {t.accent_soft};
+    border: {card_hover_border};
 }}
 QLabel#ModelHubCardTitle {{
     font-size: 14px;
@@ -295,27 +301,33 @@ QLabel#ModelHubSourceTag {{
     background: transparent;
 }}
 QLabel#ModelHubStatusText {{
-    font-size: 12px;
-    font-weight: 500;
-    color: {t.text_muted};
-    background: transparent;
-    border: none;
-    padding: 0px;
+    font-size: 11px;
+    font-weight: 600;
+    color: {t.text_secondary};
+    background-color: {t.surface_input};
+    border: {hc_border};
+    border-radius: 10px;
+    padding: 3px 10px;
 }}
 QLabel#ModelHubStatusText[tone="accent"] {{
+    background-color: {t.accent_soft};
     color: {t.accent_primary};
 }}
 QLabel#ModelHubStatusText[tone="ok"] {{
+    background-color: {t.status_ok_bg};
     color: {t.status_ok};
 }}
 QLabel#ModelHubStatusText[tone="warn"] {{
+    background-color: {t.status_warn_bg};
     color: {t.status_warn};
 }}
 QLabel#ModelHubStatusText[tone="err"] {{
-    color: {danger_fg};
+    background-color: {t.status_err_bg};
+    color: {t.status_err};
 }}
 QLabel#ModelHubStatusText[tone="muted"] {{
-    color: {t.text_muted};
+    background-color: {t.surface_input};
+    color: {t.text_secondary};
 }}
 QLabel#ModelHubMetaLine {{
     font-size: 12px;
@@ -332,12 +344,12 @@ QLabel#ModelHubUsageLine[shared="true"] {{
     font-weight: 500;
 }}
 QFrame#ModelHubBundleStrip {{
-    background-color: {t.surface_subtle};
-    border: {hc_border};
-    border-radius: 10px;
+    background-color: {t.surface_card};
+    border: {card_border};
+    border-radius: 12px;
 }}
 QLabel#ModelHubBundleTitle {{
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 600;
     color: {t.text_primary};
     background: transparent;
@@ -347,9 +359,13 @@ QLabel#ModelHubBundleReadiness {{
     font-size: 12px;
     font-weight: 600;
     color: {t.text_secondary};
-    background: transparent;
+    background-color: {t.surface_input};
+    border: {hc_border};
+    border-radius: 10px;
+    padding: 3px 10px;
 }}
 QLabel#ModelHubBundleReadiness[allReady="true"] {{
+    background-color: {t.status_ok_bg};
     color: {t.status_ok};
 }}
 QLabel#ModelHubBundleDesc {{
@@ -357,88 +373,13 @@ QLabel#ModelHubBundleDesc {{
     color: {t.text_muted};
     background: transparent;
 }}
-QComboBox#ModelHubBundleCombo {{
-    background-color: {t.surface_elevated};
-    color: {t.text_primary};
-    border: {input_rest_border};
-    border-radius: 8px;
-    padding: 5px 10px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QComboBox#ModelHubBundleCombo:hover {{
-    background-color: {hover_bg};
-}}
-QComboBox#ModelHubBundleCombo:focus {{
-    border: 2px solid {t.accent_primary};
-}}
-QComboBox#ModelHubBundleCombo::drop-down {{
-    border: none;
-    width: 18px;
-}}
-QComboBox#ModelHubBundleCombo QAbstractItemView {{
-    background-color: {t.surface_elevated};
-    color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 8px;
-    selection-background-color: {selected_bg};
-    selection-color: {t.text_primary};
-}}
-QPushButton#ModelHubKindChip {{
-    background-color: {t.surface_subtle};
-    color: {t.text_secondary};
-    border: {hc_border};
-    border-radius: 8px;
-    padding: 5px 14px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QPushButton#ModelHubKindChip:hover {{
-    background-color: {hover_bg};
-    color: {t.text_primary};
-}}
-QPushButton#ModelHubKindChip:checked {{
-    background-color: {selected_bg};
-    color: {t.text_primary};
-    border: {hc_selected_border};
-    font-weight: 600;
-}}
-QPushButton#ModelHubBundleAction {{
-    background-color: {t.accent_primary};
-    color: {t.accent_text};
-    border: none;
-    border-radius: 8px;
-    padding: 6px 14px;
-    font-size: 12px;
-    font-weight: 600;
-}}
-QPushButton#ModelHubBundleAction:hover {{
-    background-color: {t.accent_hover};
-}}
-QPushButton#ModelHubBundleAction:pressed {{
-    background-color: {t.accent_pressed};
-}}
-QPushButton#ModelHubBundleAction:disabled {{
-    background-color: {selected_bg};
-    color: {t.text_muted};
-    border: none;
-}}
-QPushButton#ModelHubBundleAction[running="true"] {{
-    background-color: {selected_bg};
-    color: {t.text_primary};
-    border: none;
-}}
-QPushButton#ModelHubBundleAction[running="true"]:hover {{
-    background-color: {danger_bg};
-    color: {danger_fg};
-}}
 QLabel#ModelHubCardMessage {{
     font-size: 12px;
     color: {t.text_muted};
     background: transparent;
 }}
 QLabel#ModelHubCardMessage[tone="err"] {{
-    color: {danger_fg};
+    color: {t.status_err};
     font-weight: 500;
 }}
 QLabel#ModelHubCardMessage[tone="warn"] {{
@@ -448,31 +389,22 @@ QLabel#ModelHubCardMessage[tone="ok"] {{
     color: {t.status_ok};
 }}
 QLabel#ModelHubMountedSectionTitle {{
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 600;
     color: {t.text_primary};
     background: transparent;
-    padding: 8px 2px 2px 2px;
-}}
-QFrame#ModelHubMountedCard {{
-    background-color: {t.surface_subtle};
-    border: {hc_border};
-    border-radius: 10px;
-}}
-QFrame#ModelHubMountedCard:hover {{
-    background-color: {hover_bg};
 }}
 QLabel#ModelHubCompanionHint {{
     font-size: 11px;
     font-weight: 500;
-    color: {t.text_muted};
-    background-color: {selected_bg};
+    color: {t.text_secondary};
+    background-color: {t.surface_input};
     border: {hc_border};
-    border-radius: 6px;
+    border-radius: 8px;
     padding: 4px 10px;
 }}
 QProgressBar#ModelHubProgressBar {{
-    background-color: {selected_bg};
+    background-color: {t.surface_input};
     border: none;
     border-radius: 2px;
 }}
@@ -489,69 +421,31 @@ QLabel#ModelHubProgressReadout {{
     color: {t.text_muted};
     background: transparent;
 }}
-QLineEdit#ModelHubHfSearchInput {{
-    background-color: {t.surface_subtle};
-    color: {t.text_primary};
-    border: {input_rest_border};
-    border-radius: 9px;
-    padding: 6px 12px;
-    font-size: 13px;
-}}
-QLineEdit#ModelHubHfSearchInput:hover {{
-    background-color: {hover_bg};
-}}
-QLineEdit#ModelHubHfSearchInput:focus {{
-    background-color: {t.surface_elevated};
-    border: 2px solid {t.accent_primary};
-    padding: 5px 11px;
-}}
-QComboBox#ModelHubHfSortCombo {{
-    background-color: {t.surface_subtle};
-    color: {t.text_secondary};
-    border: {input_rest_border};
-    border-radius: 9px;
-    padding: 6px 10px;
-    font-size: 12px;
-}}
-QComboBox#ModelHubHfSortCombo:hover {{
-    background-color: {hover_bg};
-    color: {t.text_primary};
-}}
-QComboBox#ModelHubHfSortCombo:focus {{
-    border: 2px solid {t.accent_primary};
-}}
-QComboBox#ModelHubHfSortCombo::drop-down {{
-    border: none;
-    width: 18px;
-}}
-QComboBox#ModelHubHfSortCombo QAbstractItemView {{
-    background-color: {t.surface_elevated};
-    color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 8px;
-    selection-background-color: {selected_bg};
-    selection-color: {t.text_primary};
-}}
 QPushButton#ModelHubPresetChip {{
-    background-color: {t.surface_subtle};
+    background-color: {t.surface_card};
     color: {t.text_secondary};
-    border: {hc_border};
-    border-radius: 8px;
-    padding: 4px 11px;
+    border: {chip_checked_border};
+    border-radius: 16px;
+    padding: 4px 12px;
     font-size: 12px;
     font-weight: 500;
 }}
 QPushButton#ModelHubPresetChip:hover {{
-    background-color: {hover_bg};
+    background-color: {t.surface_control_hover};
     color: {t.text_primary};
 }}
 QPushButton#ModelHubPresetChip:checked {{
-    background-color: {selected_bg};
+    background-color: {t.accent_soft};
     color: {t.text_primary};
+    border: {chip_checked_border};
     font-weight: 600;
 }}
 QPushButton#ModelHubPresetChip:disabled {{
     color: {t.text_muted};
+}}
+QPushButton#ModelHubPresetChip:focus {{
+    border: 2px solid {t.accent_primary};
+    outline: none;
 }}
 QLabel#ModelHubHfStatusLabel {{
     font-size: 12px;
@@ -559,7 +453,7 @@ QLabel#ModelHubHfStatusLabel {{
     background: transparent;
 }}
 QLabel#ModelHubHfStatusLabel[tone="err"] {{
-    color: {danger_fg};
+    color: {t.status_err};
     font-weight: 500;
 }}
 QLabel#ModelHubHfStatusLabel[tone="lock"] {{
@@ -567,9 +461,9 @@ QLabel#ModelHubHfStatusLabel[tone="lock"] {{
     font-weight: 500;
 }}
 QFrame#ModelHubHfEmptyCard {{
-    background-color: {t.surface_subtle};
-    border: {hc_border};
-    border-radius: 10px;
+    background-color: {t.surface_card};
+    border: {card_border};
+    border-radius: 12px;
 }}
 QLabel#ModelHubHfEmptyTitle {{
     font-size: 14px;
@@ -582,96 +476,40 @@ QLabel#ModelHubHfEmptyDesc {{
     color: {t.text_muted};
     background: transparent;
 }}
-QPushButton#ModelHubActionPrimary {{
-    background-color: {t.accent_primary};
-    color: {t.accent_text};
-    border: none;
-    border-radius: 8px;
-    padding: 6px 14px;
-    font-size: 12px;
-    font-weight: 600;
-}}
-QPushButton#ModelHubActionPrimary:hover {{
-    background-color: {t.accent_hover};
-}}
-QPushButton#ModelHubActionPrimary:pressed {{
-    background-color: {t.accent_pressed};
-}}
-QPushButton#ModelHubActionPrimary:disabled {{
-    background-color: {t.surface_subtle};
-    color: {t.text_muted};
-    border: none;
-}}
-QPushButton#ModelHubActionGhost {{
-    background: transparent;
-    color: {t.text_secondary};
-    border: none;
-    border-radius: 8px;
-    padding: 6px 10px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QPushButton#ModelHubActionGhost:hover {{
-    background-color: {hover_bg};
-    color: {t.text_primary};
-}}
-QPushButton#ModelHubActionGhost:pressed {{
-    background-color: {selected_bg};
-}}
-QPushButton#ModelHubActionGhost:disabled {{
-    color: {t.text_muted};
-    background: transparent;
-}}
-QPushButton#ModelHubActionDanger {{
-    background: transparent;
-    color: {t.text_secondary};
-    border: none;
-    border-radius: 8px;
-    padding: 6px 10px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QPushButton#ModelHubActionDanger:hover {{
-    background-color: {danger_bg};
-    color: {danger_fg};
-}}
-QPushButton#ModelHubActionDanger:pressed {{
-    background-color: {danger_bg};
-    color: {danger_fg};
-}}
-QPushButton#ModelHubActionDanger:disabled {{
-    color: {t.text_muted};
-    background: transparent;
-}}
-QPushButton#ModelHubActionPrimary:focus,
-QPushButton#ModelHubActionGhost:focus,
-QPushButton#ModelHubActionDanger:focus,
-QPushButton#ModelHubPresetChip:focus,
-QPushButton#ModelHubKindChip:focus,
-QPushButton#ModelHubBundleAction:focus {{
-    border: 2px solid {t.accent_primary};
-    outline: none;
-}}
 """
 
 
 def _make_action_button(
     text: str,
     *,
-    object_name: str,
+    variant: ButtonVariant = "secondary",
+    size: ButtonSize = "md",
     accessible_name: str,
     tooltip: str,
     parent: QWidget,
 ) -> QPushButton:
     btn = QPushButton(text, parent)
-    btn.setObjectName(object_name)
-    btn.setMinimumSize(32, 32)
     btn.setCursor(Qt.CursorShape.PointingHandCursor)
     btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
     btn.setAccessibleName(accessible_name)
     btn.setAccessibleDescription(tooltip)
     btn.setToolTip(tooltip)
+    apply_button_variant(btn, variant, size=size)
+    btn.setMinimumSize(32, 34 if size == "md" else 32)
     return btn
+
+
+def _make_info_tip(
+    tooltip: str,
+    *,
+    theme: WieldTheme,
+    accessible_name: str = "说明",
+    parent: QWidget | None = None,
+) -> WieldInfoTip:
+    tip = make_info_tip_button(tooltip, theme=theme, accessible_name=accessible_name, parent=parent)
+    tip.setFixedSize(32, 32)
+    tip.setIconSize(QSize(14, 14))
+    return tip
 
 
 def _format_hf_date(raw_iso: str) -> str:
@@ -709,13 +547,13 @@ class AssetCardWidget(QFrame):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 15, 18, 15)
-        layout.setSpacing(5)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(6)
 
-        # Row 1: Crisp asset title + single quiet borderless status label
+        # Row 1: Crisp asset title + compact semantic status pill
         top_row = QHBoxLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
-        top_row.setSpacing(12)
+        top_row.setSpacing(10)
 
         self._title_label = QLabel(self)
         self._title_label.setObjectName("ModelHubCardTitle")
@@ -726,42 +564,44 @@ class AssetCardWidget(QFrame):
 
         self._status_pill = QLabel(self)
         self._status_pill.setObjectName("ModelHubStatusText")
+        self._status_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         top_row.addWidget(self._status_pill, 0, Qt.AlignmentFlag.AlignTop)
 
         layout.addLayout(top_row)
 
-        # Row 2: Single unified quiet secondary-text metadata subtitle (zero competing bordered badges)
+        # Row 2: Compact inline metadata + right-aligned app usage cue
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(10)
+
         self._meta_label = QLabel(self)
         self._meta_label.setObjectName("ModelHubMetaLine")
         self._meta_label.setWordWrap(True)
         self._meta_label.setMinimumWidth(0)
-        layout.addWidget(self._meta_label)
+        meta_row.addWidget(self._meta_label, 1)
 
-        # Row 2b: Subtle shared app usage & concise scene tags line (zero bordered pills)
         self._usage_label = QLabel(self)
         self._usage_label.setObjectName("ModelHubUsageLine")
         self._usage_label.setProperty("shared", False)
-        self._usage_label.setWordWrap(True)
-        self._usage_label.setMinimumWidth(0)
+        self._usage_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         self._usage_label.setVisible(False)
-        layout.addWidget(self._usage_label)
+        meta_row.addWidget(self._usage_label, 0, Qt.AlignmentFlag.AlignTop)
 
-        # Row 3: Quiet monospace Hugging Face source repo tag (visible only for HF-backed assets)
+        layout.addLayout(meta_row)
+
+        # Hidden attribute retained for introspection (full HF repo shown cleanly in right inspector)
         self._source_tag_label = QLabel(self)
         self._source_tag_label.setObjectName("ModelHubSourceTag")
-        self._source_tag_label.setWordWrap(True)
-        self._source_tag_label.setMinimumWidth(0)
         self._source_tag_label.setVisible(False)
-        layout.addWidget(self._source_tag_label)
 
-        # Row 4: Concise Chinese capability description or error/warning detail
+        # Row 3: Concise single capability line or error/warning detail
         self._desc_label = QLabel(self)
         self._desc_label.setObjectName("ModelHubCardMessage")
         self._desc_label.setWordWrap(True)
         self._desc_label.setMinimumWidth(0)
         layout.addWidget(self._desc_label)
 
-        # Row 5: Slim 4px rounded progress bar (shown only during active download/verify or partial resume)
+        # Row 4: Slim 4px rounded progress bar (shown only during active download/verify or partial resume)
         self._progress_box = QWidget(self)
         prog_layout = QVBoxLayout(self._progress_box)
         prog_layout.setContentsMargins(0, 4, 0, 2)
@@ -784,14 +624,15 @@ class AssetCardWidget(QFrame):
         self._progress_box.setVisible(False)
         layout.addWidget(self._progress_box)
 
-        # Row 6: Action buttons (one calm primary download CTA + borderless neutral ghosts + restrained delete)
+        # Row 5: Crafted Wave 0 action buttons
         actions_row = QHBoxLayout()
         actions_row.setContentsMargins(0, 4, 0, 0)
-        actions_row.setSpacing(6)
+        actions_row.setSpacing(8)
 
         self._download_btn = _make_action_button(
             "下载",
-            object_name="ModelHubActionPrimary",
+            variant="primary",
+            size="md",
             accessible_name="下载资产",
             tooltip="从配置源下载并校验 SHA-256",
             parent=self,
@@ -801,7 +642,8 @@ class AssetCardWidget(QFrame):
 
         self._set_default_btn = _make_action_button(
             "设为默认",
-            object_name="ModelHubActionGhost",
+            variant="tonal",
+            size="md",
             accessible_name="设为默认 ASR 模型",
             tooltip="将此模型设为字幕工坊默认离线普通话识别模型",
             parent=self,
@@ -820,7 +662,8 @@ class AssetCardWidget(QFrame):
 
         self._locate_btn = _make_action_button(
             "指定本地路径...",
-            object_name="ModelHubActionGhost",
+            variant="secondary",
+            size="md",
             accessible_name="指定本地可执行文件路径",
             tooltip="手动选择本机已有可执行文件（纯离线模式下同样可用）",
             parent=self,
@@ -830,7 +673,8 @@ class AssetCardWidget(QFrame):
 
         self._open_dir_btn = _make_action_button(
             "打开目录",
-            object_name="ModelHubActionGhost",
+            variant="ghost",
+            size="md",
             accessible_name="在文件管理器中打开所在目录",
             tooltip="打开当前资产所在的本地目录",
             parent=self,
@@ -842,7 +686,8 @@ class AssetCardWidget(QFrame):
 
         self._cancel_btn = _make_action_button(
             "取消",
-            object_name="ModelHubActionDanger",
+            variant="danger-ghost",
+            size="md",
             accessible_name="取消下载",
             tooltip="取消当前下载并保留断点以便继续下载",
             parent=self,
@@ -852,7 +697,8 @@ class AssetCardWidget(QFrame):
 
         self._delete_btn = _make_action_button(
             "删除",
-            object_name="ModelHubActionDanger",
+            variant="danger-ghost",
+            size="md",
             accessible_name="删除已安装资产",
             tooltip="删除本地托管资产文件以释放磁盘空间",
             parent=self,
@@ -989,38 +835,36 @@ class AssetCardWidget(QFrame):
 
         self._meta_label.setText(" · ".join(meta_parts))
         is_gpl_isolated = spec.kind == AssetKind.BINARY_TOOL and "GPL" in spec.license_spdx.upper()
-        self._meta_label.setToolTip(
-            f"SPDX 许可：{spec.license_spdx or '未标注'}"
-            + ("（独立子进程臂长隔离，绝不同进程链接）" if is_gpl_isolated else "")
-        )
+        hf_repo = spec.hf_repo_id.strip()
+        meta_tip_parts = [f"SPDX 许可：{spec.license_spdx or '未标注'}"]
+        if is_gpl_isolated:
+            meta_tip_parts.append("独立子进程臂长隔离，绝不同进程链接")
+        if hf_repo:
+            meta_tip_parts.append(f"官方 Hugging Face 仓库：{hf_repo}")
+        self._meta_label.setToolTip("\n".join(meta_tip_parts))
 
-        # Quiet app usage & concise scene tags subtitle
+        # Crisp app usage cue (scene tags tucked cleanly into tooltip)
         apps_text = format_used_by_apps_zh(spec.used_by_apps)
         unique_apps = {a.strip() for a in spec.used_by_apps if a.strip()}
         is_shared = len(unique_apps) >= 2
         tags_text = format_scene_tags_zh(spec.scene_tags)
-        usage_parts: list[str] = []
         if apps_text:
-            usage_parts.append(apps_text if is_shared else f"适用：{apps_text}")
-        if tags_text:
-            usage_parts.append(tags_text)
-        if usage_parts:
-            self._usage_label.setText("  ·  ".join(usage_parts))
+            self._usage_label.setText(apps_text if is_shared else f"适用：{apps_text}")
             self._usage_label.setProperty("shared", is_shared)
+            self._usage_label.setToolTip(f"适用场景：{tags_text}" if tags_text else apps_text)
             self._usage_label.setVisible(True)
             repolish_widget(self._usage_label)
         else:
             self._usage_label.setText("")
             self._usage_label.setVisible(False)
 
-        # Quiet HF repo source tag
-        hf_repo = spec.hf_repo_id.strip()
+        # Keep HF repo metadata populated on hidden attribute (full repo displayed in Right Inspector)
         if hf_repo:
             self._source_tag_label.setText(f"HF · {hf_repo}")
             self._source_tag_label.setToolTip(f"官方 Hugging Face 仓库：{hf_repo}")
-            self._source_tag_label.setVisible(True)
         else:
-            self._source_tag_label.setVisible(False)
+            self._source_tag_label.setText("")
+        self._source_tag_label.setVisible(False)
 
         # Concise Chinese capability description or error/warning feedback
         cap_desc = asset_capability_zh(spec, is_custom_hf=state.is_custom_hf)
@@ -1189,8 +1033,8 @@ class MountedLlmCardWidget(QFrame):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 14, 18, 14)
-        layout.setSpacing(5)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(6)
 
         top_row = QHBoxLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
@@ -1203,9 +1047,10 @@ class MountedLlmCardWidget(QFrame):
         self._title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         top_row.addWidget(self._title_label, 1)
 
-        self._badge_label = QLabel("● 只读外部目录", self)
+        self._badge_label = QLabel("只读外部目录", self)
         self._badge_label.setObjectName("ModelHubStatusText")
         self._badge_label.setProperty("tone", "ok")
+        self._badge_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         top_row.addWidget(self._badge_label, 0, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(top_row)
 
@@ -1230,11 +1075,12 @@ class MountedLlmCardWidget(QFrame):
 
         actions_row = QHBoxLayout()
         actions_row.setContentsMargins(0, 4, 0, 0)
-        actions_row.setSpacing(6)
+        actions_row.setSpacing(8)
 
         self._open_dir_btn = _make_action_button(
             "打开目录",
-            object_name="ModelHubActionGhost",
+            variant="ghost",
+            size="md",
             accessible_name="打开外部只读 GGUF 所在目录",
             tooltip="在系统文件管理器中打开该外部只读 GGUF 权重所在目录",
             parent=self,
@@ -1248,7 +1094,8 @@ class MountedLlmCardWidget(QFrame):
 
         self._remove_mount_btn = _make_action_button(
             "移除挂载",
-            object_name="ModelHubActionDanger",
+            variant="danger-ghost",
+            size="md",
             accessible_name="移除只读外部模型目录挂载",
             tooltip="仅从 Wield 配置移除挂载索引，绝不删除磁盘上的原始 GGUF 文件",
             parent=self,
@@ -1286,7 +1133,7 @@ class MountedLlmCardWidget(QFrame):
     def update_record(self, record: LocalLlmModelRecord) -> None:
         self._record = record
         self._title_label.setText(record.display_name)
-        self._badge_label.setText("● 只读外部目录")
+        self._badge_label.setText("只读外部目录")
         self._badge_label.setAccessibleName(f"{record.display_name} 状态：只读外部目录")
 
         parts: list[str] = ["GGUF"]
@@ -1350,10 +1197,10 @@ class HfSearchResultCard(QFrame):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(6)
 
-        # Row 1: Monospace repo_id + detected sherpa-onnx engine compatibility label
+        # Row 1: Monospace repo_id + detected compatibility pill
         top_row = QHBoxLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
         top_row.setSpacing(10)
@@ -1367,6 +1214,7 @@ class HfSearchResultCard(QFrame):
 
         self._compat_badge = QLabel(self)
         self._compat_badge.setObjectName("ModelHubStatusText")
+        self._compat_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         top_row.addWidget(self._compat_badge, 0, Qt.AlignmentFlag.AlignTop)
 
         layout.addLayout(top_row)
@@ -1401,14 +1249,15 @@ class HfSearchResultCard(QFrame):
         self._progress_box.setVisible(False)
         layout.addWidget(self._progress_box)
 
-        # Row 4: Actions (`查看文件`, `下载`, `取消`)
+        # Row 4: Actions (`下载`, `查看文件`, `取消`)
         actions_row = QHBoxLayout()
         actions_row.setContentsMargins(0, 4, 0, 0)
-        actions_row.setSpacing(6)
+        actions_row.setSpacing(8)
 
         self._download_btn = _make_action_button(
             "下载",
-            object_name="ModelHubActionPrimary",
+            variant="primary",
+            size="md",
             accessible_name="下载 Hugging Face 模型",
             tooltip="按运行时文件清单断点下载并自动校验 LFS SHA-256",
             parent=self,
@@ -1418,7 +1267,8 @@ class HfSearchResultCard(QFrame):
 
         self._inspect_btn = _make_action_button(
             "查看文件",
-            object_name="ModelHubActionGhost",
+            variant="secondary",
+            size="md",
             accessible_name="查看仓库运行时文件树",
             tooltip="在右侧边栏查看该仓库的运行时文件清单、大小与 SHA-256 摘要",
             parent=self,
@@ -1430,7 +1280,8 @@ class HfSearchResultCard(QFrame):
 
         self._cancel_btn = _make_action_button(
             "取消",
-            object_name="ModelHubActionDanger",
+            variant="danger-ghost",
+            size="md",
             accessible_name="取消仓库下载",
             tooltip="取消当前下载并保留已下载的断点文件",
             parent=self,
@@ -1667,7 +1518,7 @@ class ModelHubMainPanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # Clean borderless page header
+        # Clean airy page header
         header_frame = QFrame(self)
         header_frame.setObjectName("ModelHubHeaderFrame")
         header_layout = QHBoxLayout(header_frame)
@@ -1676,16 +1527,31 @@ class ModelHubMainPanel(QWidget):
 
         title_col = QVBoxLayout()
         title_col.setContentsMargins(0, 0, 0, 0)
-        title_col.setSpacing(3)
+        title_col.setSpacing(2)
 
-        self._header_title = QLabel("模型与组件下载中心", header_frame)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(4)
+
+        self._header_title = QLabel("模型与组件", header_frame)
         self._header_title.setObjectName("ModelHubPageTitle")
-        title_col.addWidget(self._header_title)
+        title_row.addWidget(self._header_title, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._header_subtitle = QLabel(
-            "默认直连官方 Hugging Face 与发布源（DEC-019），支持多文件断点续传、SHA-256 强制校验与独立进程隔离",
-            header_frame,
+        title_row.addWidget(
+            _make_info_tip(
+                "默认直连官方 Hugging Face 与发布源，支持多文件断点续传与 SHA-256 强制校验；\n"
+                "二进制工具与隔离运行环境均在独立子进程中执行，所有模型由 L1 网关单核记账与调度。",
+                theme=self._theme,
+                accessible_name="下载源与校验说明",
+                parent=header_frame,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
         )
+        title_row.addStretch(1)
+        title_col.addLayout(title_row)
+
+        self._header_subtitle = QLabel("按需下载与管理本地语音、大模型与独立工具。", header_frame)
         self._header_subtitle.setObjectName("ModelHubPageSubtitle")
         self._header_subtitle.setWordWrap(True)
         title_col.addWidget(self._header_subtitle)
@@ -1693,11 +1559,13 @@ class ModelHubMainPanel(QWidget):
 
         self._refresh_btn = _make_action_button(
             "刷新",
-            object_name="ModelHubActionGhost",
+            variant="ghost",
+            size="md",
             accessible_name="刷新全部资产状态",
             tooltip="重新扫描磁盘并刷新模型与组件状态",
             parent=header_frame,
         )
+        self._refresh_btn.setIconSize(QSize(14, 14))
         self._refresh_btn.clicked.connect(self.refresh_requested.emit)
         header_layout.addWidget(self._refresh_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -1759,12 +1627,14 @@ class ModelHubMainPanel(QWidget):
         controls_layout.setContentsMargins(24, 6, 24, 8)
         controls_layout.setSpacing(10)
 
-        # (a) Quiet wrapping asset kind filter pills
+        # (a) Sleek segmented/pill asset kind filter tray
         self._kind_group = QButtonGroup(self)
         self._kind_group.setExclusive(True)
-        kind_wrap = QWidget(controls)
-        kind_layout = _FlowLayout(kind_wrap, h_spacing=6, v_spacing=6)
-        kind_layout.setContentsMargins(0, 0, 0, 0)
+        kind_wrap = QFrame(controls)
+        kind_wrap.setObjectName("ModelHubFilterTray")
+        kind_wrap.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        kind_layout = _FlowLayout(kind_wrap, h_spacing=4, v_spacing=4)
+        kind_layout.setContentsMargins(4, 4, 4, 4)
         self._kind_wrap = kind_wrap
         self._kind_layout = kind_layout
         self._kind_buttons.clear()
@@ -1789,7 +1659,8 @@ class ModelHubMainPanel(QWidget):
         # Optional quick CTA to jump directly into Hugging Face GGUF search when viewing LLM/ai_workbench
         self._gguf_search_cta_btn = _make_action_button(
             "从 Hugging Face 搜索 GGUF 模型",
-            object_name="ModelHubActionGhost",
+            variant="tonal",
+            size="md",
             accessible_name="从 Hugging Face 搜索 GGUF 模型",
             tooltip="打开 Hugging Face GGUF 在线检索与量化版本选择器（纯离线隐私锁开启时自动阻断）",
             parent=controls,
@@ -1809,10 +1680,10 @@ class ModelHubMainPanel(QWidget):
         self._bundle_strip.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._bundle_strip.setAccessibleName("当前应用推荐套件就绪条")
         strip_layout = QVBoxLayout(self._bundle_strip)
-        strip_layout.setContentsMargins(16, 12, 16, 12)
+        strip_layout.setContentsMargins(16, 14, 16, 14)
         strip_layout.setSpacing(8)
 
-        # Row 1: App/suite title + right-aligned readiness counter (zero horizontal crowding)
+        # Row 1: App/suite title + right-aligned readiness pill (zero horizontal crowding)
         strip_header_row = QHBoxLayout()
         strip_header_row.setContentsMargins(0, 0, 0, 0)
         strip_header_row.setSpacing(10)
@@ -1838,9 +1709,9 @@ class ModelHubMainPanel(QWidget):
         strip_controls_row.setContentsMargins(0, 0, 0, 0)
         strip_controls_row.setSpacing(10)
 
-        self._bundle_preset_combo = QComboBox(self._bundle_strip)
+        self._bundle_preset_combo = WieldComboBox(theme=self._theme, parent=self._bundle_strip)
         self._bundle_preset_combo.setObjectName("ModelHubBundleCombo")
-        self._bundle_preset_combo.setMinimumSize(64, 32)
+        self._bundle_preset_combo.setMinimumSize(64, 34)
         self._bundle_preset_combo.setMaximumWidth(280)
         self._bundle_preset_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._bundle_preset_combo.setMinimumContentsLength(4)
@@ -1862,6 +1733,7 @@ class ModelHubMainPanel(QWidget):
         self._bundle_action_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._bundle_action_btn.setAccessibleName("一键安装当前应用套件缺失项")
         self._bundle_action_btn.setToolTip("按序下载并校验当前应用推荐套件中缺失的组件")
+        apply_button_variant(self._bundle_action_btn, "primary", size="md")
         self._bundle_action_btn.clicked.connect(self._on_bundle_action_clicked)
         strip_controls_row.addWidget(self._bundle_action_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -1891,22 +1763,22 @@ class ModelHubMainPanel(QWidget):
         self._cards_body.setObjectName("ModelHubMainScrollBody")
         self._cards_body.setMinimumWidth(0)
         self._cards_layout = QVBoxLayout(self._cards_body)
-        self._cards_layout.setContentsMargins(24, 4, 24, 20)
-        self._cards_layout.setSpacing(10)
+        self._cards_layout.setContentsMargins(24, 6, 24, 22)
+        self._cards_layout.setSpacing(12)
 
         self._catalog_empty_card = QFrame(self._cards_body)
         self._catalog_empty_card.setObjectName("ModelHubHfEmptyCard")
         self._catalog_empty_card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         empty_layout = QVBoxLayout(self._catalog_empty_card)
         empty_layout.setContentsMargins(20, 18, 20, 18)
-        empty_layout.setSpacing(6)
+        empty_layout.setSpacing(8)
 
         empty_title = QLabel("当前筛选下暂无匹配组件", self._catalog_empty_card)
         empty_title.setObjectName("ModelHubHfEmptyTitle")
         empty_layout.addWidget(empty_title)
 
         empty_desc = QLabel(
-            "当前应用与资产类型组合下没有已注册的组件，可切换左侧应用或重置为「全部类型」。",
+            "切换左侧应用筛选或重置为「全部类型」查看完整列表。",
             self._catalog_empty_card,
         )
         empty_desc.setObjectName("ModelHubHfEmptyDesc")
@@ -1915,7 +1787,8 @@ class ModelHubMainPanel(QWidget):
 
         self._catalog_empty_reset_btn = _make_action_button(
             "显示全部类型",
-            object_name="ModelHubActionGhost",
+            variant="secondary",
+            size="md",
             accessible_name="重置资产类型筛选为全部类型",
             tooltip="清除资产类型筛选并展示当前应用的全部组件",
             parent=self._catalog_empty_card,
@@ -1928,19 +1801,31 @@ class ModelHubMainPanel(QWidget):
         self._mounted_section = QWidget(self._cards_body)
         self._mounted_section.setObjectName("ModelHubMountedSection")
         self._mounted_section_layout = QVBoxLayout(self._mounted_section)
-        self._mounted_section_layout.setContentsMargins(0, 6, 0, 0)
-        self._mounted_section_layout.setSpacing(8)
+        self._mounted_section_layout.setContentsMargins(0, 8, 0, 0)
+        self._mounted_section_layout.setSpacing(10)
 
-        self._mounted_section_title = QLabel(
-            "已挂载外部只读 GGUF 模型（零拷贝 · 永不删除原文件）", self._mounted_section
-        )
+        mounted_header = QHBoxLayout()
+        mounted_header.setContentsMargins(2, 0, 0, 0)
+        mounted_header.setSpacing(4)
+        self._mounted_section_title = QLabel("外部只读 GGUF 模型", self._mounted_section)
         self._mounted_section_title.setObjectName("ModelHubMountedSectionTitle")
-        self._mounted_section_title.setWordWrap(True)
-        self._mounted_section_layout.addWidget(self._mounted_section_title)
+        mounted_header.addWidget(self._mounted_section_title, 0, Qt.AlignmentFlag.AlignVCenter)
+        mounted_header.addWidget(
+            _make_info_tip(
+                "零拷贝扫描外部目录中的 GGUF 权重（只读外部目录）；移除挂载仅删除索引，绝不触碰磁盘原文件。",
+                theme=self._theme,
+                accessible_name="外部只读模型说明",
+                parent=self._mounted_section,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        mounted_header.addStretch(1)
+        self._mounted_section_layout.addLayout(mounted_header)
 
         self._mounted_cards_layout = QVBoxLayout()
         self._mounted_cards_layout.setContentsMargins(0, 0, 0, 0)
-        self._mounted_cards_layout.setSpacing(8)
+        self._mounted_cards_layout.setSpacing(10)
         self._mounted_section_layout.addLayout(self._mounted_cards_layout)
         self._mounted_section.setVisible(False)
         self._cards_layout.addWidget(self._mounted_section)
@@ -1958,7 +1843,7 @@ class ModelHubMainPanel(QWidget):
         page_layout.setContentsMargins(0, 0, 0, 0)
         page_layout.setSpacing(0)
 
-        # Top search controls (borderless soft-fill search bar + sort + primary CTA + preset chips)
+        # Top search controls
         controls = QWidget(page)
         controls_layout = QVBoxLayout(controls)
         controls_layout.setContentsMargins(24, 8, 24, 10)
@@ -1970,16 +1855,17 @@ class ModelHubMainPanel(QWidget):
 
         self._hf_search_input = QLineEdit(controls)
         self._hf_search_input.setObjectName("ModelHubHfSearchInput")
-        self._hf_search_input.setMinimumSize(140, 38)
+        self._hf_search_input.setProperty("wieldControl", True)
+        self._hf_search_input.setMinimumSize(140, 36)
         self._hf_search_input.setPlaceholderText("搜索 Hugging Face 模型，或粘贴 owner/repo / 链接...")
         self._hf_search_input.setAccessibleName("搜索 Hugging Face 模型")
         self._hf_search_input.setToolTip("输入关键词、owner/repo 仓库名或完整 Hugging Face 模型页链接后按回车搜索")
         self._hf_search_input.returnPressed.connect(self._emit_hf_search)
         search_row.addWidget(self._hf_search_input, 1)
 
-        self._hf_sort_combo = QComboBox(controls)
+        self._hf_sort_combo = WieldComboBox(theme=self._theme, parent=controls)
         self._hf_sort_combo.setObjectName("ModelHubHfSortCombo")
-        self._hf_sort_combo.setMinimumSize(102, 38)
+        self._hf_sort_combo.setMinimumSize(108, 36)
         self._hf_sort_combo.setAccessibleName("搜索结果排序方式")
         self._hf_sort_combo.setToolTip("选择 Hugging Face 搜索结果排序依据")
         for label, key in _HF_SORT_OPTIONS:
@@ -1988,25 +1874,31 @@ class ModelHubMainPanel(QWidget):
 
         self._hf_search_btn = _make_action_button(
             "搜索",
-            object_name="ModelHubActionPrimary",
+            variant="primary",
+            size="md",
             accessible_name="执行 Hugging Face 模型搜索",
             tooltip="从 Hugging Face Hub 检索匹配的模型仓库（遵循代理与纯离线锁策略）",
             parent=controls,
         )
-        self._hf_search_btn.setMinimumSize(72, 38)
+        self._hf_search_btn.setMinimumSize(76, 36)
         self._hf_search_btn.clicked.connect(self._emit_hf_search)
         search_row.addWidget(self._hf_search_btn, 0)
 
         controls_layout.addLayout(search_row)
 
-        # Search mode switcher: 全部 / 语音模型 vs 大语言模型 (GGUF)
+        # Search mode switcher inside a sleek segmented tray
         self._hf_mode_group = QButtonGroup(self)
         self._hf_mode_group.setExclusive(True)
-        mode_row = QHBoxLayout()
-        mode_row.setContentsMargins(0, 0, 0, 0)
-        mode_row.setSpacing(6)
+        mode_outer = QHBoxLayout()
+        mode_outer.setContentsMargins(0, 0, 0, 0)
+        mode_tray = QFrame(controls)
+        mode_tray.setObjectName("ModelHubFilterTray")
+        mode_tray.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        mode_row = QHBoxLayout(mode_tray)
+        mode_row.setContentsMargins(4, 4, 4, 4)
+        mode_row.setSpacing(4)
 
-        self._hf_mode_all_btn = _ChipButton("全部 / 语音模型", controls)
+        self._hf_mode_all_btn = _ChipButton("全部 / 语音模型", mode_tray)
         self._hf_mode_all_btn.setObjectName("ModelHubKindChip")
         self._hf_mode_all_btn.setCheckable(True)
         self._hf_mode_all_btn.setChecked(True)
@@ -2019,7 +1911,7 @@ class ModelHubMainPanel(QWidget):
         self._hf_mode_group.addButton(self._hf_mode_all_btn)
         mode_row.addWidget(self._hf_mode_all_btn)
 
-        self._hf_mode_gguf_btn = _ChipButton("大语言模型（GGUF）", controls)
+        self._hf_mode_gguf_btn = _ChipButton("大语言模型（GGUF）", mode_tray)
         self._hf_mode_gguf_btn.setObjectName("ModelHubKindChip")
         self._hf_mode_gguf_btn.setCheckable(True)
         self._hf_mode_gguf_btn.setMinimumSize(32, 32)
@@ -2030,8 +1922,10 @@ class ModelHubMainPanel(QWidget):
         self._hf_mode_gguf_btn.clicked.connect(lambda _checked=False: self.set_hf_search_mode("gguf"))
         self._hf_mode_group.addButton(self._hf_mode_gguf_btn)
         mode_row.addWidget(self._hf_mode_gguf_btn)
-        mode_row.addStretch(1)
-        controls_layout.addLayout(mode_row)
+
+        mode_outer.addWidget(mode_tray, 0)
+        mode_outer.addStretch(1)
+        controls_layout.addLayout(mode_outer)
 
         # Quick preset filter chips (wrapping cleanly across narrow and wide widths)
         self._hf_asr_chips_wrap = QWidget(controls)
@@ -2069,11 +1963,7 @@ class ModelHubMainPanel(QWidget):
         self._hf_gguf_chips_wrap.setVisible(False)
         controls_layout.addWidget(self._hf_gguf_chips_wrap)
 
-        self._hf_status_label = QLabel(
-            "输入关键词、粘贴 owner/repo 仓库名，或点击上方快捷标签探索兼容 sherpa-onnx 与 "
-            "Qwen3-ASR (PyTorch CUDA) 的离线模型。",
-            controls,
-        )
+        self._hf_status_label = QLabel("输入关键词、粘贴 owner/repo 仓库名，或点击快捷标签检索。", controls)
         self._hf_status_label.setObjectName("ModelHubHfStatusLabel")
         self._hf_status_label.setWordWrap(True)
         controls_layout.addWidget(self._hf_status_label)
@@ -2091,8 +1981,8 @@ class ModelHubMainPanel(QWidget):
         self._hf_results_body.setObjectName("ModelHubHfScrollBody")
         self._hf_results_body.setMinimumWidth(0)
         self._hf_results_layout = QVBoxLayout(self._hf_results_body)
-        self._hf_results_layout.setContentsMargins(24, 4, 24, 20)
-        self._hf_results_layout.setSpacing(10)
+        self._hf_results_layout.setContentsMargins(24, 6, 24, 22)
+        self._hf_results_layout.setSpacing(12)
 
         # Calm empty/guidance placeholder shown before search or when results are empty
         self._hf_empty_card = QFrame(self._hf_results_body)
@@ -2102,15 +1992,12 @@ class ModelHubMainPanel(QWidget):
         empty_layout.setContentsMargins(20, 20, 20, 20)
         empty_layout.setSpacing(6)
 
-        self._hf_empty_title = QLabel("发现更多兼容的离线语音模型", self._hf_empty_card)
+        self._hf_empty_title = QLabel("发现更多离线模型", self._hf_empty_card)
         self._hf_empty_title.setObjectName("ModelHubHfEmptyTitle")
         empty_layout.addWidget(self._hf_empty_title)
 
         self._hf_empty_desc = QLabel(
-            "支持直接搜索关键词或粘贴 Hugging Face 仓库链接"
-            "（如 Qwen/Qwen3-ASR-1.7B-hf 或 csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25）。\n"
-            "系统会自动识别兼容的 sherpa-onnx 与 Qwen3-ASR (PyTorch CUDA) 引擎、过滤冗余 FP32 与示例音频，"
-            "并在下载后自动注册至 ASR 模型列表。",
+            "搜索关键词或粘贴 owner/repo 仓库链接，系统将自动过滤冗余文件并校验 SHA-256。",
             self._hf_empty_card,
         )
         self._hf_empty_desc.setObjectName("ModelHubHfEmptyDesc")
@@ -2356,6 +2243,7 @@ class ModelHubMainPanel(QWidget):
         self._bundle_desc_label.setVisible(bool(desc))
 
         self._bundle_action_btn.setProperty("running", entry.is_running)
+        apply_button_variant(self._bundle_action_btn, "danger" if entry.is_running else "primary", size="md")
         if entry.is_running:
             self._bundle_action_btn.setEnabled(True)
             self._bundle_action_btn.setText("取消安装")
@@ -2414,21 +2302,16 @@ class ModelHubMainPanel(QWidget):
         self._view_stack.setCurrentIndex(1 if is_hf else 0)
         self._refresh_btn.setVisible(not is_hf)
         if is_hf:
-            self._header_title.setText("Hugging Face 在线模型搜索")
-            self._header_subtitle.setText(
-                "检索兼容 sherpa-onnx 与 Qwen3-ASR (PyTorch CUDA) 的离线语音模型或粘贴 owner/repo，"
-                "自动剔除冗余文件并校验 SHA-256"
-            )
+            self._header_title.setText("Hugging Face 搜索")
+            self._header_subtitle.setText("检索并下载兼容的 Hugging Face 语音与 GGUF 大模型。")
             self._sync_hf_controls_enabled()
         else:
             self._active_app_id = app_id
             if app_id != "all":
                 self._header_title.setText(f"模型与组件 · {app_display_name_zh(app_id)}")
             else:
-                self._header_title.setText("模型与组件下载中心")
-            self._header_subtitle.setText(
-                "默认直连官方 Hugging Face 与发布源（DEC-019），支持多文件断点续传、SHA-256 强制校验与独立进程隔离"
-            )
+                self._header_title.setText("模型与组件")
+            self._header_subtitle.setText("按需下载与管理本地语音、大模型与独立工具。")
         self._sync_gguf_search_cta_visibility()
 
     def is_privacy_banner_visible(self) -> bool:
@@ -2616,10 +2499,7 @@ class ModelHubMainPanel(QWidget):
             self._hf_status_label.setText(f"未找到与「{state.query}」匹配的模型。")
             self._hf_status_label.setProperty("tone", "normal")
         else:
-            self._hf_status_label.setText(
-                "输入关键词、粘贴 owner/repo 仓库名，或点击上方快捷标签探索兼容 sherpa-onnx 与 "
-                "Qwen3-ASR (PyTorch CUDA) 的离线模型。"
-            )
+            self._hf_status_label.setText("输入关键词、粘贴 owner/repo 仓库名，或点击快捷标签检索。")
             self._hf_status_label.setProperty("tone", "normal")
         repolish_widget(self._hf_status_label)
 
@@ -2690,12 +2570,9 @@ class ModelHubMainPanel(QWidget):
                         "请尝试更简短的关键词（如 sherpa-onnx zh），或直接粘贴完整的 owner/repo 仓库地址。"
                     )
                 else:
-                    self._hf_empty_title.setText("发现更多兼容的离线语音模型")
+                    self._hf_empty_title.setText("发现更多离线模型")
                     self._hf_empty_desc.setText(
-                        "支持直接搜索关键词或粘贴 Hugging Face 仓库链接"
-                        "（如 Qwen/Qwen3-ASR-1.7B-hf 或 csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25）。\n"
-                        "系统会自动识别兼容的 sherpa-onnx 与 Qwen3-ASR (PyTorch CUDA) 引擎、过滤冗余 FP32 与示例音频，"
-                        "并在下载后自动注册至 ASR 模型列表。"
+                        "搜索关键词或粘贴 owner/repo 仓库链接，系统将自动过滤冗余文件并校验 SHA-256。"
                     )
 
             self._hf_results_layout.addStretch(1)
@@ -2742,6 +2619,7 @@ class ModelHubMainPanel(QWidget):
     def _refresh_banner_icon(self) -> None:
         icon = make_tinted_icon("lock", self._theme.tokens.status_offline_lock)
         self._privacy_icon_label.setPixmap(icon.pixmap(QSize(18, 18)))
+        self._refresh_btn.setIcon(make_tinted_icon("refresh", self._theme.tokens.text_secondary))
 
     def _apply_theme_qss(self) -> None:
         self.setStyleSheet(_compile_main_panel_qss(self._theme))

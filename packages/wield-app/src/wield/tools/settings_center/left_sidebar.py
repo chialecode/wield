@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QKeyEvent
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QLabel,
@@ -36,42 +36,19 @@ _CATEGORY_ICON_MAP: dict[SettingsCategoryId, str] = {
 }
 
 
-def _alpha_tint(color_str: str, alpha: float) -> str:
-    color = QColor(color_str)
-    if not color.isValid():
-        return color_str
-    return f"rgba({color.red()}, {color.green()}, {color.blue()}, {alpha:.3f})"
-
-
-def _surface_hover(theme: WieldTheme) -> str:
-    raw: object = getattr(theme.tokens, "surface_hover", None)
-    if isinstance(raw, str) and raw:
-        return raw
-    return _alpha_tint(theme.tokens.text_primary, 0.06 if theme.is_dark else 0.045)
-
-
-def _surface_selected(theme: WieldTheme) -> str:
-    raw: object = getattr(theme.tokens, "surface_selected", None)
-    if isinstance(raw, str) and raw:
-        return raw
-    return _alpha_tint(theme.tokens.text_primary, 0.10 if theme.is_dark else 0.075)
-
-
 def _compile_sidebar_qss(theme: WieldTheme) -> str:
     t = theme.tokens
-    hover_bg = _surface_hover(theme)
-    selected_bg = _surface_selected(theme)
-    checked_border = f"1px solid {t.border_hairline}" if theme.high_contrast else "none"
+    checked_border = f"1px solid {t.border_strong}" if theme.high_contrast else "none"
     return f"""
 QWidget#SettingsLeftSidebar {{
     background: transparent;
 }}
 QLabel#SettingsSidebarTitle {{
     font-size: 16px;
-    font-weight: 600;
+    font-weight: 700;
     color: {t.text_primary};
     background: transparent;
-    padding: 4px 6px;
+    padding: 4px 10px 6px 10px;
 }}
 QPushButton#SettingsCategoryNavBtn {{
     background: transparent;
@@ -84,14 +61,18 @@ QPushButton#SettingsCategoryNavBtn {{
     font-weight: 500;
 }}
 QPushButton#SettingsCategoryNavBtn:hover {{
-    background-color: {hover_bg};
+    background-color: {t.surface_hover};
     color: {t.text_primary};
 }}
 QPushButton#SettingsCategoryNavBtn:checked {{
-    background-color: {selected_bg};
+    background-color: {t.accent_soft};
     color: {t.text_primary};
     border: {checked_border};
     font-weight: 600;
+}}
+QPushButton#SettingsCategoryNavBtn:checked:hover {{
+    background-color: {t.accent_soft_hover};
+    color: {t.text_primary};
 }}
 QPushButton#SettingsCategoryNavBtn:focus {{
     border: 2px solid {t.accent_primary};

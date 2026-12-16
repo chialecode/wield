@@ -24,17 +24,12 @@ import time
 from typing import Any
 
 import httpx
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QCloseEvent,
-    QColor,
     QDesktopServices,
     QGuiApplication,
     QHideEvent,
-    QPainter,
-    QPainterPath,
-    QPaintEvent,
-    QPen,
     QShowEvent,
 )
 from PySide6.QtWidgets import (
@@ -108,7 +103,17 @@ from wield.tools.settings_center import (
 from wield.tools.settings_center.llm_page import LlmSettingsPage, LlmTestHandler, VaultResetConfirmer
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
-from wield.ui_kit.widgets import repolish_widget
+from wield.ui_kit.widgets import (
+    ButtonSize,
+    ButtonVariant,
+    WieldCheckBox,
+    WieldComboBox,
+    WieldInfoTip,
+    WieldSpinBox,
+    apply_button_variant,
+    make_info_tip_button,
+    repolish_widget,
+)
 
 ThemeSwitchCallback = Callable[[ThemeMode], None]
 FilePicker = Callable[[str, str], str]
@@ -137,6 +142,17 @@ _LOG_LEVEL_OPTIONS: tuple[tuple[LogLevelFilter, str, str], ...] = (
     ("warn_error", "仅警告与错误", "仅保留 WARNING 与 ERROR 级别异常日志"),
 )
 
+_PAGE_SUBTITLES: dict[SettingsCategoryId, str] = {
+    "appearance": "主题外观与系统强调色偏好",
+    "storage": "通道目录、导出路径与自定义模型位置",
+    "network": "代理策略、离线隐私锁与网络连通性",
+    "sources": "自定义模型端点与本机外部工具路径",
+    "asr": "离线语音识别默认模型、语言与对齐选项",
+    "llm": "统一管理大模型服务、加密密钥与本机 API",
+    "logs": "实时查看与筛选主程序及网关运行日志",
+    "about": "版本信息与开源软件许可声明",
+}
+
 
 def _default_open_directory(directory: Path) -> None:
     if os.environ.get("WIELD_QUIET", "").strip() == "1":
@@ -146,67 +162,41 @@ def _default_open_directory(directory: Path) -> None:
     QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
 
 
-def _alpha_tint(color_str: str, alpha: float) -> str:
-    color = QColor(color_str)
-    if not color.isValid():
-        return color_str
-    return f"rgba({color.red()}, {color.green()}, {color.blue()}, {alpha:.3f})"
-
-
-def _surface_hover(theme: WieldTheme) -> str:
-    raw: object = getattr(theme.tokens, "surface_hover", None)
-    if isinstance(raw, str) and raw:
-        return raw
-    return _alpha_tint(theme.tokens.text_primary, 0.06 if theme.is_dark else 0.045)
-
-
-def _surface_selected(theme: WieldTheme) -> str:
-    raw: object = getattr(theme.tokens, "surface_selected", None)
-    if isinstance(raw, str) and raw:
-        return raw
-    return _alpha_tint(theme.tokens.text_primary, 0.10 if theme.is_dark else 0.075)
-
-
-def _danger_text(theme: WieldTheme) -> str:
-    raw: object = getattr(theme.tokens, "status_err_muted", None)
-    if isinstance(raw, str) and raw:
-        return raw
-    return theme.tokens.status_err
-
-
 def _compile_settings_qss(theme: WieldTheme) -> str:
     t = theme.tokens
-    hover_bg = _surface_hover(theme)
-    selected_bg = _surface_selected(theme)
-    err_color = _danger_text(theme)
-    hc_border = f"1px solid {t.border_hairline}" if theme.high_contrast else "none"
-    input_rest_border = f"1px solid {t.border_strong}" if theme.high_contrast else "1px solid transparent"
-    proxy_checked_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_hairline}"
+    card_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_hairline}"
+    seg_active_bg = t.surface_control_hover if theme.is_dark else t.surface_card
+    seg_active_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_control}"
 
     return f"""
 QWidget#SettingsCenterPanel {{
-    background: transparent;
+    background-color: {t.surface_canvas};
 }}
 QScrollArea#SettingsPageScroll {{
-    background: transparent;
+    background-color: {t.surface_canvas};
     border: none;
 }}
 QWidget#SettingsPageBody {{
-    background: transparent;
+    background-color: {t.surface_canvas};
 }}
 QLabel#SettingsPageTitle {{
-    font-size: 18px;
-    font-weight: 600;
+    font-size: 20px;
+    font-weight: 700;
     color: {t.text_primary};
     background: transparent;
 }}
 QLabel#SettingsPageSubtitle {{
     font-size: 13px;
-    color: {t.text_muted};
+    color: {t.text_secondary};
     background: transparent;
 }}
+QFrame#SettingsSectionCard {{
+    background-color: {t.surface_card};
+    border: {card_border};
+    border-radius: 12px;
+}}
 QLabel#SettingsGroupHeading {{
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 600;
     color: {t.text_primary};
     background: transparent;
@@ -225,13 +215,13 @@ QLabel#SettingsFieldHint {{
 QLabel#SettingsAsrMeta {{
     font-family: {MONO_FONT_FAMILY};
     font-size: 12px;
-    color: {t.text_muted};
+    color: {t.text_secondary};
     background: transparent;
 }}
 QLabel#SettingsInlineError {{
     font-size: 12px;
     font-weight: 500;
-    color: {err_color};
+    color: {t.status_err};
     background: transparent;
 }}
 QLabel#SettingsMutedWarn {{
@@ -240,27 +230,26 @@ QLabel#SettingsMutedWarn {{
     color: {t.status_warn};
     background: transparent;
 }}
-QFrame#SettingsDivider {{
-    background-color: {t.border_hairline};
-    min-height: 1px;
-    max-height: 1px;
-}}
-QFrame#SettingsCallout {{
+QLabel#SettingsStatusPill {{
+    font-size: 11px;
+    font-weight: 600;
+    color: {t.text_secondary};
     background-color: {t.surface_subtle};
-    border: {hc_border};
+    border: none;
     border-radius: 10px;
+    padding: 3px 10px;
 }}
 QFrame#SettingsPrivacyBanner {{
-    background-color: {t.surface_subtle};
-    border: {hc_border};
-    border-radius: 10px;
+    background-color: {t.surface_card};
+    border: {card_border};
+    border-radius: 12px;
 }}
 QFrame#SettingsPrivacyBanner[privacyLock="true"] {{
     background-color: {t.status_offline_lock_bg};
     border: 1px solid {t.status_offline_lock_border};
 }}
 QLabel#SettingsPrivacyBannerTitle {{
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 600;
     color: {t.text_primary};
     background: transparent;
@@ -272,10 +261,10 @@ QLabel#SettingsPrivacyBannerPill {{
     font-size: 11px;
     font-weight: 600;
     color: {t.text_secondary};
-    background-color: {selected_bg};
+    background-color: {t.surface_input};
     border: none;
-    border-radius: 5px;
-    padding: 2px 8px;
+    border-radius: 10px;
+    padding: 3px 10px;
 }}
 QLabel#SettingsPrivacyBannerPill[privacyLock="true"] {{
     color: {t.status_offline_lock};
@@ -288,201 +277,53 @@ QLabel#SettingsPrivacyBannerBody {{
     background: transparent;
 }}
 QFrame#SettingsSegmentTrack {{
-    background-color: {t.surface_subtle};
-    border: {hc_border};
+    background-color: {t.surface_input};
+    border: {card_border};
     border-radius: 10px;
 }}
-QPushButton#SettingsProxyModeBtn {{
+QPushButton#SettingsProxyModeBtn,
+QPushButton#SettingsSegmentBtn {{
     background: transparent;
     color: {t.text_secondary};
     border: 1px solid transparent;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 6px 14px;
     font-size: 12px;
     font-weight: 500;
 }}
-QPushButton#SettingsProxyModeBtn:hover {{
-    background-color: {hover_bg};
+QPushButton#SettingsProxyModeBtn:hover,
+QPushButton#SettingsSegmentBtn:hover {{
+    background-color: {t.surface_hover};
     color: {t.text_primary};
 }}
-QPushButton#SettingsProxyModeBtn:checked {{
-    background-color: {t.surface_elevated};
+QPushButton#SettingsProxyModeBtn:checked,
+QPushButton#SettingsSegmentBtn:checked {{
+    background-color: {seg_active_bg};
     color: {t.text_primary};
-    border: {proxy_checked_border};
+    border: {seg_active_border};
+    border-bottom: 1px solid {t.border_control_bottom};
     font-weight: 600;
 }}
-QLineEdit#SettingsReadOnly,
-QLineEdit#SettingsInput,
-QComboBox#SettingsCombo,
-QSpinBox#SettingsSpin {{
-    background-color: {t.surface_subtle};
-    color: {t.text_primary};
-    border: {input_rest_border};
-    border-radius: 8px;
-    padding: 6px 10px;
-    font-size: 13px;
+QPushButton#SettingsProxyModeBtn:focus,
+QPushButton#SettingsSegmentBtn:focus {{
+    border: 2px solid {t.accent_primary};
+    outline: none;
 }}
 QLineEdit#SettingsReadOnly {{
+    background-color: {t.surface_input};
+    color: {t.text_secondary};
+    border: {card_border};
+    border-radius: 8px;
+    padding: 6px 10px;
     font-family: {MONO_FONT_FAMILY};
     font-size: 12px;
-    color: {t.text_secondary};
-    border: {hc_border};
 }}
 QLineEdit#SettingsInput {{
     font-family: {MONO_FONT_FAMILY};
     font-size: 12px;
 }}
-QLineEdit#SettingsInput:disabled {{
-    color: {t.text_muted};
-    background-color: {t.surface_subtle};
-}}
-QLineEdit#SettingsInput:hover,
-QComboBox#SettingsCombo:hover,
-QSpinBox#SettingsSpin:hover {{
-    background-color: {hover_bg};
-}}
-QLineEdit#SettingsInput:disabled:hover {{
-    background-color: {t.surface_subtle};
-}}
-QLineEdit#SettingsInput:focus,
-QComboBox#SettingsCombo:focus,
-QSpinBox#SettingsSpin:focus {{
-    background-color: {t.surface_elevated};
-    border: 2px solid {t.accent_primary};
-    padding: 5px 9px;
-}}
-QSpinBox#SettingsSpin {{
-    padding-right: 26px;
-}}
-QSpinBox#SettingsSpin::up-button,
-QSpinBox#SettingsSpin::down-button {{
-    border: none;
-    background: transparent;
-    width: 22px;
-}}
-QSpinBox#SettingsSpin::up-arrow,
-QSpinBox#SettingsSpin::down-arrow {{
-    image: none;
-    width: 0px;
-    height: 0px;
-}}
-QComboBox#SettingsCombo {{
-    padding-right: 28px;
-}}
-QComboBox#SettingsCombo::drop-down {{
-    border: none;
-    background: transparent;
-    width: 24px;
-}}
-QComboBox#SettingsCombo::down-arrow {{
-    image: none;
-    width: 0px;
-    height: 0px;
-}}
-QComboBox#SettingsCombo QAbstractItemView {{
-    background-color: {t.surface_elevated};
-    color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 8px;
-    padding: 4px;
-    selection-background-color: {selected_bg};
-    selection-color: {t.text_primary};
-    outline: none;
-}}
-QCheckBox#SettingsCheck {{
-    spacing: 10px;
-    font-size: 13px;
-    color: {t.text_primary};
-    background: transparent;
-}}
-QCheckBox#SettingsCheck::indicator {{
-    width: 18px;
-    height: 18px;
-    background: transparent;
-    border: none;
-}}
-QCheckBox#SettingsCheck:focus {{
-    outline: 2px solid {t.accent_primary};
-}}
-QPushButton#SettingsPrimaryBtn {{
-    background-color: {t.accent_primary};
-    color: {t.accent_text};
-    border: none;
-    border-radius: 8px;
-    padding: 7px 16px;
-    font-size: 13px;
-    font-weight: 600;
-}}
-QPushButton#SettingsPrimaryBtn:hover {{
-    background-color: {t.accent_hover};
-}}
-QPushButton#SettingsPrimaryBtn:pressed {{
-    background-color: {t.accent_pressed};
-}}
-QPushButton#SettingsTonalBtn {{
-    background-color: {t.surface_subtle};
-    color: {t.text_primary};
-    border: {hc_border};
-    border-radius: 8px;
-    padding: 6px 14px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QPushButton#SettingsTonalBtn:hover {{
-    background-color: {selected_bg};
-}}
-QPushButton#SettingsTonalBtn:pressed {{
-    background-color: {selected_bg};
-}}
-QPushButton#SettingsGhostBtn {{
-    background: transparent;
-    color: {t.text_secondary};
-    border: none;
-    border-radius: 8px;
-    padding: 6px 10px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QPushButton#SettingsGhostBtn:hover {{
-    background-color: {hover_bg};
-    color: {t.text_primary};
-}}
-QPushButton#SettingsGhostBtn:pressed {{
-    background-color: {selected_bg};
-}}
-QPushButton#SettingsGhostBtn:disabled,
-QPushButton#SettingsTonalBtn:disabled {{
-    color: {t.text_muted};
-}}
-QPushButton#SettingsSegmentBtn {{
-    background: transparent;
-    color: {t.text_secondary};
-    border: none;
-    border-radius: 8px;
-    padding: 6px 16px;
-    font-size: 12px;
-    font-weight: 600;
-}}
-QPushButton#SettingsSegmentBtn:hover {{
-    background-color: {hover_bg};
-    color: {t.text_primary};
-}}
-QPushButton#SettingsSegmentBtn:checked {{
-    background-color: {selected_bg};
-    color: {t.text_primary};
-    border: {hc_border};
-    font-weight: 600;
-}}
-QPushButton#SettingsPrimaryBtn:focus,
-QPushButton#SettingsTonalBtn:focus,
-QPushButton#SettingsGhostBtn:focus,
-QPushButton#SettingsSegmentBtn:focus,
-QPushButton#SettingsProxyModeBtn:focus {{
-    border: 2px solid {t.accent_primary};
-    outline: none;
-}}
 QFrame#SettingsFooterBar {{
-    background: transparent;
+    background-color: {t.surface_canvas};
     border-top: 1px solid {t.border_hairline};
 }}
 QLabel#SettingsFeedback,
@@ -501,7 +342,7 @@ QLabel#SettingsConnectivityResult[tone="lock"] {{
 }}
 QLabel#SettingsFeedback[tone="err"],
 QLabel#SettingsConnectivityResult[tone="err"] {{
-    color: {err_color};
+    color: {t.status_err};
 }}
 QTabWidget#SettingsLegalTabs::pane {{
     border: none;
@@ -512,39 +353,15 @@ QPlainTextEdit#SettingsLogViewer {{
     font-family: {MONO_FONT_FAMILY};
     font-size: 12px;
     color: {t.text_primary};
-    background-color: {t.surface_subtle};
-    border: {hc_border};
-    border-radius: 10px;
-    padding: 12px 14px;
+    background-color: {t.surface_card};
+    border: {card_border};
+    border-radius: 12px;
+    padding: 14px 16px;
 }}
 """
 
 
-class _CalmComboBox(QComboBox):
-    """Borderless `QComboBox` painting a crisp theme-tinted chevron across Light/Dark/offscreen styles."""
-
-    def __init__(self, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._theme = theme
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pen = QPen(QColor(self._theme.tokens.text_secondary), 1.5)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        cx = float(self.width() - 15)
-        cy = float(self.height()) / 2.0
-        path = QPainterPath(QPointF(cx - 4.0, cy - 2.0))
-        path.lineTo(QPointF(cx, cy + 2.2))
-        path.lineTo(QPointF(cx + 4.0, cy - 2.0))
-        painter.drawPath(path)
-        painter.end()
-
-
-class _AsrModelComboBox(_CalmComboBox):
+class _AsrModelComboBox(WieldComboBox):
     """Dynamic ASR model combobox storing `model_id` in `UserRole` and `engine` in `ASR_ENGINE_ROLE`.
 
     Falls back to matching `ASR_ENGINE_ROLE` when `findData(value)` is queried with an engine key
@@ -564,88 +381,43 @@ class _AsrModelComboBox(_CalmComboBox):
         return idx
 
 
-class _CalmSpinBox(QSpinBox):
-    """Borderless `QSpinBox` painting crisp theme-tinted up/down chevrons across Light/Dark styles."""
-
-    def __init__(self, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._theme = theme
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pen = QPen(QColor(self._theme.tokens.text_secondary), 1.4)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        cx = float(self.width() - 13)
-        cy = float(self.height()) / 2.0
-        up_path = QPainterPath(QPointF(cx - 3.2, cy - 2.6))
-        up_path.lineTo(QPointF(cx, cy - 5.8))
-        up_path.lineTo(QPointF(cx + 3.2, cy - 2.6))
-        down_path = QPainterPath(QPointF(cx - 3.2, cy + 2.6))
-        down_path.lineTo(QPointF(cx, cy + 5.8))
-        down_path.lineTo(QPointF(cx + 3.2, cy + 2.6))
-        painter.drawPath(up_path)
-        painter.drawPath(down_path)
-        painter.end()
-
-
-class _CalmCheckBox(QCheckBox):
-    """`QCheckBox` painting a clean rounded indicator and checkmark strictly from `WieldTheme` tokens."""
-
-    def __init__(self, text: str, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
-        super().__init__(text, parent)
-        self._theme = theme
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        super().paintEvent(event)
-        t = self._theme.tokens
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        size = 18.0
-        y = (float(self.height()) - size) / 2.0
-        box = QRectF(1.0, y, size, size)
-        if self.isChecked():
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(t.accent_primary))
-            painter.drawRoundedRect(box, 5.0, 5.0)
-            check_pen = QPen(QColor(t.accent_text), 2.0)
-            check_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            check_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(check_pen)
-            check = QPainterPath(QPointF(box.left() + 4.5, box.top() + 9.2))
-            check.lineTo(QPointF(box.left() + 7.8, box.top() + 12.6))
-            check.lineTo(QPointF(box.left() + 13.8, box.top() + 5.8))
-            painter.drawPath(check)
-        else:
-            border_color = QColor(t.text_muted if self.isEnabled() else t.border_hairline)
-            painter.setPen(QPen(border_color, 1.5))
-            painter.setBrush(QColor(t.surface_elevated if self._theme.is_dark else t.surface_canvas))
-            painter.drawRoundedRect(box.adjusted(0.75, 0.75, -0.75, -0.75), 4.5, 4.5)
-        painter.end()
-
-
 def _make_btn(
     text: str,
     *,
-    object_name: str,
+    variant: ButtonVariant | None = "secondary",
+    size: ButtonSize = "md",
+    object_name: str = "",
     accessible_name: str,
     tooltip: str,
     parent: QWidget,
     checkable: bool = False,
 ) -> QPushButton:
     btn = QPushButton(text, parent)
-    btn.setObjectName(object_name)
+    if object_name:
+        btn.setObjectName(object_name)
     btn.setCheckable(checkable)
-    btn.setMinimumSize(32, 34)
     btn.setCursor(Qt.CursorShape.PointingHandCursor)
     btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
     btn.setAccessibleName(accessible_name)
     btn.setAccessibleDescription(tooltip)
     btn.setToolTip(tooltip)
+    if variant is not None:
+        apply_button_variant(btn, variant, size=size)
+    btn.setMinimumSize(32, 34 if size == "md" else 32)
     return btn
+
+
+def _make_info_tip(
+    tooltip: str,
+    *,
+    theme: WieldTheme,
+    accessible_name: str = "说明",
+    parent: QWidget | None = None,
+) -> WieldInfoTip:
+    tip = make_info_tip_button(tooltip, theme=theme, accessible_name=accessible_name, parent=parent)
+    tip.setFixedSize(32, 32)
+    tip.setIconSize(QSize(14, 14))
+    return tip
 
 
 class SettingsCenterPanel(QWidget):
@@ -781,7 +553,9 @@ class SettingsCenterPanel(QWidget):
 
         self._reset_btn = _make_btn(
             "撤销未保存更改",
-            object_name="SettingsGhostBtn",
+            variant="ghost",
+            size="md",
+            object_name="SettingsResetBtn",
             accessible_name="撤销未保存的设置更改",
             tooltip="重新从磁盘 config.toml 读取当前配置",
             parent=self._footer_bar,
@@ -791,7 +565,9 @@ class SettingsCenterPanel(QWidget):
 
         self._save_btn = _make_btn(
             "保存设置",
-            object_name="SettingsPrimaryBtn",
+            variant="primary",
+            size="md",
+            object_name="SettingsSaveBtn",
             accessible_name="保存目录、网络代理、下载源、ASR 与 LLM 设置",
             tooltip="校验并原子写入 config.toml（完整保留用户注释，密钥仅加密写入 vault.enc）",
             parent=self._footer_bar,
@@ -803,12 +579,13 @@ class SettingsCenterPanel(QWidget):
 
     def _create_category_page(self, category_id: SettingsCategoryId) -> tuple[QScrollArea, QWidget, QVBoxLayout]:
         title_text = ""
-        subtitle_text = ""
+        fallback_subtitle = ""
         for cid, title, subtitle in SETTINGS_CATEGORIES:
             if cid == category_id:
                 title_text = title
-                subtitle_text = subtitle
+                fallback_subtitle = subtitle
                 break
+        subtitle_text = _PAGE_SUBTITLES.get(category_id, fallback_subtitle)
 
         scroll = QScrollArea(self._category_stack)
         scroll.setObjectName("SettingsPageScroll")
@@ -819,31 +596,31 @@ class SettingsCenterPanel(QWidget):
         outer = QWidget(scroll)
         outer.setObjectName("SettingsPageBody")
         outer_layout = QHBoxLayout(outer)
-        outer_layout.setContentsMargins(28, 20, 28, 24)
+        outer_layout.setContentsMargins(30, 22, 30, 26)
         outer_layout.setSpacing(0)
 
         column = QWidget(outer)
-        column.setMaximumWidth(780)
+        column.setMaximumWidth(800)
         column.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         col_layout = QVBoxLayout(column)
         col_layout.setContentsMargins(0, 0, 0, 0)
-        col_layout.setSpacing(14)
+        col_layout.setSpacing(16)
 
         header_col = QVBoxLayout()
-        header_col.setContentsMargins(0, 0, 0, 4)
+        header_col.setContentsMargins(2, 0, 2, 4)
         header_col.setSpacing(4)
 
         title_lbl = QLabel(title_text, column)
         title_lbl.setObjectName("SettingsPageTitle")
         header_col.addWidget(title_lbl)
 
-        sub_lbl = QLabel(subtitle_text, column)
-        sub_lbl.setObjectName("SettingsPageSubtitle")
-        sub_lbl.setWordWrap(True)
-        header_col.addWidget(sub_lbl)
+        if subtitle_text:
+            sub_lbl = QLabel(subtitle_text, column)
+            sub_lbl.setObjectName("SettingsPageSubtitle")
+            sub_lbl.setWordWrap(True)
+            header_col.addWidget(sub_lbl)
 
         col_layout.addLayout(header_col)
-        col_layout.addWidget(self._divider(column))
 
         outer_layout.addWidget(column, 1)
         outer_layout.addStretch(0)
@@ -857,61 +634,65 @@ class SettingsCenterPanel(QWidget):
     def _build_appearance_page(self) -> QWidget:
         scroll, body, layout = self._create_category_page("appearance")
 
-        # Theme Mode row
-        theme_section = QVBoxLayout()
-        theme_section.setContentsMargins(0, 4, 0, 4)
-        theme_section.setSpacing(8)
+        card, card_layout = self._make_section_card(body)
 
+        # Theme Mode row
         theme_header = QHBoxLayout()
         theme_header.setContentsMargins(0, 0, 0, 0)
-        theme_header.setSpacing(16)
+        theme_header.setSpacing(12)
 
         theme_copy = QVBoxLayout()
         theme_copy.setContentsMargins(0, 0, 0, 0)
         theme_copy.setSpacing(2)
-        theme_copy.addWidget(self._field_label("主题模式", body))
-        theme_copy.addWidget(self._field_hint("支持跟随系统、浅色或深色模式，切换后即时生效", body))
+        theme_copy.addLayout(
+            self._make_field_header(
+                "主题模式",
+                "支持跟随系统、浅色或深色模式，切换后即时生效",
+                card,
+            )
+        )
+        self._resolved_theme_label = QLabel("", card)
+        self._resolved_theme_label.setObjectName("SettingsFieldHint")
+        theme_copy.addWidget(self._resolved_theme_label)
         theme_header.addLayout(theme_copy, 1)
 
-        self._theme_combo = _CalmComboBox(theme=self._theme, parent=body)
+        self._theme_combo = WieldComboBox(theme=self._theme, parent=card)
         self._theme_combo.setObjectName("SettingsCombo")
-        self._theme_combo.setMinimumSize(156, 36)
+        self._theme_combo.setMinimumSize(160, 36)
         self._theme_combo.setAccessibleName("主题模式选择")
         self._theme_combo.setToolTip("立即热切换浅色、深色或跟随 Windows 系统外观")
         for mode_key, label in THEME_MODE_OPTIONS:
             self._theme_combo.addItem(label, mode_key)
         self._theme_combo.currentIndexChanged.connect(self._on_theme_combo_changed)
         theme_header.addWidget(self._theme_combo, 0, Qt.AlignmentFlag.AlignVCenter)
-        theme_section.addLayout(theme_header)
+        card_layout.addLayout(theme_header)
 
-        self._resolved_theme_label = QLabel("", body)
-        self._resolved_theme_label.setObjectName("SettingsFieldHint")
-        theme_section.addWidget(self._resolved_theme_label)
-        layout.addLayout(theme_section)
+        # Optional Follow Windows System Accent toggle (default OFF for calm cobalt chrome)
+        accent_row = QHBoxLayout()
+        accent_row.setContentsMargins(0, 4, 0, 0)
+        accent_row.setSpacing(4)
 
-        layout.addWidget(self._divider(body))
-
-        # Optional Follow Windows System Accent toggle (default OFF for calm neutral chrome)
-        accent_section = QVBoxLayout()
-        accent_section.setContentsMargins(0, 4, 0, 4)
-        accent_section.setSpacing(6)
-
-        self._follow_accent_check = _CalmCheckBox("跟随 Windows 系统强调色", theme=self._theme, parent=body)
+        self._follow_accent_check = WieldCheckBox("跟随 Windows 系统强调色", theme=self._theme, parent=card)
         self._follow_accent_check.setObjectName("SettingsCheck")
         self._follow_accent_check.setMinimumHeight(34)
         self._follow_accent_check.setAccessibleName("跟随 Windows 系统强调色")
-        self._follow_accent_check.setToolTip("默认关闭以保持中性克制配色；开启后按系统强调色同步并自动校正对比度")
+        self._follow_accent_check.setToolTip("默认关闭以保持现代钴蓝配色；开启后按系统强调色同步并自动校正对比度")
         self._follow_accent_check.toggled.connect(self._on_follow_accent_toggled)
-        accent_section.addWidget(self._follow_accent_check)
-
-        accent_section.addWidget(
-            self._field_hint(
-                "默认关闭以维持低噪中性配色；开启后读取 Windows 系统强调色并自动校正对比度。",
-                body,
-            )
+        accent_row.addWidget(self._follow_accent_check, 0, Qt.AlignmentFlag.AlignVCenter)
+        accent_row.addWidget(
+            _make_info_tip(
+                "默认关闭以维持低噪现代钴蓝配色；开启后读取 Windows 系统强调色并自动执行 WCAG AA 对比度校正。",
+                theme=self._theme,
+                accessible_name="系统强调色说明",
+                parent=card,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
         )
-        layout.addLayout(accent_section)
+        accent_row.addStretch(1)
+        card_layout.addLayout(accent_row)
 
+        layout.addWidget(card)
         layout.addStretch(1)
         return scroll
 
@@ -922,79 +703,90 @@ class SettingsCenterPanel(QWidget):
     def _build_storage_page(self) -> QWidget:
         scroll, body, layout = self._create_category_page("storage")
 
-        # Runtime channel & path mode (compact two-column row)
+        # Card 1: Channel & Active Paths
+        paths_card, paths_layout = self._make_section_card(body)
+
         meta_row = QHBoxLayout()
-        meta_row.setContentsMargins(0, 2, 0, 2)
+        meta_row.setContentsMargins(0, 0, 0, 0)
         meta_row.setSpacing(16)
 
         channel_col = QVBoxLayout()
         channel_col.setContentsMargins(0, 0, 0, 0)
         channel_col.setSpacing(6)
-        channel_col.addWidget(self._field_label("运行通道", body))
-        self._channel_field = self._make_readonly("运行通道", body)
+        channel_col.addWidget(self._field_label("运行通道", paths_card))
+        self._channel_field = self._make_readonly("运行通道", paths_card)
         channel_col.addWidget(self._channel_field)
         meta_row.addLayout(channel_col, 1)
 
         mode_col = QVBoxLayout()
         mode_col.setContentsMargins(0, 0, 0, 0)
         mode_col.setSpacing(6)
-        mode_col.addWidget(self._field_label("目录模式", body))
-        self._mode_field = self._make_readonly("路径解析模式", body)
+        mode_col.addWidget(self._field_label("目录模式", paths_card))
+        self._mode_field = self._make_readonly("路径解析模式", paths_card)
         mode_col.addWidget(self._mode_field)
         meta_row.addLayout(mode_col, 1)
 
-        layout.addLayout(meta_row)
+        paths_layout.addLayout(meta_row)
 
         # App data root
-        self._root_field = self._make_readonly("应用数据目录", body)
+        self._root_field = self._make_readonly("应用数据目录", paths_card)
         self._open_root_btn = _make_btn(
             "打开目录",
-            object_name="SettingsGhostBtn",
+            variant="ghost",
+            size="md",
             accessible_name="打开应用数据目录",
             tooltip="在系统文件管理器中打开应用数据目录",
-            parent=body,
+            parent=paths_card,
         )
         self._open_root_btn.clicked.connect(lambda _checked=False: self._open_directory(self._paths.root))
-        layout.addLayout(self._make_path_display_block("应用数据目录", self._root_field, self._open_root_btn, body))
+        paths_layout.addLayout(
+            self._make_path_display_block("应用数据目录", self._root_field, self._open_root_btn, paths_card)
+        )
 
         # User documents / export dir
-        self._documents_field = self._make_readonly("用户文档与导出目录", body)
+        self._documents_field = self._make_readonly("用户文档与导出目录", paths_card)
         self._open_documents_btn = _make_btn(
             "打开目录",
-            object_name="SettingsGhostBtn",
+            variant="ghost",
+            size="md",
             accessible_name="打开用户文档与导出目录",
             tooltip="在系统文件管理器中打开用户文档与导出目录",
-            parent=body,
+            parent=paths_card,
         )
         self._open_documents_btn.clicked.connect(
             lambda _checked=False: self._open_directory(resolve_documents_dir(self._paths))
         )
-        layout.addLayout(
-            self._make_path_display_block("用户文档 / 导出目录", self._documents_field, self._open_documents_btn, body)
+        paths_layout.addLayout(
+            self._make_path_display_block(
+                "用户文档 / 导出目录", self._documents_field, self._open_documents_btn, paths_card
+            )
         )
 
         # Resolved active models dir
-        self._resolved_models_field = self._make_readonly("当前生效模型目录", body)
+        self._resolved_models_field = self._make_readonly("当前生效模型目录", paths_card)
         self._open_models_btn = _make_btn(
             "打开目录",
-            object_name="SettingsGhostBtn",
+            variant="ghost",
+            size="md",
             accessible_name="打开当前生效模型目录",
             tooltip="在系统文件管理器中打开当前模型权重目录",
-            parent=body,
+            parent=paths_card,
         )
         self._open_models_btn.clicked.connect(
             lambda _checked=False: self._open_directory(resolve_effective_models_dir(self._paths, self._config))
         )
-        layout.addLayout(
-            self._make_path_display_block("当前生效模型目录", self._resolved_models_field, self._open_models_btn, body)
+        paths_layout.addLayout(
+            self._make_path_display_block(
+                "当前生效模型目录", self._resolved_models_field, self._open_models_btn, paths_card
+            )
         )
 
         # Subtitle workspace DB & cache manager shortcut
-        self._workspace_db_field = self._make_readonly("字幕索引与缓存数据库", body)
+        self._workspace_db_field = self._make_readonly("字幕索引与缓存数据库", paths_card)
         workspace_db_col = QVBoxLayout()
-        workspace_db_col.setContentsMargins(0, 2, 0, 2)
+        workspace_db_col.setContentsMargins(0, 0, 0, 0)
         workspace_db_col.setSpacing(6)
-        workspace_db_col.addWidget(self._field_label("字幕索引与缓存数据库（workspace.db）", body))
+        workspace_db_col.addWidget(self._field_label("字幕索引与缓存数据库", paths_card))
         workspace_db_row = QHBoxLayout()
         workspace_db_row.setContentsMargins(0, 0, 0, 0)
         workspace_db_row.setSpacing(8)
@@ -1002,72 +794,74 @@ class SettingsCenterPanel(QWidget):
 
         self._open_workspace_dir_btn = _make_btn(
             "打开目录",
-            object_name="SettingsGhostBtn",
+            variant="ghost",
+            size="md",
             accessible_name="打开字幕数据库目录",
             tooltip="在系统文件管理器中打开 workspace.db 所在目录",
-            parent=body,
+            parent=paths_card,
         )
         self._open_workspace_dir_btn.clicked.connect(lambda _checked=False: self._open_directory(self._paths.workspace))
         workspace_db_row.addWidget(self._open_workspace_dir_btn)
 
         self._manage_subtitle_cache_btn = _make_btn(
             "管理字幕缓存...",
-            object_name="SettingsTonalBtn",
+            variant="secondary",
+            size="md",
             accessible_name="管理字幕缓存与失效记录",
             tooltip="查看源视频已删除的孤立字幕缓存、清理缓存并压缩数据库",
-            parent=body,
+            parent=paths_card,
         )
         self._manage_subtitle_cache_btn.clicked.connect(
             lambda _checked=False: self.open_module_requested.emit("subtitle_studio:cache")
         )
         workspace_db_row.addWidget(self._manage_subtitle_cache_btn)
         workspace_db_col.addLayout(workspace_db_row)
-        layout.addLayout(workspace_db_col)
+        paths_layout.addLayout(workspace_db_col)
+        layout.addWidget(paths_card)
 
-        layout.addWidget(self._divider(body))
-
-        # Editable custom models_dir (non-system drive support)
-        custom_models_col = QVBoxLayout()
-        custom_models_col.setContentsMargins(0, 2, 0, 2)
-        custom_models_col.setSpacing(6)
-        custom_models_col.addWidget(self._field_label("自定义模型目录（支持非系统盘）", body))
-        custom_models_col.addWidget(
-            self._field_hint("留空则使用当前通道默认模型目录；更改后点击下方「保存设置」生效。", body)
+        # Card 2: Editable custom models_dir (non-system drive support)
+        models_card, models_layout = self._make_section_card(body)
+        models_layout.addLayout(
+            self._make_heading_row(
+                "自定义模型目录",
+                "支持非系统盘目录；留空则使用当前通道默认模型目录，点击底部「保存设置」生效。",
+                models_card,
+            )
         )
 
         models_input_row = QHBoxLayout()
-        models_input_row.setContentsMargins(0, 2, 0, 0)
+        models_input_row.setContentsMargins(0, 0, 0, 0)
         models_input_row.setSpacing(8)
 
-        self._models_dir_input = QLineEdit(body)
-        self._models_dir_input.setObjectName("SettingsInput")
-        self._models_dir_input.setMinimumHeight(36)
-        self._models_dir_input.setPlaceholderText("留空使用通道默认模型目录（支持非系统盘路径）")
-        self._models_dir_input.setAccessibleName("自定义模型存储目录")
+        self._models_dir_input = self._make_input(
+            "留空使用通道默认模型目录（支持非系统盘）", "自定义模型存储目录", models_card
+        )
         models_input_row.addWidget(self._models_dir_input, 1)
 
         self._browse_models_btn = _make_btn(
-            "浏览选择非系统盘...",
-            object_name="SettingsTonalBtn",
+            "更改目录...",
+            variant="secondary",
+            size="md",
             accessible_name="浏览选择非系统盘模型目录",
             tooltip="选择用于存放模型权重的目录（支持非系统盘）",
-            parent=body,
+            parent=models_card,
         )
         self._browse_models_btn.clicked.connect(self._on_browse_models_dir)
         models_input_row.addWidget(self._browse_models_btn)
 
         self._reset_models_btn = _make_btn(
             "恢复默认",
-            object_name="SettingsGhostBtn",
+            variant="danger-ghost",
+            size="md",
             accessible_name="恢复默认模型存储目录",
             tooltip="清空自定义模型目录覆写，保存后恢复当前通道默认目录",
-            parent=body,
+            parent=models_card,
         )
         self._reset_models_btn.clicked.connect(self._on_reset_models_dir_input)
         models_input_row.addWidget(self._reset_models_btn)
 
-        custom_models_col.addLayout(models_input_row)
-        layout.addLayout(custom_models_col)
+        models_layout.addLayout(models_input_row)
+        layout.addWidget(models_card)
 
         layout.addStretch(1)
         return scroll
@@ -1078,23 +872,35 @@ class SettingsCenterPanel(QWidget):
 
     def _build_network_page(self) -> QWidget:
         scroll, body, layout = self._create_category_page("network")
-        layout.setSpacing(10)
 
-        # 1. Privacy & Loopback Safety Banner (flat tonal strip)
+        # 1. Privacy & Loopback Safety Banner (clean floating card / teal lock banner)
         self._privacy_banner = QFrame(body)
         self._privacy_banner.setObjectName("SettingsPrivacyBanner")
         self._privacy_banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         banner_layout = QVBoxLayout(self._privacy_banner)
-        banner_layout.setContentsMargins(14, 10, 14, 10)
-        banner_layout.setSpacing(4)
+        banner_layout.setContentsMargins(20, 14, 20, 14)
+        banner_layout.setSpacing(6)
 
         banner_head = QHBoxLayout()
         banner_head.setContentsMargins(0, 0, 0, 0)
-        banner_head.setSpacing(10)
+        banner_head.setSpacing(6)
 
-        self._privacy_banner_title = QLabel("纯离线隐私锁与本地回环隔离", self._privacy_banner)
+        self._privacy_banner_title = QLabel("纯离线隐私锁与回环隔离", self._privacy_banner)
         self._privacy_banner_title.setObjectName("SettingsPrivacyBannerTitle")
-        banner_head.addWidget(self._privacy_banner_title, 1)
+        banner_head.addWidget(self._privacy_banner_title, 0)
+
+        banner_head.addWidget(
+            _make_info_tip(
+                "L0 ↔ L1 本地回环通信（127.0.0.1 / ::1 / localhost，trust_env=False）始终强制直连且不经过任何代理。"
+                "开启全局「纯离线隐私锁」后，将在传输层 0 字节物理阻断一切非回环外网请求。",
+                theme=self._theme,
+                accessible_name="纯离线隐私锁策略说明",
+                parent=self._privacy_banner,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        banner_head.addStretch(1)
 
         self._privacy_banner_pill = QLabel("", self._privacy_banner)
         self._privacy_banner_pill.setObjectName("SettingsPrivacyBannerPill")
@@ -1108,23 +914,22 @@ class SettingsCenterPanel(QWidget):
         banner_layout.addWidget(self._privacy_banner_body)
         layout.addWidget(self._privacy_banner)
 
-        # 2. Proxy mode segmented control
-        mode_col = QVBoxLayout()
-        mode_col.setContentsMargins(0, 2, 0, 0)
-        mode_col.setSpacing(4)
-        mode_col.addWidget(self._field_label("代理模式", body))
-        mode_col.addWidget(
-            self._field_hint(
+        # 2. Proxy Configuration Card
+        proxy_card, proxy_layout = self._make_section_card(body)
+
+        proxy_layout.addLayout(
+            self._make_heading_row(
+                "代理配置",
                 "控制模型下载与 Hugging Face 搜索的出站代理策略；保存后立即对后续外网请求生效。",
-                body,
+                proxy_card,
             )
         )
 
-        track = QFrame(body)
+        track = QFrame(proxy_card)
         track.setObjectName("SettingsSegmentTrack")
         track.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         track_layout = QHBoxLayout(track)
-        track_layout.setContentsMargins(3, 3, 3, 3)
+        track_layout.setContentsMargins(4, 4, 4, 4)
         track_layout.setSpacing(4)
 
         self._proxy_mode_group = QButtonGroup(self)
@@ -1137,6 +942,8 @@ class SettingsCenterPanel(QWidget):
         for mode_key, mode_label in PROXY_MODE_OPTIONS:
             btn = _make_btn(
                 mode_label,
+                variant=None,
+                size="md",
                 object_name="SettingsProxyModeBtn",
                 accessible_name=f"代理模式：{mode_label}",
                 tooltip=mode_tooltips[mode_key],
@@ -1150,131 +957,135 @@ class SettingsCenterPanel(QWidget):
             self._proxy_mode_buttons[mode_key] = btn
             track_layout.addWidget(btn, 1)
 
-        mode_col.addWidget(track)
-        layout.addLayout(mode_col)
+        proxy_layout.addWidget(track)
 
-        # 3. Current system proxy detection (read-only) + quiet ghost redetect button
+        # Current system proxy detection (read-only)
         sys_col = QVBoxLayout()
         sys_col.setContentsMargins(0, 2, 0, 0)
-        sys_col.setSpacing(4)
-        sys_col.addWidget(self._field_label("当前系统代理探测（只读）", body))
+        sys_col.setSpacing(6)
+        sys_col.addLayout(
+            self._make_field_header(
+                "系统代理探测",
+                "自动探测操作系统与环境变量代理（内嵌凭据自动脱敏），仅在「跟随系统代理」模式下生效。",
+                proxy_card,
+            )
+        )
 
         sys_row = QHBoxLayout()
         sys_row.setContentsMargins(0, 0, 0, 0)
         sys_row.setSpacing(8)
 
-        self._system_proxy_field = self._make_readonly("当前系统代理探测结果", body)
+        self._system_proxy_field = self._make_readonly("当前系统代理探测结果", proxy_card)
         sys_row.addWidget(self._system_proxy_field, 1)
 
         self._redetect_proxy_btn = _make_btn(
             "重新探测",
-            object_name="SettingsGhostBtn",
+            variant="ghost",
+            size="md",
             accessible_name="重新探测系统代理",
             tooltip="重新读取当前操作系统与环境变量中的出站代理设置（内嵌凭据自动脱敏）",
-            parent=body,
+            parent=proxy_card,
         )
         self._redetect_proxy_btn.clicked.connect(self._on_redetect_system_proxy)
         sys_row.addWidget(self._redetect_proxy_btn, 0)
         sys_col.addLayout(sys_row)
 
-        self._system_proxy_hint = QLabel("", body)
+        self._system_proxy_hint = QLabel("", proxy_card)
         self._system_proxy_hint.setObjectName("SettingsFieldHint")
         self._system_proxy_hint.setWordWrap(True)
+        self._system_proxy_hint.setVisible(False)
         sys_col.addWidget(self._system_proxy_hint)
-        layout.addLayout(sys_col)
+        proxy_layout.addLayout(sys_col)
 
-        layout.addWidget(self._divider(body))
-
-        # 4. Manual proxy URL input with live/save validation
+        # Manual proxy URL input with live/save validation
         url_col = QVBoxLayout()
-        url_col.setContentsMargins(0, 0, 0, 0)
-        url_col.setSpacing(4)
-        url_col.addWidget(self._field_label("手动代理地址", body))
-        url_col.addWidget(
-            self._field_hint(
+        url_col.setContentsMargins(0, 2, 0, 0)
+        url_col.setSpacing(6)
+        url_col.addLayout(
+            self._make_field_header(
+                "手动代理地址",
                 "仅在「手动配置代理」模式下生效；支持 http://、https://、socks5://、socks5h://，禁止内嵌账号密码。",
-                body,
+                proxy_card,
             )
         )
 
-        self._proxy_url_input = QLineEdit(body)
-        self._proxy_url_input.setObjectName("SettingsInput")
-        self._proxy_url_input.setMinimumHeight(34)
-        self._proxy_url_input.setPlaceholderText("http://127.0.0.1:8080 或 socks5://127.0.0.1:1080")
-        self._proxy_url_input.setAccessibleName("手动代理地址")
-        self._proxy_url_input.setToolTip("填写手动出站代理地址（禁止包含 user:pass@ 明文凭据）")
+        self._proxy_url_input = self._make_input(
+            "http://127.0.0.1:8080 或 socks5://127.0.0.1:1080",
+            "手动代理地址",
+            proxy_card,
+            tooltip="填写手动出站代理地址（禁止包含 user:pass@ 明文凭据）",
+        )
         self._proxy_url_input.textChanged.connect(self._on_proxy_url_text_changed)
         url_col.addWidget(self._proxy_url_input)
 
-        self._proxy_url_error_label = QLabel("", body)
+        self._proxy_url_error_label = QLabel("", proxy_card)
         self._proxy_url_error_label.setObjectName("SettingsInlineError")
         self._proxy_url_error_label.setWordWrap(True)
         self._proxy_url_error_label.setAccessibleName("手动代理地址校验提示")
         self._proxy_url_error_label.setVisible(False)
         url_col.addWidget(self._proxy_url_error_label)
-        layout.addLayout(url_col)
+        proxy_layout.addLayout(url_col)
 
-        # 5. NO_PROXY bypass list
+        # NO_PROXY bypass list
         bypass_col = QVBoxLayout()
-        bypass_col.setContentsMargins(0, 0, 0, 0)
-        bypass_col.setSpacing(4)
-        bypass_col.addWidget(self._field_label("不走代理列表（NO_PROXY）", body))
-
-        self._no_proxy_input = QLineEdit(body)
-        self._no_proxy_input.setObjectName("SettingsInput")
-        self._no_proxy_input.setMinimumHeight(34)
-        self._no_proxy_input.setPlaceholderText("例如：.corp.local, 10.0.0.0/8")
-        self._no_proxy_input.setAccessibleName("不走代理列表")
-        self._no_proxy_input.setToolTip("以英文逗号分隔不经过代理的主机名后缀或网段")
-        bypass_col.addWidget(self._no_proxy_input)
-
-        bypass_col.addWidget(
-            self._field_hint(
-                "以英文逗号分隔需直连的域名或网段；127.0.0.1, localhost, ::1 始终自动绕过代理且不可覆盖。",
-                body,
+        bypass_col.setContentsMargins(0, 2, 0, 0)
+        bypass_col.setSpacing(6)
+        bypass_col.addLayout(
+            self._make_field_header(
+                "不走代理列表（NO_PROXY）",
+                "以英文逗号分隔需直连的域名或网段；127.0.0.1, localhost, ::1 始终自动绕过且不可覆盖。",
+                proxy_card,
             )
         )
-        layout.addLayout(bypass_col)
 
-        layout.addWidget(self._divider(body))
+        self._no_proxy_input = self._make_input(
+            "例如：.corp.local, 10.0.0.0/8",
+            "不走代理列表",
+            proxy_card,
+            tooltip="以英文逗号分隔不经过代理的主机名后缀或网段",
+        )
+        bypass_col.addWidget(self._no_proxy_input)
+        proxy_layout.addLayout(bypass_col)
+        layout.addWidget(proxy_card)
 
-        # 6. Connectivity test section using live draft values
-        probe_col = QVBoxLayout()
-        probe_col.setContentsMargins(0, 0, 0, 0)
-        probe_col.setSpacing(6)
+        # 3. Connectivity Test Card
+        probe_card, probe_layout = self._make_section_card(body)
+        probe_layout.addLayout(
+            self._make_heading_row(
+                "连通性测试",
+                "使用当前表单中的代理草稿与隐私锁状态探测 Hugging Face 目标端点连通性。",
+                probe_card,
+            )
+        )
 
-        probe_header = QVBoxLayout()
-        probe_header.setContentsMargins(0, 0, 0, 0)
-        probe_header.setSpacing(2)
-        probe_header.addWidget(self._field_label("连通性测试", body))
-        self._connectivity_target_label = QLabel("", body)
-        self._connectivity_target_label.setObjectName("SettingsFieldHint")
+        self._connectivity_target_label = QLabel("", probe_card)
+        self._connectivity_target_label.setObjectName("SettingsAsrMeta")
         self._connectivity_target_label.setWordWrap(True)
-        probe_header.addWidget(self._connectivity_target_label)
-        probe_col.addLayout(probe_header)
+        probe_layout.addWidget(self._connectivity_target_label)
 
         probe_row = QHBoxLayout()
-        probe_row.setContentsMargins(0, 0, 0, 0)
+        probe_row.setContentsMargins(0, 2, 0, 0)
         probe_row.setSpacing(12)
 
         self._test_connectivity_btn = _make_btn(
             "测试 Hugging Face 连通性",
-            object_name="SettingsTonalBtn",
+            variant="tonal",
+            size="md",
             accessible_name="测试 Hugging Face 连通性",
             tooltip="使用当前表单草稿中的代理模式、地址与绕过列表探测目标 Hugging Face 端点连通性",
-            parent=body,
+            parent=probe_card,
         )
         self._test_connectivity_btn.clicked.connect(self._on_test_connectivity_clicked)
         probe_row.addWidget(self._test_connectivity_btn, 0)
 
-        self._connectivity_result_label = QLabel("", body)
+        self._connectivity_result_label = QLabel("", probe_card)
         self._connectivity_result_label.setObjectName("SettingsConnectivityResult")
         self._connectivity_result_label.setWordWrap(True)
         self._connectivity_result_label.setAccessibleName("连通性测试结果")
         probe_row.addWidget(self._connectivity_result_label, 1)
 
-        probe_col.addLayout(probe_row)
-        layout.addLayout(probe_col)
+        probe_layout.addLayout(probe_row)
+        layout.addWidget(probe_card)
 
         layout.addStretch(1)
         return scroll
@@ -1286,138 +1097,125 @@ class SettingsCenterPanel(QWidget):
     def _build_sources_page(self) -> QWidget:
         scroll, body, layout = self._create_category_page("sources")
 
-        # Calm DEC-019 notice strip
-        notice = QFrame(body)
-        notice.setObjectName("SettingsCallout")
-        notice.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        notice_layout = QVBoxLayout(notice)
-        notice_layout.setContentsMargins(14, 12, 14, 12)
-        notice_layout.setSpacing(4)
-
-        notice_title = QLabel("官方源直连策略（DEC-019）", notice)
-        notice_title.setObjectName("SettingsGroupHeading")
-        notice_layout.addWidget(notice_title)
-
-        notice_body = QLabel(
-            "依赖与模型下载默认直连官方上游源，不预置第三方镜像模板。"
-            "开启全局纯离线隐私锁后，所有外部下载将被物理阻断，但手动指定的本机工具路径仍可正常使用。",
-            notice,
+        # Card 1: Custom HF_ENDPOINT
+        hf_card, hf_layout = self._make_section_card(body)
+        hf_layout.addLayout(
+            self._make_heading_row(
+                "自定义 HF_ENDPOINT",
+                "默认直连官方源 https://huggingface.co，不预置第三方镜像模板；开启全局纯离线隐私锁后所有外部下载自动阻断。",
+                hf_card,
+            )
         )
-        notice_body.setObjectName("SettingsFieldHint")
-        notice_body.setWordWrap(True)
-        notice_layout.addWidget(notice_body)
-        layout.addWidget(notice)
-
-        # Custom HF_ENDPOINT
-        hf_col = QVBoxLayout()
-        hf_col.setContentsMargins(0, 4, 0, 2)
-        hf_col.setSpacing(6)
-        hf_col.addWidget(self._field_label("自定义 HF_ENDPOINT", body))
-        hf_col.addWidget(self._field_hint("留空则直连官方源 https://huggingface.co；仅接受 http(s) 地址。", body))
 
         hf_row = QHBoxLayout()
-        hf_row.setContentsMargins(0, 2, 0, 0)
+        hf_row.setContentsMargins(0, 0, 0, 0)
         hf_row.setSpacing(8)
-        self._hf_endpoint_input = QLineEdit(body)
-        self._hf_endpoint_input.setObjectName("SettingsInput")
-        self._hf_endpoint_input.setMinimumHeight(36)
-        self._hf_endpoint_input.setPlaceholderText("留空默认直连官方源 https://huggingface.co（DEC-019）")
-        self._hf_endpoint_input.setAccessibleName("自定义 HF_ENDPOINT")
+        self._hf_endpoint_input = self._make_input(
+            "留空默认直连官方源 https://huggingface.co",
+            "自定义 HF_ENDPOINT",
+            hf_card,
+        )
         self._hf_endpoint_input.textChanged.connect(self._refresh_connectivity_target_hint)
         hf_row.addWidget(self._hf_endpoint_input, 1)
 
         self._clear_hf_btn = _make_btn(
             "清除",
-            object_name="SettingsGhostBtn",
+            variant="danger-ghost",
+            size="md",
             accessible_name="清除自定义 HF_ENDPOINT",
             tooltip="清空自定义 HF_ENDPOINT 覆写并恢复直连官方源",
-            parent=body,
+            parent=hf_card,
         )
         self._clear_hf_btn.clicked.connect(lambda _checked=False: self._hf_endpoint_input.setText(""))
         hf_row.addWidget(self._clear_hf_btn)
-        hf_col.addLayout(hf_row)
-        layout.addLayout(hf_col)
+        hf_layout.addLayout(hf_row)
+        layout.addWidget(hf_card)
 
-        layout.addWidget(self._divider(body))
+        # Card 2: External Tool Overrides
+        tools_card, tools_layout = self._make_section_card(body)
+        tools_layout.addLayout(
+            self._make_heading_row(
+                "本机外部工具路径",
+                "留空则优先使用模型中心托管的 ffmpeg / mpv（独立子进程隔离运行）；纯离线模式下手动路径同样可用。",
+                tools_card,
+            )
+        )
 
         # Manual ffmpeg.exe override
         ffmpeg_col = QVBoxLayout()
-        ffmpeg_col.setContentsMargins(0, 2, 0, 2)
+        ffmpeg_col.setContentsMargins(0, 0, 0, 0)
         ffmpeg_col.setSpacing(6)
-        ffmpeg_col.addWidget(self._field_label("本机 ffmpeg.exe 路径", body))
-        ffmpeg_col.addWidget(self._field_hint("留空则优先使用模型中心托管的 ffmpeg.exe（独立子进程隔离运行）。", body))
+        ffmpeg_col.addWidget(self._field_label("ffmpeg.exe", tools_card))
 
         ffmpeg_row = QHBoxLayout()
-        ffmpeg_row.setContentsMargins(0, 2, 0, 0)
+        ffmpeg_row.setContentsMargins(0, 0, 0, 0)
         ffmpeg_row.setSpacing(8)
-        self._ffmpeg_input = QLineEdit(body)
-        self._ffmpeg_input.setObjectName("SettingsInput")
-        self._ffmpeg_input.setMinimumHeight(36)
-        self._ffmpeg_input.setPlaceholderText("留空则优先使用模型中心托管的 ffmpeg.exe")
-        self._ffmpeg_input.setAccessibleName("手动指定 ffmpeg 路径")
+        self._ffmpeg_input = self._make_input(
+            "留空优先使用模型中心托管的 ffmpeg.exe", "手动指定 ffmpeg 路径", tools_card
+        )
         ffmpeg_row.addWidget(self._ffmpeg_input, 1)
 
         self._browse_ffmpeg_btn = _make_btn(
             "选择...",
-            object_name="SettingsTonalBtn",
+            variant="secondary",
+            size="md",
             accessible_name="选择本机 ffmpeg 可执行文件",
             tooltip="手动指定本机 ffmpeg.exe 路径",
-            parent=body,
+            parent=tools_card,
         )
         self._browse_ffmpeg_btn.clicked.connect(lambda _checked=False: self._on_browse_tool("ffmpeg"))
         ffmpeg_row.addWidget(self._browse_ffmpeg_btn)
 
         self._clear_ffmpeg_btn = _make_btn(
             "清除",
-            object_name="SettingsGhostBtn",
+            variant="danger-ghost",
+            size="md",
             accessible_name="清除手动 ffmpeg 路径",
             tooltip="清除手动指定的 ffmpeg.exe 路径",
-            parent=body,
+            parent=tools_card,
         )
         self._clear_ffmpeg_btn.clicked.connect(lambda _checked=False: self._ffmpeg_input.setText(""))
         ffmpeg_row.addWidget(self._clear_ffmpeg_btn)
         ffmpeg_col.addLayout(ffmpeg_row)
-        layout.addLayout(ffmpeg_col)
+        tools_layout.addLayout(ffmpeg_col)
 
         # Manual mpv.exe override
         mpv_col = QVBoxLayout()
-        mpv_col.setContentsMargins(0, 4, 0, 2)
+        mpv_col.setContentsMargins(0, 2, 0, 0)
         mpv_col.setSpacing(6)
-        mpv_col.addWidget(self._field_label("本机 mpv.exe 路径", body))
-        mpv_col.addWidget(self._field_hint("留空则优先使用模型中心托管的 mpv.exe（独立子进程嵌入播放）。", body))
+        mpv_col.addWidget(self._field_label("mpv.exe", tools_card))
 
         mpv_row = QHBoxLayout()
-        mpv_row.setContentsMargins(0, 2, 0, 0)
+        mpv_row.setContentsMargins(0, 0, 0, 0)
         mpv_row.setSpacing(8)
-        self._mpv_input = QLineEdit(body)
-        self._mpv_input.setObjectName("SettingsInput")
-        self._mpv_input.setMinimumHeight(36)
-        self._mpv_input.setPlaceholderText("留空则优先使用模型中心托管的 mpv.exe")
-        self._mpv_input.setAccessibleName("手动指定 mpv 路径")
+        self._mpv_input = self._make_input("留空优先使用模型中心托管的 mpv.exe", "手动指定 mpv 路径", tools_card)
         mpv_row.addWidget(self._mpv_input, 1)
 
         self._browse_mpv_btn = _make_btn(
             "选择...",
-            object_name="SettingsTonalBtn",
+            variant="secondary",
+            size="md",
             accessible_name="选择本机 mpv 可执行文件",
             tooltip="手动指定本机 mpv.exe 路径",
-            parent=body,
+            parent=tools_card,
         )
         self._browse_mpv_btn.clicked.connect(lambda _checked=False: self._on_browse_tool("mpv"))
         mpv_row.addWidget(self._browse_mpv_btn)
 
         self._clear_mpv_btn = _make_btn(
             "清除",
-            object_name="SettingsGhostBtn",
+            variant="danger-ghost",
+            size="md",
             accessible_name="清除手动 mpv 路径",
             tooltip="清除手动指定的 mpv.exe 路径",
-            parent=body,
+            parent=tools_card,
         )
         self._clear_mpv_btn.clicked.connect(lambda _checked=False: self._mpv_input.setText(""))
         mpv_row.addWidget(self._clear_mpv_btn)
         mpv_col.addLayout(mpv_row)
-        layout.addLayout(mpv_col)
+        tools_layout.addLayout(mpv_col)
 
+        layout.addWidget(tools_card)
         layout.addStretch(1)
         return scroll
 
@@ -1428,23 +1226,26 @@ class SettingsCenterPanel(QWidget):
     def _build_asr_page(self) -> QWidget:
         scroll, body, layout = self._create_category_page("asr")
 
-        # Default ASR model / engine (strictly populated from locally installed & valid ASR models)
+        # Card 1: Default ASR Model & Language
+        model_card, model_layout = self._make_section_card(body)
+
         engine_col = QVBoxLayout()
-        engine_col.setContentsMargins(0, 2, 0, 2)
+        engine_col.setContentsMargins(0, 0, 0, 0)
         engine_col.setSpacing(6)
-        engine_col.addWidget(self._field_label("默认识别模型与引擎", body))
-        engine_col.addWidget(
-            self._field_hint(
-                "仅列出本地已下载并通过权重校验的精选与自定义 Hugging Face 模型；"
+        engine_col.addLayout(
+            self._make_field_header(
+                "默认识别模型与引擎",
+                "仅列出本地已下载并通过权重校验的精选与自定义 Hugging Face 模型；\n"
                 "保存时同步更新 default_model_id 与 default_engine。",
-                body,
+                model_card,
             )
         )
+
         asr_picker_row = QHBoxLayout()
         asr_picker_row.setContentsMargins(0, 0, 0, 0)
         asr_picker_row.setSpacing(8)
 
-        self._asr_engine_combo = _AsrModelComboBox(theme=self._theme, parent=body)
+        self._asr_engine_combo = _AsrModelComboBox(theme=self._theme, parent=model_card)
         self._asr_engine_combo.setObjectName("SettingsCombo")
         self._asr_engine_combo.setMinimumHeight(36)
         self._asr_engine_combo.setAccessibleName("默认 ASR 模型与引擎")
@@ -1454,44 +1255,44 @@ class SettingsCenterPanel(QWidget):
 
         self._asr_goto_hub_btn = _make_btn(
             "前往模型中心下载",
-            object_name="SettingsGhostBtn",
+            variant="tonal",
+            size="md",
             accessible_name="前往模型中心下载 ASR 模型",
             tooltip="切换到模型与组件中心下载离线语音识别模型",
-            parent=body,
+            parent=model_card,
         )
         self._asr_goto_hub_btn.clicked.connect(lambda _checked=False: self.open_module_requested.emit("model_hub"))
         self._asr_goto_hub_btn.setVisible(False)
         asr_picker_row.addWidget(self._asr_goto_hub_btn, 0)
         engine_col.addLayout(asr_picker_row)
 
-        self._asr_uninstalled_notice_label = QLabel("", body)
+        self._asr_uninstalled_notice_label = QLabel("", model_card)
         self._asr_uninstalled_notice_label.setObjectName("SettingsMutedWarn")
         self._asr_uninstalled_notice_label.setWordWrap(True)
         self._asr_uninstalled_notice_label.setAccessibleName("ASR 模型未安装提示")
         self._asr_uninstalled_notice_label.setVisible(False)
         engine_col.addWidget(self._asr_uninstalled_notice_label)
 
-        self._asr_selected_meta_label = QLabel("", body)
+        self._asr_selected_meta_label = QLabel("", model_card)
         self._asr_selected_meta_label.setObjectName("SettingsAsrMeta")
         self._asr_selected_meta_label.setWordWrap(True)
         engine_col.addWidget(self._asr_selected_meta_label)
-        layout.addLayout(engine_col)
+        model_layout.addLayout(engine_col)
 
         # Default language
         lang_row = QHBoxLayout()
-        lang_row.setContentsMargins(0, 4, 0, 4)
-        lang_row.setSpacing(16)
-
-        lang_copy = QVBoxLayout()
-        lang_copy.setContentsMargins(0, 0, 0, 0)
-        lang_copy.setSpacing(2)
-        lang_copy.addWidget(self._field_label("默认识别语言", body))
-        lang_copy.addWidget(
-            self._field_hint("中文视频建议保持 zh，日文声优访谈/电台可选 ja，混合语种可切换为 auto。", body)
+        lang_row.setContentsMargins(0, 4, 0, 0)
+        lang_row.setSpacing(12)
+        lang_row.addLayout(
+            self._make_field_header(
+                "默认识别语言",
+                "中文视频建议 zh，日文动漫或声优电台建议 ja，混合语种可选 auto。",
+                model_card,
+            ),
+            1,
         )
-        lang_row.addLayout(lang_copy, 1)
 
-        self._asr_language_combo = _CalmComboBox(theme=self._theme, parent=body)
+        self._asr_language_combo = WieldComboBox(theme=self._theme, parent=model_card)
         self._asr_language_combo.setObjectName("SettingsCombo")
         self._asr_language_combo.setEditable(True)
         self._asr_language_combo.setMinimumSize(156, 36)
@@ -1500,35 +1301,45 @@ class SettingsCenterPanel(QWidget):
         for lang in ASR_LANGUAGE_PRESETS:
             self._asr_language_combo.addItem(lang)
         lang_row.addWidget(self._asr_language_combo, 0, Qt.AlignmentFlag.AlignVCenter)
-        layout.addLayout(lang_row)
+        model_layout.addLayout(lang_row)
+        layout.addWidget(model_card)
 
-        layout.addWidget(self._divider(body))
+        # Card 2: Enhancement & CPU Performance
+        opt_card, opt_layout = self._make_section_card(body)
 
-        # Force Silero VAD toggle
-        vad_col = QVBoxLayout()
-        vad_col.setContentsMargins(0, 4, 0, 4)
-        vad_col.setSpacing(4)
-        self._asr_vad_check = _CalmCheckBox(
-            "强制前置 Silero VAD 静音过滤（推荐保持开启）",
+        vad_row = QHBoxLayout()
+        vad_row.setContentsMargins(0, 0, 0, 0)
+        vad_row.setSpacing(4)
+        self._asr_vad_check = WieldCheckBox(
+            "强制前置 Silero VAD 静音过滤",
             theme=self._theme,
-            parent=body,
+            parent=opt_card,
         )
         self._asr_vad_check.setObjectName("SettingsCheck")
         self._asr_vad_check.setMinimumHeight(34)
         self._asr_vad_check.setAccessibleName("启用 Silero VAD 语音活动检测")
         self._asr_vad_check.setToolTip("在离线转写前自动切分有效语音段，消除静音与底噪幻觉")
-        vad_col.addWidget(self._asr_vad_check)
-        vad_col.addWidget(self._field_hint("在转写前过滤静音段与空白杂音，显著降低长视频字幕幻觉与漂移。", body))
-        layout.addLayout(vad_col)
+        vad_row.addWidget(self._asr_vad_check, 0, Qt.AlignmentFlag.AlignVCenter)
+        vad_row.addWidget(
+            _make_info_tip(
+                "推荐保持开启：在转写前过滤静音段与底噪，显著降低长视频字幕幻觉与时间轴漂移。",
+                theme=self._theme,
+                accessible_name="Silero VAD 说明",
+                parent=opt_card,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        vad_row.addStretch(1)
+        opt_layout.addLayout(vad_row)
 
-        # Optional Qwen3-ForcedAligner word/character-level alignment toggle
-        aligner_col = QVBoxLayout()
-        aligner_col.setContentsMargins(0, 4, 0, 4)
-        aligner_col.setSpacing(4)
-        self._asr_forced_aligner_check = _CalmCheckBox(
+        aligner_row = QHBoxLayout()
+        aligner_row.setContentsMargins(0, 0, 0, 0)
+        aligner_row.setSpacing(4)
+        self._asr_forced_aligner_check = WieldCheckBox(
             "启用 Qwen3-ForcedAligner 字级精准对齐",
             theme=self._theme,
-            parent=body,
+            parent=opt_card,
         )
         self._asr_forced_aligner_check.setObjectName("SettingsCheck")
         self._asr_forced_aligner_check.setMinimumHeight(34)
@@ -1537,37 +1348,43 @@ class SettingsCenterPanel(QWidget):
             "使用 Qwen3-ASR-1.7B 且模型中心已安装 Qwen3-ForcedAligner-0.6B 时自动启用字/词级精准对齐；"
             "可用显存低于 7.2 GB 时自动平滑回退至 VAD 分段时间戳"
         )
-        aligner_col.addWidget(self._asr_forced_aligner_check)
-        aligner_col.addWidget(
-            self._field_hint(
-                "当使用 Qwen3-ASR-1.7B 且已安装 Qwen3-ForcedAligner-0.6B 时自动启用字级精准时间戳；"
-                "若空闲显存 < 7.2 GB，将自动平滑回退至 VAD 分段时间戳以保障稳定运行。",
-                body,
-            )
+        aligner_row.addWidget(self._asr_forced_aligner_check, 0, Qt.AlignmentFlag.AlignVCenter)
+        aligner_row.addWidget(
+            _make_info_tip(
+                "使用 Qwen3-ASR-1.7B 且已安装 Qwen3-ForcedAligner-0.6B 时自动启用字级精准时间戳；"
+                "若空闲显存 < 7.2 GB，将自动平滑回退至 VAD 分段时间戳。",
+                theme=self._theme,
+                accessible_name="字级精准对齐说明",
+                parent=opt_card,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
         )
-        layout.addLayout(aligner_col)
+        aligner_row.addStretch(1)
+        opt_layout.addLayout(aligner_row)
 
-        # CPU inference thread count
         threads_row = QHBoxLayout()
-        threads_row.setContentsMargins(0, 4, 0, 4)
-        threads_row.setSpacing(16)
+        threads_row.setContentsMargins(0, 4, 0, 0)
+        threads_row.setSpacing(12)
+        threads_row.addLayout(
+            self._make_field_header(
+                "CPU 推理线程数",
+                "范围 1–64；建议设为物理核心数的一半至全部核心。",
+                opt_card,
+            ),
+            1,
+        )
 
-        threads_copy = QVBoxLayout()
-        threads_copy.setContentsMargins(0, 0, 0, 0)
-        threads_copy.setSpacing(2)
-        threads_copy.addWidget(self._field_label("CPU 推理线程数", body))
-        threads_copy.addWidget(self._field_hint("范围 1–64；建议设为物理核心数的一半至全部核心。", body))
-        threads_row.addLayout(threads_copy, 1)
-
-        self._asr_threads_spin = _CalmSpinBox(theme=self._theme, parent=body)
+        self._asr_threads_spin = WieldSpinBox(theme=self._theme, parent=opt_card)
         self._asr_threads_spin.setObjectName("SettingsSpin")
         self._asr_threads_spin.setRange(1, 64)
         self._asr_threads_spin.setMinimumSize(112, 36)
         self._asr_threads_spin.setAccessibleName("ASR 推理 CPU 线程数")
         self._asr_threads_spin.setToolTip("离线 ASR CPU 推理并发线程数（1–64）")
         threads_row.addWidget(self._asr_threads_spin, 0, Qt.AlignmentFlag.AlignVCenter)
-        layout.addLayout(threads_row)
+        opt_layout.addLayout(threads_row)
 
+        layout.addWidget(opt_card)
         layout.addStretch(1)
         return scroll
 
@@ -1600,9 +1417,9 @@ class SettingsCenterPanel(QWidget):
 
     def _build_logs_page(self) -> QWidget:
         scroll, body, layout = self._create_category_page("logs")
-        layout.setSpacing(10)
+        layout.setSpacing(12)
 
-        # Top controls row 1: source filter + level filter
+        # Top controls row: source filter + level filter
         filters_row = QHBoxLayout()
         filters_row.setContentsMargins(0, 0, 0, 0)
         filters_row.setSpacing(10)
@@ -1611,7 +1428,7 @@ class SettingsCenterPanel(QWidget):
         source_track.setObjectName("SettingsSegmentTrack")
         source_track.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         source_layout = QHBoxLayout(source_track)
-        source_layout.setContentsMargins(3, 3, 3, 3)
+        source_layout.setContentsMargins(4, 4, 4, 4)
         source_layout.setSpacing(4)
 
         self._log_source_group = QButtonGroup(self)
@@ -1619,6 +1436,8 @@ class SettingsCenterPanel(QWidget):
         for src_key, src_label, src_tip in _LOG_SOURCE_OPTIONS:
             btn = _make_btn(
                 src_label,
+                variant=None,
+                size="md",
                 object_name="SettingsProxyModeBtn",
                 accessible_name=f"日志来源：{src_label}",
                 tooltip=src_tip,
@@ -1637,7 +1456,7 @@ class SettingsCenterPanel(QWidget):
         level_track.setObjectName("SettingsSegmentTrack")
         level_track.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         level_layout = QHBoxLayout(level_track)
-        level_layout.setContentsMargins(3, 3, 3, 3)
+        level_layout.setContentsMargins(4, 4, 4, 4)
         level_layout.setSpacing(4)
 
         self._log_level_group = QButtonGroup(self)
@@ -1645,6 +1464,8 @@ class SettingsCenterPanel(QWidget):
         for lvl_key, lvl_label, lvl_tip in _LOG_LEVEL_OPTIONS:
             btn = _make_btn(
                 lvl_label,
+                variant=None,
+                size="md",
                 object_name="SettingsProxyModeBtn",
                 accessible_name=f"日志级别：{lvl_label}",
                 tooltip=lvl_tip,
@@ -1661,13 +1482,13 @@ class SettingsCenterPanel(QWidget):
         filters_row.addStretch(1)
         layout.addLayout(filters_row)
 
-        # Borderless search input
-        self._logs_search_input = QLineEdit(body)
-        self._logs_search_input.setObjectName("SettingsInput")
-        self._logs_search_input.setMinimumHeight(36)
-        self._logs_search_input.setPlaceholderText("筛选日志关键词...")
-        self._logs_search_input.setAccessibleName("筛选日志关键词")
-        self._logs_search_input.setToolTip("按关键词不区分大小写实时筛选当前日志条目")
+        # Search input
+        self._logs_search_input = self._make_input(
+            "筛选日志关键词...",
+            "筛选日志关键词",
+            body,
+            tooltip="按关键词不区分大小写实时筛选当前日志条目",
+        )
         self._logs_search_input.textChanged.connect(self._on_logs_query_changed)
         layout.addWidget(self._logs_search_input)
 
@@ -1681,14 +1502,15 @@ class SettingsCenterPanel(QWidget):
         self._logs_viewer.setAccessibleName("运行日志只读视图")
         layout.addWidget(self._logs_viewer, 1)
 
-        # Quiet action bar
+        # Action bar
         action_row = QHBoxLayout()
         action_row.setContentsMargins(0, 2, 0, 0)
         action_row.setSpacing(8)
 
         self._logs_refresh_btn = _make_btn(
             "刷新",
-            object_name="SettingsTonalBtn",
+            variant="ghost",
+            size="md",
             accessible_name="刷新运行日志",
             tooltip="立即重新读取最新的 gateway.log 与 app.log 内容",
             parent=body,
@@ -1696,7 +1518,7 @@ class SettingsCenterPanel(QWidget):
         self._logs_refresh_btn.clicked.connect(self.refresh_logs)
         action_row.addWidget(self._logs_refresh_btn)
 
-        self._logs_auto_refresh_check = _CalmCheckBox("自动刷新", theme=self._theme, parent=body)
+        self._logs_auto_refresh_check = WieldCheckBox("自动刷新", theme=self._theme, parent=body)
         self._logs_auto_refresh_check.setObjectName("SettingsCheck")
         self._logs_auto_refresh_check.setMinimumSize(96, 34)
         self._logs_auto_refresh_check.setChecked(True)
@@ -1709,7 +1531,8 @@ class SettingsCenterPanel(QWidget):
 
         self._logs_copy_btn = _make_btn(
             "复制日志",
-            object_name="SettingsGhostBtn",
+            variant="ghost",
+            size="md",
             accessible_name="复制当前显示的运行日志",
             tooltip="将当前筛选后的日志内容复制到系统剪贴板",
             parent=body,
@@ -1719,7 +1542,8 @@ class SettingsCenterPanel(QWidget):
 
         self._logs_open_dir_btn = _make_btn(
             "打开日志目录",
-            object_name="SettingsGhostBtn",
+            variant="ghost",
+            size="md",
             accessible_name="打开运行日志目录",
             tooltip="在系统文件管理器中打开当前通道的 logs 目录",
             parent=body,
@@ -1729,7 +1553,8 @@ class SettingsCenterPanel(QWidget):
 
         self._logs_clear_btn = _make_btn(
             "清空日志视图",
-            object_name="SettingsGhostBtn",
+            variant="danger-ghost",
+            size="md",
             accessible_name="清空当前日志显示视图",
             tooltip="仅清空当前界面显示内容，不删除磁盘日志文件；点击「刷新」可重新载入",
             parent=body,
@@ -1747,75 +1572,94 @@ class SettingsCenterPanel(QWidget):
         return scroll
 
     # ------------------------------------------------------------------
-    # Category 7: 关于与许可
+    # Category 8: 关于与许可
     # ------------------------------------------------------------------
 
     def _build_about_page(self) -> QWidget:
         scroll, body, layout = self._create_category_page("about")
 
-        # Calm flat tonal summary container
-        summary_box = QFrame(body)
-        summary_box.setObjectName("SettingsCallout")
-        summary_box.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        sum_layout = QVBoxLayout(summary_box)
-        sum_layout.setContentsMargins(16, 14, 16, 14)
-        sum_layout.setSpacing(6)
+        # Floating summary card
+        summary_card, sum_layout = self._make_section_card(body)
 
         self._about_meta_label = QLabel(
-            f"WIELD（Wield Integrated Extensible Local Dock）  ·  版本 {self._version}  ·  "
-            f"通道 {self._paths.channel}（{self._paths.mode}）",
-            summary_box,
+            f"WIELD  ·  版本 {self._version}  ·  通道 {self._paths.channel}（{self._paths.mode}）",
+            summary_card,
         )
         self._about_meta_label.setObjectName("WieldMonoText")
         self._about_meta_label.setWordWrap(True)
         self._about_meta_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         sum_layout.addWidget(self._about_meta_label)
 
+        summary_row = QHBoxLayout()
+        summary_row.setContentsMargins(0, 0, 0, 0)
+        summary_row.setSpacing(6)
         summary = QLabel(
-            "自有源码与文档采用 MIT License（Copyright (c) 2026 WIELD）。\n"
-            "图形界面采用 PySide6-Essentials / Qt（LGPL-3.0-only）标准目录动态链接，"
-            f"用户可自由替换 Qt 动态库；Qt 官方源码：{QT_LGPL_SOURCE_URL} ，"
-            f"PySide6 源码仓库：{PYSIDE6_REPO_URL}",
-            summary_box,
+            "自有源码与文档采用 MIT License（Copyright (c) 2026 WIELD），"
+            "GUI 采用 PySide6-Essentials / Qt（LGPL-3.0-only）动态链接。",
+            summary_card,
         )
         summary.setObjectName("SettingsFieldHint")
         summary.setWordWrap(True)
         summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        sum_layout.addWidget(summary)
-        layout.addWidget(summary_box)
+        summary_row.addWidget(summary, 1)
+        summary_row.addWidget(
+            _make_info_tip(
+                f"用户可按 LGPLv3 自由替换标准目录中的 Qt 动态库。\n"
+                f"Qt 官方源码：{QT_LGPL_SOURCE_URL}\nPySide6 源码仓库：{PYSIDE6_REPO_URL}",
+                theme=self._theme,
+                accessible_name="Qt 与 PySide6 LGPLv3 源码地址",
+                parent=summary_card,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignTop,
+        )
+        sum_layout.addLayout(summary_row)
+        layout.addWidget(summary_card)
 
-        # Clean borderless pill switcher paired with read-only QTabWidget
+        # Clean segmented pill switcher paired with read-only QTabWidget
         switcher_row = QHBoxLayout()
-        switcher_row.setContentsMargins(0, 4, 0, 0)
+        switcher_row.setContentsMargins(0, 0, 0, 0)
         switcher_row.setSpacing(6)
+
+        legal_track = QFrame(body)
+        legal_track.setObjectName("SettingsSegmentTrack")
+        legal_track.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        legal_track_layout = QHBoxLayout(legal_track)
+        legal_track_layout.setContentsMargins(4, 4, 4, 4)
+        legal_track_layout.setSpacing(4)
 
         self._legal_switch_group = QButtonGroup(self)
         self._legal_switch_group.setExclusive(True)
 
         self._view_license_btn = _make_btn(
             "LICENSE (MIT)",
+            variant=None,
+            size="md",
             object_name="SettingsSegmentBtn",
             accessible_name="查看 Wield MIT 许可证全文",
             tooltip="切换到 LICENSE 原文视图",
-            parent=body,
+            parent=legal_track,
             checkable=True,
         )
         self._view_license_btn.setChecked(True)
         self._view_license_btn.clicked.connect(lambda _checked=False: self._legal_tabs.setCurrentIndex(0))
         self._legal_switch_group.addButton(self._view_license_btn)
-        switcher_row.addWidget(self._view_license_btn)
+        legal_track_layout.addWidget(self._view_license_btn)
 
         self._view_notices_btn = _make_btn(
             "THIRD-PARTY-NOTICES.txt",
+            variant=None,
+            size="md",
             object_name="SettingsSegmentBtn",
             accessible_name="查看第三方开源许可声明与 PySide6 LGPLv3 信息",
             tooltip="切换到 THIRD-PARTY-NOTICES.txt 原文视图",
-            parent=body,
+            parent=legal_track,
             checkable=True,
         )
         self._view_notices_btn.clicked.connect(lambda _checked=False: self._legal_tabs.setCurrentIndex(1))
         self._legal_switch_group.addButton(self._view_notices_btn)
-        switcher_row.addWidget(self._view_notices_btn)
+        legal_track_layout.addWidget(self._view_notices_btn)
+        switcher_row.addWidget(legal_track, 0)
         switcher_row.addStretch(1)
         layout.addLayout(switcher_row)
 
@@ -1851,6 +1695,46 @@ class SettingsCenterPanel(QWidget):
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _make_section_card(parent: QWidget) -> tuple[QFrame, QVBoxLayout]:
+        card = QFrame(parent)
+        card.setObjectName("SettingsSectionCard")
+        card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(20, 18, 20, 18)
+        card_layout.setSpacing(14)
+        return card, card_layout
+
+    def _make_heading_row(self, title: str, tip_text: str, parent: QWidget) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        heading = QLabel(title, parent)
+        heading.setObjectName("SettingsGroupHeading")
+        row.addWidget(heading, 0, Qt.AlignmentFlag.AlignVCenter)
+        if tip_text:
+            row.addWidget(
+                _make_info_tip(tip_text, theme=self._theme, accessible_name=f"{title}说明", parent=parent),
+                0,
+                Qt.AlignmentFlag.AlignVCenter,
+            )
+        row.addStretch(1)
+        return row
+
+    def _make_field_header(self, label_text: str, tip_text: str, parent: QWidget) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        row.addWidget(self._field_label(label_text, parent), 0, Qt.AlignmentFlag.AlignVCenter)
+        if tip_text:
+            row.addWidget(
+                _make_info_tip(tip_text, theme=self._theme, accessible_name=f"{label_text}说明", parent=parent),
+                0,
+                Qt.AlignmentFlag.AlignVCenter,
+            )
+        row.addStretch(1)
+        return row
+
+    @staticmethod
     def _field_label(text: str, parent: QWidget) -> QLabel:
         lbl = QLabel(text, parent)
         lbl.setObjectName("SettingsFieldLabel")
@@ -1873,10 +1757,22 @@ class SettingsCenterPanel(QWidget):
         return field
 
     @staticmethod
-    def _divider(parent: QWidget) -> QFrame:
-        line = QFrame(parent)
-        line.setObjectName("SettingsDivider")
-        return line
+    def _make_input(
+        placeholder: str,
+        accessible_name: str,
+        parent: QWidget,
+        *,
+        tooltip: str = "",
+    ) -> QLineEdit:
+        field = QLineEdit(parent)
+        field.setObjectName("SettingsInput")
+        field.setProperty("wieldControl", True)
+        field.setMinimumHeight(36)
+        field.setPlaceholderText(placeholder)
+        field.setAccessibleName(accessible_name)
+        if tooltip:
+            field.setToolTip(tooltip)
+        return field
 
     def _make_path_display_block(
         self,
@@ -2304,16 +2200,11 @@ class SettingsCenterPanel(QWidget):
         if locked:
             self._privacy_banner_pill.setText("纯离线隐私锁：已开启")
             self._privacy_banner_body.setText(
-                "全局「纯离线隐私锁」当前已激活：代理配置已被覆盖，所有非回环外网请求均在传输层物理阻断"
-                "（0 字节外发）；L0 ↔ L1 本地回环通信（127.0.0.1 / ::1 / localhost，trust_env=False）保持直连可用。"
+                "已阻断一切非回环外网请求（0 字节外发），本地回环通信（trust_env=False）保持直连。"
             )
         else:
             self._privacy_banner_pill.setText("纯离线隐私锁：未开启")
-            self._privacy_banner_body.setText(
-                "L0 ↔ L1 本地回环通信（127.0.0.1 / ::1 / localhost）始终强制直连（trust_env=False），"
-                "绝不经过任何代理。开启全局「纯离线隐私锁」后，将立即覆盖代理配置"
-                "并物理阻断一切非回环外网请求（0 字节外发）。"
-            )
+            self._privacy_banner_body.setText("本地回环通信（trust_env=False）始终强制直连；开启隐私锁可一键物理断网。")
 
         repolish_widget(self._privacy_banner)
         repolish_widget(self._privacy_banner_title)
@@ -2371,7 +2262,7 @@ class SettingsCenterPanel(QWidget):
     def _refresh_connectivity_target_hint(self, *_args: object) -> None:
         raw = self._hf_endpoint_input.text().strip().rstrip("/")
         target = raw if raw else OFFICIAL_HUGGINGFACE_BASE
-        self._connectivity_target_label.setText(f"使用当前表单中的代理草稿配置与离线隐私锁状态测试目标端点：{target}")
+        self._connectivity_target_label.setText(f"目标端点：{target}")
 
     def _set_connectivity_result(self, message: str, *, tone: str) -> None:
         self._connectivity_result_label.setText(message)

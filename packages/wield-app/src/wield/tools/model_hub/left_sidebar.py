@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QKeyEvent
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -34,32 +34,10 @@ from wield.ui_kit.tokens import MONO_FONT_FAMILY
 from wield.ui_kit.widgets import WieldIconButton, repolish_widget
 
 
-def _alpha_tint(color_str: str, alpha: float) -> str:
-    color = QColor(color_str)
-    if not color.isValid():
-        return color_str
-    return f"rgba({color.red()}, {color.green()}, {color.blue()}, {alpha:.3f})"
-
-
-def _surface_hover(theme: WieldTheme) -> str:
-    raw: object = getattr(theme.tokens, "surface_hover", None)
-    if isinstance(raw, str) and raw:
-        return raw
-    return _alpha_tint(theme.tokens.text_primary, 0.06 if theme.is_dark else 0.045)
-
-
-def _surface_selected(theme: WieldTheme) -> str:
-    raw: object = getattr(theme.tokens, "surface_selected", None)
-    if isinstance(raw, str) and raw:
-        return raw
-    return _alpha_tint(theme.tokens.text_primary, 0.10 if theme.is_dark else 0.075)
-
-
 def _compile_left_sidebar_qss(theme: WieldTheme) -> str:
     t = theme.tokens
-    hover_bg = _surface_hover(theme)
-    selected_bg = _surface_selected(theme)
-    checked_border = f"1px solid {t.border_hairline}" if theme.high_contrast else "none"
+    checked_border = f"1px solid {t.border_strong}" if theme.high_contrast else "none"
+    card_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_hairline}"
     return f"""
 QWidget#ModelHubLeftSidebar {{
     background: transparent;
@@ -82,37 +60,40 @@ QLabel#ModelHubGroupLabel {{
     font-weight: 600;
     color: {t.text_muted};
     background: transparent;
-    padding: 2px 6px;
+    padding: 4px 10px 2px 10px;
 }}
 QPushButton#ModelHubCategoryBtn {{
     background: transparent;
     color: {t.text_secondary};
     border: none;
     border-radius: 8px;
-    padding: 7px 12px;
+    padding: 8px 12px;
     text-align: left;
     font-size: 13px;
     font-weight: 500;
 }}
 QPushButton#ModelHubCategoryBtn:hover {{
-    background-color: {hover_bg};
+    background-color: {t.surface_hover};
     color: {t.text_primary};
 }}
 QPushButton#ModelHubCategoryBtn:checked {{
-    background-color: {selected_bg};
+    background-color: {t.accent_soft};
     color: {t.text_primary};
     border: {checked_border};
     font-weight: 600;
 }}
+QPushButton#ModelHubCategoryBtn:checked:hover {{
+    background-color: {t.accent_soft_hover};
+}}
 QPushButton#ModelHubCategoryBtn:focus {{
     border: 2px solid {t.accent_primary};
-    padding: 5px 10px;
+    padding: 6px 10px;
     outline: none;
 }}
-QFrame#ModelHubSectionDivider {{
-    background-color: {t.border_hairline};
-    min-height: 1px;
-    max-height: 1px;
+QFrame#ModelHubSummaryCard {{
+    background-color: {t.surface_card};
+    border: {card_border};
+    border-radius: 10px;
 }}
 QLabel#ModelHubStatLabel {{
     font-size: 12px;
@@ -121,7 +102,7 @@ QLabel#ModelHubStatLabel {{
 }}
 QLabel#ModelHubStatValue {{
     font-family: {MONO_FONT_FAMILY};
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 600;
     color: {t.text_primary};
     background: transparent;
@@ -201,7 +182,7 @@ class ModelHubLeftSidebar(QWidget):
         self._scroll_body = body
         body_layout = QVBoxLayout(body)
         body_layout.setContentsMargins(10, 6, 10, 14)
-        body_layout.setSpacing(12)
+        body_layout.setSpacing(16)
 
         # Exclusive nav button group across all app entries + HF Search
         self._nav_group = QButtonGroup(self)
@@ -210,7 +191,7 @@ class ModelHubLeftSidebar(QWidget):
         # Section 1: 按应用筛选 (全部资产 + dynamically rendered app buttons)
         app_section = QVBoxLayout()
         app_section.setContentsMargins(0, 0, 0, 0)
-        app_section.setSpacing(3)
+        app_section.setSpacing(4)
 
         app_group_label = QLabel("按应用筛选", body)
         app_group_label.setObjectName("ModelHubGroupLabel")
@@ -228,20 +209,15 @@ class ModelHubLeftSidebar(QWidget):
 
         self._dynamic_apps_layout = QVBoxLayout()
         self._dynamic_apps_layout.setContentsMargins(0, 0, 0, 0)
-        self._dynamic_apps_layout.setSpacing(3)
+        self._dynamic_apps_layout.setSpacing(4)
         app_section.addLayout(self._dynamic_apps_layout)
 
         body_layout.addLayout(app_section)
 
-        # Subtle divider between app filter and online hub
-        hf_divider = QFrame(body)
-        hf_divider.setObjectName("ModelHubSectionDivider")
-        body_layout.addWidget(hf_divider)
-
         # Section 2: 在线模型库 (Hugging Face 搜索)
         online_section = QVBoxLayout()
         online_section.setContentsMargins(0, 0, 0, 0)
-        online_section.setSpacing(3)
+        online_section.setSpacing(4)
 
         online_group_label = QLabel("在线模型库", body)
         online_group_label.setObjectName("ModelHubGroupLabel")
@@ -259,14 +235,12 @@ class ModelHubLeftSidebar(QWidget):
 
         body_layout.addLayout(online_section)
 
-        divider_summary = QFrame(body)
-        divider_summary.setObjectName("ModelHubSectionDivider")
-        body_layout.addWidget(divider_summary)
-
-        # Clean flat summary block (quiet typography, zero nested box borders)
-        summary_block = QWidget(body)
+        # Clean floating summary card separated by whitespace (zero divider soup)
+        summary_block = QFrame(body)
+        summary_block.setObjectName("ModelHubSummaryCard")
+        summary_block.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         summary_layout = QVBoxLayout(summary_block)
-        summary_layout.setContentsMargins(6, 2, 6, 2)
+        summary_layout.setContentsMargins(12, 10, 12, 10)
         summary_layout.setSpacing(6)
 
         ready_row = QHBoxLayout()
@@ -320,7 +294,7 @@ class ModelHubLeftSidebar(QWidget):
         btn = QPushButton(label, parent)
         btn.setObjectName("ModelHubCategoryBtn")
         btn.setCheckable(True)
-        btn.setMinimumSize(32, 36)
+        btn.setMinimumSize(32, 38)
         btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)

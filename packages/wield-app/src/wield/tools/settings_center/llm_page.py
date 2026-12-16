@@ -23,8 +23,7 @@ import time
 from urllib.parse import urlsplit
 
 import httpx
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPaintEvent, QPen
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -90,7 +89,18 @@ from wield.tools.settings_center import (
 from wield.tools.settings_center.gateway_api_section import ClipboardWriter, GatewayApiSectionWidget
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
-from wield.ui_kit.widgets import repolish_widget
+from wield.ui_kit.widgets import (
+    ButtonSize,
+    ButtonVariant,
+    WieldCheckBox,
+    WieldComboBox,
+    WieldDoubleSpinBox,
+    WieldInfoTip,
+    WieldSpinBox,
+    apply_button_variant,
+    make_info_tip_button,
+    repolish_widget,
+)
 
 LlmTestHandler = Callable[[LlmTestRequest], LlmTestResponse]
 VaultResetConfirmer = Callable[[str, str], bool]
@@ -98,8 +108,8 @@ VaultResetConfirmer = Callable[[str, str], bool]
 _OFFLINE_LLM_BLOCKED_ZH = (
     "纯离线隐私锁已开启，已 0 字节拦截外部地址连接测试；本机回环（127.0.0.1）服务仍可离线直连使用。"
 )
-_KEY_UNCONFIGURED_PLACEHOLDER_ZH = "本机无鉴权服务可留空；需要鉴权的服务请填写 API Key（仅加密写入 vault.enc）"
-_BANGUMI_UNCONFIGURED_PLACEHOLDER_ZH = "可选：输入 Bangumi Personal Access Token 以提升 API 配额（留空也可正常提取）"
+_KEY_UNCONFIGURED_PLACEHOLDER_ZH = "本机无鉴权可留空；云端服务请输入 API Key"
+_BANGUMI_UNCONFIGURED_PLACEHOLDER_ZH = "可选：输入 Bangumi 个人访问令牌（留空可匿名使用）"
 
 
 @dataclass
@@ -174,149 +184,97 @@ def _is_draft_loopback(base_url: str) -> bool:
 def _make_llm_btn(
     text: str,
     *,
-    object_name: str,
+    variant: ButtonVariant = "secondary",
+    size: ButtonSize = "md",
     accessible_name: str,
     tooltip: str,
     parent: QWidget,
 ) -> QPushButton:
     btn = QPushButton(text, parent)
-    btn.setObjectName(object_name)
-    btn.setMinimumSize(32, 34)
     btn.setCursor(Qt.CursorShape.PointingHandCursor)
     btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
     btn.setAccessibleName(accessible_name)
     btn.setAccessibleDescription(tooltip)
     btn.setToolTip(tooltip)
+    apply_button_variant(btn, variant, size=size)
+    btn.setMinimumSize(32, 34 if size == "md" else 32)
     return btn
 
 
-class _LlmComboBox(QComboBox):
-    """Borderless `QComboBox` painting a theme-tinted chevron matching `SettingsCenterPanel`."""
-
-    def __init__(self, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._theme = theme
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pen = QPen(QColor(self._theme.tokens.text_secondary), 1.5)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        cx = float(self.width() - 15)
-        cy = float(self.height()) / 2.0
-        path = QPainterPath(QPointF(cx - 4.0, cy - 2.0))
-        path.lineTo(QPointF(cx, cy + 2.2))
-        path.lineTo(QPointF(cx + 4.0, cy - 2.0))
-        painter.drawPath(path)
-        painter.end()
-
-
-class _LlmSpinBox(QSpinBox):
-    """Borderless `QSpinBox` painting crisp theme-tinted up/down chevrons."""
-
-    def __init__(self, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._theme = theme
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pen = QPen(QColor(self._theme.tokens.text_secondary), 1.4)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        cx = float(self.width() - 13)
-        cy = float(self.height()) / 2.0
-        up_path = QPainterPath(QPointF(cx - 3.2, cy - 2.6))
-        up_path.lineTo(QPointF(cx, cy - 5.8))
-        up_path.lineTo(QPointF(cx + 3.2, cy - 2.6))
-        down_path = QPainterPath(QPointF(cx - 3.2, cy + 2.6))
-        down_path.lineTo(QPointF(cx, cy + 5.8))
-        down_path.lineTo(QPointF(cx + 3.2, cy + 2.6))
-        painter.drawPath(up_path)
-        painter.drawPath(down_path)
-        painter.end()
-
-
-class _LlmDoubleSpinBox(QDoubleSpinBox):
-    """Borderless `QDoubleSpinBox` painting crisp theme-tinted up/down chevrons."""
-
-    def __init__(self, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._theme = theme
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pen = QPen(QColor(self._theme.tokens.text_secondary), 1.4)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        cx = float(self.width() - 13)
-        cy = float(self.height()) / 2.0
-        up_path = QPainterPath(QPointF(cx - 3.2, cy - 2.6))
-        up_path.lineTo(QPointF(cx, cy - 5.8))
-        up_path.lineTo(QPointF(cx + 3.2, cy - 2.6))
-        down_path = QPainterPath(QPointF(cx - 3.2, cy + 2.6))
-        down_path.lineTo(QPointF(cx, cy + 5.8))
-        down_path.lineTo(QPointF(cx + 3.2, cy + 2.6))
-        painter.drawPath(up_path)
-        painter.drawPath(down_path)
-        painter.end()
-
-
-class _LlmCheckBox(QCheckBox):
-    """`QCheckBox` painting a clean rounded indicator strictly from `WieldTheme` tokens."""
-
-    def __init__(self, text: str, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
-        super().__init__(text, parent)
-        self._theme = theme
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        super().paintEvent(event)
-        t = self._theme.tokens
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        size = 18.0
-        y = (float(self.height()) - size) / 2.0
-        box = QRectF(1.0, y, size, size)
-        if self.isChecked():
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(t.accent_primary))
-            painter.drawRoundedRect(box, 5.0, 5.0)
-            check_pen = QPen(QColor(t.accent_text), 2.0)
-            check_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            check_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(check_pen)
-            check = QPainterPath(QPointF(box.left() + 4.5, box.top() + 9.2))
-            check.lineTo(QPointF(box.left() + 7.8, box.top() + 12.6))
-            check.lineTo(QPointF(box.left() + 13.8, box.top() + 5.8))
-            painter.drawPath(check)
-        else:
-            border_color = QColor(t.text_muted if self.isEnabled() else t.border_hairline)
-            painter.setPen(QPen(border_color, 1.5))
-            painter.setBrush(QColor(t.surface_elevated if self._theme.is_dark else t.surface_canvas))
-            painter.drawRoundedRect(box.adjusted(0.75, 0.75, -0.75, -0.75), 4.5, 4.5)
-        painter.end()
+def _make_info_tip(
+    tooltip: str,
+    *,
+    theme: WieldTheme,
+    accessible_name: str = "说明",
+    parent: QWidget | None = None,
+) -> WieldInfoTip:
+    tip = make_info_tip_button(tooltip, theme=theme, accessible_name=accessible_name, parent=parent)
+    tip.setFixedSize(32, 32)
+    tip.setIconSize(QSize(14, 14))
+    return tip
 
 
 def _compile_standalone_llm_qss(theme: WieldTheme) -> str:
     """Compile lightweight token-only QSS when `LlmSettingsPage` is hosted standalone in tests."""
     t = theme.tokens
-    hc_border = f"1px solid {t.border_hairline}" if theme.high_contrast else "none"
+    card_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_hairline}"
+    list_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_hairline}"
+    badge_border = f"1px solid {t.border_strong}" if theme.high_contrast else "none"
     return f"""
 QWidget#SettingsLlmPage {{
     background: transparent;
 }}
+QFrame#SettingsSectionCard {{
+    background-color: {t.surface_card};
+    border: {card_border};
+    border-radius: 12px;
+}}
+QLabel#SettingsGroupHeading {{
+    font-size: 14px;
+    font-weight: 600;
+    color: {t.text_primary};
+    background: transparent;
+}}
+QLabel#SettingsFieldLabel {{
+    font-size: 13px;
+    font-weight: 500;
+    color: {t.text_primary};
+    background: transparent;
+}}
+QLabel#SettingsFieldHint {{
+    font-size: 12px;
+    color: {t.text_muted};
+    background: transparent;
+}}
+QLabel#SettingsInlineError {{
+    font-size: 12px;
+    color: {t.status_err};
+    background: transparent;
+}}
+QLabel#SettingsConnectivityResult {{
+    font-size: 12px;
+    color: {t.text_secondary};
+    background: transparent;
+}}
+QLabel#SettingsConnectivityResult[tone="ok"] {{
+    color: {t.status_ok};
+    font-weight: 500;
+}}
+QLabel#SettingsConnectivityResult[tone="err"] {{
+    color: {t.status_err};
+    font-weight: 500;
+}}
+QLabel#SettingsConnectivityResult[tone="lock"] {{
+    color: {t.status_offline_lock};
+    font-weight: 500;
+}}
+QLabel#SettingsConnectivityResult[tone="busy"] {{
+    color: {t.accent_primary};
+}}
 QFrame#SettingsVaultErrorBanner {{
-    background-color: {t.status_err_hover_bg};
+    background-color: {t.status_err_bg};
     border: 1px solid {t.status_err};
-    border-radius: 10px;
+    border-radius: 12px;
 }}
 QLabel#SettingsVaultErrorTitle {{
     font-size: 13px;
@@ -330,86 +288,40 @@ QLabel#SettingsVaultErrorBody {{
     background: transparent;
 }}
 QListWidget#SettingsLlmProviderList {{
-    background-color: {t.surface_subtle};
+    background-color: {t.surface_input};
     color: {t.text_primary};
-    border: {hc_border};
+    border: {list_border};
     border-radius: 10px;
-    padding: 4px;
+    padding: 5px;
     outline: none;
     font-size: 13px;
 }}
 QListWidget#SettingsLlmProviderList::item {{
-    padding: 7px 10px;
-    border-radius: 7px;
+    padding: 8px 12px;
+    border-radius: 8px;
 }}
 QListWidget#SettingsLlmProviderList::item:hover {{
     background-color: {t.surface_hover};
 }}
 QListWidget#SettingsLlmProviderList::item:selected {{
-    background-color: {t.surface_selected};
+    background-color: {t.accent_soft};
     color: {t.text_primary};
     font-weight: 600;
-}}
-QDoubleSpinBox#SettingsDoubleSpin {{
-    background-color: {t.surface_subtle};
-    color: {t.text_primary};
-    border: 1px solid transparent;
-    border-radius: 8px;
-    padding: 6px 26px 6px 10px;
-    font-size: 13px;
-}}
-QDoubleSpinBox#SettingsDoubleSpin:hover {{
-    background-color: {t.surface_hover};
-}}
-QDoubleSpinBox#SettingsDoubleSpin:focus {{
-    background-color: {t.surface_elevated};
-    border: 2px solid {t.accent_primary};
-    padding: 5px 25px 5px 9px;
-}}
-QDoubleSpinBox#SettingsDoubleSpin::up-button,
-QDoubleSpinBox#SettingsDoubleSpin::down-button {{
-    subcontrol-origin: border;
-    width: 24px;
-    border: none;
-    background: transparent;
-}}
-QDoubleSpinBox#SettingsDoubleSpin::up-button {{
-    subcontrol-position: top right;
-}}
-QDoubleSpinBox#SettingsDoubleSpin::down-button {{
-    subcontrol-position: bottom right;
-}}
-QDoubleSpinBox#SettingsDoubleSpin::up-arrow,
-QDoubleSpinBox#SettingsDoubleSpin::down-arrow {{
-    image: none;
-    width: 0px;
-    height: 0px;
-}}
-QPushButton#SettingsDangerBtn {{
-    background-color: {t.status_err_hover_bg};
-    color: {t.status_err};
-    border: 1px solid {t.status_err};
-    border-radius: 8px;
-    padding: 6px 14px;
-    font-size: 12px;
-    font-weight: 600;
-}}
-QPushButton#SettingsDangerBtn:hover {{
-    background-color: {t.status_err};
-    color: {t.accent_text};
-}}
-QPushButton#SettingsDangerBtn:focus {{
-    border: 2px solid {t.accent_primary};
-    outline: none;
 }}
 QLabel#SettingsKeyStatusBadge {{
     font-family: {MONO_FONT_FAMILY};
-    font-size: 12px;
+    font-size: 11px;
+    font-weight: 500;
     color: {t.text_secondary};
-    background: transparent;
+    background-color: {t.surface_input};
+    border: {badge_border};
+    border-radius: 10px;
+    padding: 2px 10px;
 }}
 QLabel#SettingsKeyStatusBadge[configured="true"] {{
+    background-color: {t.status_ok_bg};
     color: {t.status_ok};
+    font-weight: 600;
 }}
 """
 
@@ -628,24 +540,19 @@ class LlmSettingsPage(QWidget):
         return lbl
 
     @staticmethod
-    def _field_hint(text: str, parent: QWidget) -> QLabel:
-        lbl = QLabel(text, parent)
-        lbl.setObjectName("SettingsFieldHint")
-        lbl.setWordWrap(True)
-        return lbl
-
-    @staticmethod
-    def _divider(parent: QWidget) -> QFrame:
-        line = QFrame(parent)
-        line.setObjectName("SettingsDivider")
-        line.setFrameShape(QFrame.Shape.HLine)
-        line.setFixedHeight(1)
-        return line
+    def _section_card(parent: QWidget, *, spacing: int = 12) -> tuple[QFrame, QVBoxLayout]:
+        card = QFrame(parent)
+        card.setObjectName("SettingsSectionCard")
+        card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(spacing)
+        return card, layout
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(14)
+        root.setSpacing(16)
 
         # 1. Vault Corruption / Missing Key Recovery Banner (hidden when vault is healthy)
         self._vault_error_banner = QFrame(self)
@@ -653,10 +560,10 @@ class LlmSettingsPage(QWidget):
         self._vault_error_banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._vault_error_banner.setVisible(False)
         vb_layout = QVBoxLayout(self._vault_error_banner)
-        vb_layout.setContentsMargins(14, 12, 14, 12)
+        vb_layout.setContentsMargins(16, 14, 16, 14)
         vb_layout.setSpacing(8)
 
-        vb_title = QLabel("本地加密密钥库（vault.enc）需要手动恢复", self._vault_error_banner)
+        vb_title = QLabel("本地加密密钥库需要手动恢复", self._vault_error_banner)
         vb_title.setObjectName("SettingsVaultErrorTitle")
         vb_layout.addWidget(vb_title)
 
@@ -670,7 +577,8 @@ class LlmSettingsPage(QWidget):
         vb_actions.setSpacing(8)
         self._vault_reset_btn = _make_llm_btn(
             "备份并重置密钥库",
-            object_name="SettingsDangerBtn",
+            variant="danger",
+            size="md",
             accessible_name="备份损坏的密钥库并重新初始化",
             tooltip="将当前无法解密的 vault.enc 备份为 vault.enc.corrupt.<时间>.bak 后清空重建（需二次确认）",
             parent=self._vault_error_banner,
@@ -681,47 +589,48 @@ class LlmSettingsPage(QWidget):
         vb_layout.addLayout(vb_actions)
         root.addWidget(self._vault_error_banner)
 
-        # 2. Calm security & offline privacy lock notice
-        callout = QFrame(self)
-        callout.setObjectName("SettingsCallout")
-        callout.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        callout_layout = QVBoxLayout(callout)
-        callout_layout.setContentsMargins(14, 12, 14, 12)
-        callout_layout.setSpacing(4)
+        # 2. Card 1: Provider Profiles List + Quick Add Actions
+        prov_card, prov_layout = self._section_card(self, spacing=10)
 
-        callout_title = QLabel("信封密钥隔离与纯离线锁策略", callout)
-        callout_title.setObjectName("SettingsGroupHeading")
-        callout_layout.addWidget(callout_title)
+        prov_title_block = QVBoxLayout()
+        prov_title_block.setContentsMargins(0, 0, 0, 0)
+        prov_title_block.setSpacing(2)
+
+        prov_header = QHBoxLayout()
+        prov_header.setContentsMargins(0, 0, 0, 0)
+        prov_header.setSpacing(4)
+        prov_heading = QLabel("LLM 服务列表", prov_card)
+        prov_heading.setObjectName("SettingsGroupHeading")
+        prov_header.addWidget(prov_heading, 0, Qt.AlignmentFlag.AlignVCenter)
+        prov_header.addWidget(
+            _make_info_tip(
+                "统一支持标准 OpenAI 兼容接口（云端或本机 127.0.0.1 服务，无鉴权时 API Key 可留空）。\n"
+                "所有密钥均经 AES-256-GCM 加密写入本通道 secrets/vault.enc（32 字节主密钥由系统凭据库托管），"
+                "config.toml 绝不保存明文密钥；开启「纯离线隐私锁」时自动 0 字节拦截外部地址，本机回环直连放行。",
+                theme=self._theme,
+                accessible_name="信封密钥隔离与离线锁说明",
+                parent=prov_card,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        prov_header.addStretch(1)
+        prov_title_block.addLayout(prov_header)
 
         self._privacy_note_label = QLabel(
-            "统一支持标准 OpenAI 兼容接口（云端或本机 127.0.0.1 服务均可，本机无鉴权服务 API Key 留空即可）。"
-            "所有 API Key 与访问令牌均经 AES-256-GCM 加密写入本通道 secrets/vault.enc"
-            "（32 字节主密钥由系统凭据库托管），config.toml 绝不保存明文密钥；"
-            "开启「纯离线隐私锁」时自动 0 字节拦截外部地址，本机回环地址自动直连放行。",
-            callout,
+            "管理 OpenAI 兼容云端或本机回环服务，密钥仅加密保存在本地。",
+            prov_card,
         )
         self._privacy_note_label.setObjectName("SettingsFieldHint")
         self._privacy_note_label.setWordWrap(True)
-        callout_layout.addWidget(self._privacy_note_label)
-        root.addWidget(callout)
-
-        # 3. Provider Profiles List + Unified Add Actions
-        prov_section = QVBoxLayout()
-        prov_section.setContentsMargins(0, 0, 0, 0)
-        prov_section.setSpacing(8)
-        prov_section.addWidget(self._field_label("LLM 服务配置列表", self))
-        prov_section.addWidget(
-            self._field_hint(
-                "添加标准 OpenAI 兼容服务（支持云端或本机回环地址），随后在下方编辑接口地址并测试连接。",
-                self,
-            )
-        )
+        prov_title_block.addWidget(self._privacy_note_label)
+        prov_layout.addLayout(prov_title_block)
 
         preset_row = QHBoxLayout()
-        preset_row.setContentsMargins(0, 0, 0, 0)
+        preset_row.setContentsMargins(0, 2, 0, 0)
         preset_row.setSpacing(8)
         for idx, preset in enumerate(LLM_PROVIDER_PRESETS):
-            btn_style = "SettingsTonalBtn" if idx == 0 else "SettingsGhostBtn"
+            btn_variant: ButtonVariant = "tonal" if idx == 0 else "ghost"
             tooltip = (
                 "添加一个标准 OpenAI 兼容服务配置（支持云端或本机回环地址）"
                 if preset.requires_api_key
@@ -729,10 +638,11 @@ class LlmSettingsPage(QWidget):
             )
             btn = _make_llm_btn(
                 f"+ {preset.label}",
-                object_name=btn_style,
+                variant=btn_variant,
+                size="md",
                 accessible_name=preset.label,
                 tooltip=tooltip,
-                parent=self,
+                parent=prov_card,
             )
             btn.clicked.connect(self._make_preset_handler(preset))
             self._preset_buttons[preset.preset_id] = btn
@@ -742,85 +652,87 @@ class LlmSettingsPage(QWidget):
 
         self._delete_provider_btn = _make_llm_btn(
             "删除所选配置",
-            object_name="SettingsGhostBtn",
+            variant="danger-ghost",
+            size="md",
             accessible_name="删除当前选中的 LLM 服务配置",
             tooltip="从草稿配置列表中移除当前选中的 LLM 服务（点击底部保存设置生效）",
-            parent=self,
+            parent=prov_card,
         )
         self._delete_provider_btn.clicked.connect(self.delete_selected_provider)
         preset_row.addWidget(self._delete_provider_btn, 0)
-        prov_section.addLayout(preset_row)
+        prov_layout.addLayout(preset_row)
 
-        self._provider_list = QListWidget(self)
+        self._provider_list = QListWidget(prov_card)
         self._provider_list.setObjectName("SettingsLlmProviderList")
-        self._provider_list.setMinimumHeight(96)
-        self._provider_list.setMaximumHeight(140)
+        self._provider_list.setMinimumHeight(80)
+        self._provider_list.setMaximumHeight(104)
         self._provider_list.setAccessibleName("已配置的 LLM 服务列表")
         self._provider_list.setToolTip("选择要编辑或测试连接的 LLM 服务配置")
         self._provider_list.currentRowChanged.connect(self._on_provider_row_changed)
-        prov_section.addWidget(self._provider_list)
-        root.addLayout(prov_section)
+        prov_layout.addWidget(self._provider_list)
+        root.addWidget(prov_card)
 
-        # 4. Selected Provider Detail Editor
-        self._editor_box = QFrame(self)
-        self._editor_box.setObjectName("SettingsCallout")
-        self._editor_box.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        ed_layout = QVBoxLayout(self._editor_box)
-        ed_layout.setContentsMargins(14, 14, 14, 14)
-        ed_layout.setSpacing(10)
+        # 3. Card 2: Selected Provider Detail Editor
+        self._editor_box, ed_layout = self._section_card(self, spacing=12)
 
         self._editor_heading = QLabel("服务配置详情", self._editor_box)
         self._editor_heading.setObjectName("SettingsGroupHeading")
         ed_layout.addWidget(self._editor_heading)
 
-        # Display Name
+        # Row 1: Display Name + Base URL side by side
+        row_identity = QHBoxLayout()
+        row_identity.setContentsMargins(0, 0, 0, 0)
+        row_identity.setSpacing(12)
+
         name_col = QVBoxLayout()
         name_col.setContentsMargins(0, 0, 0, 0)
-        name_col.setSpacing(4)
+        name_col.setSpacing(5)
         name_col.addWidget(self._field_label("配置名称", self._editor_box))
         self._name_input = QLineEdit(self._editor_box)
         self._name_input.setObjectName("SettingsInput")
+        self._name_input.setProperty("wieldControl", True)
         self._name_input.setMinimumHeight(34)
         self._name_input.setPlaceholderText("例如：主力云端服务 或 本机推理服务")
         self._name_input.setAccessibleName("LLM 服务显示名称")
         self._name_input.setToolTip("在界面和默认翻译下拉框中展示的名称")
         self._name_input.textEdited.connect(self._on_editor_field_changed)
         name_col.addWidget(self._name_input)
-        ed_layout.addLayout(name_col)
+        row_identity.addLayout(name_col, 2)
 
-        # Base URL with live validation
         url_col = QVBoxLayout()
         url_col.setContentsMargins(0, 0, 0, 0)
-        url_col.setSpacing(4)
+        url_col.setSpacing(5)
         url_col.addWidget(self._field_label("API 根地址（Base URL）", self._editor_box))
         self._base_url_input = QLineEdit(self._editor_box)
         self._base_url_input.setObjectName("SettingsInput")
+        self._base_url_input.setProperty("wieldControl", True)
         self._base_url_input.setMinimumHeight(34)
-        self._base_url_input.setPlaceholderText("例如 https://api.openai.com/v1 或本机 http://127.0.0.1:11434/v1")
+        self._base_url_input.setPlaceholderText("https://api.openai.com/v1 或 http://127.0.0.1:11434/v1")
         self._base_url_input.setAccessibleName("LLM API 根地址")
         self._base_url_input.setToolTip(
             "标准 OpenAI 兼容 API 根地址（支持云端或本机 127.0.0.1，仅限 http:// 或 https://，禁止内嵌账号密码与查询参数）"
         )
         self._base_url_input.textChanged.connect(self._on_base_url_changed)
         url_col.addWidget(self._base_url_input)
+        row_identity.addLayout(url_col, 3)
+        ed_layout.addLayout(row_identity)
 
         self._base_url_error_label = QLabel("", self._editor_box)
         self._base_url_error_label.setObjectName("SettingsInlineError")
         self._base_url_error_label.setWordWrap(True)
         self._base_url_error_label.setVisible(False)
-        url_col.addWidget(self._base_url_error_label)
-        ed_layout.addLayout(url_col)
+        ed_layout.addWidget(self._base_url_error_label)
 
-        # Model + Timeout + Temperature
+        # Row 2: Model + Timeout + Temperature
         row_model = QHBoxLayout()
         row_model.setContentsMargins(0, 0, 0, 0)
-        row_model.setSpacing(8)
+        row_model.setSpacing(10)
 
         model_col = QVBoxLayout()
         model_col.setContentsMargins(0, 0, 0, 0)
-        model_col.setSpacing(4)
+        model_col.setSpacing(5)
         model_col.addWidget(self._field_label("默认模型名称", self._editor_box))
-        self._model_combo = _LlmComboBox(theme=self._theme, parent=self._editor_box)
+        self._model_combo = WieldComboBox(theme=self._theme, parent=self._editor_box)
         self._model_combo.setObjectName("SettingsCombo")
         self._model_combo.setEditable(True)
         self._model_combo.setMinimumHeight(34)
@@ -836,13 +748,13 @@ class LlmSettingsPage(QWidget):
 
         timeout_col = QVBoxLayout()
         timeout_col.setContentsMargins(0, 0, 0, 0)
-        timeout_col.setSpacing(4)
+        timeout_col.setSpacing(5)
         timeout_col.addWidget(self._field_label("超时（秒）", self._editor_box))
-        self._timeout_spin = _LlmSpinBox(theme=self._theme, parent=self._editor_box)
+        self._timeout_spin = WieldSpinBox(theme=self._theme, parent=self._editor_box)
         self._timeout_spin.setObjectName("SettingsSpin")
         self._timeout_spin.setRange(5, 600)
         self._timeout_spin.setValue(60)
-        self._timeout_spin.setMinimumSize(82, 34)
+        self._timeout_spin.setMinimumSize(92, 34)
         self._timeout_spin.setAccessibleName("LLM 单次请求超时秒数")
         self._timeout_spin.setToolTip("单批字幕翻译请求等待超时时间（5–600 秒）")
         self._timeout_spin.valueChanged.connect(self._on_editor_field_changed)
@@ -851,15 +763,15 @@ class LlmSettingsPage(QWidget):
 
         temp_col = QVBoxLayout()
         temp_col.setContentsMargins(0, 0, 0, 0)
-        temp_col.setSpacing(4)
+        temp_col.setSpacing(5)
         temp_col.addWidget(self._field_label("温度", self._editor_box))
-        self._temperature_spin = _LlmDoubleSpinBox(theme=self._theme, parent=self._editor_box)
+        self._temperature_spin = WieldDoubleSpinBox(theme=self._theme, parent=self._editor_box)
         self._temperature_spin.setObjectName("SettingsDoubleSpin")
         self._temperature_spin.setRange(0.0, 2.0)
         self._temperature_spin.setSingleStep(0.1)
         self._temperature_spin.setDecimals(2)
         self._temperature_spin.setValue(0.2)
-        self._temperature_spin.setMinimumSize(82, 34)
+        self._temperature_spin.setMinimumSize(92, 34)
         self._temperature_spin.setAccessibleName("LLM 采样温度")
         self._temperature_spin.setToolTip("字幕润色翻译推荐 0.1–0.3 以保持术语稳定与 JSON 格式对齐")
         self._temperature_spin.valueChanged.connect(self._on_editor_field_changed)
@@ -868,7 +780,7 @@ class LlmSettingsPage(QWidget):
 
         ed_layout.addLayout(row_model)
 
-        self._enabled_check = _LlmCheckBox("启用此 LLM 服务配置", theme=self._theme, parent=self._editor_box)
+        self._enabled_check = WieldCheckBox("启用此服务配置", theme=self._theme, parent=self._editor_box)
         self._enabled_check.setObjectName("SettingsCheck")
         self._enabled_check.setMinimumSize(32, 32)
         self._enabled_check.setAccessibleName("启用此 LLM 服务配置")
@@ -879,16 +791,28 @@ class LlmSettingsPage(QWidget):
         # API Key secure row (blank-on-load Password field!)
         key_col = QVBoxLayout()
         key_col.setContentsMargins(0, 2, 0, 0)
-        key_col.setSpacing(4)
+        key_col.setSpacing(6)
 
         key_header = QHBoxLayout()
         key_header.setContentsMargins(0, 0, 0, 0)
-        key_header.setSpacing(8)
-        key_header.addWidget(self._field_label("API Key（加密托管于 vault.enc）", self._editor_box))
+        key_header.setSpacing(4)
+        key_header.addWidget(self._field_label("API Key", self._editor_box), 0, Qt.AlignmentFlag.AlignVCenter)
+        key_header.addWidget(
+            _make_info_tip(
+                "密钥经 AES-256-GCM 加密写入本通道 secrets/vault.enc，永不写入 config.toml；本机无鉴权服务留空即可。",
+                theme=self._theme,
+                accessible_name="API Key 加密存储说明",
+                parent=self._editor_box,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        key_header.addStretch(1)
         self._api_key_status_label = QLabel("未配置密钥", self._editor_box)
         self._api_key_status_label.setObjectName("SettingsKeyStatusBadge")
         self._api_key_status_label.setProperty("configured", "false")
-        key_header.addWidget(self._api_key_status_label, 1)
+        self._api_key_status_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        key_header.addWidget(self._api_key_status_label, 0, Qt.AlignmentFlag.AlignVCenter)
         key_col.addLayout(key_header)
 
         key_row = QHBoxLayout()
@@ -897,6 +821,7 @@ class LlmSettingsPage(QWidget):
 
         self._api_key_input = QLineEdit(self._editor_box)
         self._api_key_input.setObjectName("SettingsInput")
+        self._api_key_input.setProperty("wieldControl", True)
         self._api_key_input.setEchoMode(QLineEdit.EchoMode.Password)
         self._api_key_input.setMinimumHeight(34)
         self._api_key_input.setPlaceholderText(_KEY_UNCONFIGURED_PLACEHOLDER_ZH)
@@ -906,7 +831,8 @@ class LlmSettingsPage(QWidget):
 
         self._save_api_key_btn = _make_llm_btn(
             "保存密钥",
-            object_name="SettingsTonalBtn",
+            variant="secondary",
+            size="md",
             accessible_name="将输入的 API Key 加密写入本地密钥库",
             tooltip="立即将输入框中的 API Key 加密写入 vault.enc 并清空明文输入栏",
             parent=self._editor_box,
@@ -916,7 +842,8 @@ class LlmSettingsPage(QWidget):
 
         self._clear_api_key_btn = _make_llm_btn(
             "清除密钥",
-            object_name="SettingsGhostBtn",
+            variant="danger-ghost",
+            size="md",
             accessible_name="从本地密钥库删除当前配置的 API Key",
             tooltip="从本地 vault.enc 删除当前 LLM 服务对应的 API Key",
             parent=self._editor_box,
@@ -928,14 +855,15 @@ class LlmSettingsPage(QWidget):
 
         # Connection test & model list fetch row
         test_row = QHBoxLayout()
-        test_row.setContentsMargins(0, 4, 0, 0)
+        test_row.setContentsMargins(0, 2, 0, 0)
         test_row.setSpacing(10)
 
         self._test_conn_btn = _make_llm_btn(
             "测试连接并拉取模型",
-            object_name="SettingsTonalBtn",
+            variant="tonal",
+            size="md",
             accessible_name="测试 LLM 连接并拉取可用模型列表",
-            tooltip="通过 L1 网关 POST /internal/llm/test 探测当前配置连通性并填充模型列表（自动服从纯离线隐私锁）",
+            tooltip="通过 L1 网关探测当前配置连通性并填充可用模型列表（自动服从纯离线隐私锁）",
             parent=self._editor_box,
         )
         self._test_conn_btn.clicked.connect(self.start_connection_test)
@@ -949,41 +877,38 @@ class LlmSettingsPage(QWidget):
         ed_layout.addLayout(test_row)
 
         root.addWidget(self._editor_box)
-        root.addWidget(self._divider(self))
 
-        # 5. Default Subtitle Translation Settings (`[llm]` in config.toml)
-        trans_section = QVBoxLayout()
-        trans_section.setContentsMargins(0, 0, 0, 0)
-        trans_section.setSpacing(10)
+        # 4. Card 3: Default Subtitle Translation Settings (`[llm]` in config.toml)
+        trans_card, trans_layout = self._section_card(self, spacing=12)
 
-        trans_heading = QLabel("字幕工坊默认 AI 润色 / 翻译配置", self)
+        trans_heading = QLabel("字幕润色与翻译默认项", trans_card)
         trans_heading.setObjectName("SettingsGroupHeading")
-        trans_section.addWidget(trans_heading)
+        trans_layout.addWidget(trans_heading)
 
         # Default translation provider
         dp_col = QVBoxLayout()
         dp_col.setContentsMargins(0, 0, 0, 0)
-        dp_col.setSpacing(4)
-        dp_col.addWidget(self._field_label("默认翻译服务", self))
-        self._default_provider_combo = _LlmComboBox(theme=self._theme, parent=self)
+        dp_col.setSpacing(5)
+        dp_col.addWidget(self._field_label("默认翻译服务", trans_card))
+        self._default_provider_combo = WieldComboBox(theme=self._theme, parent=trans_card)
         self._default_provider_combo.setObjectName("SettingsCombo")
         self._default_provider_combo.setMinimumHeight(34)
         self._default_provider_combo.setAccessibleName("字幕翻译默认 LLM 服务")
         self._default_provider_combo.setToolTip("字幕工坊触发 AI 润色/翻译时默认使用的 LLM 服务配置")
         self._default_provider_combo.currentIndexChanged.connect(lambda _idx: self.draft_changed.emit())
         dp_col.addWidget(self._default_provider_combo)
-        trans_section.addLayout(dp_col)
+        trans_layout.addLayout(dp_col)
 
         # Mode + Style
         row_mode = QHBoxLayout()
         row_mode.setContentsMargins(0, 0, 0, 0)
-        row_mode.setSpacing(8)
+        row_mode.setSpacing(12)
 
         mode_col = QVBoxLayout()
         mode_col.setContentsMargins(0, 0, 0, 0)
-        mode_col.setSpacing(4)
-        mode_col.addWidget(self._field_label("默认处理模式", self))
-        self._translation_mode_combo = _LlmComboBox(theme=self._theme, parent=self)
+        mode_col.setSpacing(5)
+        mode_col.addWidget(self._field_label("默认处理模式", trans_card))
+        self._translation_mode_combo = WieldComboBox(theme=self._theme, parent=trans_card)
         self._translation_mode_combo.setObjectName("SettingsCombo")
         self._translation_mode_combo.setMinimumHeight(34)
         self._translation_mode_combo.setAccessibleName("字幕默认处理模式")
@@ -996,9 +921,9 @@ class LlmSettingsPage(QWidget):
 
         style_col = QVBoxLayout()
         style_col.setContentsMargins(0, 0, 0, 0)
-        style_col.setSpacing(4)
-        style_col.addWidget(self._field_label("提示词风格", self))
-        self._prompt_style_combo = _LlmComboBox(theme=self._theme, parent=self)
+        style_col.setSpacing(5)
+        style_col.addWidget(self._field_label("提示词风格", trans_card))
+        self._prompt_style_combo = WieldComboBox(theme=self._theme, parent=trans_card)
         self._prompt_style_combo.setObjectName("SettingsCombo")
         self._prompt_style_combo.setMinimumHeight(34)
         self._prompt_style_combo.setAccessibleName("字幕翻译提示词风格")
@@ -1008,7 +933,7 @@ class LlmSettingsPage(QWidget):
         self._prompt_style_combo.currentIndexChanged.connect(lambda _idx: self.draft_changed.emit())
         style_col.addWidget(self._prompt_style_combo)
         row_mode.addLayout(style_col, 1)
-        trans_section.addLayout(row_mode)
+        trans_layout.addLayout(row_mode)
 
         # Batch size + Context window
         row_window = QHBoxLayout()
@@ -1017,13 +942,13 @@ class LlmSettingsPage(QWidget):
 
         batch_col = QVBoxLayout()
         batch_col.setContentsMargins(0, 0, 0, 0)
-        batch_col.setSpacing(4)
-        batch_col.addWidget(self._field_label("每批字幕条数", self))
-        self._batch_size_spin = _LlmSpinBox(theme=self._theme, parent=self)
+        batch_col.setSpacing(5)
+        batch_col.addWidget(self._field_label("每批字幕条数", trans_card))
+        self._batch_size_spin = WieldSpinBox(theme=self._theme, parent=trans_card)
         self._batch_size_spin.setObjectName("SettingsSpin")
         self._batch_size_spin.setRange(1, 200)
         self._batch_size_spin.setValue(20)
-        self._batch_size_spin.setMinimumSize(100, 34)
+        self._batch_size_spin.setMinimumSize(104, 34)
         self._batch_size_spin.setAccessibleName("每批翻译字幕条数")
         self._batch_size_spin.setToolTip("滑窗每批发送给 LLM 的字幕句数（默认 20，过大易影响对齐精度）")
         self._batch_size_spin.valueChanged.connect(lambda _v: self.draft_changed.emit())
@@ -1032,37 +957,46 @@ class LlmSettingsPage(QWidget):
 
         ctx_col = QVBoxLayout()
         ctx_col.setContentsMargins(0, 0, 0, 0)
-        ctx_col.setSpacing(4)
-        ctx_col.addWidget(self._field_label("滑窗上下文句数", self))
-        self._context_window_spin = _LlmSpinBox(theme=self._theme, parent=self)
+        ctx_col.setSpacing(5)
+        ctx_col.addWidget(self._field_label("滑窗上下文句数", trans_card))
+        self._context_window_spin = WieldSpinBox(theme=self._theme, parent=trans_card)
         self._context_window_spin.setObjectName("SettingsSpin")
         self._context_window_spin.setRange(0, 20)
         self._context_window_spin.setValue(3)
-        self._context_window_spin.setMinimumSize(100, 34)
+        self._context_window_spin.setMinimumSize(104, 34)
         self._context_window_spin.setAccessibleName("滑窗上下文参考句数")
         self._context_window_spin.setToolTip("每批附带前 N 句已处理字幕作为只读上下文（默认 3）")
         self._context_window_spin.valueChanged.connect(lambda _v: self.draft_changed.emit())
         ctx_col.addWidget(self._context_window_spin)
         row_window.addLayout(ctx_col, 0)
         row_window.addStretch(1)
-        trans_section.addLayout(row_window)
+        trans_layout.addLayout(row_window)
 
-        self._reflection_check = _LlmCheckBox(
-            "启用第二轮反思精修（更自然贴合口语氛围，耗时与 Token 约增加一倍）",
-            theme=self._theme,
-            parent=self,
-        )
+        refl_row = QHBoxLayout()
+        refl_row.setContentsMargins(0, 0, 0, 0)
+        refl_row.setSpacing(4)
+        self._reflection_check = WieldCheckBox("启用第二轮反思精修", theme=self._theme, parent=trans_card)
         self._reflection_check.setObjectName("SettingsCheck")
         self._reflection_check.setMinimumSize(32, 32)
         self._reflection_check.setAccessibleName("启用字幕翻译反思精修")
         self._reflection_check.setToolTip("对初译结果追加一轮审校反思，提升声优电台意译质量")
         self._reflection_check.toggled.connect(lambda _checked: self.draft_changed.emit())
-        trans_section.addWidget(self._reflection_check)
-        root.addLayout(trans_section)
+        refl_row.addWidget(self._reflection_check, 0, Qt.AlignmentFlag.AlignVCenter)
+        refl_row.addWidget(
+            _make_info_tip(
+                "对初译结果追加一轮审校反思，语气更自然贴合口语氛围，耗时与 Token 用量约增加一倍。",
+                theme=self._theme,
+                accessible_name="第二轮反思精修说明",
+                parent=trans_card,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        refl_row.addStretch(1)
+        trans_layout.addLayout(refl_row)
+        root.addWidget(trans_card)
 
-        root.addWidget(self._divider(self))
-
-        # 5b. Exposed Local OpenAI-Compatible API (`/v1/*` on 127.0.0.1)
+        # 5. Card 4: Exposed Local OpenAI-Compatible API (`/v1/*` on 127.0.0.1)
         self._gateway_api_section = GatewayApiSectionWidget(
             theme=self._theme,
             vault=self._vault,
@@ -1076,37 +1010,41 @@ class LlmSettingsPage(QWidget):
         self._gateway_api_section.status_feedback.connect(self.status_feedback.emit)
         root.addWidget(self._gateway_api_section)
 
-        root.addWidget(self._divider(self))
-
-        # 6. Optional Bangumi Personal Access Token (stored in vault.enc under BANGUMI_TOKEN_SECRET_ID)
-        bgm_section = QVBoxLayout()
-        bgm_section.setContentsMargins(0, 0, 0, 0)
-        bgm_section.setSpacing(6)
+        # 6. Card 5: Optional Bangumi Personal Access Token
+        bgm_card, bgm_layout = self._section_card(self, spacing=10)
 
         bgm_header = QHBoxLayout()
         bgm_header.setContentsMargins(0, 0, 0, 0)
-        bgm_header.setSpacing(8)
-        bgm_header.addWidget(self._field_label("Bangumi Access Token（可选，加密托管于 vault.enc）", self))
-        self._bangumi_token_status_label = QLabel("未配置（匿名公共配额）", self)
+        bgm_header.setSpacing(4)
+        bgm_heading = QLabel("Bangumi Access Token", bgm_card)
+        bgm_heading.setObjectName("SettingsGroupHeading")
+        bgm_header.addWidget(bgm_heading, 0, Qt.AlignmentFlag.AlignVCenter)
+        bgm_header.addWidget(
+            _make_info_tip(
+                "术语库提取 Bangumi 专有名词时默认匿名可用；配置个人访问令牌可提高限流额度并读取受限条目。\n"
+                "令牌仅以 AES-256-GCM 密文存储在 vault.enc，永不写入 config.toml。",
+                theme=self._theme,
+                accessible_name="Bangumi Access Token 说明",
+                parent=bgm_card,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        bgm_header.addStretch(1)
+        self._bangumi_token_status_label = QLabel("未配置（匿名配额）", bgm_card)
         self._bangumi_token_status_label.setObjectName("SettingsKeyStatusBadge")
         self._bangumi_token_status_label.setProperty("configured", "false")
-        bgm_header.addWidget(self._bangumi_token_status_label, 1)
-        bgm_section.addLayout(bgm_header)
-
-        bgm_section.addWidget(
-            self._field_hint(
-                "术语库提取 Bangumi 专有名词时默认匿名可用；配置个人访问令牌（Personal Access Token）"
-                "可提高限流额度并读取受限条目。令牌仅以密文存储在 vault.enc，永不写入 config.toml。",
-                self,
-            )
-        )
+        self._bangumi_token_status_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        bgm_header.addWidget(self._bangumi_token_status_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        bgm_layout.addLayout(bgm_header)
 
         bgm_row = QHBoxLayout()
-        bgm_row.setContentsMargins(0, 2, 0, 0)
+        bgm_row.setContentsMargins(0, 0, 0, 0)
         bgm_row.setSpacing(8)
 
-        self._bangumi_token_input = QLineEdit(self)
+        self._bangumi_token_input = QLineEdit(bgm_card)
         self._bangumi_token_input.setObjectName("SettingsInput")
+        self._bangumi_token_input.setProperty("wieldControl", True)
         self._bangumi_token_input.setEchoMode(QLineEdit.EchoMode.Password)
         self._bangumi_token_input.setMinimumHeight(34)
         self._bangumi_token_input.setPlaceholderText(_BANGUMI_UNCONFIGURED_PLACEHOLDER_ZH)
@@ -1116,25 +1054,27 @@ class LlmSettingsPage(QWidget):
 
         self._save_bangumi_btn = _make_llm_btn(
             "保存 Token",
-            object_name="SettingsTonalBtn",
+            variant="secondary",
+            size="md",
             accessible_name="将 Bangumi Access Token 加密写入密钥库",
             tooltip="立即加密保存 Bangumi Access Token 到 vault.enc 并清空输入栏",
-            parent=self,
+            parent=bgm_card,
         )
         self._save_bangumi_btn.clicked.connect(self.save_bangumi_token)
         bgm_row.addWidget(self._save_bangumi_btn, 0)
 
         self._clear_bangumi_btn = _make_llm_btn(
             "清除 Token",
-            object_name="SettingsGhostBtn",
+            variant="danger-ghost",
+            size="md",
             accessible_name="从密钥库移除 Bangumi Access Token",
             tooltip="从本地 vault.enc 删除已保存的 Bangumi Access Token",
-            parent=self,
+            parent=bgm_card,
         )
         self._clear_bangumi_btn.clicked.connect(self.clear_bangumi_token)
         bgm_row.addWidget(self._clear_bangumi_btn, 0)
-        bgm_section.addLayout(bgm_row)
-        root.addLayout(bgm_section)
+        bgm_layout.addLayout(bgm_row)
+        root.addWidget(bgm_card)
 
         self._sync_editor_to_selection()
 
@@ -1717,7 +1657,7 @@ class LlmSettingsPage(QWidget):
         if meta is not None and meta.configured:
             hint = meta.masked_hint or "••••"
             self._api_key_input.setPlaceholderText(f"已配置（{hint}），留空保持不变")
-            self._api_key_status_label.setText(f"已配置密钥（{hint}）")
+            self._api_key_status_label.setText(f"已加密 · {hint}")
             self._api_key_status_label.setProperty("configured", "true")
             self._clear_api_key_btn.setEnabled(True)
         else:
@@ -1734,12 +1674,12 @@ class LlmSettingsPage(QWidget):
         if meta is not None and meta.configured:
             hint = meta.masked_hint or "••••"
             self._bangumi_token_input.setPlaceholderText(f"已配置（{hint}），留空保持不变")
-            self._bangumi_token_status_label.setText(f"已加密存储（{hint}）")
+            self._bangumi_token_status_label.setText(f"已加密 · {hint}")
             self._bangumi_token_status_label.setProperty("configured", "true")
             self._clear_bangumi_btn.setEnabled(True)
         else:
             self._bangumi_token_input.setPlaceholderText(_BANGUMI_UNCONFIGURED_PLACEHOLDER_ZH)
-            self._bangumi_token_status_label.setText("未配置（匿名公共配额）")
+            self._bangumi_token_status_label.setText("未配置（匿名配额）")
             self._bangumi_token_status_label.setProperty("configured", "false")
             self._clear_bangumi_btn.setEnabled(False)
         repolish_widget(self._bangumi_token_status_label)

@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Literal
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -63,54 +62,23 @@ from wield.tools.model_hub.controller import (
 )
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
-from wield.ui_kit.widgets import repolish_widget
+from wield.ui_kit.widgets import (
+    ButtonSize,
+    ButtonVariant,
+    WieldComboBox,
+    WieldInfoTip,
+    apply_button_variant,
+    make_info_tip_button,
+    repolish_widget,
+)
 
 InspectorMode = Literal["asset", "hf_search"]
 
 
-def _alpha_tint(color_str: str, alpha: float) -> str:
-    color = QColor(color_str)
-    if not color.isValid():
-        return color_str
-    return f"rgba({color.red()}, {color.green()}, {color.blue()}, {alpha:.3f})"
-
-
-def _surface_hover(theme: WieldTheme) -> str:
-    raw: object = getattr(theme.tokens, "surface_hover", None)
-    if isinstance(raw, str) and raw:
-        return raw
-    return _alpha_tint(theme.tokens.text_primary, 0.06 if theme.is_dark else 0.045)
-
-
-def _surface_selected(theme: WieldTheme) -> str:
-    raw: object = getattr(theme.tokens, "surface_selected", None)
-    if isinstance(raw, str) and raw:
-        return raw
-    return _alpha_tint(theme.tokens.text_primary, 0.10 if theme.is_dark else 0.075)
-
-
-def _danger_text(theme: WieldTheme) -> str:
-    raw: object = getattr(theme.tokens, "status_err_muted", None)
-    if isinstance(raw, str) and raw:
-        return raw
-    return theme.tokens.status_err
-
-
-def _danger_hover_bg(theme: WieldTheme) -> str:
-    raw: object = getattr(theme.tokens, "status_err_hover_bg", None)
-    if isinstance(raw, str) and raw:
-        return raw
-    return _alpha_tint(theme.tokens.status_err, 0.12 if theme.is_dark else 0.10)
-
-
 def _compile_right_sidebar_qss(theme: WieldTheme) -> str:
     t = theme.tokens
-    hover_bg = _surface_hover(theme)
-    selected_bg = _surface_selected(theme)
-    danger_fg = _danger_text(theme)
-    danger_bg = _danger_hover_bg(theme)
-    hc_border = f"1px solid {t.border_hairline}" if theme.high_contrast else "none"
-    input_rest_border = f"1px solid {t.border_strong}" if theme.high_contrast else "1px solid transparent"
+    card_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_hairline}"
+    hc_border = f"1px solid {t.border_strong}" if theme.high_contrast else "none"
 
     return f"""
 QWidget#ModelHubRightSidebar {{
@@ -148,6 +116,15 @@ QLabel#ModelHubSectionHeading {{
     color: {t.text_primary};
     background: transparent;
 }}
+QLabel#ModelHubReadonlyPill {{
+    font-size: 11px;
+    font-weight: 600;
+    color: {t.status_ok};
+    background-color: {t.status_ok_bg};
+    border: {hc_border};
+    border-radius: 9px;
+    padding: 2px 8px;
+}}
 QLabel#ModelHubFieldLabel {{
     font-size: 11px;
     font-weight: 500;
@@ -178,37 +155,10 @@ QLabel#ModelHubHfLicenseNotice[tone="ok"] {{
 QLabel#ModelHubHfLicenseNotice[tone="warn"] {{
     color: {t.status_warn};
 }}
-QComboBox#ModelHubQuantCombo {{
-    background-color: {t.surface_subtle};
-    color: {t.text_primary};
-    border: {input_rest_border};
-    border-radius: 8px;
-    padding: 6px 10px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QComboBox#ModelHubQuantCombo:hover {{
-    background-color: {hover_bg};
-}}
-QComboBox#ModelHubQuantCombo:focus {{
-    border: 2px solid {t.accent_primary};
-}}
-QComboBox#ModelHubQuantCombo::drop-down {{
-    border: none;
-    width: 18px;
-}}
-QComboBox#ModelHubQuantCombo QAbstractItemView {{
-    background-color: {t.surface_elevated};
-    color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 8px;
-    selection-background-color: {selected_bg};
-    selection-color: {t.text_primary};
-}}
 QFrame#ModelHubMountRow {{
-    background-color: {t.surface_subtle};
-    border: {hc_border};
-    border-radius: 8px;
+    background-color: {t.surface_card};
+    border: {card_border};
+    border-radius: 10px;
 }}
 QLabel#ModelHubMountTitle {{
     font-size: 12px;
@@ -232,32 +182,15 @@ QLineEdit#ModelHubReadOnlyInput {{
     font-family: {MONO_FONT_FAMILY};
     font-size: 11px;
     color: {t.text_secondary};
-    background-color: {t.surface_subtle};
-    border: {hc_border};
+    background-color: {t.surface_input};
+    border: {card_border};
     border-radius: 8px;
-    padding: 6px 10px;
-}}
-QLineEdit#ModelHubEditableInput {{
-    font-family: {MONO_FONT_FAMILY};
-    font-size: 12px;
-    color: {t.text_primary};
-    background-color: {t.surface_subtle};
-    border: {input_rest_border};
-    border-radius: 8px;
-    padding: 6px 10px;
-}}
-QLineEdit#ModelHubEditableInput:hover {{
-    background-color: {hover_bg};
-}}
-QLineEdit#ModelHubEditableInput:focus {{
-    background-color: {t.surface_elevated};
-    border: 2px solid {t.accent_primary};
-    padding: 5px 9px;
+    padding: 4px 10px;
 }}
 QListWidget#ModelHubHfFileList {{
-    background-color: {t.surface_subtle};
-    border: {hc_border};
-    border-radius: 8px;
+    background-color: {t.surface_input};
+    border: {card_border};
+    border-radius: 10px;
     padding: 4px;
     outline: none;
 }}
@@ -268,7 +201,7 @@ QListWidget#ModelHubHfFileList::item {{
     padding: 2px 4px;
 }}
 QListWidget#ModelHubHfFileList::item:hover {{
-    background-color: {hover_bg};
+    background-color: {t.surface_hover};
 }}
 QLabel#ModelHubHfFileName {{
     font-family: {MONO_FONT_FAMILY};
@@ -290,7 +223,7 @@ QLabel#ModelHubHfShaBadge {{
     background: transparent;
 }}
 QProgressBar#ModelHubInspectorProgress {{
-    background-color: {selected_bg};
+    background-color: {t.surface_input};
     border: none;
     border-radius: 2px;
 }}
@@ -310,97 +243,10 @@ QLabel#ModelHubFeedback[tone="ok"] {{
     color: {t.status_ok};
 }}
 QLabel#ModelHubFeedback[tone="err"] {{
-    color: {danger_fg};
+    color: {t.status_err};
 }}
 QLabel#ModelHubFeedback[tone="lock"] {{
     color: {t.status_offline_lock};
-}}
-QFrame#ModelHubInspectorDivider {{
-    background-color: {t.border_hairline};
-    min-height: 1px;
-    max-height: 1px;
-}}
-QPushButton#ModelHubHfPrimaryBtn {{
-    background-color: {t.accent_primary};
-    color: {t.accent_text};
-    border: none;
-    border-radius: 8px;
-    padding: 7px 14px;
-    font-size: 12px;
-    font-weight: 600;
-}}
-QPushButton#ModelHubHfPrimaryBtn:hover {{
-    background-color: {t.accent_hover};
-}}
-QPushButton#ModelHubHfPrimaryBtn:pressed {{
-    background-color: {t.accent_pressed};
-}}
-QPushButton#ModelHubHfPrimaryBtn:disabled {{
-    background-color: {t.surface_subtle};
-    color: {t.text_muted};
-    border: none;
-}}
-QPushButton#ModelHubInspectorTonal {{
-    background-color: {t.surface_subtle};
-    color: {t.text_primary};
-    border: {hc_border};
-    border-radius: 8px;
-    padding: 6px 12px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QPushButton#ModelHubInspectorTonal:hover {{
-    background-color: {selected_bg};
-}}
-QPushButton#ModelHubInspectorTonal:pressed {{
-    background-color: {selected_bg};
-}}
-QPushButton#ModelHubInspectorTonal:disabled {{
-    color: {t.text_muted};
-}}
-QPushButton#ModelHubInspectorGhost {{
-    background: transparent;
-    color: {t.text_secondary};
-    border: none;
-    border-radius: 8px;
-    padding: 6px 10px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QPushButton#ModelHubInspectorGhost:hover {{
-    background-color: {hover_bg};
-    color: {t.text_primary};
-}}
-QPushButton#ModelHubInspectorGhost:pressed {{
-    background-color: {selected_bg};
-}}
-QPushButton#ModelHubInspectorGhost:disabled {{
-    color: {t.text_muted};
-    background: transparent;
-}}
-QPushButton#ModelHubInspectorDanger {{
-    background: transparent;
-    color: {t.text_secondary};
-    border: none;
-    border-radius: 8px;
-    padding: 6px 10px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QPushButton#ModelHubInspectorDanger:hover {{
-    background-color: {danger_bg};
-    color: {danger_fg};
-}}
-QPushButton#ModelHubInspectorDanger:disabled {{
-    color: {t.text_muted};
-    background: transparent;
-}}
-QPushButton#ModelHubHfPrimaryBtn:focus,
-QPushButton#ModelHubInspectorTonal:focus,
-QPushButton#ModelHubInspectorGhost:focus,
-QPushButton#ModelHubInspectorDanger:focus {{
-    border: 2px solid {t.accent_primary};
-    outline: none;
 }}
 """
 
@@ -409,7 +255,7 @@ def _make_readonly_field(accessible_name: str, parent: QWidget) -> QLineEdit:
     field = QLineEdit(parent)
     field.setObjectName("ModelHubReadOnlyInput")
     field.setReadOnly(True)
-    field.setMinimumSize(0, 32)
+    field.setMinimumSize(0, 28)
     field.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
     field.setAccessibleName(accessible_name)
     return field
@@ -418,20 +264,34 @@ def _make_readonly_field(accessible_name: str, parent: QWidget) -> QLineEdit:
 def _make_btn(
     label: str,
     *,
-    object_name: str,
+    variant: ButtonVariant = "secondary",
+    size: ButtonSize = "md",
     accessible_name: str,
     tooltip: str,
     parent: QWidget,
 ) -> QPushButton:
     btn = QPushButton(label, parent)
-    btn.setObjectName(object_name)
-    btn.setMinimumSize(32, 32)
     btn.setCursor(Qt.CursorShape.PointingHandCursor)
     btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
     btn.setAccessibleName(accessible_name)
     btn.setAccessibleDescription(tooltip)
     btn.setToolTip(tooltip)
+    apply_button_variant(btn, variant, size=size)
+    btn.setMinimumSize(32, 34 if size == "md" else 32)
     return btn
+
+
+def _make_info_tip(
+    tooltip: str,
+    *,
+    theme: WieldTheme,
+    accessible_name: str = "说明",
+    parent: QWidget | None = None,
+) -> WieldInfoTip:
+    tip = make_info_tip_button(tooltip, theme=theme, accessible_name=accessible_name, parent=parent)
+    tip.setFixedSize(32, 32)
+    tip.setIconSize(QSize(14, 14))
+    return tip
 
 
 class _HfFileRowWidget(QWidget):
@@ -508,7 +368,8 @@ class _ReadonlyMountRowWidget(QFrame):
 
         self._remove_btn = _make_btn(
             "移除挂载",
-            object_name="ModelHubInspectorDanger",
+            variant="danger-ghost",
+            size="md",
             accessible_name=f"移除只读挂载 {mount.label or mount.mount_id}",
             tooltip="仅从 Wield 配置移除索引，绝不删除磁盘上的原始 GGUF 文件",
             parent=self,
@@ -582,7 +443,7 @@ class ModelHubRightSidebar(QWidget):
         # Clean borderless header
         header = QWidget(self)
         header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(16, 16, 16, 6)
+        header_layout.setContentsMargins(16, 14, 16, 4)
         header_layout.setSpacing(6)
 
         self._header_title = QLabel("资产详情与存储", header)
@@ -600,8 +461,8 @@ class ModelHubRightSidebar(QWidget):
         body.setObjectName("ModelHubRightScrollBody")
         body.setMinimumWidth(0)
         body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(16, 8, 16, 18)
-        body_layout.setSpacing(14)
+        body_layout.setContentsMargins(16, 6, 16, 18)
+        body_layout.setSpacing(16)
 
         # ---- Top Section: Stacked Managed Asset Inspector vs HF Repo Tree Inspector ----
         self._inspector_stack = QStackedWidget(body)
@@ -613,36 +474,37 @@ class ModelHubRightSidebar(QWidget):
         self._inspector_stack.setCurrentIndex(0)
         body_layout.addWidget(self._inspector_stack)
 
-        # Single subtle hairline separator between inspector and storage block
-        divider = QFrame(body)
-        divider.setObjectName("ModelHubInspectorDivider")
-        body_layout.addWidget(divider)
-
-        # ---- Flat Section 2: Storage Root (<WIELD_MODELS_DIR>) ----
+        # ---- Airy Section 2: Storage Root (<WIELD_MODELS_DIR>) ----
         stor_section = QVBoxLayout()
         stor_section.setContentsMargins(0, 0, 0, 0)
-        stor_section.setSpacing(8)
+        stor_section.setSpacing(6)
 
-        stor_title = QLabel("模型存储目录（非系统盘）", body)
+        stor_header = QHBoxLayout()
+        stor_header.setContentsMargins(0, 0, 0, 0)
+        stor_header.setSpacing(2)
+        stor_title = QLabel("模型存储目录", body)
         stor_title.setObjectName("ModelHubSectionHeading")
-        stor_title.setWordWrap(True)
-        stor_title.setMinimumWidth(0)
-        stor_section.addWidget(stor_title)
+        stor_header.addWidget(stor_title, 0, Qt.AlignmentFlag.AlignVCenter)
+        stor_header.addWidget(
+            _make_info_tip(
+                "支持将模型权重存放至非系统盘目录；更改后自动写入 config.toml 并刷新就绪状态。",
+                theme=self._theme,
+                accessible_name="模型存储目录说明",
+                parent=body,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        stor_header.addStretch(1)
+        stor_section.addLayout(stor_header)
 
         self._models_dir_field = _make_readonly_field("当前模型存储目录", body)
         stor_section.addWidget(self._models_dir_field)
 
-        stor_note = QLabel(
-            "支持将模型权重存放至非系统盘目录；更改后自动写入 config.toml 并刷新就绪状态。",
-            body,
-        )
-        stor_note.setObjectName("WieldMutedText")
-        stor_note.setWordWrap(True)
-        stor_section.addWidget(stor_note)
-
         self._change_models_dir_btn = _make_btn(
             "更改模型存储目录...",
-            object_name="ModelHubInspectorTonal",
+            variant="secondary",
+            size="md",
             accessible_name="更改模型存储目录",
             tooltip="选择新的本地或非系统盘目录保存全部 AI 模型权重",
             parent=body,
@@ -657,7 +519,8 @@ class ModelHubRightSidebar(QWidget):
 
         self._open_models_dir_btn = _make_btn(
             "打开目录",
-            object_name="ModelHubInspectorGhost",
+            variant="ghost",
+            size="md",
             accessible_name="打开模型存储目录",
             tooltip="在系统文件管理器中打开当前模型目录",
             parent=body,
@@ -667,7 +530,8 @@ class ModelHubRightSidebar(QWidget):
 
         self._reset_models_dir_btn = _make_btn(
             "恢复默认目录",
-            object_name="ModelHubInspectorGhost",
+            variant="danger-ghost",
+            size="md",
             accessible_name="恢复通道默认模型目录",
             tooltip="清空自定义 models_dir 覆写并恢复当前通道默认目录",
             parent=body,
@@ -679,33 +543,42 @@ class ModelHubRightSidebar(QWidget):
 
         body_layout.addLayout(stor_section)
 
-        # ---- Flat Section 3: Read-Only External Local Model Mounts (DEC-011 / DEC-028) ----
-        mount_divider = QFrame(body)
-        mount_divider.setObjectName("ModelHubInspectorDivider")
-        body_layout.addWidget(mount_divider)
-
+        # ---- Airy Section 3: Read-Only External Local Model Mounts ----
         mount_section = QVBoxLayout()
         mount_section.setContentsMargins(0, 0, 0, 0)
         mount_section.setSpacing(8)
 
-        mount_title = QLabel("只读挂载本地模型目录", body)
-        mount_title.setObjectName("ModelHubSectionHeading")
-        mount_title.setWordWrap(True)
-        mount_title.setMinimumWidth(0)
-        mount_section.addWidget(mount_title)
+        mount_header = QHBoxLayout()
+        mount_header.setContentsMargins(0, 0, 0, 0)
+        mount_header.setSpacing(4)
 
-        mount_note = QLabel(
-            "零拷贝扫描 Ollama / LM Studio / 自定义目录中的 .gguf 权重（只读外部目录）；"
-            "移除挂载仅删除索引，绝不触碰磁盘原文件。",
-            body,
+        mount_title = QLabel("本地 GGUF 挂载", body)
+        mount_title.setObjectName("ModelHubSectionHeading")
+        mount_header.addWidget(mount_title, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        ro_pill = QLabel("只读", body)
+        ro_pill.setObjectName("ModelHubReadonlyPill")
+        ro_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        mount_header.addWidget(ro_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        mount_header.addWidget(
+            _make_info_tip(
+                "零拷贝扫描 Ollama / LM Studio / 自定义目录中的 .gguf 权重（只读外部目录）；"
+                "移除挂载仅删除索引，绝不触碰磁盘原文件。",
+                theme=self._theme,
+                accessible_name="只读挂载说明",
+                parent=body,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
         )
-        mount_note.setObjectName("WieldMutedText")
-        mount_note.setWordWrap(True)
-        mount_section.addWidget(mount_note)
+        mount_header.addStretch(1)
+        mount_section.addLayout(mount_header)
 
         self._add_mount_btn = _make_btn(
             "挂载本地 GGUF 目录...",
-            object_name="ModelHubInspectorTonal",
+            variant="tonal",
+            size="md",
             accessible_name="只读挂载本地 GGUF 模型目录",
             tooltip="选择本机已有 Ollama / LM Studio / GGUF 目录进行只读扫描挂载（绝不修改或删除原文件）",
             parent=body,
@@ -720,7 +593,7 @@ class ModelHubRightSidebar(QWidget):
         self._mount_feedback_label.setVisible(False)
         mount_section.addWidget(self._mount_feedback_label)
 
-        self._mounts_empty_label = QLabel("尚未挂载外部本地模型目录。", body)
+        self._mounts_empty_label = QLabel("尚未挂载外部目录。", body)
         self._mounts_empty_label.setObjectName("ModelHubFieldLabel")
         self._mounts_empty_label.setWordWrap(True)
         mount_section.addWidget(self._mounts_empty_label)
@@ -736,11 +609,24 @@ class ModelHubRightSidebar(QWidget):
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
 
+    def _add_kv_pair(
+        self,
+        parent_layout: QVBoxLayout,
+        label_widget: QLabel,
+        field_widget: QLineEdit,
+    ) -> None:
+        pair = QVBoxLayout()
+        pair.setContentsMargins(0, 0, 0, 0)
+        pair.setSpacing(2)
+        pair.addWidget(label_widget)
+        pair.addWidget(field_widget)
+        parent_layout.addLayout(pair)
+
     def _build_asset_inspector_page(self, parent: QWidget) -> QWidget:
         page = QWidget(parent)
         insp_section = QVBoxLayout(page)
         insp_section.setContentsMargins(0, 0, 0, 0)
-        insp_section.setSpacing(8)
+        insp_section.setSpacing(7)
 
         self._asset_title_label = QLabel("未选择资产", page)
         self._asset_title_label.setObjectName("ModelHubInspectorTitle")
@@ -754,49 +640,39 @@ class ModelHubRightSidebar(QWidget):
         self._asset_id_label.setMinimumWidth(0)
         insp_section.addWidget(self._asset_id_label)
 
-        self._asset_desc_label = QLabel(
-            "在中间列表点击任意资产卡片以查看官方下载源、SHA-256 校验和与自定义覆写。",
-            page,
-        )
+        self._asset_desc_label = QLabel("点击任意资产卡片查看下载源与校验信息。", page)
         self._asset_desc_label.setObjectName("WieldSecondaryText")
         self._asset_desc_label.setWordWrap(True)
         self._asset_desc_label.setMinimumWidth(0)
         insp_section.addWidget(self._asset_desc_label)
 
-        insp_section.addSpacing(2)
-
         self._used_by_apps_label = self._field_label("适用应用", page)
         self._used_by_apps_field = _make_readonly_field("适用应用模块", page)
-        insp_section.addWidget(self._used_by_apps_label)
-        insp_section.addWidget(self._used_by_apps_field)
+        self._add_kv_pair(insp_section, self._used_by_apps_label, self._used_by_apps_field)
 
         self._hf_repo_label = self._field_label("Hugging Face 仓库", page)
         self._hf_repo_field = _make_readonly_field("Hugging Face 仓库标识", page)
         self._hf_repo_label.setVisible(False)
         self._hf_repo_field.setVisible(False)
-        insp_section.addWidget(self._hf_repo_label)
-        insp_section.addWidget(self._hf_repo_field)
+        self._add_kv_pair(insp_section, self._hf_repo_label, self._hf_repo_field)
 
-        insp_section.addWidget(self._field_label("官方下载源（只读可复制）", page))
         self._official_url_field = _make_readonly_field("官方下载源 URL", page)
-        insp_section.addWidget(self._official_url_field)
+        self._add_kv_pair(insp_section, self._field_label("官方下载源", page), self._official_url_field)
 
-        self._effective_url_label = self._field_label("当前生效地址（遵循 HF_ENDPOINT / 覆写）", page)
+        self._effective_url_label = self._field_label("当前生效地址", page)
         self._effective_url_field = _make_readonly_field("当前生效下载源 URL", page)
-        insp_section.addWidget(self._effective_url_label)
-        insp_section.addWidget(self._effective_url_field)
+        self._add_kv_pair(insp_section, self._effective_url_label, self._effective_url_field)
 
-        insp_section.addWidget(self._field_label("SHA-256 校验与文件摘要", page))
         self._sha256_field = _make_readonly_field("SHA-256 校验和", page)
-        insp_section.addWidget(self._sha256_field)
+        self._add_kv_pair(insp_section, self._field_label("SHA-256 校验", page), self._sha256_field)
 
-        insp_section.addWidget(self._field_label("解析本地路径", page))
         self._local_path_field = _make_readonly_field("资产本地路径", page)
-        insp_section.addWidget(self._local_path_field)
+        self._add_kv_pair(insp_section, self._field_label("本地路径", page), self._local_path_field)
 
         self._clear_manual_btn = _make_btn(
             "清除手动本地路径",
-            object_name="ModelHubInspectorGhost",
+            variant="danger-ghost",
+            size="md",
             accessible_name="清除当前二进制工具的手动路径覆写",
             tooltip="移除手动指定的本机路径并恢复由 Wield 托管解析",
             parent=page,
@@ -805,14 +681,36 @@ class ModelHubRightSidebar(QWidget):
         self._clear_manual_btn.clicked.connect(self._on_clear_manual_clicked)
         insp_section.addWidget(self._clear_manual_btn, 0, Qt.AlignmentFlag.AlignLeft)
 
-        insp_section.addSpacing(4)
-        insp_section.addWidget(self._field_label("自定义下载 URL 覆写（留空直连官方源，DEC-019）", page))
+        custom_url_block = QVBoxLayout()
+        custom_url_block.setContentsMargins(0, 2, 0, 0)
+        custom_url_block.setSpacing(4)
+
+        custom_url_header = QHBoxLayout()
+        custom_url_header.setContentsMargins(0, 0, 0, 0)
+        custom_url_header.setSpacing(2)
+        custom_url_header.addWidget(self._field_label("自定义下载 URL", page), 0, Qt.AlignmentFlag.AlignVCenter)
+        custom_url_header.addWidget(
+            _make_info_tip(
+                "留空直连默认官方源；填写自定义 HTTPS 下载地址时仅影响当前资产，\n"
+                "并遵循全局纯离线隐私锁与 SHA-256 校验。",
+                theme=self._theme,
+                accessible_name="自定义下载 URL 说明",
+                parent=page,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        custom_url_header.addStretch(1)
+        custom_url_block.addLayout(custom_url_header)
+
         self._custom_url_input = QLineEdit(page)
         self._custom_url_input.setObjectName("ModelHubEditableInput")
-        self._custom_url_input.setMinimumSize(0, 34)
+        self._custom_url_input.setProperty("wieldControl", True)
+        self._custom_url_input.setMinimumSize(0, 32)
         self._custom_url_input.setPlaceholderText("留空使用默认官方源（https://...）")
         self._custom_url_input.setAccessibleName("自定义下载 URL 覆写")
-        insp_section.addWidget(self._custom_url_input)
+        custom_url_block.addWidget(self._custom_url_input)
+        insp_section.addLayout(custom_url_block)
 
         self._url_feedback_label = QLabel("", page)
         self._url_feedback_label.setObjectName("ModelHubFeedback")
@@ -821,12 +719,13 @@ class ModelHubRightSidebar(QWidget):
         insp_section.addWidget(self._url_feedback_label)
 
         url_btn_row = QHBoxLayout()
-        url_btn_row.setContentsMargins(0, 2, 0, 0)
+        url_btn_row.setContentsMargins(0, 0, 0, 0)
         url_btn_row.setSpacing(6)
 
         self._save_url_btn = _make_btn(
             "保存覆写",
-            object_name="ModelHubInspectorTonal",
+            variant="secondary",
+            size="md",
             accessible_name="保存自定义下载 URL 覆写",
             tooltip="将自定义下载 URL 保存到 config.toml（留空则恢复官方源）",
             parent=page,
@@ -836,7 +735,8 @@ class ModelHubRightSidebar(QWidget):
 
         self._reset_url_btn = _make_btn(
             "恢复官方源",
-            object_name="ModelHubInspectorGhost",
+            variant="ghost",
+            size="md",
             accessible_name="重置为默认官方源",
             tooltip="清空自定义下载 URL 并恢复直连官方源",
             parent=page,
@@ -860,10 +760,7 @@ class ModelHubRightSidebar(QWidget):
         self._hf_repo_title_label.setMinimumWidth(0)
         layout.addWidget(self._hf_repo_title_label)
 
-        self._hf_meta_label = QLabel(
-            "在中间搜索结果中点击任意模型卡片，以查看运行时文件清单、总大小、许可与兼容引擎。",
-            page,
-        )
+        self._hf_meta_label = QLabel("点击搜索结果卡片查看文件清单、量化版本与许可。", page)
         self._hf_meta_label.setObjectName("WieldSecondaryText")
         self._hf_meta_label.setWordWrap(True)
         self._hf_meta_label.setMinimumWidth(0)
@@ -879,18 +776,33 @@ class ModelHubRightSidebar(QWidget):
         self._hf_gguf_picker_box = QWidget(page)
         picker_layout = QVBoxLayout(self._hf_gguf_picker_box)
         picker_layout.setContentsMargins(0, 2, 0, 2)
-        picker_layout.setSpacing(6)
+        picker_layout.setSpacing(5)
 
         self._hf_license_notice_label = QLabel("", self._hf_gguf_picker_box)
         self._hf_license_notice_label.setObjectName("ModelHubHfLicenseNotice")
         self._hf_license_notice_label.setWordWrap(True)
         picker_layout.addWidget(self._hf_license_notice_label)
 
-        picker_layout.addWidget(
-            self._field_label("选择量化版本（优先推荐 Q4_K_M / Q5_K_M / Q8_0）", self._hf_gguf_picker_box)
+        quant_header = QHBoxLayout()
+        quant_header.setContentsMargins(0, 0, 0, 0)
+        quant_header.setSpacing(2)
+        quant_header.addWidget(
+            self._field_label("量化版本", self._hf_gguf_picker_box), 0, Qt.AlignmentFlag.AlignVCenter
         )
+        quant_header.addWidget(
+            _make_info_tip(
+                "优先推荐 Q4_K_M / Q5_K_M / Q8_0 平衡精度与显存；分片模型将自动成组下载与校验。",
+                theme=self._theme,
+                accessible_name="量化版本选择说明",
+                parent=self._hf_gguf_picker_box,
+            ),
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+        quant_header.addStretch(1)
+        picker_layout.addLayout(quant_header)
 
-        self._hf_quant_combo = QComboBox(self._hf_gguf_picker_box)
+        self._hf_quant_combo = WieldComboBox(theme=self._theme, parent=self._hf_gguf_picker_box)
         self._hf_quant_combo.setObjectName("ModelHubQuantCombo")
         self._hf_quant_combo.setMinimumSize(64, 34)
         self._hf_quant_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -914,7 +826,7 @@ class ModelHubRightSidebar(QWidget):
         self._hf_size_label.setVisible(False)
         layout.addWidget(self._hf_size_label)
 
-        self._hf_files_heading = self._field_label("运行时文件树（已自动过滤 FP32 与示例音频）", page)
+        self._hf_files_heading = self._field_label("运行时文件清单", page)
         layout.addWidget(self._hf_files_heading)
 
         self._hf_file_list = QListWidget(page)
@@ -963,7 +875,8 @@ class ModelHubRightSidebar(QWidget):
 
         self._hf_download_btn = _make_btn(
             "下载到模型目录",
-            object_name="ModelHubHfPrimaryBtn",
+            variant="primary",
+            size="md",
             accessible_name="下载选中的 Hugging Face 模型到模型目录",
             tooltip="逐文件断点下载上方运行时文件，完成 LFS SHA-256 校验后自动注册到模型目录",
             parent=page,
@@ -976,7 +889,8 @@ class ModelHubRightSidebar(QWidget):
 
         self._hf_cancel_btn = _make_btn(
             "取消",
-            object_name="ModelHubInspectorDanger",
+            variant="danger-ghost",
+            size="md",
             accessible_name="取消当前 Hugging Face 模型下载",
             tooltip="中止下载并保留断点文件",
             parent=page,
@@ -1322,7 +1236,7 @@ class ModelHubRightSidebar(QWidget):
         else:
             self._hf_gguf_picker_box.setVisible(False)
             self._selected_quant_label = ""
-            self._hf_files_heading.setText("运行时文件树（已自动过滤 FP32 与示例音频）")
+            self._hf_files_heading.setText("运行时文件清单")
             self._hf_file_list.clear()
             if state.loading:
                 self._hf_size_label.setText("正在读取仓库文件树与 LFS 大小...")

@@ -614,7 +614,7 @@ class ModelHubModule(QObject):
 
     def _on_custom_url_reset(self, asset_id: str) -> None:
         self._controller.set_custom_download_url(asset_id, "")
-        self._right_sidebar.show_url_feedback("已恢复默认官方源（DEC-019）。", error=False)
+        self._right_sidebar.show_url_feedback("已恢复默认官方源。", error=False)
 
     def _on_change_models_dir(self) -> None:
         current_dir = str(self._controller.effective_paths.models)
