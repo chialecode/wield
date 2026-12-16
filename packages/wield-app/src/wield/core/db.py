@@ -27,7 +27,7 @@ from wield.core.paths import WieldPaths
 
 DEFAULT_WORKSPACE_DB_FILENAME = "workspace.db"
 DEFAULT_BUSY_TIMEOUT_MS = 5000
-LATEST_SCHEMA_VERSION = 3
+LATEST_SCHEMA_VERSION = 4
 
 SQLITE_BUSY_CODE = 5
 SQLITE_LOCKED_CODE = 6
@@ -213,6 +213,72 @@ SCHEMA_V3_STATEMENTS: tuple[str, ...] = (
     "ALTER TABLE media_files ADD COLUMN translation_model TEXT NOT NULL DEFAULT ''",
 )
 
+SCHEMA_V4_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS chat_sessions (
+        session_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        provider_id TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        system_prompt TEXT NOT NULL DEFAULT '',
+        params_json TEXT NOT NULL DEFAULT '{}',
+        pinned INTEGER NOT NULL DEFAULT 0,
+        archived INTEGER NOT NULL DEFAULT 0,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_chat_sessions_pinned_updated
+        ON chat_sessions (archived, pinned DESC, updated_at DESC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS chat_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id TEXT UNIQUE NOT NULL,
+        session_id TEXT NOT NULL REFERENCES chat_sessions(session_id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('system', 'user', 'assistant')),
+        content TEXT NOT NULL DEFAULT '',
+        reasoning_content TEXT NOT NULL DEFAULT '',
+        reasoning_duration_ms INTEGER NOT NULL DEFAULT 0,
+        model TEXT NOT NULL DEFAULT '',
+        provider_id TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('completed', 'streaming', 'stopped', 'error')),
+        finish_reason TEXT NOT NULL DEFAULT '',
+        error_message TEXT NOT NULL DEFAULT '',
+        prompt_tokens INTEGER,
+        completion_tokens INTEGER,
+        total_tokens INTEGER,
+        latency_ms INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (session_id, seq)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_chat_messages_session_seq
+        ON chat_messages (session_id, seq)
+    """,
+    """
+    CREATE VIRTUAL TABLE IF NOT EXISTS chat_messages_fts USING fts5(
+        text,
+        session_id UNINDEXED,
+        message_id UNINDEXED,
+        seq UNINDEXED,
+        tokenize='unicode61'
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_chat_messages_after_delete
+    AFTER DELETE ON chat_messages
+    BEGIN
+        DELETE FROM chat_messages_fts WHERE rowid = old.id;
+    END
+    """,
+)
+
 WORKSPACE_MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version=1,
@@ -228,6 +294,11 @@ WORKSPACE_MIGRATIONS: tuple[SchemaMigration, ...] = (
         version=3,
         description="Add bilingual polish/translation metadata columns to transcript_segments and media_files",
         statements=SCHEMA_V3_STATEMENTS,
+    ),
+    SchemaMigration(
+        version=4,
+        description="Add chat_sessions, chat_messages, and chat_messages_fts tables for AI Workbench",
+        statements=SCHEMA_V4_STATEMENTS,
     ),
 )
 
@@ -585,6 +656,7 @@ __all__ = [
     "SCHEMA_V1_STATEMENTS",
     "SCHEMA_V2_STATEMENTS",
     "SCHEMA_V3_STATEMENTS",
+    "SCHEMA_V4_STATEMENTS",
     "SchemaMigration",
     "SchemaMigrationError",
     "WORKSPACE_MIGRATIONS",

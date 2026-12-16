@@ -100,6 +100,7 @@ def test_enums_match_expected_wire_values() -> None:
         "vad_model",
         "binary_tool",
         "component_env",
+        "llm_model",
     ]
     assert [status.value for status in AssetInstallStatus] == [
         "not_installed",

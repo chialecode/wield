@@ -171,6 +171,8 @@ def validate_llm_base_url(url: str) -> str:
         raise ValueError("LLM base URL must not be empty")
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         raise ValueError("LLM base URL must not contain whitespace or control characters")
+    if "\\" in cleaned:
+        raise ValueError("LLM base URL must not contain backslashes")
 
     parsed = urlsplit(cleaned)
     scheme = parsed.scheme.lower()
@@ -427,10 +429,12 @@ class LlmChatResponse:
     completion_tokens: int | None = None
     total_tokens: int | None = None
     latency_ms: int = 0
+    reasoning_content: str = ""
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
             "content": self.content,
+            "reasoning_content": self.reasoning_content,
             "model": self.model,
             "provider_id": self.provider_id,
             "finish_reason": self.finish_reason,
@@ -447,6 +451,7 @@ class LlmChatResponse:
     @classmethod
     def from_dict(cls, payload: Mapping[str, object]) -> LlmChatResponse:
         raw_latency = _coerce_optional_int(payload.get("latency_ms"))
+        raw_reasoning = payload.get("reasoning_content")
         return cls(
             content=str(payload.get("content", "")),
             model=str(payload.get("model", "")),
@@ -454,6 +459,250 @@ class LlmChatResponse:
             finish_reason=str(payload.get("finish_reason", "")),
             prompt_tokens=_coerce_optional_int(payload.get("prompt_tokens")),
             completion_tokens=_coerce_optional_int(payload.get("completion_tokens")),
+            total_tokens=_coerce_optional_int(payload.get("total_tokens")),
+            latency_ms=max(0, raw_latency) if raw_latency is not None else 0,
+            reasoning_content="" if raw_reasoning is None else str(raw_reasoning),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LlmStreamDelta:
+    """Single streaming SSE delta emitted by `POST /internal/llm/chat/stream`."""
+
+    content_delta: str = ""
+    reasoning_delta: str = ""
+    model: str = ""
+    provider_id: str = ""
+    finish_reason: str = ""
+    done: bool = False
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+    latency_ms: int = 0
+    error: str = ""
+    error_code: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "content_delta": self.content_delta,
+            "reasoning_delta": self.reasoning_delta,
+            "model": self.model,
+            "provider_id": self.provider_id,
+            "finish_reason": self.finish_reason,
+            "done": self.done,
+            "latency_ms": self.latency_ms,
+            "error": self.error,
+            "error_code": self.error_code,
+        }
+        if self.prompt_tokens is not None:
+            payload["prompt_tokens"] = self.prompt_tokens
+        if self.completion_tokens is not None:
+            payload["completion_tokens"] = self.completion_tokens
+        if self.total_tokens is not None:
+            payload["total_tokens"] = self.total_tokens
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> LlmStreamDelta:
+        raw_latency = _coerce_optional_int(payload.get("latency_ms"))
+        raw_content = payload.get("content_delta")
+        raw_reasoning = payload.get("reasoning_delta")
+        raw_error = payload.get("error")
+        raw_error_code = payload.get("error_code")
+        return cls(
+            content_delta="" if raw_content is None else str(raw_content),
+            reasoning_delta="" if raw_reasoning is None else str(raw_reasoning),
+            model=str(payload.get("model", "")),
+            provider_id=str(payload.get("provider_id", "")),
+            finish_reason=str(payload.get("finish_reason", "")),
+            done=bool(payload.get("done", False)),
+            prompt_tokens=_coerce_optional_int(payload.get("prompt_tokens")),
+            completion_tokens=_coerce_optional_int(payload.get("completion_tokens")),
+            total_tokens=_coerce_optional_int(payload.get("total_tokens")),
+            latency_ms=max(0, raw_latency) if raw_latency is not None else 0,
+            error="" if raw_error is None else str(raw_error),
+            error_code="" if raw_error_code is None else str(raw_error_code),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LlmModelsRequest:
+    """Internal L1 gateway model-discovery request (`POST /internal/llm/models`).
+
+    `api_key_override` is strictly transient for unsaved Settings draft queries and is
+    excluded from `__repr__`, logs, persistence, and response payloads.
+    """
+
+    base_url: str
+    kind: LlmProviderKind = "openai_compat"
+    provider_id: str = ""
+    secret_id: str = ""
+    api_key_override: str = ""
+    timeout_sec: float = DEFAULT_LLM_TEST_TIMEOUT_SEC
+
+    def __repr__(self) -> str:
+        override_tag = "[REDACTED]" if self.api_key_override else ""
+        return (
+            f"LlmModelsRequest(base_url={self.base_url!r}, kind={self.kind!r}, "
+            f"provider_id={self.provider_id!r}, secret_id={self.secret_id!r}, "
+            f"api_key_override={override_tag!r}, timeout_sec={self.timeout_sec!r})"
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "base_url": self.base_url,
+            "kind": self.kind,
+            "provider_id": self.provider_id,
+            "secret_id": self.secret_id,
+            "timeout_sec": self.timeout_sec,
+        }
+        if self.api_key_override:
+            payload["api_key_override"] = self.api_key_override
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> LlmModelsRequest:
+        raw_override = payload.get("api_key_override")
+        return cls(
+            base_url=validate_llm_base_url(str(payload.get("base_url", ""))),
+            kind=_coerce_provider_kind(payload.get("kind", "openai_compat")),
+            provider_id=str(payload.get("provider_id", "")).strip(),
+            secret_id=str(payload.get("secret_id", "")).strip(),
+            api_key_override="" if raw_override is None else str(raw_override),
+            timeout_sec=_coerce_float(
+                payload.get("timeout_sec", DEFAULT_LLM_TEST_TIMEOUT_SEC),
+                DEFAULT_LLM_TEST_TIMEOUT_SEC,
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LlmModelsResponse:
+    """Internal L1 gateway model-discovery response (`POST /internal/llm/models`)."""
+
+    models: tuple[str, ...] = ()
+    provider_id: str = ""
+    latency_ms: int = 0
+    is_local_loopback: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "models": list(self.models),
+            "provider_id": self.provider_id,
+            "latency_ms": self.latency_ms,
+            "is_local_loopback": self.is_local_loopback,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> LlmModelsResponse:
+        raw_models = payload.get("models", ())
+        models: list[str] = []
+        if isinstance(raw_models, Sequence) and not isinstance(raw_models, str | bytes):
+            for item in raw_models:
+                text = str(item).strip()
+                if text:
+                    models.append(text)
+        raw_latency = _coerce_optional_int(payload.get("latency_ms"))
+        return cls(
+            models=tuple(models),
+            provider_id=str(payload.get("provider_id", "")),
+            latency_ms=max(0, raw_latency) if raw_latency is not None else 0,
+            is_local_loopback=bool(payload.get("is_local_loopback", False)),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LlmEmbeddingRequest:
+    """Internal L1 gateway embedding request (`POST /internal/llm/embeddings`, never carries raw API key)."""
+
+    base_url: str
+    model: str
+    inputs: tuple[str, ...]
+    provider_id: str = ""
+    kind: LlmProviderKind = "openai_compat"
+    secret_id: str = ""
+    dimensions: int | None = None
+    timeout_sec: float = DEFAULT_LLM_PROVIDER_TIMEOUT_SEC
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "base_url": self.base_url,
+            "model": self.model,
+            "inputs": list(self.inputs),
+            "provider_id": self.provider_id,
+            "kind": self.kind,
+            "secret_id": self.secret_id,
+            "timeout_sec": self.timeout_sec,
+        }
+        if self.dimensions is not None:
+            payload["dimensions"] = self.dimensions
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> LlmEmbeddingRequest:
+        raw_inputs = payload.get("inputs", ())
+        parsed_inputs: list[str] = []
+        if isinstance(raw_inputs, str):
+            parsed_inputs.append(raw_inputs)
+        elif isinstance(raw_inputs, Sequence) and not isinstance(raw_inputs, bytes):
+            for item in raw_inputs:
+                parsed_inputs.append(str(item))
+        dimensions = _coerce_optional_int(payload.get("dimensions"))
+        if dimensions is not None and dimensions <= 0:
+            raise ValueError(f"Embedding dimensions must be positive, got {dimensions}")
+        return cls(
+            base_url=validate_llm_base_url(str(payload.get("base_url", ""))),
+            model=str(payload.get("model", "")).strip(),
+            inputs=tuple(parsed_inputs),
+            provider_id=str(payload.get("provider_id", "")).strip(),
+            kind=_coerce_provider_kind(payload.get("kind", "openai_compat")),
+            secret_id=str(payload.get("secret_id", "")).strip(),
+            dimensions=dimensions,
+            timeout_sec=_coerce_float(
+                payload.get("timeout_sec", DEFAULT_LLM_PROVIDER_TIMEOUT_SEC),
+                DEFAULT_LLM_PROVIDER_TIMEOUT_SEC,
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LlmEmbeddingResponse:
+    """Internal L1 gateway embedding response (`POST /internal/llm/embeddings`)."""
+
+    embeddings: tuple[tuple[float, ...], ...] = ()
+    model: str = ""
+    provider_id: str = ""
+    prompt_tokens: int | None = None
+    total_tokens: int | None = None
+    latency_ms: int = 0
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "embeddings": [list(vec) for vec in self.embeddings],
+            "model": self.model,
+            "provider_id": self.provider_id,
+            "latency_ms": self.latency_ms,
+        }
+        if self.prompt_tokens is not None:
+            payload["prompt_tokens"] = self.prompt_tokens
+        if self.total_tokens is not None:
+            payload["total_tokens"] = self.total_tokens
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> LlmEmbeddingResponse:
+        raw_embeddings = payload.get("embeddings", ())
+        parsed_vectors: list[tuple[float, ...]] = []
+        if isinstance(raw_embeddings, Sequence) and not isinstance(raw_embeddings, str | bytes):
+            for vec in raw_embeddings:
+                if isinstance(vec, Sequence) and not isinstance(vec, str | bytes):
+                    parsed_vectors.append(tuple(_coerce_float(val, 0.0) for val in vec))
+        raw_latency = _coerce_optional_int(payload.get("latency_ms"))
+        return cls(
+            embeddings=tuple(parsed_vectors),
+            model=str(payload.get("model", "")),
+            provider_id=str(payload.get("provider_id", "")),
+            prompt_tokens=_coerce_optional_int(payload.get("prompt_tokens")),
             total_tokens=_coerce_optional_int(payload.get("total_tokens")),
             latency_ms=max(0, raw_latency) if raw_latency is not None else 0,
         )
@@ -564,8 +813,13 @@ __all__ = [
     "LlmChatRequest",
     "LlmChatResponse",
     "LlmChatRole",
+    "LlmEmbeddingRequest",
+    "LlmEmbeddingResponse",
+    "LlmModelsRequest",
+    "LlmModelsResponse",
     "LlmPromptStyle",
     "LlmProviderKind",
+    "LlmStreamDelta",
     "LlmTestRequest",
     "LlmTestResponse",
     "MAX_LLM_RESPONSE_BYTES",

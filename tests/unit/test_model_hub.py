@@ -651,6 +651,7 @@ def test_catalog_app_filter_cross_filtering_dynamic_bundles_and_synthetic_extens
         "vad_model": 0,
         "binary_tool": 1,
         "component_env": 0,
+        "llm_model": 0,
     }
     assert [st.spec.asset_id for st in controller.list_states(app_id="subtitle_studio", kind_filter="vad_model")] == [
         "silero-vad-v5"

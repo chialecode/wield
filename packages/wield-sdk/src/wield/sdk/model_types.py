@@ -14,6 +14,7 @@ class AssetKind(StrEnum):
     VAD_MODEL = "vad_model"
     BINARY_TOOL = "binary_tool"
     COMPONENT_ENV = "component_env"
+    LLM_MODEL = "llm_model"
 
 
 class AssetInstallStatus(StrEnum):
@@ -301,3 +302,173 @@ class AssetDownloadProgress:
             message=str(payload.get("message", "")),
             local_path=str(payload.get("local_path", "")),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class GgufQuantVariant:
+    """Single quantization variant (single file or split shards) inside a Hugging Face GGUF repository."""
+
+    quant_label: str
+    files: tuple[HfRepoFileEntry, ...] = ()
+    total_size_bytes: int = 0
+    recommended: bool = False
+    estimated_vram_mib: int = 0
+    notes: str = ""
+
+    @property
+    def shard_count(self) -> int:
+        return len(self.files)
+
+    @property
+    def is_split(self) -> bool:
+        return len(self.files) > 1
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "quant_label": self.quant_label,
+            "files": [entry.to_dict() for entry in self.files],
+            "total_size_bytes": self.total_size_bytes,
+            "recommended": self.recommended,
+            "estimated_vram_mib": self.estimated_vram_mib,
+            "notes": self.notes,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> GgufQuantVariant:
+        raw_files = payload.get("files", ())
+        parsed_files: list[HfRepoFileEntry] = []
+        if isinstance(raw_files, Sequence) and not isinstance(raw_files, str | bytes):
+            for item in raw_files:
+                if isinstance(item, HfRepoFileEntry):
+                    parsed_files.append(item)
+                elif isinstance(item, Mapping):
+                    parsed_files.append(HfRepoFileEntry.from_dict(item))
+        files_tuple = tuple(parsed_files)
+        raw_total = payload.get("total_size_bytes")
+        total_size = (
+            max(0, _coerce_int(raw_total, 0))
+            if raw_total is not None
+            else sum(max(0, entry.size_bytes) for entry in files_tuple)
+        )
+        return cls(
+            quant_label=str(payload.get("quant_label", "")).strip(),
+            files=files_tuple,
+            total_size_bytes=total_size,
+            recommended=_coerce_bool(payload.get("recommended"), False),
+            estimated_vram_mib=max(0, _coerce_int(payload.get("estimated_vram_mib"), 0)),
+            notes=str(payload.get("notes", "")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LocalLlmModelRecord:
+    """Discovered local GGUF model weight (managed under Wield models dir or read-only external mount)."""
+
+    model_id: str
+    display_name: str
+    primary_path: str
+    shard_paths: tuple[str, ...] = ()
+    quant_label: str = ""
+    size_bytes: int = 0
+    source: str = "managed"
+    readonly: bool = False
+    mount_id: str = ""
+    hf_repo_id: str = ""
+    license_spdx: str = ""
+    architecture: str = ""
+    context_length: int = 0
+    parameter_label: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "model_id": self.model_id,
+            "display_name": self.display_name,
+            "primary_path": self.primary_path,
+            "shard_paths": list(self.shard_paths),
+            "quant_label": self.quant_label,
+            "size_bytes": self.size_bytes,
+            "source": self.source,
+            "readonly": self.readonly,
+            "mount_id": self.mount_id,
+            "hf_repo_id": self.hf_repo_id,
+            "license_spdx": self.license_spdx,
+            "architecture": self.architecture,
+            "context_length": self.context_length,
+            "parameter_label": self.parameter_label,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> LocalLlmModelRecord:
+        return cls(
+            model_id=str(payload.get("model_id", "")).strip(),
+            display_name=str(payload.get("display_name", "")).strip(),
+            primary_path=str(payload.get("primary_path", "")).strip(),
+            shard_paths=_coerce_str_tuple(payload.get("shard_paths", ())),
+            quant_label=str(payload.get("quant_label", "")).strip(),
+            size_bytes=max(0, _coerce_int(payload.get("size_bytes"), 0)),
+            source=str(payload.get("source", "managed")).strip() or "managed",
+            readonly=_coerce_bool(payload.get("readonly"), False),
+            mount_id=str(payload.get("mount_id", "")).strip(),
+            hf_repo_id=str(payload.get("hf_repo_id", "")).strip(),
+            license_spdx=str(payload.get("license_spdx", "")).strip(),
+            architecture=str(payload.get("architecture", "")).strip(),
+            context_length=max(0, _coerce_int(payload.get("context_length"), 0)),
+            parameter_label=str(payload.get("parameter_label", "")).strip(),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalModelMount:
+    """Zero-copy read-only external local model directory mount (`readonly` is strictly locked to True)."""
+
+    mount_id: str
+    path: str
+    label: str = ""
+    readonly: bool = True
+    enabled: bool = True
+    discovered_count: int = 0
+    total_size_bytes: int = 0
+
+    def __post_init__(self) -> None:
+        if self.readonly is not True:
+            raise ValueError("ExternalModelMount must always enforce readonly=True (DEC-011)")
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "mount_id": self.mount_id,
+            "path": self.path,
+            "label": self.label,
+            "readonly": self.readonly,
+            "enabled": self.enabled,
+            "discovered_count": self.discovered_count,
+            "total_size_bytes": self.total_size_bytes,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> ExternalModelMount:
+        raw_readonly = payload.get("readonly", True)
+        if raw_readonly is not True:
+            raise ValueError("ExternalModelMount must always enforce readonly=True (DEC-011)")
+        return cls(
+            mount_id=str(payload.get("mount_id", "")).strip(),
+            path=str(payload.get("path", "")).strip(),
+            label=str(payload.get("label", "")).strip(),
+            readonly=True,
+            enabled=_coerce_bool(payload.get("enabled"), True),
+            discovered_count=max(0, _coerce_int(payload.get("discovered_count"), 0)),
+            total_size_bytes=max(0, _coerce_int(payload.get("total_size_bytes"), 0)),
+        )
+
+
+__all__ = [
+    "AppBundleSpec",
+    "AssetDownloadProgress",
+    "AssetInstallStatus",
+    "AssetKind",
+    "ExternalModelMount",
+    "GgufQuantVariant",
+    "HfRepoFileEntry",
+    "HfSearchModelSummary",
+    "LocalLlmModelRecord",
+    "ManagedAssetSpec",
+]

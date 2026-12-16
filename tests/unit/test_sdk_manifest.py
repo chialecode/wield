@@ -11,18 +11,42 @@ import pytest
 from wield.sdk import (
     DEFAULT_GATEWAY_HOST,
     DEFAULT_GATEWAY_PORT,
+    GATEWAY_API_KEY_PREFIX,
+    GATEWAY_API_KEY_SECRET_ID,
+    GATEWAY_LLM_CHAT_STREAM_PATH,
+    GATEWAY_LLM_EMBEDDINGS_PATH,
+    GATEWAY_LLM_MODELS_PATH,
+    GATEWAY_V1_CHAT_COMPLETIONS_PATH,
+    GATEWAY_V1_EMBEDDINGS_PATH,
+    GATEWAY_V1_MODELS_PATH,
     STANDALONE_TOOL_IDS,
     TOOL_MANIFESTS,
+    AssetKind,
     BangumiExtractOptions,
     BangumiSubjectSummary,
     CapabilitySlot,
+    ChatGenerationParams,
+    ChatMessage,
+    ChatSearchHit,
+    ChatSession,
+    ExternalModelMount,
     GatewayDiscovery,
     GatewayEvent,
     GatewayHealth,
+    GgufQuantVariant,
     GlossaryBinding,
     GlossaryCategory,
     GlossaryEntry,
     GlossarySet,
+    HfRepoFileEntry,
+    LlmChatMessage,
+    LlmChatResponse,
+    LlmEmbeddingRequest,
+    LlmEmbeddingResponse,
+    LlmModelsRequest,
+    LlmModelsResponse,
+    LlmStreamDelta,
+    LocalLlmModelRecord,
     PrivacyLockChangedEvent,
     RoutingPolicy,
     SlotStateChangedEvent,
@@ -41,6 +65,9 @@ from wield.sdk import (
     is_standalone_tool,
     list_standalone_tools,
     list_tool_manifests,
+    mask_secret_hint,
+    redact_secrets_in_text,
+    validate_llm_base_url,
 )
 import wield.sdk.manifest as manifest_module
 
@@ -403,3 +430,230 @@ def test_glossary_sdk_contracts_exporters_and_asr_hotwords() -> None:
     short_hotwords = build_asr_hotwords_prompt(all_entries, max_chars=30)
     assert len(short_hotwords) <= 30
     assert not short_hotwords.startswith("-")
+
+
+def test_wave0_llm_hub_sdk_contracts_redaction_and_url_guard() -> None:
+    # 1. Gateway path & vault constants
+    assert GATEWAY_V1_MODELS_PATH == "/v1/models"
+    assert GATEWAY_V1_CHAT_COMPLETIONS_PATH == "/v1/chat/completions"
+    assert GATEWAY_V1_EMBEDDINGS_PATH == "/v1/embeddings"
+    assert GATEWAY_LLM_CHAT_STREAM_PATH == "/internal/llm/chat/stream"
+    assert GATEWAY_LLM_MODELS_PATH == "/internal/llm/models"
+    assert GATEWAY_LLM_EMBEDDINGS_PATH == "/internal/llm/embeddings"
+    assert GATEWAY_API_KEY_SECRET_ID == "gateway:api_key"
+    assert GATEWAY_API_KEY_PREFIX == "wld-gw-"
+
+    # 2. wld-gw-* masking and redaction (synthetic token built dynamically for hygiene)
+    synth_gw_key = GATEWAY_API_KEY_PREFIX + "demo0123456789abcdef"
+    assert mask_secret_hint(synth_gw_key) == "wld-gw-…cdef"
+    short_gw_key = GATEWAY_API_KEY_PREFIX + "12345"
+    assert mask_secret_hint(short_gw_key) == "••••2345"
+    raw_log = f"auth failed for key={synth_gw_key} header Authorization: Bearer {synth_gw_key}"
+    scrubbed = redact_secrets_in_text(raw_log)
+    assert synth_gw_key not in scrubbed
+    assert "demo0123456789abcdef" not in scrubbed
+    assert "[REDACTED]" in scrubbed
+
+    # 3. Backslash rejection in validate_llm_base_url (anti parser-confusion guard)
+    for bad_backslash_url in (
+        "http://127.0.0.1\\@example.invalid/v1",
+        "https://api.example.test/v1\\evil",
+        "http://localhost:11434\\v1",
+    ):
+        with pytest.raises(ValueError, match="backslash"):
+            validate_llm_base_url(bad_backslash_url)
+
+    # 4. LlmChatResponse reasoning_content + new streaming/models/embedding DTOs
+    chat_resp = LlmChatResponse(
+        content="Final answer",
+        reasoning_content="Step 1 -> Step 2",
+        model="deepseek-r1",
+        provider_id="deepseek",
+        finish_reason="stop",
+        prompt_tokens=12,
+        completion_tokens=34,
+        total_tokens=46,
+        latency_ms=420,
+    )
+    assert LlmChatResponse.from_dict(chat_resp.to_dict()) == chat_resp
+    assert LlmChatResponse.from_dict({"content": "hi"}).reasoning_content == ""
+
+    delta = LlmStreamDelta(
+        content_delta="Hello",
+        reasoning_delta="Thinking...",
+        model="qwen3:8b",
+        provider_id="ollama-local",
+        finish_reason="stop",
+        done=True,
+        prompt_tokens=10,
+        completion_tokens=20,
+        total_tokens=30,
+        latency_ms=150,
+    )
+    assert LlmStreamDelta.from_dict(delta.to_dict()) == delta
+
+    synth_override = "sk-" + "override0123456789abcd"
+    models_req = LlmModelsRequest(
+        base_url="http://127.0.0.1:11434/v1",
+        kind="ollama",
+        provider_id="ollama-local",
+        secret_id="llm:ollama",
+        api_key_override=synth_override,
+        timeout_sec=10.0,
+    )
+    assert synth_override not in repr(models_req)
+    assert "[REDACTED]" in repr(models_req)
+    assert LlmModelsRequest.from_dict(models_req.to_dict()) == models_req
+
+    models_resp = LlmModelsResponse(
+        models=("qwen3:4b", "qwen3:8b"),
+        provider_id="ollama-local",
+        latency_ms=35,
+        is_local_loopback=True,
+    )
+    assert LlmModelsResponse.from_dict(models_resp.to_dict()) == models_resp
+
+    emb_req = LlmEmbeddingRequest(
+        base_url="http://127.0.0.1:11434/v1",
+        model="nomic-embed-text",
+        inputs=("hello", "世界"),
+        provider_id="ollama-local",
+        kind="ollama",
+        dimensions=768,
+    )
+    assert LlmEmbeddingRequest.from_dict(emb_req.to_dict()) == emb_req
+    assert LlmEmbeddingRequest.from_dict(
+        {"base_url": "http://127.0.0.1:11434/v1", "model": "m", "inputs": "one"}
+    ).inputs == ("one",)
+    with pytest.raises(ValueError):
+        LlmEmbeddingRequest.from_dict(
+            {"base_url": "http://127.0.0.1:11434/v1", "model": "m", "inputs": ["x"], "dimensions": 0}
+        )
+
+    emb_resp = LlmEmbeddingResponse(
+        embeddings=((0.1, -0.2, 0.3), (0.4, 0.5, -0.6)),
+        model="nomic-embed-text",
+        provider_id="ollama-local",
+        prompt_tokens=4,
+        total_tokens=4,
+        latency_ms=18,
+    )
+    assert LlmEmbeddingResponse.from_dict(emb_resp.to_dict()) == emb_resp
+    with pytest.raises(ValueError):
+        LlmEmbeddingResponse.from_dict({"embeddings": [[float("nan")]]})
+
+    # 5. Model Hub LLM GGUF & readonly mount DTOs
+    assert AssetKind.LLM_MODEL == "llm_model"
+    shard1 = HfRepoFileEntry(
+        path="qwen3-8b-q4_k_m-00001-of-00002.gguf", size_bytes=2_500_000_000, sha256="a" * 64, lfs=True
+    )
+    shard2 = HfRepoFileEntry(
+        path="qwen3-8b-q4_k_m-00002-of-00002.gguf", size_bytes=2_400_000_000, sha256="b" * 64, lfs=True
+    )
+    variant = GgufQuantVariant(
+        quant_label="Q4_K_M",
+        files=(shard1, shard2),
+        total_size_bytes=4_900_000_000,
+        recommended=True,
+        estimated_vram_mib=5600,
+        notes="Recommended balanced 4-bit quant",
+    )
+    assert variant.shard_count == 2
+    assert variant.is_split is True
+    assert GgufQuantVariant.from_dict(variant.to_dict()) == variant
+    auto_sum = GgufQuantVariant.from_dict({"quant_label": "Q4_K_M", "files": [shard1.to_dict(), shard2.to_dict()]})
+    assert auto_sum.total_size_bytes == 4_900_000_000
+
+    local_rec = LocalLlmModelRecord(
+        model_id="mount:lmstudio:qwen3-4b-q4",
+        display_name="Qwen3 4B Q4_K_M",
+        primary_path="synthetic/mounts/lmstudio/qwen3-4b-q4_k_m.gguf",
+        shard_paths=("synthetic/mounts/lmstudio/qwen3-4b-q4_k_m.gguf",),
+        quant_label="Q4_K_M",
+        size_bytes=2_600_000_000,
+        source="readonly_mount",
+        readonly=True,
+        mount_id="lmstudio",
+        hf_repo_id="Qwen/Qwen3-4B-GGUF",
+        license_spdx="Apache-2.0",
+        architecture="qwen3",
+        context_length=32768,
+        parameter_label="4B",
+    )
+    assert LocalLlmModelRecord.from_dict(local_rec.to_dict()) == local_rec
+
+    mount = ExternalModelMount(
+        mount_id="lmstudio",
+        path="synthetic/mounts/lmstudio",
+        label="LM Studio Cache",
+        readonly=True,
+        enabled=True,
+        discovered_count=3,
+        total_size_bytes=12_000_000_000,
+    )
+    assert ExternalModelMount.from_dict(mount.to_dict()) == mount
+    with pytest.raises(ValueError, match="readonly=True"):
+        ExternalModelMount(mount_id="bad", path="synthetic/dir", readonly=False)
+    with pytest.raises(ValueError, match="readonly=True"):
+        ExternalModelMount.from_dict({"mount_id": "bad", "path": "synthetic/dir", "readonly": False})
+
+    # 6. Chat Workbench DTOs (ChatGenerationParams, ChatSession, ChatMessage, ChatSearchHit)
+    params = ChatGenerationParams(
+        system_prompt="You are a concise local assistant.",
+        temperature=0.6,
+        max_tokens=2048,
+        context_turns=16,
+        top_p=0.95,
+        stream=True,
+    )
+    assert ChatGenerationParams.from_dict(params.to_dict()) == params
+
+    session = ChatSession(
+        session_id="sess:001",
+        title="SQLite WAL 架构讨论",
+        provider_id="ollama-local",
+        model="qwen3:8b",
+        system_prompt="You are a concise local assistant.",
+        params=params,
+        pinned=True,
+        archived=False,
+        message_count=2,
+        created_at="2026-12-16T00:00:00Z",
+        updated_at="2026-12-16T00:01:00Z",
+    )
+    assert ChatSession.from_dict(session.to_dict()) == session
+
+    msg = ChatMessage(
+        message_id="msg:002",
+        session_id="sess:001",
+        seq=1,
+        role="assistant",
+        content="使用 `BEGIN IMMEDIATE` 可避免写锁升级死锁。",
+        reasoning_content="分析 SQLite WAL 写事务语义...",
+        reasoning_duration_ms=850,
+        model="qwen3:8b",
+        provider_id="ollama-local",
+        status="completed",
+        finish_reason="stop",
+        prompt_tokens=24,
+        completion_tokens=48,
+        total_tokens=72,
+        latency_ms=1120,
+        created_at="2026-12-16T00:01:00Z",
+        updated_at="2026-12-16T00:01:01Z",
+    )
+    assert ChatMessage.from_dict(msg.to_dict()) == msg
+    assert msg.to_llm_message() == LlmChatMessage(role="assistant", content=msg.content)
+    with pytest.raises(ValueError, match="status"):
+        ChatMessage.from_dict({"message_id": "m", "session_id": "s", "seq": 0, "role": "user", "status": "bogus"})
+
+    hit = ChatSearchHit(
+        session_id="sess:001",
+        session_title=session.title,
+        message_id="msg:002",
+        seq=1,
+        role="assistant",
+        snippet="BEGIN IMMEDIATE",
+        created_at="2026-12-16T00:01:00Z",
+    )
+    assert ChatSearchHit.from_dict(hit.to_dict()) == hit

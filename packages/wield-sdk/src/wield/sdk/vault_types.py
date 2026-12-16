@@ -25,6 +25,8 @@ VAULT_NONCE_BYTES = 12
 VAULT_GCM_TAG_BYTES = 16
 
 BANGUMI_TOKEN_SECRET_ID = "bangumi:access_token"
+GATEWAY_API_KEY_SECRET_ID = "gateway:api_key"
+GATEWAY_API_KEY_PREFIX = "wld-gw-"
 
 KeyProviderKind = Literal["keyring", "dpapi_file", "local_file", "memory"]
 VALID_KEY_PROVIDERS: frozenset[str] = frozenset({"keyring", "dpapi_file", "local_file", "memory"})
@@ -39,6 +41,7 @@ _HEADER_SECRET_RE = re.compile(
     r"(\s*[:=]\s*[\"']?)([^\s\"',;}{)(\]]{6,})([\"']?)"
 )
 _SK_TOKEN_RE = re.compile(r"\b(sk-(?:proj-|ant-)?)([A-Za-z0-9_-]{8,})\b")
+_WIELD_GW_TOKEN_RE = re.compile(r"\b(wld-gw-)([A-Za-z0-9_-]{8,})\b")
 _URL_USERINFO_RE = re.compile(r"(?i)\b((?:https?|socks5h?)://)([^/\s:@\"'`]+):([^/\s@\"'`]+)@")
 
 
@@ -92,13 +95,15 @@ def mask_secret_hint(secret: str) -> str:
         return ""
     if len(cleaned) <= 8:
         return "••••"
+    if len(cleaned) >= 15 and cleaned.startswith(GATEWAY_API_KEY_PREFIX):
+        return f"{GATEWAY_API_KEY_PREFIX}…{cleaned[-4:]}"
     if len(cleaned) >= 12 and cleaned.startswith(("sk-", "pk-", "ak-", "rk-")):
         return f"{cleaned[:3]}…{cleaned[-4:]}"
     return f"••••{cleaned[-4:]}"
 
 
 def redact_secrets_in_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
-    """Redact Bearer tokens, `sk-...` tokens, API key headers/fields, URL credentials, and explicit secrets."""
+    """Redact Bearer tokens, `sk-...`/`wld-gw-...` tokens, API key headers/fields, URL creds, and explicit secrets."""
     if not text:
         return text
     redacted = text
@@ -109,6 +114,7 @@ def redact_secrets_in_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
     redacted = _BEARER_RE.sub(r"\1 [REDACTED]", redacted)
     redacted = _HEADER_SECRET_RE.sub(r"\1\2[REDACTED]\4", redacted)
     redacted = _SK_TOKEN_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _WIELD_GW_TOKEN_RE.sub(r"\1[REDACTED]", redacted)
     return redacted
 
 
@@ -252,6 +258,8 @@ class VaultEnvelope:
 
 __all__ = [
     "BANGUMI_TOKEN_SECRET_ID",
+    "GATEWAY_API_KEY_PREFIX",
+    "GATEWAY_API_KEY_SECRET_ID",
     "KeyProviderKind",
     "SecretEntryMeta",
     "VALID_KEY_PROVIDERS",

@@ -57,7 +57,7 @@ AsrEngineName = Literal[
 
 ALLOWED_PROXY_SCHEMES: frozenset[str] = frozenset({"http", "https", "socks5", "socks5h"})
 _DYNAMIC_MAP_KEYS: frozenset[str] = frozenset({"custom_download_urls", "tool_paths"})
-_AOT_KEYS: frozenset[str] = frozenset({"custom_asr_models", "providers"})
+_AOT_KEYS: frozenset[str] = frozenset({"custom_asr_models", "custom_llm_models", "readonly_model_mounts", "providers"})
 
 
 def _validate_proxy_url_string(url: str) -> str:
@@ -133,6 +133,139 @@ class CustomAsrModelEntry(BaseModel):
         if not isinstance(value, str) or not value.strip():
             raise ValueError("Required custom ASR model field must be a non-empty string")
         return value.strip()
+
+
+class CustomLlmModelEntry(BaseModel):
+    """User-downloaded custom Hugging Face GGUF LLM metadata persisted under `[[custom_llm_models]]`."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    asset_id: str
+    display_name: str
+    hf_repo_id: str
+    quant_label: str = ""
+    filenames: list[str] = Field(default_factory=list)
+    license_spdx: str = ""
+    relative_target: str = ""
+    size_bytes: StrictInt = Field(default=0, ge=0)
+
+    @field_validator("asset_id", "display_name", "hf_repo_id", mode="before")
+    @classmethod
+    def _require_non_empty_str(cls, value: object) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Required custom LLM model field must be a non-empty string")
+        return value.strip()
+
+    @field_validator("quant_label", "license_spdx", "relative_target", mode="before")
+    @classmethod
+    def _normalize_optional_str(cls, value: object) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("Optional custom LLM model field must be a string")
+        return value.strip()
+
+    @field_validator("filenames", mode="before")
+    @classmethod
+    def _validate_filenames(cls, value: object) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError("filenames must be a list of relative file names")
+        cleaned: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("Each custom LLM filename must be a string")
+            name = item.strip()
+            if not name:
+                continue
+            if name.startswith(("/", "\\")) or "\\" in name or ".." in name.split("/"):
+                raise ValueError(f"Invalid relative GGUF filename: {item!r}")
+            cleaned.append(name)
+        return cleaned
+
+
+class ReadonlyModelMountEntry(BaseModel):
+    """Zero-copy read-only external local model directory persisted under `[[readonly_model_mounts]]`."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    mount_id: str
+    path: str
+    label: str = ""
+    readonly: StrictBool = True
+
+    @field_validator("mount_id", mode="before")
+    @classmethod
+    def _validate_mount_id(cls, value: object) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("mount_id must be a non-empty string")
+        cleaned = value.strip()
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("mount_id must not contain whitespace or control characters")
+        return cleaned
+
+    @field_validator("path", mode="before")
+    @classmethod
+    def _validate_path(cls, value: object) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("path must be a non-empty string")
+        return value.strip()
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def _normalize_label(cls, value: object) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("label must be a string")
+        return value.strip()
+
+    @field_validator("readonly", mode="after")
+    @classmethod
+    def _enforce_readonly_true(cls, value: bool) -> bool:
+        if value is not True:
+            raise ValueError("readonly_model_mounts entries must enforce readonly = true (DEC-011)")
+        return True
+
+
+class GatewayApiConfig(BaseModel):
+    """L1 loopback OpenAI-compatible exposed API settings persisted under `[gateway]` (DEC-013 / DEC-028)."""
+
+    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    expose_openai_api: StrictBool = True
+    require_api_key: StrictBool = True
+    default_provider_id: str = ""
+    default_model: str = ""
+    exposed_provider_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("default_provider_id", "default_model", mode="before")
+    @classmethod
+    def _normalize_optional_str(cls, value: object) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("Gateway API string field must be a string")
+        return value.strip()
+
+    @field_validator("exposed_provider_ids", mode="before")
+    @classmethod
+    def _normalize_exposed_provider_ids(cls, value: object) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError("exposed_provider_ids must be a list of provider IDs")
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("Each exposed_provider_ids entry must be a string")
+            cleaned = item.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                ordered.append(cleaned)
+        return ordered
 
 
 class AsrConfig(BaseModel):
@@ -211,11 +344,18 @@ class LlmProviderEntry(BaseModel):
 
 
 class LlmConfig(BaseModel):
-    """LLM routing and bilingual subtitle translation defaults persisted under `[llm]`."""
+    """LLM routing, chat workbench defaults, and bilingual subtitle translation preferences under `[llm]`."""
 
     model_config = ConfigDict(extra="ignore", validate_assignment=True)
 
     default_translation_provider_id: str = ""
+    default_chat_provider_id: str = ""
+    default_chat_model: str = ""
+    default_llm_model_id: str = ""
+    chat_system_prompt: str = ""
+    chat_temperature: float = Field(default=0.7, ge=0.0, le=2.0)
+    chat_max_tokens: StrictInt = Field(default=0, ge=0, le=1_000_000)
+    chat_context_turns: StrictInt = Field(default=20, ge=0, le=500)
     batch_size: StrictInt = Field(default=20, ge=1, le=200)
     context_window: StrictInt = Field(default=3, ge=0, le=20)
     translation_mode: SubtitleTranslationMode = "polish_and_translate"
@@ -223,14 +363,38 @@ class LlmConfig(BaseModel):
     prompt_style: LlmPromptStyle = "anime_radio"
     providers: list[LlmProviderEntry] = Field(default_factory=list)
 
-    @field_validator("default_translation_provider_id", mode="before")
+    @field_validator(
+        "default_translation_provider_id",
+        "default_chat_provider_id",
+        "default_chat_model",
+        "default_llm_model_id",
+        mode="before",
+    )
     @classmethod
-    def _normalize_default_provider_id(cls, value: object) -> str:
+    def _normalize_optional_id_str(cls, value: object) -> str:
         if value is None:
             return ""
         if not isinstance(value, str):
-            raise ValueError("default_translation_provider_id must be a string")
+            raise ValueError("LLM default identifier field must be a string")
         return value.strip()
+
+    @field_validator("chat_system_prompt", mode="before")
+    @classmethod
+    def _normalize_chat_system_prompt(cls, value: object) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("chat_system_prompt must be a string")
+        return value
+
+    @field_validator("chat_temperature", mode="before")
+    @classmethod
+    def _reject_bool_and_non_finite_chat_temp(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("chat_temperature must be a finite number, not a boolean")
+        if isinstance(value, int | float) and not math.isfinite(float(value)):
+            raise ValueError("chat_temperature must be finite")
+        return value
 
     @field_validator("providers")
     @classmethod
@@ -281,10 +445,39 @@ class WieldConfig(BaseModel):
     custom_download_urls: dict[str, str] = Field(default_factory=dict)
     tool_paths: dict[str, str] = Field(default_factory=dict)
     network: NetworkConfig = Field(default_factory=NetworkConfig)
+    gateway: GatewayApiConfig = Field(default_factory=GatewayApiConfig)
     asr: AsrConfig = Field(default_factory=AsrConfig)
     llm: LlmConfig = Field(default_factory=LlmConfig)
     subtitle_studio: SubtitleStudioConfig = Field(default_factory=SubtitleStudioConfig)
     custom_asr_models: list[CustomAsrModelEntry] = Field(default_factory=list)
+    custom_llm_models: list[CustomLlmModelEntry] = Field(default_factory=list)
+    readonly_model_mounts: list[ReadonlyModelMountEntry] = Field(default_factory=list)
+
+    @field_validator("custom_llm_models")
+    @classmethod
+    def _validate_unique_custom_llm_asset_ids(
+        cls,
+        models: list[CustomLlmModelEntry],
+    ) -> list[CustomLlmModelEntry]:
+        seen: set[str] = set()
+        for entry in models:
+            if entry.asset_id in seen:
+                raise ValueError(f"Duplicate custom LLM asset_id: {entry.asset_id!r}")
+            seen.add(entry.asset_id)
+        return models
+
+    @field_validator("readonly_model_mounts")
+    @classmethod
+    def _validate_unique_readonly_mount_ids(
+        cls,
+        mounts: list[ReadonlyModelMountEntry],
+    ) -> list[ReadonlyModelMountEntry]:
+        seen: set[str] = set()
+        for entry in mounts:
+            if entry.mount_id in seen:
+                raise ValueError(f"Duplicate readonly model mount_id: {entry.mount_id!r}")
+            seen.add(entry.mount_id)
+        return mounts
 
 
 @dataclass(frozen=True, slots=True)
@@ -402,7 +595,7 @@ def _build_default_document(config: WieldConfig) -> tomlkit.TOMLDocument:
         doc[key] = payload[key]
 
     doc.add(tomlkit.nl())
-    for table_key in ("custom_download_urls", "tool_paths", "network", "asr", "llm", "subtitle_studio"):
+    for table_key in ("custom_download_urls", "tool_paths", "network", "gateway", "asr", "llm", "subtitle_studio"):
         tbl = tomlkit.table()
         for sub_key, sub_val in payload[table_key].items():
             if sub_key in _AOT_KEYS and isinstance(sub_val, list):
@@ -413,9 +606,10 @@ def _build_default_document(config: WieldConfig) -> tomlkit.TOMLDocument:
                 tbl[sub_key] = sub_val
         doc[table_key] = tbl
 
-    custom_models = payload.get("custom_asr_models") or []
-    if custom_models:
-        doc["custom_asr_models"] = _build_aot_from_entries(custom_models)
+    for aot_key in ("custom_asr_models", "custom_llm_models", "readonly_model_mounts"):
+        entries = payload.get(aot_key) or []
+        if entries:
+            doc[aot_key] = _build_aot_from_entries(entries)
 
     return doc
 
@@ -630,7 +824,9 @@ __all__ = [
     "ConfigLoadResult",
     "ConfigManager",
     "CustomAsrModelEntry",
+    "CustomLlmModelEntry",
     "DEFAULT_CONFIG_FILENAME",
+    "GatewayApiConfig",
     "LibraryViewMode",
     "LlmConfig",
     "LlmPromptStyle",
@@ -638,6 +834,7 @@ __all__ = [
     "LlmProviderKind",
     "NetworkConfig",
     "ProxyMode",
+    "ReadonlyModelMountEntry",
     "SubtitleDisplayMode",
     "SubtitleStudioConfig",
     "SubtitleTranslationMode",

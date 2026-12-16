@@ -25,16 +25,24 @@ import pytest
 from wield.core.config import (
     AsrConfig,
     ConfigManager,
+    CustomLlmModelEntry,
+    GatewayApiConfig,
+    LlmConfig,
+    ReadonlyModelMountEntry,
     SubtitleStudioConfig,
     WieldConfig,
     config_path_for,
     load_config,
     load_config_with_status,
+    render_config_toml,
     save_config,
     update_config,
 )
 from wield.core.db import (
     LATEST_SCHEMA_VERSION,
+    SCHEMA_V1_STATEMENTS,
+    SCHEMA_V2_STATEMENTS,
+    SCHEMA_V3_STATEMENTS,
     SchemaMigration,
     SchemaMigrationError,
     build_fts5_match_query,
@@ -68,8 +76,27 @@ from wield.sdk.media_types import (
 
 
 def test_storage_modules_import_without_pyside6() -> None:
-    """Core config, DB, and media store must remain 100% headless with zero Qt dependency."""
+    """Core config, DB, and media store must remain 100% headless with zero Qt or heavy UI/markdown deps."""
+    import ast
+
     assert "PySide6" not in sys.modules
+    assert "markdown_it" not in sys.modules
+    assert "ziamath" not in sys.modules
+    assert "latex2mathml" not in sys.modules
+
+    forbidden_roots = {"PySide6", "markdown_it", "ziamath", "ziafont", "latex2mathml", "pygments"}
+    core_dir = Path(__file__).resolve().parents[2] / "packages" / "wield-app" / "src" / "wield" / "core"
+    for filename in ("config.py", "db.py"):
+        tree = ast.parse((core_dir / filename).read_text(encoding="utf-8"), filename=filename)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in forbidden_roots
+                    assert alias.name != "wield.core.vault"
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert mod.split(".")[0] not in forbidden_roots
+                assert mod != "wield.core.vault"
 
 
 def test_config_defaults_and_channel_paths(tmp_path: Path) -> None:
@@ -314,12 +341,18 @@ def test_sqlite_wal_pragmas_migrations_cascade_and_graceful_checkpoint(tmp_path:
         assert ("table", "glossaries") in objects
         assert ("table", "glossary_entries") in objects
         assert ("table", "media_glossary_bindings") in objects
+        assert ("table", "chat_sessions") in objects
+        assert ("table", "chat_messages") in objects
+        assert ("table", "chat_messages_fts") in objects
         assert ("index", "idx_media_files_root_rel") in objects
         assert ("index", "idx_media_files_status") in objects
         assert ("index", "idx_media_files_display_name") in objects
         assert ("index", "idx_transcript_segments_media_start") in objects
         assert ("index", "idx_glossary_entries_glossary_sort") in objects
         assert ("index", "idx_media_glossary_bindings_scope") in objects
+        assert ("index", "idx_chat_sessions_pinned_updated") in objects
+        assert ("index", "idx_chat_messages_session_seq") in objects
+        assert ("trigger", "trg_chat_messages_after_delete") in objects
 
         # Foreign keys must reject orphan transcript_segments and roll back cleanly.
         with pytest.raises(sqlite3.IntegrityError):
@@ -338,6 +371,8 @@ def test_sqlite_wal_pragmas_migrations_cascade_and_graceful_checkpoint(tmp_path:
         broken_migrations = (
             SchemaMigration(version=1, description="v1", statements=()),
             SchemaMigration(version=2, description="v2", statements=()),
+            SchemaMigration(version=3, description="v3", statements=()),
+            SchemaMigration(version=4, description="v4", statements=()),
             SchemaMigration(
                 version=next_ver,
                 description="failing next version",
@@ -872,3 +907,291 @@ def test_synthetic_10000_recordings_index_and_query_speed_under_1s(tmp_path: Pat
         assert len(filtered) == 50
         assert ts_count == 3_334
         assert query_elapsed < 0.5, f"10,000-row query suite took {query_elapsed:.3f}s (>= 0.5s)"
+
+
+def test_wave0_config_gateway_llm_chat_custom_models_and_readonly_mounts(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+
+    # 1. Defaults contain zero None values and render cleanly to TOML.
+    defaults = WieldConfig()
+    assert defaults.gateway == GatewayApiConfig(
+        expose_openai_api=True,
+        require_api_key=True,
+        default_provider_id="",
+        default_model="",
+        exposed_provider_ids=[],
+    )
+    assert defaults.llm.default_chat_provider_id == ""
+    assert defaults.llm.default_chat_model == ""
+    assert defaults.llm.default_llm_model_id == ""
+    assert defaults.llm.chat_system_prompt == ""
+    assert defaults.llm.chat_temperature == pytest.approx(0.7)
+    assert defaults.llm.chat_max_tokens == 0
+    assert defaults.llm.chat_context_turns == 20
+    assert defaults.custom_llm_models == []
+    assert defaults.readonly_model_mounts == []
+
+    rendered_defaults = render_config_toml(defaults)
+    assert "[gateway]" in rendered_defaults
+    assert "expose_openai_api = true" in rendered_defaults
+    assert "require_api_key = true" in rendered_defaults
+    assert "chat_temperature = 0.7" in rendered_defaults
+
+    # 2. Comment-preserving round-trip for [gateway], extended [llm], [[custom_llm_models]], [[readonly_model_mounts]].
+    cfg_path = tmp_path / "llm_hub_config" / "config.toml"
+    initial_toml = (
+        "# LLM Hub comment header\n"
+        'theme = "dark"\n'
+        "\n"
+        "# Gateway API settings\n"
+        "[gateway]\n"
+        "expose_openai_api = true # loopback only\n"
+        "require_api_key = true # fail-closed\n"
+        'default_provider_id = ""\n'
+        'default_model = ""\n'
+        "exposed_provider_ids = []\n"
+        "\n"
+        "[llm]\n"
+        'default_chat_provider_id = "ollama-local" # default chat backend\n'
+        "chat_temperature = 0.7\n"
+    )
+    atomic_write_text(cfg_path, initial_toml)
+
+    def _mutate(cfg: WieldConfig) -> WieldConfig:
+        cfg.gateway.default_provider_id = "ollama-local"
+        cfg.gateway.default_model = "qwen3:8b"
+        cfg.gateway.exposed_provider_ids = ["ollama-local", "deepseek", "ollama-local"]
+        cfg.llm.default_chat_provider_id = "deepseek"
+        cfg.llm.default_chat_model = "deepseek-reasoner"
+        cfg.llm.default_llm_model_id = "qwen3-4b-q4_k_m"
+        cfg.llm.chat_system_prompt = "Line 1\nLine 2"
+        cfg.llm.chat_temperature = 0.35
+        cfg.llm.chat_max_tokens = 4096
+        cfg.llm.chat_context_turns = 12
+        cfg.custom_llm_models = [
+            CustomLlmModelEntry(
+                asset_id="hf-qwen3-4b-q4",
+                display_name="Qwen3 4B Q4_K_M",
+                hf_repo_id="Qwen/Qwen3-4B-GGUF",
+                quant_label="Q4_K_M",
+                filenames=["Qwen3-4B-Q4_K_M.gguf"],
+                license_spdx="Apache-2.0",
+                relative_target="models/llm/hf/qwen3-4b-q4",
+                size_bytes=2_600_000_000,
+            )
+        ]
+        cfg.readonly_model_mounts = [
+            ReadonlyModelMountEntry(
+                mount_id="lmstudio",
+                path="synthetic/external/lmstudio-models",
+                label="LM Studio Local Models",
+                readonly=True,
+            )
+        ]
+        return cfg
+
+    updated = update_config(cfg_path, _mutate)
+    saved_text = cfg_path.read_text(encoding="utf-8")
+    for comment in ("# LLM Hub comment header", "# Gateway API settings", "# loopback only", "# default chat backend"):
+        assert comment in saved_text
+    assert "[[custom_llm_models]]" in saved_text
+    assert "[[readonly_model_mounts]]" in saved_text
+
+    reloaded = load_config(cfg_path)
+    assert reloaded == updated
+    assert reloaded.gateway.exposed_provider_ids == ["ollama-local", "deepseek"]
+    assert reloaded.llm.chat_system_prompt == "Line 1\nLine 2"
+    assert reloaded.llm.chat_max_tokens == 4096
+    assert reloaded.llm.chat_context_turns == 12
+    assert len(reloaded.custom_llm_models) == 1
+    assert reloaded.custom_llm_models[0].filenames == ["Qwen3-4B-Q4_K_M.gguf"]
+    assert len(reloaded.readonly_model_mounts) == 1
+    assert reloaded.readonly_model_mounts[0].readonly is True
+
+    # 3. Hard validators: readonly=False rejected, path traversal rejected, duplicate IDs & bool/non-finite rejected.
+    with pytest.raises(ValidationError):
+        ReadonlyModelMountEntry(mount_id="bad", path="synthetic/dir", readonly=False)
+
+    bad_mount_toml = '[[readonly_model_mounts]]\nmount_id = "bad"\npath = "synthetic/dir"\nreadonly = false\n'
+    bad_cfg_path = tmp_path / "bad_mount" / "config.toml"
+    atomic_write_text(bad_cfg_path, bad_mount_toml)
+    recovered = load_config_with_status(bad_cfg_path)
+    assert recovered.recovered is True
+    assert recovered.config == WieldConfig()
+
+    with pytest.raises(ValidationError):
+        CustomLlmModelEntry(
+            asset_id="bad-traversal",
+            display_name="Bad",
+            hf_repo_id="org/repo",
+            filenames=["../escape.gguf"],
+        )
+
+    with pytest.raises(ValidationError):
+        WieldConfig(
+            readonly_model_mounts=[
+                ReadonlyModelMountEntry(mount_id="dup", path="a"),
+                ReadonlyModelMountEntry(mount_id="dup", path="b"),
+            ]
+        )
+
+    with pytest.raises(ValidationError):
+        LlmConfig(chat_temperature=True)
+
+    with pytest.raises(ValidationError):
+        LlmConfig(chat_temperature=float("nan"))
+
+
+def test_workspace_db_v3_to_v4_migration_preserves_data_and_cascades_chat_fts(tmp_path: Path) -> None:
+    db_path = tmp_path / "v3_to_v4" / "workspace.db"
+    sample_mp4 = tmp_path / "radio_v3.mp4"
+    sample_mp4.write_bytes(b"synthetic-v3-video")
+
+    # 1. Build a genuine v3 workspace.db seeded with media, bilingual transcripts, and glossary data.
+    v3_migrations = (
+        SchemaMigration(version=1, description="v1", statements=SCHEMA_V1_STATEMENTS),
+        SchemaMigration(version=2, description="v2", statements=SCHEMA_V2_STATEMENTS),
+        SchemaMigration(version=3, description="v3", statements=SCHEMA_V3_STATEMENTS),
+    )
+    conn = open_workspace_connection(db_path)
+    try:
+        assert migrate_workspace_db(conn, migrations=v3_migrations) == 3
+        assert get_schema_version(conn) == 3
+
+        media_store = MediaStore(conn, owns_connection=False)
+        entry = media_store.register_media_file(sample_mp4)
+        media_store.begin_transcription(entry.media_key, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
+        media_store.append_segments(
+            entry.media_key,
+            [
+                TranscriptSegment(
+                    index=0,
+                    start_ms=0,
+                    end_ms=3000,
+                    text="v3原有字幕内容",
+                    polished_text="v3润色字幕",
+                    translated_text="v3 bilingual translation",
+                )
+            ],
+        )
+        media_store.finish_transcription(entry.media_key, TranscriptStatus.COMPLETED, duration_ms=3000)
+        with write_transaction(conn) as cur:
+            cur.execute(
+                """
+                INSERT INTO glossaries (glossary_id, name, created_at, updated_at)
+                VALUES ('glos:v3keep', '保留术语集', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')
+                """
+            )
+        assert get_schema_version(conn) == 3
+    finally:
+        close_workspace_connection(conn, checkpoint=True)
+
+    # 2. Migrate v3 -> v4 via init_workspace_db and verify zero data loss + idempotency.
+    v4_conn = init_workspace_db(db_path)
+    try:
+        assert get_schema_version(v4_conn) == LATEST_SCHEMA_VERSION == 4
+        assert migrate_workspace_db(v4_conn) == 4
+
+        # Existing v1/v2/v3 data survived 100% intact.
+        media_check = MediaStore(v4_conn, owns_connection=False)
+        loaded_entry = media_check.get_media_file(entry.media_key)
+        assert loaded_entry is not None
+        assert loaded_entry.segment_count == 1
+        segs = media_check.get_segments(entry.media_key)
+        assert len(segs) == 1 and segs[0].translated_text == "v3 bilingual translation"
+        assert (
+            v4_conn.execute("SELECT name FROM glossaries WHERE glossary_id = 'glos:v3keep'").fetchone()[0]
+            == "保留术语集"
+        )
+
+        # 3. Exercise chat_sessions, chat_messages (UNIQUE(session_id, seq)), and chat_messages_fts + CASCADE.
+        with write_transaction(v4_conn) as cur:
+            cur.execute(
+                """
+                INSERT INTO chat_sessions (
+                    session_id, title, provider_id, model, system_prompt, params_json,
+                    pinned, archived, message_count, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 1, 0, 2, ?, ?)
+                """,
+                (
+                    "sess:v4",
+                    "本地大模型对话",
+                    "ollama-local",
+                    "qwen3:8b",
+                    "Be concise.",
+                    '{"temperature": 0.7}',
+                    "2026-12-16T00:00:00Z",
+                    "2026-12-16T00:01:00Z",
+                ),
+            )
+            cur.execute(
+                """
+                INSERT INTO chat_messages (
+                    message_id, session_id, seq, role, content, reasoning_content,
+                    reasoning_duration_ms, model, provider_id, status, finish_reason,
+                    prompt_tokens, completion_tokens, total_tokens, latency_ms,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "msg:0",
+                    "sess:v4",
+                    0,
+                    "user",
+                    "如何检查显存仲裁状态？",
+                    "",
+                    0,
+                    "qwen3:8b",
+                    "ollama-local",
+                    "completed",
+                    "",
+                    10,
+                    0,
+                    10,
+                    0,
+                    "2026-12-16T00:00:00Z",
+                    "2026-12-16T00:00:00Z",
+                ),
+            )
+            msg0_rowid = int(cur.lastrowid or 0)
+            cur.execute(
+                "INSERT INTO chat_messages_fts (rowid, text, session_id, message_id, seq) VALUES (?, ?, ?, ?, ?)",
+                (msg0_rowid, tokenize_for_fts5("如何检查显存仲裁状态？"), "sess:v4", "msg:0", 0),
+            )
+
+        # Duplicate (session_id, seq) must violate UNIQUE constraint cleanly.
+        with pytest.raises(sqlite3.IntegrityError):
+            with write_transaction(v4_conn) as cur:
+                cur.execute(
+                    """
+                    INSERT INTO chat_messages (
+                        message_id, session_id, seq, role, content, created_at, updated_at
+                    )
+                    VALUES ('msg:dup', 'sess:v4', 0, 'assistant', 'dup', '2026-12-16T00:00:01Z', '2026-12-16T00:00:01Z')
+                    """
+                )
+
+        # CJK FTS5 search hits chat_messages_fts cleanly.
+        match_expr = build_fts5_match_query("显存仲裁")
+        fts_hits = v4_conn.execute(
+            "SELECT session_id, message_id FROM chat_messages_fts WHERE chat_messages_fts MATCH ?",
+            (match_expr,),
+        ).fetchall()
+        assert [(str(r["session_id"]), str(r["message_id"])) for r in fts_hits] == [("sess:v4", "msg:0")]
+
+        # Deleting parent chat_sessions cascades BOTH chat_messages AND chat_messages_fts via trigger!
+        with write_transaction(v4_conn) as cur:
+            cur.execute("DELETE FROM chat_sessions WHERE session_id = 'sess:v4'")
+
+        assert (
+            int(v4_conn.execute("SELECT COUNT(*) FROM chat_messages WHERE session_id = 'sess:v4'").fetchone()[0]) == 0
+        )
+        assert (
+            int(v4_conn.execute("SELECT COUNT(*) FROM chat_messages_fts WHERE session_id = 'sess:v4'").fetchone()[0])
+            == 0
+        )
+    finally:
+        chk = close_workspace_connection(v4_conn, checkpoint=True)
+        assert chk is not None and chk[0] == 0

@@ -60,7 +60,7 @@ def test_workspace_db_v1_to_v2_migration_preserves_existing_media_and_subtitles(
 
     # 2. Opening GlossaryStore migrates v1 -> latest schema seamlessly with zero data loss.
     with GlossaryStore(db_path) as gstore:
-        assert get_schema_version(gstore.connection) == LATEST_SCHEMA_VERSION == 3
+        assert get_schema_version(gstore.connection) == LATEST_SCHEMA_VERSION == 4
         # Idempotent re-migration remains at LATEST_SCHEMA_VERSION.
         assert migrate_workspace_db(gstore.connection) == LATEST_SCHEMA_VERSION
 

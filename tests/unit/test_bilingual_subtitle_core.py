@@ -316,11 +316,11 @@ def test_workspace_db_v2_to_v3_migration_zero_data_loss(tmp_path: Path) -> None:
     finally:
         close_workspace_connection(conn, checkpoint=True)
 
-    # 2. Re-open with MediaStore (triggers automatic v2 -> v3 migration).
+    # 2. Re-open with MediaStore (triggers automatic v2 -> latest migration).
     with MediaStore(db_path) as mstore:
-        assert get_schema_version(mstore.connection) == LATEST_SCHEMA_VERSION == 3
-        # Idempotent re-migration remains at v3 with zero errors.
-        assert migrate_workspace_db(mstore.connection) == 3
+        assert get_schema_version(mstore.connection) == LATEST_SCHEMA_VERSION == 4
+        # Idempotent re-migration remains at LATEST_SCHEMA_VERSION with zero errors.
+        assert migrate_workspace_db(mstore.connection) == LATEST_SCHEMA_VERSION
 
         # Verify all v3 columns exist on both tables.
         seg_cols = {str(r["name"]) for r in mstore.connection.execute("PRAGMA table_info(transcript_segments)")}
@@ -367,7 +367,7 @@ def test_workspace_db_v2_to_v3_migration_zero_data_loss(tmp_path: Path) -> None:
         with pytest.raises(SchemaMigrationError, match="refusing to downgrade"):
             migrate_workspace_db(future_conn)
     finally:
-        future_conn.execute("PRAGMA user_version = 3;")
+        future_conn.execute(f"PRAGMA user_version = {LATEST_SCHEMA_VERSION};")
         close_workspace_connection(future_conn, checkpoint=True)
 
 

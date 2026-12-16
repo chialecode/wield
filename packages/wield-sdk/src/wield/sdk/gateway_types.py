@@ -19,7 +19,13 @@ GATEWAY_PRIVACY_LOCK_PATH = "/internal/privacy-lock"
 GATEWAY_ASR_JOBS_PATH = "/internal/asr/jobs"
 GATEWAY_ASSETS_PATH = "/internal/assets"
 GATEWAY_LLM_CHAT_PATH = "/internal/llm/chat"
+GATEWAY_LLM_CHAT_STREAM_PATH = "/internal/llm/chat/stream"
+GATEWAY_LLM_MODELS_PATH = "/internal/llm/models"
+GATEWAY_LLM_EMBEDDINGS_PATH = "/internal/llm/embeddings"
 GATEWAY_LLM_TEST_PATH = "/internal/llm/test"
+GATEWAY_V1_MODELS_PATH = "/v1/models"
+GATEWAY_V1_CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
+GATEWAY_V1_EMBEDDINGS_PATH = "/v1/embeddings"
 
 SSE_EVENT_KINDS: tuple[GatewayEventKind, ...] = (
     GatewayEventKind.ASR_JOB_STARTED,
@@ -168,8 +174,14 @@ __all__ = [
     "GATEWAY_EVENTS_PATH",
     "GATEWAY_HEALTH_PATH",
     "GATEWAY_LLM_CHAT_PATH",
+    "GATEWAY_LLM_CHAT_STREAM_PATH",
+    "GATEWAY_LLM_EMBEDDINGS_PATH",
+    "GATEWAY_LLM_MODELS_PATH",
     "GATEWAY_LLM_TEST_PATH",
     "GATEWAY_PRIVACY_LOCK_PATH",
+    "GATEWAY_V1_CHAT_COMPLETIONS_PATH",
+    "GATEWAY_V1_EMBEDDINGS_PATH",
+    "GATEWAY_V1_MODELS_PATH",
     "GATEWAY_VRAM_PANIC_FREE_PATH",
     "GATEWAY_VRAM_STATUS_PATH",
     "GatewayDiscovery",

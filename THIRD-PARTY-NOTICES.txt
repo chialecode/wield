@@ -44,6 +44,9 @@ Locked runtime dependencies in `uv.lock` (MVP-1 thin-core workspace):
 - `jaraco-functools` 4.6.0 — MIT
 - `jeepney` 0.9.0 — MIT (`sys_platform == "linux"`)
 - `keyring` 25.7.0 — MIT (https://github.com/jaraco/keyring)
+- `latex2mathml` 3.81.1 — MIT
+- `markdown-it-py` 4.3.0 — MIT
+- `mdurl` 0.1.2 — MIT
 - `more-itertools` 11.2.1 — MIT
 - `nvidia-ml-py` 13.615.71 — BSD (`sys_platform == "win32"`, https://forums.developer.nvidia.com)
 - `platformdirs` 4.14.9 — MIT
@@ -51,6 +54,7 @@ Locked runtime dependencies in `uv.lock` (MVP-1 thin-core workspace):
 - `pycparser` 3.12 — BSD-3-Clause
 - `pydantic` 2.14.4 — MIT
 - `pydantic-core` 2.50.5 — MIT
+- `pygments` 2.21.0 — BSD-2-Clause
 - `pywin32-ctypes` 0.2.3 — BSD-3-Clause (`sys_platform == "win32"`, https://github.com/enthought/pywin32-ctypes)
 - `secretstorage` 3.5.0 — BSD-3-Clause (`sys_platform == "linux"`)
 - `socksio` 1.0.0 — MIT (https://github.com/sethmlarson/socksio)
@@ -60,6 +64,8 @@ Locked runtime dependencies in `uv.lock` (MVP-1 thin-core workspace):
 - `typing-inspection` 0.4.5 — MIT
 - `uvicorn` 0.55.0 — BSD-3-Clause
 - `watchfiles` 1.3.0 — MIT (https://github.com/samuelcolvin/watchfiles)
+- `ziafont` 0.11 — MIT
+- `ziamath` 0.13 — MIT
 
 Planned permissive runtime and core libraries in later MVP-1 / MVP-2 / V1
 stages (exact locked versions will be added here as they enter `uv.lock`):
@@ -67,8 +73,7 @@ stages (exact locked versions will be added here as they enter `uv.lock`):
 - CPython 3.12 (`python-build-standalone`, `install_only_stripped`) — PSF-2.0
   Upstream: https://github.com/astral-sh/python-build-standalone
 - `aiosqlite` — MIT / BSD-3-Clause
-- `markdown-it-py` / `mdit-py-plugins` / `Pygments` / `ziamath` / `latex2mathml`
-  / `Lucide Icons` — MIT / BSD-2-Clause / ISC
+- `mdit-py-plugins` / `Lucide Icons` — MIT / ISC
 - `mss` / `windows-capture` / `pysubs2` / `fontTools` / `ctranslate2` /
   `tokenizers` / `silero-vad` / `PyAudioWPatch` / `ahocorasick_rs` / `rjieba` /
   `genanki` / `pypdf` / `reportlab` — MIT / BSD / Apache-2.0

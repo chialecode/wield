@@ -409,6 +409,7 @@ def test_tinted_svg_icon_engine_renders_all_required_icons_and_caches_by_dpr(qap
     from PySide6.QtGui import QIcon
 
     from wield.ui_kit.icons import (
+        BUILTIN_ICON_PATHS,
         REQUIRED_ICON_NAMES,
         TintedSvgIconEngine,
         build_svg_document,
@@ -422,10 +423,33 @@ def test_tinted_svg_icon_engine_renders_all_required_icons_and_caches_by_dpr(qap
     clear_icon_cache()
     assert icon_cache_stats().entries == 0
 
-    # Every required built-in icon produces valid SVG 1.1 (zero SVG 2 <symbol>/<use>) and visible pixels
-    for name in REQUIRED_ICON_NAMES:
+    # Every built-in icon (including LLM Hub additions) produces valid SVG 1.1
+    # (zero <symbol>/<use>/rgba) and visible pixels.
+    expected_new_icons = (
+        "ai_workbench",
+        "chat",
+        "send",
+        "stop",
+        "copy",
+        "check",
+        "sparkles",
+        "brain",
+        "key",
+        "sliders",
+        "plus",
+        "trash",
+        "edit",
+        "hard_drive",
+        "pin",
+        "server",
+        "chevron_up",
+    )
+    for icon_name in (*REQUIRED_ICON_NAMES, *expected_new_icons):
+        assert icon_name in BUILTIN_ICON_PATHS
+
+    for name in BUILTIN_ICON_PATHS:
         doc = build_svg_document(name, "#2DD4BF")
-        assert "<symbol" not in doc and "<use" not in doc
+        assert "<symbol" not in doc and "<use" not in doc and "rgba(" not in doc.lower()
         pixmap = render_svg_pixmap(name, 20, "#2DD4BF", dpr=1.5)
         assert not pixmap.isNull(), f"Icon {name!r} rendered null pixmap"
         assert pixmap.width() == math.ceil(20 * 1.5)
