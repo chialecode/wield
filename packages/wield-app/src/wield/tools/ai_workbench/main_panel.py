@@ -61,9 +61,16 @@ from wield.ui_kit.markdown.blocks import (
 )
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
-from wield.ui_kit.widgets import WieldIconButton, repolish_widget
+from wield.ui_kit.widgets import (
+    WieldComboBox,
+    WieldIconButton,
+    apply_button_variant,
+    make_action_button,
+    repolish_widget,
+)
 
 STICKY_SCROLL_THRESHOLD_PX = 24
+MAX_READING_WIDTH_PX = 780
 
 
 def _make_ui_font(pt_size: int = 10, *, bold: bool = False) -> QFont:
@@ -99,39 +106,35 @@ def _make_palette(
 
 def _compile_top_bar_qss(theme: WieldTheme) -> str:
     t = theme.tokens
+    bottom_rule = f"1px solid {t.border_hairline_solid}" if theme.high_contrast else "none"
     return f"""
 QFrame#AiWorkbenchTopBar {{
     background-color: {t.surface_canvas};
-    border-bottom: 1px solid {t.border_hairline_solid};
+    border: none;
+    border-bottom: {bottom_rule};
 }}
-QComboBox#AiProviderCombo,
-QComboBox#AiModelCombo {{
-    background-color: {t.surface_subtle};
+QComboBox#AiModelCombo QLineEdit {{
+    background: transparent;
     color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 7px;
-    padding: 4px 10px;
-    font-size: 13px;
+    border: none;
+    padding: 0px;
+    margin: 0px;
 }}
-QComboBox#AiProviderCombo:hover,
-QComboBox#AiModelCombo:hover {{
-    background-color: {t.surface_hover};
-}}
-QComboBox#AiProviderCombo:focus,
-QComboBox#AiModelCombo:focus {{
-    border: 2px solid {t.accent_primary};
-    outline: none;
+QToolButton#AiRefreshModelsBtn,
+QToolButton#AiParamsToggleBtn {{
+    padding: 0px;
 }}
 QPushButton#AiStatusPill {{
-    background-color: {t.surface_subtle};
+    background-color: {t.accent_soft};
     color: {t.text_secondary};
     border: none;
-    border-radius: 6px;
-    padding: 4px 9px;
+    border-radius: 13px;
+    padding: 4px 11px 4px 22px;
     font-size: 12px;
     font-weight: 600;
 }}
 QPushButton#AiStatusPill[pillState="local"] {{
+    background-color: {t.status_ok_bg};
     color: {t.status_ok};
 }}
 QPushButton#AiStatusPill[pillState="blocked"] {{
@@ -139,10 +142,14 @@ QPushButton#AiStatusPill[pillState="blocked"] {{
     color: {t.status_offline_lock};
 }}
 QPushButton#AiStatusPill[pillState="empty"] {{
+    background-color: {t.status_warn_bg};
     color: {t.status_warn};
 }}
 QPushButton#AiStatusPill:hover {{
     background-color: {t.surface_hover};
+}}
+QPushButton#AiStatusPill[pillState="local"]:hover {{
+    background-color: {t.status_ok_bg};
 }}
 QPushButton#AiStatusPill:focus {{
     border: 2px solid {t.accent_primary};
@@ -155,11 +162,11 @@ def _compile_notice_banner_qss(theme: WieldTheme) -> str:
     t = theme.tokens
     return f"""
 QFrame#AiNoticeBanner {{
-    background-color: {t.surface_subtle};
-    border-bottom: 1px solid {t.border_hairline_solid};
+    background-color: {t.accent_soft};
+    border: none;
 }}
 QFrame#AiNoticeBanner[bannerKind="error"] {{
-    background-color: {t.status_err_hover_bg};
+    background-color: {t.status_err_bg};
 }}
 QFrame#AiNoticeBanner[bannerKind="offline"] {{
     background-color: {t.status_offline_lock_bg};
@@ -169,43 +176,20 @@ QLabel#AiNoticeText {{
     color: {t.text_primary};
     background: transparent;
 }}
-QPushButton#AiNoticeActionBtn {{
-    background-color: {t.surface_elevated};
-    color: {t.accent_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 6px;
-    padding: 3px 10px;
-    font-size: 12px;
-    font-weight: 600;
-}}
-QPushButton#AiNoticeActionBtn:hover {{
-    background-color: {t.surface_hover};
-}}
-QPushButton#AiNoticeCloseBtn {{
-    background: transparent;
-    color: {t.text_secondary};
-    border: none;
-    border-radius: 5px;
-    padding: 2px 6px;
-    font-size: 12px;
-}}
-QPushButton#AiNoticeCloseBtn:hover {{
-    background-color: {t.surface_hover};
-    color: {t.text_primary};
-}}
 """
 
 
 def _compile_welcome_card_qss(theme: WieldTheme) -> str:
     t = theme.tokens
+    card_border = f"1px solid {t.border_hairline}" if theme.high_contrast else "none"
     return f"""
 QFrame#AiWelcomeCard {{
-    background-color: {t.surface_elevated};
-    border: 1px solid {t.border_hairline};
-    border-radius: 14px;
+    background-color: {t.surface_card if theme.is_dark else t.surface_canvas};
+    border: {card_border};
+    border-radius: 16px;
 }}
 QLabel#AiWelcomeTitle {{
-    font-size: 20px;
+    font-size: 21px;
     font-weight: 600;
     color: {t.text_primary};
     background: transparent;
@@ -216,34 +200,22 @@ QLabel#AiWelcomeSubtitle {{
     background: transparent;
 }}
 QPushButton#AiStarterPromptBtn {{
-    background-color: {t.surface_subtle};
+    background-color: {t.surface_card if theme.is_dark else t.surface_sidebar};
     color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 10px;
-    padding: 10px 12px;
+    border: 1px solid {t.border_control};
+    border-bottom: 1px solid {t.border_control_bottom};
+    border-radius: 11px;
+    padding: 11px 14px;
     text-align: left;
     font-size: 13px;
+    font-weight: 500;
 }}
 QPushButton#AiStarterPromptBtn:hover {{
-    background-color: {t.surface_hover};
+    background-color: {t.accent_soft};
+    color: {t.text_primary};
+    border-color: {t.border_strong};
 }}
 QPushButton#AiStarterPromptBtn:focus {{
-    border: 2px solid {t.accent_primary};
-    outline: none;
-}}
-QPushButton#AiWelcomeSettingsBtn {{
-    background-color: {t.accent_primary};
-    color: {t.accent_text};
-    border: none;
-    border-radius: 8px;
-    padding: 8px 16px;
-    font-size: 13px;
-    font-weight: 600;
-}}
-QPushButton#AiWelcomeSettingsBtn:hover {{
-    background-color: {t.accent_hover};
-}}
-QPushButton#AiWelcomeSettingsBtn:focus {{
     border: 2px solid {t.accent_primary};
     outline: none;
 }}
@@ -254,9 +226,13 @@ def _compile_composer_qss(theme: WieldTheme) -> str:
     t = theme.tokens
     return f"""
 QFrame#AiComposerCard {{
-    background-color: {t.surface_elevated};
-    border: 1px solid {t.border_strong};
-    border-radius: 12px;
+    background-color: {t.surface_card};
+    border: 1px solid {t.border_control};
+    border-bottom: 1px solid {t.border_control_bottom};
+    border-radius: 14px;
+}}
+QFrame#AiComposerCard[focused="true"] {{
+    border: 2px solid {t.accent_primary};
 }}
 QPlainTextEdit#AiComposerEdit {{
     background: transparent;
@@ -275,45 +251,6 @@ QLabel#AiComposerFooter {{
     color: {t.text_muted};
     background: transparent;
 }}
-QPushButton#AiSendBtn {{
-    background-color: {t.accent_primary};
-    color: {t.accent_text};
-    border: none;
-    border-radius: 8px;
-    padding: 6px 14px;
-    font-size: 13px;
-    font-weight: 600;
-}}
-QPushButton#AiSendBtn:hover {{
-    background-color: {t.accent_hover};
-}}
-QPushButton#AiSendBtn:pressed {{
-    background-color: {t.accent_pressed};
-}}
-QPushButton#AiSendBtn:disabled {{
-    background-color: {t.surface_subtle};
-    color: {t.text_muted};
-}}
-QPushButton#AiSendBtn:focus {{
-    border: 2px solid {t.accent_primary};
-    outline: none;
-}}
-QPushButton#AiStopBtn {{
-    background-color: {t.status_err_hover_bg};
-    color: {t.status_err};
-    border: 1px solid {t.status_err};
-    border-radius: 8px;
-    padding: 6px 14px;
-    font-size: 13px;
-    font-weight: 600;
-}}
-QPushButton#AiStopBtn:hover {{
-    background-color: {t.surface_hover};
-}}
-QPushButton#AiStopBtn:focus {{
-    border: 2px solid {t.accent_primary};
-    outline: none;
-}}
 """
 
 
@@ -321,22 +258,53 @@ def _compile_jump_chip_qss(theme: WieldTheme) -> str:
     t = theme.tokens
     return f"""
 QPushButton#AiScrollToBottomBtn {{
-    background-color: {t.surface_elevated};
+    background-color: {t.surface_card};
     color: {t.text_primary};
-    border: 1px solid {t.border_strong};
-    border-radius: 15px;
-    padding: 5px 14px;
+    border: 1px solid {t.border_control};
+    border-bottom: 1px solid {t.border_control_bottom};
+    border-radius: 16px;
+    padding: 6px 15px;
     font-size: 12px;
     font-weight: 600;
 }}
 QPushButton#AiScrollToBottomBtn:hover {{
-    background-color: {t.surface_hover};
+    background-color: {t.accent_soft};
+    color: {t.text_primary};
+    border-color: {t.border_strong};
 }}
 QPushButton#AiScrollToBottomBtn:focus {{
     border: 2px solid {t.accent_primary};
     outline: none;
 }}
 """
+
+
+class _StatusPillButton(QPushButton):
+    """Borderless compact status pill painting a crisp 6px semantic indicator dot."""
+
+    def __init__(self, text: str, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self._theme = theme
+        self._dot_attr = "status_warn"
+
+    def set_theme(self, theme: WieldTheme) -> None:
+        self._theme = theme
+        self.update()
+
+    def set_dot_token(self, token_attr: str) -> None:
+        self._dot_attr = token_attr
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        super().paintEvent(event)
+        dot_color = parse_theme_color(str(getattr(self._theme.tokens, self._dot_attr)))
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(dot_color)
+        d = 6.0
+        painter.drawEllipse(QRectF(10.0, (float(self.height()) - d) / 2.0, d, d))
+        painter.end()
 
 
 class ChatComposerTextEdit(QPlainTextEdit):
@@ -348,7 +316,8 @@ class ChatComposerTextEdit(QPlainTextEdit):
         super().__init__(parent)
         self._ime_composing = False
         self.setObjectName("AiComposerEdit")
-        self.setPlaceholderText("输入消息开始对话…（Enter 发送，Shift+Enter 换行）")
+        self.setPlaceholderText("输入消息开始对话...")
+        self.setToolTip("Enter 发送，Shift+Enter 换行")
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -447,10 +416,10 @@ class _UserMessageWidget(QWidget):
         bubble_row.setContentsMargins(0, 0, 0, 0)
         bubble_row.addStretch(1)
 
-        self._bubble = _PaintedBubbleFrame(radius=12.0, parent=self)
+        self._bubble = _PaintedBubbleFrame(radius=14.0, parent=self)
         self._bubble.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
         b_layout = QVBoxLayout(self._bubble)
-        b_layout.setContentsMargins(14, 10, 14, 10)
+        b_layout.setContentsMargins(16, 11, 16, 11)
         b_layout.setSpacing(6)
 
         self._text_label = QLabel(message.content, self._bubble)
@@ -483,6 +452,7 @@ class _UserMessageWidget(QWidget):
         self._cancel_edit_btn.setAutoRaise(True)
         self._cancel_edit_btn.setFont(_make_ui_font(9))
         self._cancel_edit_btn.setText("取消")
+        apply_button_variant(self._cancel_edit_btn, "ghost", size="sm")
         self._cancel_edit_btn.clicked.connect(self._cancel_edit)
         edit_btns.addWidget(self._cancel_edit_btn)
 
@@ -490,6 +460,7 @@ class _UserMessageWidget(QWidget):
         self._save_edit_btn.setAutoRaise(True)
         self._save_edit_btn.setFont(_make_ui_font(9, bold=True))
         self._save_edit_btn.setText("保存并重发")
+        apply_button_variant(self._save_edit_btn, "primary", size="sm")
         self._save_edit_btn.clicked.connect(self._commit_edit)
         edit_btns.addWidget(self._save_edit_btn)
         edit_layout.addLayout(edit_btns)
@@ -499,8 +470,8 @@ class _UserMessageWidget(QWidget):
         outer.addLayout(bubble_row)
 
         actions_row = QHBoxLayout()
-        actions_row.setContentsMargins(0, 0, 4, 0)
-        actions_row.setSpacing(4)
+        actions_row.setContentsMargins(0, 0, 2, 0)
+        actions_row.setSpacing(2)
         actions_row.addStretch(1)
 
         self._copy_btn = self._make_action_btn("复制", "复制消息内容")
@@ -511,7 +482,7 @@ class _UserMessageWidget(QWidget):
         self._edit_btn.clicked.connect(self._start_edit)
         actions_row.addWidget(self._edit_btn)
 
-        self._del_btn = self._make_action_btn("删除", "删除此条消息")
+        self._del_btn = self._make_action_btn("删除", "删除此条消息", danger=True)
         self._del_btn.clicked.connect(lambda: self.delete_requested.emit(self._message.message_id))
         actions_row.addWidget(self._del_btn)
         outer.addLayout(actions_row)
@@ -527,24 +498,23 @@ class _UserMessageWidget(QWidget):
     def message(self) -> ChatMessage:
         return self._message
 
-    def _make_action_btn(self, text: str, tooltip: str) -> QToolButton:
+    def _make_action_btn(self, text: str, tooltip: str, *, danger: bool = False) -> QToolButton:
         btn = QToolButton(self)
         btn.setAutoRaise(True)
         btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         btn.setFont(_make_ui_font(9))
         btn.setIconSize(QSize(12, 12))
         btn.setText(text)
         btn.setToolTip(tooltip)
         btn.setAccessibleName(tooltip)
+        apply_button_variant(btn, "danger-ghost" if danger else "ghost", size="sm")
         return btn
 
     def apply_theme(self, theme: WieldTheme) -> None:
         self._theme = theme
         t = theme.tokens
-        fill = parse_theme_color(t.accent_subtle)
-        border = parse_theme_color(t.border_hairline)
+        fill = parse_theme_color(t.surface_card if theme.is_dark else t.accent_soft)
+        border = parse_theme_color(t.border_hairline) if theme.high_contrast else QColor(Qt.GlobalColor.transparent)
         self._bubble.set_colors(fill=fill, border=border)
 
         fg_primary = parse_theme_color(t.text_primary)
@@ -658,10 +628,10 @@ class _AssistantMessageWidget(QWidget):
         root.addWidget(self._markdown)
 
         # Optional error callout card
-        self._error_box = _PaintedBubbleFrame(radius=8.0, parent=self)
+        self._error_box = _PaintedBubbleFrame(radius=10.0, parent=self)
         self._error_box.setVisible(False)
         err_layout = QHBoxLayout(self._error_box)
-        err_layout.setContentsMargins(10, 8, 10, 8)
+        err_layout.setContentsMargins(12, 9, 12, 9)
         self._error_lbl = QLabel("", self._error_box)
         self._error_lbl.setFont(_make_ui_font(9))
         self._error_lbl.setWordWrap(True)
@@ -671,18 +641,18 @@ class _AssistantMessageWidget(QWidget):
 
         # Footer action bar + token/latency telemetry
         footer = QHBoxLayout()
-        footer.setContentsMargins(0, 2, 0, 0)
-        footer.setSpacing(4)
+        footer.setContentsMargins(0, 4, 0, 0)
+        footer.setSpacing(2)
 
-        self._copy_btn = self._make_action_btn("复制 Markdown", "复制原始 Markdown 回复")
+        self._copy_btn = self._make_action_btn("复制", "复制原始 Markdown 回复")
         self._copy_btn.clicked.connect(self._on_copy)
         footer.addWidget(self._copy_btn)
 
-        self._regen_btn = self._make_action_btn("重新生成", "重新生成回复")
+        self._regen_btn = self._make_action_btn("重生成", "重新生成回复")
         self._regen_btn.clicked.connect(self.regenerate_requested.emit)
         footer.addWidget(self._regen_btn)
 
-        self._del_btn = self._make_action_btn("删除", "删除此条回复")
+        self._del_btn = self._make_action_btn("删除", "删除此条回复", danger=True)
         self._del_btn.clicked.connect(lambda: self.delete_requested.emit(self._message.message_id))
         footer.addWidget(self._del_btn)
 
@@ -709,17 +679,16 @@ class _AssistantMessageWidget(QWidget):
     def markdown_widget(self) -> MarkdownMessageWidget:
         return self._markdown
 
-    def _make_action_btn(self, text: str, tooltip: str) -> QToolButton:
+    def _make_action_btn(self, text: str, tooltip: str, *, danger: bool = False) -> QToolButton:
         btn = QToolButton(self)
         btn.setAutoRaise(True)
         btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         btn.setFont(_make_ui_font(9))
         btn.setIconSize(QSize(12, 12))
         btn.setText(text)
         btn.setToolTip(tooltip)
         btn.setAccessibleName(tooltip)
+        apply_button_variant(btn, "danger-ghost" if danger else "ghost", size="sm")
         return btn
 
     def load_message(self, message: ChatMessage) -> None:
@@ -786,14 +755,14 @@ class _AssistantMessageWidget(QWidget):
         self._status_lbl.setPalette(_make_palette(text_fg=parse_theme_color(t.text_muted)))
         self._metrics_lbl.setPalette(_make_palette(text_fg=parse_theme_color(t.text_muted)))
         self._error_box.set_colors(
-            fill=parse_theme_color(t.status_err_hover_bg),
-            border=parse_theme_color(t.status_err),
+            fill=parse_theme_color(t.status_err_bg),
+            border=parse_theme_color(t.status_err) if theme.high_contrast else QColor(Qt.GlobalColor.transparent),
         )
         self._error_lbl.setPalette(_make_palette(text_fg=parse_theme_color(t.status_err)))
         for btn in (self._copy_btn, self._regen_btn, self._del_btn):
             btn.setPalette(_make_palette(text_fg=parse_theme_color(t.text_muted)))
 
-        avatar_icon = make_tinted_icon("sparkles", to_svg11_color(t.accent_primary))
+        avatar_icon = make_tinted_icon("sparkles", to_svg11_color(t.text_secondary))
         self._avatar_lbl.setPixmap(avatar_icon.pixmap(QSize(15, 15)))
         self._refresh_action_icons(copied=self._copy_timer.isActive())
         self._markdown.apply_theme(theme)
@@ -806,7 +775,7 @@ class _AssistantMessageWidget(QWidget):
             self._copy_btn.setText("已复制")
         else:
             self._copy_btn.setIcon(make_tinted_icon("copy", muted))
-            self._copy_btn.setText("复制 Markdown")
+            self._copy_btn.setText("复制")
         self._regen_btn.setIcon(make_tinted_icon("refresh", muted))
         self._del_btn.setIcon(make_tinted_icon("trash", muted))
 
@@ -868,15 +837,15 @@ class AiWorkbenchMainPanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # --- 1. Clean Top Bar ---
+        # --- 1. Airy Borderless Top Bar ---
         self._top_bar = QFrame(self)
         self._top_bar.setObjectName("AiWorkbenchTopBar")
-        self._top_bar.setFixedHeight(48)
+        self._top_bar.setFixedHeight(50)
         top_layout = QHBoxLayout(self._top_bar)
-        top_layout.setContentsMargins(10, 6, 10, 6)
-        top_layout.setSpacing(5)
+        top_layout.setContentsMargins(14, 7, 14, 7)
+        top_layout.setSpacing(6)
 
-        self._provider_combo = QComboBox(self._top_bar)
+        self._provider_combo = WieldComboBox(theme=self._theme, parent=self._top_bar)
         self._provider_combo.setObjectName("AiProviderCombo")
         self._provider_combo.setMinimumContentsLength(4)
         self._provider_combo.setMinimumWidth(68)
@@ -887,7 +856,7 @@ class AiWorkbenchMainPanel(QWidget):
         self._provider_combo.currentIndexChanged.connect(self._on_provider_combo_changed)
         top_layout.addWidget(self._provider_combo, 2)
 
-        self._model_combo = QComboBox(self._top_bar)
+        self._model_combo = WieldComboBox(theme=self._theme, parent=self._top_bar)
         self._model_combo.setObjectName("AiModelCombo")
         self._model_combo.setEditable(True)
         self._model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
@@ -908,12 +877,16 @@ class AiWorkbenchMainPanel(QWidget):
             theme=self._theme,
             accessible_name="刷新模型列表",
             tooltip="从当前服务拉取可用模型列表",
+            min_hit_size=32,
+            object_name="AiRefreshModelsBtn",
+            variant="ghost",
             parent=self._top_bar,
         )
+        self._refresh_models_btn.setFixedSize(32, 32)
         self._refresh_models_btn.clicked.connect(self.refresh_models_requested.emit)
         top_layout.addWidget(self._refresh_models_btn)
 
-        self._status_pill = QPushButton("未配置服务", self._top_bar)
+        self._status_pill = _StatusPillButton("未配置服务", theme=self._theme, parent=self._top_bar)
         self._status_pill.setObjectName("AiStatusPill")
         self._status_pill.setProperty("pillState", "empty")
         self._status_pill.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -930,8 +903,12 @@ class AiWorkbenchMainPanel(QWidget):
             accessible_name="切换右侧对话参数栏",
             tooltip="显示或收起右侧对话参数抽屉",
             checkable=True,
+            min_hit_size=32,
+            object_name="AiParamsToggleBtn",
+            variant="ghost",
             parent=self._top_bar,
         )
+        self._params_toggle_btn.setFixedSize(32, 32)
         self._params_toggle_btn.setChecked(True)
         self._params_toggle_btn.clicked.connect(self.toggle_right_sidebar_requested.emit)
         top_layout.addWidget(self._params_toggle_btn)
@@ -944,7 +921,7 @@ class AiWorkbenchMainPanel(QWidget):
         self._notice_banner.setProperty("bannerKind", "info")
         self._notice_banner.setVisible(False)
         banner_layout = QHBoxLayout(self._notice_banner)
-        banner_layout.setContentsMargins(14, 7, 10, 7)
+        banner_layout.setContentsMargins(16, 7, 12, 7)
         banner_layout.setSpacing(8)
 
         self._notice_label = QLabel("", self._notice_banner)
@@ -952,17 +929,29 @@ class AiWorkbenchMainPanel(QWidget):
         self._notice_label.setWordWrap(True)
         banner_layout.addWidget(self._notice_label, 1)
 
-        self._notice_settings_btn = QPushButton("前往设置配置 API", self._notice_banner)
-        self._notice_settings_btn.setObjectName("AiNoticeActionBtn")
-        self._notice_settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._notice_settings_btn = make_action_button(
+            "前往设置配置 API",
+            variant="secondary",
+            size="sm",
+            theme=self._theme,
+            accessible_name="前往设置配置大模型 API",
+            object_name="AiNoticeActionBtn",
+            parent=self._notice_banner,
+        )
         self._notice_settings_btn.setVisible(False)
         self._notice_settings_btn.clicked.connect(self.open_llm_settings_requested.emit)
         banner_layout.addWidget(self._notice_settings_btn)
 
-        self._notice_close_btn = QPushButton("×", self._notice_banner)
-        self._notice_close_btn.setObjectName("AiNoticeCloseBtn")
-        self._notice_close_btn.setFixedSize(24, 24)
-        self._notice_close_btn.setAccessibleName("关闭提示条")
+        self._notice_close_btn = make_action_button(
+            "×",
+            variant="ghost",
+            size="sm",
+            theme=self._theme,
+            accessible_name="关闭提示条",
+            object_name="AiNoticeCloseBtn",
+            parent=self._notice_banner,
+        )
+        self._notice_close_btn.setFixedSize(26, 26)
         self._notice_close_btn.clicked.connect(self.clear_notice)
         banner_layout.addWidget(self._notice_close_btn)
         root.addWidget(self._notice_banner)
@@ -983,14 +972,14 @@ class AiWorkbenchMainPanel(QWidget):
         self._feed_container.setAutoFillBackground(True)
 
         self._feed_layout = QVBoxLayout(self._feed_container)
-        self._feed_layout.setContentsMargins(20, 16, 20, 18)
-        self._feed_layout.setSpacing(14)
+        self._feed_layout.setContentsMargins(24, 18, 24, 20)
+        self._feed_layout.setSpacing(16)
         self._feed_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         # Welcome / Empty State Card
         self._welcome_wrapper = QWidget(self._feed_container)
         welcome_wrap_layout = QHBoxLayout(self._welcome_wrapper)
-        welcome_wrap_layout.setContentsMargins(0, 24, 0, 16)
+        welcome_wrap_layout.setContentsMargins(0, 28, 0, 16)
         welcome_wrap_layout.addStretch(1)
 
         self._welcome_card = QFrame(self._welcome_wrapper)
@@ -998,7 +987,7 @@ class AiWorkbenchMainPanel(QWidget):
         self._welcome_card.setMaximumWidth(640)
         self._welcome_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         w_layout = QVBoxLayout(self._welcome_card)
-        w_layout.setContentsMargins(24, 24, 24, 22)
+        w_layout.setContentsMargins(26, 26, 26, 24)
         w_layout.setSpacing(14)
 
         w_top = QHBoxLayout()
@@ -1012,7 +1001,7 @@ class AiWorkbenchMainPanel(QWidget):
         w_layout.addLayout(w_top)
 
         w_sub = QLabel(
-            "纯原生零 WebView 流式工作台 · 支持思考链折叠、代码高亮、数学公式渲染与本机隐私锁隔离。",
+            "原生流式工作台 · 支持思考链折叠、代码高亮与公式渲染。",
             self._welcome_card,
         )
         w_sub.setObjectName("AiWelcomeSubtitle")
@@ -1021,7 +1010,7 @@ class AiWorkbenchMainPanel(QWidget):
 
         starter_grid = QGridLayout()
         starter_grid.setContentsMargins(0, 4, 0, 4)
-        starter_grid.setSpacing(8)
+        starter_grid.setSpacing(10)
         self._starter_buttons: list[QPushButton] = []
         for idx, (label, prompt) in enumerate(STARTER_PROMPTS):
             btn = QPushButton(label, self._welcome_card)
@@ -1035,11 +1024,15 @@ class AiWorkbenchMainPanel(QWidget):
             self._starter_buttons.append(btn)
         w_layout.addLayout(starter_grid)
 
-        self._open_settings_btn = QPushButton("前往设置配置 API", self._welcome_card)
-        self._open_settings_btn.setObjectName("AiWelcomeSettingsBtn")
-        self._open_settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._open_settings_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._open_settings_btn.setAccessibleName("前往设置配置大模型 API")
+        self._open_settings_btn = make_action_button(
+            "前往设置配置 API",
+            variant="primary",
+            size="md",
+            theme=self._theme,
+            accessible_name="前往设置配置大模型 API",
+            object_name="AiWelcomeSettingsBtn",
+            parent=self._welcome_card,
+        )
         self._open_settings_btn.clicked.connect(self.open_llm_settings_requested.emit)
         w_layout.addWidget(self._open_settings_btn, 0, Qt.AlignmentFlag.AlignLeft)
 
@@ -1051,7 +1044,7 @@ class AiWorkbenchMainPanel(QWidget):
         self._messages_host.setAttribute(Qt.WidgetAttribute.WA_StaticContents, True)
         self._messages_layout = QVBoxLayout(self._messages_host)
         self._messages_layout.setContentsMargins(0, 0, 0, 0)
-        self._messages_layout.setSpacing(14)
+        self._messages_layout.setSpacing(16)
         self._feed_layout.addWidget(self._messages_host)
         self._feed_layout.addStretch(1)
 
@@ -1072,19 +1065,21 @@ class AiWorkbenchMainPanel(QWidget):
             vbar.valueChanged.connect(self._on_scroll_value_changed)
             vbar.rangeChanged.connect(self._on_scroll_range_changed)
 
-        # --- 4. Bottom Rounded Composer Card ---
+        # --- 4. Floating Elevated Rounded Composer Card ---
         composer_shell = QWidget(self)
-        composer_shell_layout = QVBoxLayout(composer_shell)
-        composer_shell_layout.setContentsMargins(16, 8, 16, 12)
-        composer_shell_layout.setSpacing(0)
+        self._composer_shell_layout = QVBoxLayout(composer_shell)
+        self._composer_shell_layout.setContentsMargins(24, 8, 24, 14)
+        self._composer_shell_layout.setSpacing(0)
 
         self._composer_card = QFrame(composer_shell)
         self._composer_card.setObjectName("AiComposerCard")
+        self._composer_card.setProperty("focused", False)
         comp_layout = QVBoxLayout(self._composer_card)
-        comp_layout.setContentsMargins(12, 8, 10, 8)
+        comp_layout.setContentsMargins(14, 10, 12, 10)
         comp_layout.setSpacing(6)
 
         self._composer_edit = ChatComposerTextEdit(self._composer_card)
+        self._composer_edit.installEventFilter(self)
         self._composer_edit.send_requested.connect(self._on_send_triggered)
         self._composer_edit.textChanged.connect(self._update_send_enabled)
         comp_layout.addWidget(self._composer_edit)
@@ -1093,34 +1088,47 @@ class AiWorkbenchMainPanel(QWidget):
         comp_footer.setContentsMargins(2, 0, 0, 0)
         comp_footer.setSpacing(8)
 
-        self._footer_label = QLabel("Enter 发送 · Shift+Enter 换行", self._composer_card)
+        self._footer_label = QLabel("Enter 发送", self._composer_card)
         self._footer_label.setObjectName("AiComposerFooter")
+        self._footer_label.setToolTip("Enter 发送 · Shift+Enter 换行")
         comp_footer.addWidget(self._footer_label, 1)
 
-        self._send_btn = QPushButton("发送", self._composer_card)
-        self._send_btn.setObjectName("AiSendBtn")
-        self._send_btn.setIconSize(QSize(14, 14))
+        self._send_btn = make_action_button(
+            "发送",
+            variant="primary",
+            size="md",
+            icon_name="send",
+            icon_size=14,
+            theme=self._theme,
+            tooltip="发送消息（Enter）",
+            accessible_name="发送消息",
+            object_name="AiSendBtn",
+            parent=self._composer_card,
+        )
         self._send_btn.setMinimumHeight(32)
-        self._send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._send_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._send_btn.setAccessibleName("发送消息")
         self._send_btn.setEnabled(False)
         self._send_btn.clicked.connect(self._on_send_triggered)
         comp_footer.addWidget(self._send_btn)
 
-        self._stop_btn = QPushButton("停止", self._composer_card)
-        self._stop_btn.setObjectName("AiStopBtn")
-        self._stop_btn.setIconSize(QSize(13, 13))
+        self._stop_btn = make_action_button(
+            "停止",
+            variant="danger",
+            size="md",
+            icon_name="stop",
+            icon_size=13,
+            theme=self._theme,
+            tooltip="停止当前流式生成",
+            accessible_name="停止生成",
+            object_name="AiStopBtn",
+            parent=self._composer_card,
+        )
         self._stop_btn.setMinimumHeight(32)
-        self._stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._stop_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._stop_btn.setAccessibleName("停止生成")
         self._stop_btn.setVisible(False)
         self._stop_btn.clicked.connect(self.stop_generation_requested.emit)
         comp_footer.addWidget(self._stop_btn)
 
         comp_layout.addLayout(comp_footer)
-        composer_shell_layout.addWidget(self._composer_card)
+        self._composer_shell_layout.addWidget(self._composer_card)
         root.addWidget(composer_shell)
 
     # ------------------------------------------------------------------
@@ -1222,14 +1230,15 @@ class AiWorkbenchMainPanel(QWidget):
         self._composer_card.setStyleSheet(_compile_composer_qss(theme))
         self._scroll_to_bottom_btn.setStyleSheet(_compile_jump_chip_qss(theme))
 
+        self._provider_combo.set_theme(theme)
+        self._model_combo.set_theme(theme)
+        self._status_pill.set_theme(theme)
         repolish_widget(self._status_pill)
         repolish_widget(self._notice_banner)
 
         self._welcome_icon_lbl.setPixmap(
-            make_tinted_icon("sparkles", to_svg11_color(t.accent_primary)).pixmap(QSize(24, 24))
+            make_tinted_icon("sparkles", to_svg11_color(t.text_primary)).pixmap(QSize(24, 24))
         )
-        self._send_btn.setIcon(make_tinted_icon("send", to_svg11_color(t.accent_text)))
-        self._stop_btn.setIcon(make_tinted_icon("stop", to_svg11_color(t.status_err)))
 
         for widget in self._message_widgets.values():
             if not shiboken6.isValid(widget):
@@ -1292,22 +1301,21 @@ class AiWorkbenchMainPanel(QWidget):
             self._syncing_combos = False
 
     def _update_status_pill(self, provider: ProviderOption | None, *, privacy_lock: bool) -> None:
-        t = self._theme.tokens
         if provider is None:
             self._status_pill.setText("未配置服务")
-            self._status_pill.setIcon(make_tinted_icon("warning", to_svg11_color(t.status_warn)))
+            self._status_pill.set_dot_token("status_warn")
             self._status_pill.setProperty("pillState", "empty")
         elif privacy_lock and not provider.is_local_loopback:
             self._status_pill.setText("纯离线拦截")
-            self._status_pill.setIcon(make_tinted_icon("lock", to_svg11_color(t.status_offline_lock)))
+            self._status_pill.set_dot_token("status_offline_lock")
             self._status_pill.setProperty("pillState", "blocked")
         elif provider.is_local_loopback:
             self._status_pill.setText("本机回环")
-            self._status_pill.setIcon(make_tinted_icon("server", to_svg11_color(t.status_ok)))
+            self._status_pill.set_dot_token("status_ok")
             self._status_pill.setProperty("pillState", "local")
         else:
             self._status_pill.setText("云端服务")
-            self._status_pill.setIcon(make_tinted_icon("sparkles", to_svg11_color(t.text_secondary)))
+            self._status_pill.set_dot_token("text_secondary")
             self._status_pill.setProperty("pillState", "cloud")
         repolish_widget(self._status_pill)
 
@@ -1489,14 +1497,31 @@ class AiWorkbenchMainPanel(QWidget):
         if self._sticky_scroll:
             self.scroll_to_bottom(force=False)
 
+    def _sync_reading_margins(self) -> None:
+        avail_w = max(0, int(self._scroll_area.viewport().width() or self.width()))
+        side_margin = max(20, (avail_w - MAX_READING_WIDTH_PX) // 2)
+        self._feed_layout.setContentsMargins(side_margin, 18, side_margin, 20)
+        comp_layout = getattr(self, "_composer_shell_layout", None)
+        if comp_layout is not None:
+            comp_layout.setContentsMargins(side_margin, 8, side_margin, 14)
+
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if watched is self._scroll_area.viewport() and event.type() == QEvent.Type.Resize:
-            if self._scroll_to_bottom_btn.isVisible():
+            self._sync_reading_margins()
+            if hasattr(self, "_scroll_to_bottom_btn") and self._scroll_to_bottom_btn.isVisible():
                 self._reposition_jump_chip()
+        elif watched is getattr(self, "_composer_edit", None):
+            if event.type() == QEvent.Type.FocusIn:
+                self._composer_card.setProperty("focused", True)
+                repolish_widget(self._composer_card)
+            elif event.type() == QEvent.Type.FocusOut:
+                self._composer_card.setProperty("focused", False)
+                repolish_widget(self._composer_card)
         return super().eventFilter(watched, event)
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
+        self._sync_reading_margins()
         if self._scroll_to_bottom_btn.isVisible():
             self._reposition_jump_chip()
 
@@ -1505,17 +1530,16 @@ class AiWorkbenchMainPanel(QWidget):
     # ------------------------------------------------------------------
 
     def _update_footer_telemetry(self, msg: ChatMessage | None) -> None:
-        base = "Enter 发送 · Shift+Enter 换行"
         if msg is None:
-            self._footer_label.setText(base)
+            self._footer_label.setText("Enter 发送")
             return
-        parts: list[str] = [base]
+        parts: list[str] = []
         if msg.total_tokens is not None and msg.total_tokens > 0:
             parts.append(f"上次 {msg.total_tokens} tok")
         dur = format_duration_label(msg.latency_ms)
         if dur:
             parts.append(dur)
-        self._footer_label.setText(" · ".join(parts))
+        self._footer_label.setText(" · ".join(parts) if parts else "Enter 发送")
 
     def _update_send_enabled(self) -> None:
         has_text = bool(self._composer_edit.toPlainText().strip())

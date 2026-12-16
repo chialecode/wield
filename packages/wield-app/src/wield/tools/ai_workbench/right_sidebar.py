@@ -12,8 +12,7 @@ Strictly zero `#RRGGBB` hex literals and zero `ctypes`/`winreg` imports.
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPaintEvent, QPen
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
@@ -34,114 +33,20 @@ from wield.sdk.chat_types import ChatGenerationParams
 from wield.tools.ai_workbench.controller import ProviderOption
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
-from wield.ui_kit.widgets import repolish_widget
-
-
-class _RightSpinBox(QSpinBox):
-    """Borderless `QSpinBox` painting crisp theme-tinted up/down chevrons."""
-
-    def __init__(self, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._theme = theme
-
-    def set_theme(self, theme: WieldTheme) -> None:
-        self._theme = theme
-        self.update()
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pen = QPen(QColor(self._theme.tokens.text_secondary), 1.4)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        cx = float(self.width() - 13)
-        cy = float(self.height()) / 2.0
-        up_path = QPainterPath(QPointF(cx - 3.2, cy - 2.6))
-        up_path.lineTo(QPointF(cx, cy - 5.8))
-        up_path.lineTo(QPointF(cx + 3.2, cy - 2.6))
-        down_path = QPainterPath(QPointF(cx - 3.2, cy + 2.6))
-        down_path.lineTo(QPointF(cx, cy + 5.8))
-        down_path.lineTo(QPointF(cx + 3.2, cy + 2.6))
-        painter.drawPath(up_path)
-        painter.drawPath(down_path)
-        painter.end()
-
-
-class _RightDoubleSpinBox(QDoubleSpinBox):
-    """Borderless `QDoubleSpinBox` painting crisp theme-tinted up/down chevrons."""
-
-    def __init__(self, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._theme = theme
-
-    def set_theme(self, theme: WieldTheme) -> None:
-        self._theme = theme
-        self.update()
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pen = QPen(QColor(self._theme.tokens.text_secondary), 1.4)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        cx = float(self.width() - 13)
-        cy = float(self.height()) / 2.0
-        up_path = QPainterPath(QPointF(cx - 3.2, cy - 2.6))
-        up_path.lineTo(QPointF(cx, cy - 5.8))
-        up_path.lineTo(QPointF(cx + 3.2, cy - 2.6))
-        down_path = QPainterPath(QPointF(cx - 3.2, cy + 2.6))
-        down_path.lineTo(QPointF(cx, cy + 5.8))
-        down_path.lineTo(QPointF(cx + 3.2, cy + 2.6))
-        painter.drawPath(up_path)
-        painter.drawPath(down_path)
-        painter.end()
-
-
-class _RightCheckBox(QCheckBox):
-    """`QCheckBox` painting a clean rounded indicator strictly from `WieldTheme` tokens."""
-
-    def __init__(self, text: str, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
-        super().__init__(text, parent)
-        self._theme = theme
-
-    def set_theme(self, theme: WieldTheme) -> None:
-        self._theme = theme
-        self.update()
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        super().paintEvent(event)
-        t = self._theme.tokens
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        size = 18.0
-        y = (float(self.height()) - size) / 2.0
-        box = QRectF(1.0, y, size, size)
-        if self.isChecked():
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(t.accent_primary))
-            painter.drawRoundedRect(box, 5.0, 5.0)
-            check_pen = QPen(QColor(t.accent_text), 2.0)
-            check_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            check_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(check_pen)
-            check = QPainterPath(QPointF(box.left() + 4.5, box.top() + 9.2))
-            check.lineTo(QPointF(box.left() + 7.8, box.top() + 12.6))
-            check.lineTo(QPointF(box.left() + 13.8, box.top() + 5.8))
-            painter.drawPath(check)
-        else:
-            border_color = QColor(t.text_muted if self.isEnabled() else t.border_hairline)
-            painter.setPen(QPen(border_color, 1.5))
-            painter.setBrush(QColor(t.surface_elevated if self._theme.is_dark else t.surface_canvas))
-            painter.drawRoundedRect(box.adjusted(0.75, 0.75, -0.75, -0.75), 4.5, 4.5)
-        painter.end()
+from wield.ui_kit.widgets import (
+    WieldCheckBox,
+    WieldDoubleSpinBox,
+    WieldSpinBox,
+    make_action_button,
+    make_info_tip_button,
+    repolish_widget,
+)
 
 
 def _compile_right_sidebar_qss(theme: WieldTheme) -> str:
     t = theme.tokens
+    card_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_hairline}"
+    prompt_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_hairline}"
     return f"""
 QWidget#AiWorkbenchRightSidebar {{
     background: transparent;
@@ -165,15 +70,10 @@ QLabel#AiParamSectionLabel {{
     color: {t.text_secondary};
     background: transparent;
 }}
-QLabel#AiParamHintLabel {{
-    font-size: 11px;
-    color: {t.text_muted};
-    background: transparent;
-}}
 QFrame#AiEndpointCard {{
-    background-color: {t.surface_subtle};
-    border: 1px solid {t.border_hairline};
-    border-radius: 8px;
+    background-color: {t.surface_card};
+    border: {card_border};
+    border-radius: 12px;
 }}
 QLabel#AiEndpointTitle {{
     font-size: 13px;
@@ -191,12 +91,13 @@ QLabel#AiEndpointBadge {{
     font-size: 11px;
     font-weight: 600;
     color: {t.text_secondary};
-    background-color: {t.surface_hover};
-    border-radius: 5px;
-    padding: 2px 7px;
+    background-color: {t.accent_soft};
+    border-radius: 10px;
+    padding: 2px 9px;
 }}
 QLabel#AiEndpointBadge[endpointState="local"] {{
     color: {t.status_ok};
+    background-color: {t.status_ok_bg};
 }}
 QLabel#AiEndpointBadge[endpointState="blocked"] {{
     color: {t.status_offline_lock};
@@ -204,88 +105,56 @@ QLabel#AiEndpointBadge[endpointState="blocked"] {{
 }}
 QLabel#AiEndpointBadge[endpointState="empty"] {{
     color: {t.status_warn};
+    background-color: {t.status_warn_bg};
 }}
 QPlainTextEdit#AiSystemPromptEdit {{
-    background-color: {t.surface_subtle};
+    background-color: {t.surface_input};
     color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 8px;
-    padding: 6px 8px;
+    border: {prompt_border};
+    border-radius: 10px;
+    padding: 8px 10px;
     font-size: 13px;
 }}
+QPlainTextEdit#AiSystemPromptEdit:hover {{
+    background-color: {t.surface_input_hover};
+    border-color: {t.border_control};
+}}
 QPlainTextEdit#AiSystemPromptEdit:focus {{
+    background-color: {t.surface_input_focus};
     border: 2px solid {t.accent_primary};
+    padding: 7px 9px;
     outline: none;
 }}
 QDoubleSpinBox#AiTempSpin,
 QSpinBox#AiMaxTokensSpin,
 QSpinBox#AiContextTurnsSpin {{
-    background-color: {t.surface_subtle};
-    color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 6px;
-    padding: 4px 26px 4px 8px;
     font-family: {MONO_FONT_FAMILY};
     font-size: 12px;
 }}
-QDoubleSpinBox#AiTempSpin:focus,
-QSpinBox#AiMaxTokensSpin:focus,
-QSpinBox#AiContextTurnsSpin:focus {{
-    border: 2px solid {t.accent_primary};
-    outline: none;
+QSlider#AiTempSlider::groove:horizontal {{
+    height: 4px;
+    border-radius: 2px;
+    background-color: {t.surface_selected};
 }}
-QDoubleSpinBox#AiTempSpin::up-button,
-QDoubleSpinBox#AiTempSpin::down-button,
-QSpinBox#AiMaxTokensSpin::up-button,
-QSpinBox#AiMaxTokensSpin::down-button,
-QSpinBox#AiContextTurnsSpin::up-button,
-QSpinBox#AiContextTurnsSpin::down-button {{
-    border: none;
-    background: transparent;
-    width: 22px;
+QSlider#AiTempSlider::sub-page:horizontal {{
+    height: 4px;
+    border-radius: 2px;
+    background-color: {t.accent_primary};
 }}
-QDoubleSpinBox#AiTempSpin::up-arrow,
-QDoubleSpinBox#AiTempSpin::down-arrow,
-QSpinBox#AiMaxTokensSpin::up-arrow,
-QSpinBox#AiMaxTokensSpin::down-arrow,
-QSpinBox#AiContextTurnsSpin::up-arrow,
-QSpinBox#AiContextTurnsSpin::down-arrow {{
-    image: none;
-    width: 0px;
-    height: 0px;
-}}
-QCheckBox#AiStreamCheck {{
-    color: {t.text_primary};
-    font-size: 13px;
-    spacing: 8px;
-    background: transparent;
-}}
-QCheckBox#AiStreamCheck::indicator {{
-    width: 18px;
-    height: 18px;
-    background: transparent;
-    border: none;
-}}
-QCheckBox#AiStreamCheck:focus {{
-    border: 2px solid {t.accent_primary};
-    border-radius: 5px;
-    outline: none;
-}}
-QPushButton#AiRightGhostBtn {{
-    background: transparent;
-    color: {t.text_secondary};
-    border: none;
+QSlider#AiTempSlider::handle:horizontal {{
+    width: 14px;
+    height: 14px;
+    margin: -5px 0px;
     border-radius: 7px;
-    padding: 4px 10px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QPushButton#AiRightGhostBtn:hover {{
-    background-color: {t.surface_hover};
-    color: {t.text_primary};
-}}
-QPushButton#AiRightGhostBtn:focus {{
+    background-color: {t.surface_card};
     border: 2px solid {t.accent_primary};
+}}
+QSlider#AiTempSlider::handle:horizontal:hover {{
+    background-color: {t.accent_soft};
+}}
+QSlider#AiTempSlider:focus {{
+    border: 2px solid {t.accent_primary};
+    border-radius: 6px;
     outline: none;
 }}
 """
@@ -332,7 +201,7 @@ class AiWorkbenchRightSidebar(QWidget):
         content.setObjectName("AiRightScrollContent")
         root = QVBoxLayout(content)
         root.setContentsMargins(14, 14, 14, 16)
-        root.setSpacing(12)
+        root.setSpacing(14)
 
         # Header row
         header_row = QHBoxLayout()
@@ -342,12 +211,16 @@ class AiWorkbenchRightSidebar(QWidget):
         title.setObjectName("AiRightTitle")
         header_row.addWidget(title, 1)
 
-        self._reset_btn = QPushButton("恢复默认", content)
-        self._reset_btn.setObjectName("AiRightGhostBtn")
-        self._reset_btn.setMinimumHeight(28)
-        self._reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._reset_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._reset_btn.setAccessibleName("恢复默认生成参数")
+        self._reset_btn = make_action_button(
+            "恢复默认",
+            variant="ghost",
+            size="sm",
+            theme=self._theme,
+            tooltip="将当前对话的生成参数恢复为默认值",
+            accessible_name="恢复默认生成参数",
+            object_name="AiRightGhostBtn",
+            parent=content,
+        )
         self._reset_btn.clicked.connect(self.reset_defaults_requested.emit)
         header_row.addWidget(self._reset_btn)
         root.addLayout(header_row)
@@ -356,8 +229,8 @@ class AiWorkbenchRightSidebar(QWidget):
         self._endpoint_card = QFrame(content)
         self._endpoint_card.setObjectName("AiEndpointCard")
         ep_layout = QVBoxLayout(self._endpoint_card)
-        ep_layout.setContentsMargins(10, 9, 10, 9)
-        ep_layout.setSpacing(4)
+        ep_layout.setContentsMargins(12, 11, 12, 10)
+        ep_layout.setSpacing(6)
 
         ep_top = QHBoxLayout()
         ep_top.setContentsMargins(0, 0, 0, 0)
@@ -372,29 +245,46 @@ class AiWorkbenchRightSidebar(QWidget):
         ep_top.addWidget(self._endpoint_badge)
         ep_layout.addLayout(ep_top)
 
-        self._endpoint_url_label = QLabel("请前往「设置 → 大模型服务」配置接口地址", self._endpoint_card)
+        self._endpoint_url_label = QLabel("前往设置添加接口地址", self._endpoint_card)
         self._endpoint_url_label.setObjectName("AiEndpointUrl")
         self._endpoint_url_label.setWordWrap(True)
         ep_layout.addWidget(self._endpoint_url_label)
 
-        self._open_settings_btn = QPushButton("管理大模型服务 →", self._endpoint_card)
-        self._open_settings_btn.setObjectName("AiRightGhostBtn")
-        self._open_settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._open_settings_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._open_settings_btn.setAccessibleName("打开大模型服务设置")
+        self._open_settings_btn = make_action_button(
+            "管理服务 →",
+            variant="ghost",
+            size="sm",
+            theme=self._theme,
+            tooltip="前往「设置 → 大模型服务」管理模型接口与密钥",
+            accessible_name="打开大模型服务设置",
+            object_name="AiRightGhostBtn",
+            parent=self._endpoint_card,
+        )
         self._open_settings_btn.clicked.connect(self.open_settings_requested.emit)
         ep_layout.addWidget(self._open_settings_btn, 0, Qt.AlignmentFlag.AlignLeft)
         root.addWidget(self._endpoint_card)
 
         # System Prompt
-        sys_lbl = QLabel("系统提示词（System Prompt）", content)
+        sys_hdr = QHBoxLayout()
+        sys_hdr.setContentsMargins(0, 0, 0, 0)
+        sys_hdr.setSpacing(4)
+        sys_lbl = QLabel("系统提示词", content)
         sys_lbl.setObjectName("AiParamSectionLabel")
-        root.addWidget(sys_lbl)
+        sys_hdr.addWidget(sys_lbl)
+        sys_tip = make_info_tip_button(
+            "可选（System Prompt）：设定助手角色、输出格式或语言风格，仅对当前会话生效。",
+            theme=self._theme,
+            accessible_name="系统提示词说明",
+            parent=content,
+        )
+        sys_hdr.addWidget(sys_tip)
+        sys_hdr.addStretch(1)
+        root.addLayout(sys_hdr)
 
         self._system_prompt_edit = QPlainTextEdit(content)
         self._system_prompt_edit.setObjectName("AiSystemPromptEdit")
-        self._system_prompt_edit.setPlaceholderText("可选：设定助手角色、输出格式或语言风格...")
-        self._system_prompt_edit.setFixedHeight(112)
+        self._system_prompt_edit.setPlaceholderText("设定助手角色、输出格式或风格...")
+        self._system_prompt_edit.setFixedHeight(108)
         self._system_prompt_edit.setAccessibleName("系统提示词输入框")
         self._system_prompt_edit.textChanged.connect(self._on_system_prompt_changed)
         root.addWidget(self._system_prompt_edit)
@@ -402,42 +292,58 @@ class AiWorkbenchRightSidebar(QWidget):
         # Temperature slider + spinbox
         temp_hdr = QHBoxLayout()
         temp_hdr.setContentsMargins(0, 0, 0, 0)
-        temp_lbl = QLabel("温度（Temperature）", content)
+        temp_hdr.setSpacing(4)
+        temp_lbl = QLabel("温度", content)
         temp_lbl.setObjectName("AiParamSectionLabel")
-        temp_hdr.addWidget(temp_lbl, 1)
+        temp_hdr.addWidget(temp_lbl)
+        temp_tip = make_info_tip_button(
+            "温度（Temperature）：越低越严谨确定，越高越发散有创意（推荐 0.60–0.80）。",
+            theme=self._theme,
+            accessible_name="温度参数说明",
+            parent=content,
+        )
+        temp_hdr.addWidget(temp_tip)
+        temp_hdr.addStretch(1)
 
-        self._temp_spin = _RightDoubleSpinBox(theme=self._theme, parent=content)
+        self._temp_spin = WieldDoubleSpinBox(theme=self._theme, parent=content)
         self._temp_spin.setObjectName("AiTempSpin")
         self._temp_spin.setRange(0.0, 2.0)
         self._temp_spin.setSingleStep(0.05)
         self._temp_spin.setDecimals(2)
         self._temp_spin.setValue(0.70)
-        self._temp_spin.setFixedWidth(84)
+        self._temp_spin.setFixedWidth(88)
         self._temp_spin.setAccessibleName("温度数值输入")
         self._temp_spin.valueChanged.connect(self._on_temp_spin_changed)
         temp_hdr.addWidget(self._temp_spin)
         root.addLayout(temp_hdr)
 
         self._temp_slider = QSlider(Qt.Orientation.Horizontal, content)
+        self._temp_slider.setObjectName("AiTempSlider")
         self._temp_slider.setRange(0, 200)
         self._temp_slider.setValue(70)
+        self._temp_slider.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._temp_slider.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._temp_slider.setAccessibleName("温度滑块")
         self._temp_slider.valueChanged.connect(self._on_temp_slider_changed)
         root.addWidget(self._temp_slider)
 
-        temp_hint = QLabel("越低越严谨确定，越高越发散有创意（推荐 0.60–0.80）。", content)
-        temp_hint.setObjectName("AiParamHintLabel")
-        temp_hint.setWordWrap(True)
-        root.addWidget(temp_hint)
-
         # Max Tokens
         max_row = QHBoxLayout()
         max_row.setContentsMargins(0, 0, 0, 0)
-        max_lbl = QLabel("单次输出上限（Max Tokens）", content)
+        max_row.setSpacing(4)
+        max_lbl = QLabel("输出上限", content)
         max_lbl.setObjectName("AiParamSectionLabel")
-        max_row.addWidget(max_lbl, 1)
+        max_row.addWidget(max_lbl)
+        max_tip = make_info_tip_button(
+            "单次输出上限（Max Tokens）：限制每次生成的最大 Token 数，0 表示不限制。",
+            theme=self._theme,
+            accessible_name="输出上限说明",
+            parent=content,
+        )
+        max_row.addWidget(max_tip)
+        max_row.addStretch(1)
 
-        self._max_tokens_spin = _RightSpinBox(theme=self._theme, parent=content)
+        self._max_tokens_spin = WieldSpinBox(theme=self._theme, parent=content)
         self._max_tokens_spin.setObjectName("AiMaxTokensSpin")
         self._max_tokens_spin.setRange(0, 131072)
         self._max_tokens_spin.setSingleStep(256)
@@ -452,11 +358,20 @@ class AiWorkbenchRightSidebar(QWidget):
         # Context Turns
         ctx_row = QHBoxLayout()
         ctx_row.setContentsMargins(0, 0, 0, 0)
-        ctx_lbl = QLabel("上下文记忆轮数", content)
+        ctx_row.setSpacing(4)
+        ctx_lbl = QLabel("上下文轮数", content)
         ctx_lbl.setObjectName("AiParamSectionLabel")
-        ctx_row.addWidget(ctx_lbl, 1)
+        ctx_row.addWidget(ctx_lbl)
+        ctx_tip = make_info_tip_button(
+            "上下文记忆轮数：0 表示携带当前会话全部历史消息，设为正数时仅保留最近 N 轮。",
+            theme=self._theme,
+            accessible_name="上下文轮数说明",
+            parent=content,
+        )
+        ctx_row.addWidget(ctx_tip)
+        ctx_row.addStretch(1)
 
-        self._context_turns_spin = _RightSpinBox(theme=self._theme, parent=content)
+        self._context_turns_spin = WieldSpinBox(theme=self._theme, parent=content)
         self._context_turns_spin.setObjectName("AiContextTurnsSpin")
         self._context_turns_spin.setRange(0, 200)
         self._context_turns_spin.setSingleStep(1)
@@ -468,19 +383,20 @@ class AiWorkbenchRightSidebar(QWidget):
         ctx_row.addWidget(self._context_turns_spin)
         root.addLayout(ctx_row)
 
-        ctx_hint = QLabel("0 表示携带当前会话全部历史消息。", content)
-        ctx_hint.setObjectName("AiParamHintLabel")
-        root.addWidget(ctx_hint)
-
         # Streaming Toggle
-        self._stream_check = _RightCheckBox("启用流式输出（实时逐字渲染）", theme=self._theme, parent=content)
+        stream_row = QHBoxLayout()
+        stream_row.setContentsMargins(0, 2, 0, 0)
+        stream_row.setSpacing(4)
+        self._stream_check = WieldCheckBox("启用流式输出", theme=self._theme, parent=content)
         self._stream_check.setObjectName("AiStreamCheck")
-        self._stream_check.setMinimumHeight(26)
-        self._stream_check.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._stream_check.setMinimumHeight(28)
         self._stream_check.setChecked(True)
         self._stream_check.setAccessibleName("切换流式输出")
+        self._stream_check.setToolTip("实时逐字渲染模型响应；关闭后将等待完整结果一次返回")
         self._stream_check.toggled.connect(self._on_stream_toggled)
-        root.addWidget(self._stream_check)
+        stream_row.addWidget(self._stream_check)
+        stream_row.addStretch(1)
+        root.addLayout(stream_row)
 
         root.addStretch(1)
         scroll.setWidget(content)

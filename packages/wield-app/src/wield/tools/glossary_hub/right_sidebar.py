@@ -10,7 +10,7 @@ Provides:
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QComboBox,
@@ -26,9 +26,17 @@ from PySide6.QtWidgets import (
 )
 
 from wield.sdk.glossary_types import GlossaryExportFormat
+from wield.ui_kit.icons import make_tinted_icon
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
-from wield.ui_kit.widgets import repolish_widget
+from wield.ui_kit.widgets import (
+    WieldComboBox,
+    apply_button_variant,
+    make_action_button,
+    make_info_tip_button,
+    make_theme_icon_resolver,
+    repolish_widget,
+)
 
 EXPORT_PREVIEW_FORMATS: tuple[tuple[str, GlossaryExportFormat], ...] = (
     ("LLM Markdown", "llm_markdown"),
@@ -40,13 +48,13 @@ EXPORT_PREVIEW_FORMATS: tuple[tuple[str, GlossaryExportFormat], ...] = (
 
 def _compile_right_sidebar_qss(theme: WieldTheme) -> str:
     t = theme.tokens
-    hc_border = f"1px solid {t.border_hairline}" if theme.high_contrast else "none"
+    card_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_hairline}"
     return f"""
 QWidget#GlossaryHubRightSidebar {{
     background: transparent;
 }}
 QLabel#GlossaryExportHeaderTitle {{
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 600;
     color: {t.text_primary};
     background: transparent;
@@ -57,25 +65,19 @@ QLabel#GlossaryExportFieldLabel {{
     color: {t.text_muted};
     background: transparent;
 }}
-QComboBox#GlossaryFormatCombo {{
-    background-color: {t.surface_subtle};
-    color: {t.text_primary};
-    border: {hc_border};
-    border-radius: 8px;
-    padding: 6px 10px;
-    font-size: 13px;
-}}
-QComboBox#GlossaryFormatCombo:hover {{
-    background-color: {t.surface_hover};
-}}
 QPlainTextEdit#GlossaryPreviewEdit {{
     font-family: {MONO_FONT_FAMILY};
     font-size: 12px;
     color: {t.text_primary};
-    background-color: {t.surface_subtle};
-    border: 1px solid {t.border_hairline};
-    border-radius: 8px;
-    padding: 8px;
+    background-color: {t.surface_card};
+    border: {card_border};
+    border-radius: 12px;
+    padding: 10px;
+}}
+QPlainTextEdit#GlossaryPreviewEdit:focus {{
+    border: 2px solid {t.accent_primary};
+    padding: 9px;
+    outline: none;
 }}
 QLabel#GlossaryExportStats {{
     font-family: {MONO_FONT_FAMILY};
@@ -94,54 +96,9 @@ QLabel#GlossaryExportFeedback[tone="ok"] {{
 QLabel#GlossaryExportFeedback[tone="err"] {{
     color: {t.status_err};
 }}
-QPushButton#GlossaryCopyPrimaryBtn {{
-    background-color: {t.accent_primary};
-    color: {t.accent_text};
-    border: none;
-    border-radius: 8px;
-    padding: 7px 14px;
-    font-size: 13px;
-    font-weight: 600;
-}}
-QPushButton#GlossaryCopyPrimaryBtn:hover {{
-    background-color: {t.accent_hover};
-}}
-QPushButton#GlossaryCopyPrimaryBtn:pressed {{
-    background-color: {t.accent_pressed};
-}}
-QPushButton#GlossaryCopyPrimaryBtn:disabled {{
-    background-color: {t.surface_subtle};
-    color: {t.text_muted};
-}}
-QToolButton#GlossaryExportFileBtn,
-QPushButton#GlossaryOpenDirBtn {{
-    background-color: {t.surface_subtle};
-    color: {t.text_primary};
-    border: {hc_border};
-    border-radius: 8px;
-    padding: 6px 10px;
-    font-size: 12px;
-    font-weight: 500;
-}}
 QToolButton#GlossaryExportFileBtn::menu-indicator {{
     image: none;
     width: 0px;
-}}
-QToolButton#GlossaryExportFileBtn:hover,
-QPushButton#GlossaryOpenDirBtn:hover {{
-    background-color: {t.surface_hover};
-}}
-QToolButton#GlossaryExportFileBtn:disabled,
-QPushButton#GlossaryOpenDirBtn:disabled {{
-    color: {t.text_muted};
-}}
-QComboBox#GlossaryFormatCombo:focus,
-QPlainTextEdit#GlossaryPreviewEdit:focus,
-QPushButton#GlossaryCopyPrimaryBtn:focus,
-QToolButton#GlossaryExportFileBtn:focus,
-QPushButton#GlossaryOpenDirBtn:focus {{
-    border: 2px solid {t.accent_primary};
-    outline: none;
 }}
 """
 
@@ -171,18 +128,29 @@ class GlossaryHubRightSidebar(QWidget):
         root.setContentsMargins(14, 14, 14, 14)
         root.setSpacing(10)
 
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(4)
         header = QLabel("导出与 Prompt 预览", self)
         header.setObjectName("GlossaryExportHeaderTitle")
-        root.addWidget(header)
+        header_row.addWidget(header)
+        header_tip = make_info_tip_button(
+            "实时生成可直接粘贴给大模型的术语表或 ASR 热词，并支持导出为 .md / .json / .csv / .tsv 文件。",
+            theme=self._theme,
+            accessible_name="导出与预览说明",
+            parent=self,
+        )
+        header_row.addWidget(header_tip)
+        header_row.addStretch(1)
+        root.addLayout(header_row)
 
         fmt_lbl = QLabel("导出格式", self)
         fmt_lbl.setObjectName("GlossaryExportFieldLabel")
         root.addWidget(fmt_lbl)
 
-        self._format_combo = QComboBox(self)
+        self._format_combo = WieldComboBox(theme=self._theme, parent=self)
         self._format_combo.setObjectName("GlossaryFormatCombo")
         self._format_combo.setMinimumHeight(34)
-        self._format_combo.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._format_combo.setAccessibleName("术语导出预览格式")
         for label, fmt in EXPORT_PREVIEW_FORMATS:
             self._format_combo.addItem(label, fmt)
@@ -192,9 +160,7 @@ class GlossaryHubRightSidebar(QWidget):
         self._preview_edit = QPlainTextEdit(self)
         self._preview_edit.setObjectName("GlossaryPreviewEdit")
         self._preview_edit.setReadOnly(True)
-        self._preview_edit.setPlaceholderText(
-            "选择或提取术语集后，这里将实时生成可直接粘贴给 LLM 或注入 ASR 的术语内容。"
-        )
+        self._preview_edit.setPlaceholderText("选择或提取术语集后，这里将实时生成可复制的术语内容。")
         self._preview_edit.setAccessibleName("术语导出只读预览")
         root.addWidget(self._preview_edit, 1)
 
@@ -209,13 +175,19 @@ class GlossaryHubRightSidebar(QWidget):
         self._feedback_label.setVisible(False)
         root.addWidget(self._feedback_label)
 
-        self._copy_btn = QPushButton("一键复制给 LLM", self)
-        self._copy_btn.setObjectName("GlossaryCopyPrimaryBtn")
-        self._copy_btn.setMinimumHeight(36)
-        self._copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._copy_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._copy_btn.setAccessibleName("一键复制当前格式术语表给 LLM")
-        self._copy_btn.setToolTip("将上方已启用词条按所选格式复制到剪贴板")
+        self._copy_btn = make_action_button(
+            "一键复制给 LLM",
+            variant="primary",
+            size="lg",
+            icon_name="copy",
+            icon_size=15,
+            theme=self._theme,
+            tooltip="将上方已启用词条按所选格式复制到剪贴板",
+            accessible_name="一键复制当前格式术语表给 LLM",
+            object_name="GlossaryCopyPrimaryBtn",
+            parent=self,
+        )
+        self._copy_btn.setMinimumHeight(38)
         self._copy_btn.clicked.connect(lambda: self.copy_requested.emit(self._active_format))
         root.addWidget(self._copy_btn)
 
@@ -225,14 +197,15 @@ class GlossaryHubRightSidebar(QWidget):
 
         self._export_btn = QToolButton(self)
         self._export_btn.setObjectName("GlossaryExportFileBtn")
+        self._export_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._export_btn.setIconSize(QSize(14, 14))
         self._export_btn.setText("导出文件 ▾")
         self._export_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._export_btn.setMinimumHeight(34)
         self._export_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self._export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._export_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._export_btn.setAccessibleName("导出术语集为本地文件")
         self._export_btn.setToolTip("导出为 Markdown / JSON / CSV / TSV 到导出目录")
+        apply_button_variant(self._export_btn, "secondary", size="md")
 
         menu = QMenu(self._export_btn)
         act_md = QAction("导出 Markdown (.md)", menu)
@@ -250,13 +223,19 @@ class GlossaryHubRightSidebar(QWidget):
         self._export_btn.setMenu(menu)
         bottom_row.addWidget(self._export_btn, 1)
 
-        self._open_dir_btn = QPushButton("打开导出目录", self)
-        self._open_dir_btn.setObjectName("GlossaryOpenDirBtn")
+        self._open_dir_btn = make_action_button(
+            "打开目录",
+            variant="secondary",
+            size="md",
+            icon_name="folder",
+            icon_size=14,
+            theme=self._theme,
+            tooltip="在系统文件管理器中打开术语导出目录",
+            accessible_name="打开术语集导出目录",
+            object_name="GlossaryOpenDirBtn",
+            parent=self,
+        )
         self._open_dir_btn.setMinimumHeight(34)
-        self._open_dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._open_dir_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._open_dir_btn.setAccessibleName("打开术语集导出目录")
-        self._open_dir_btn.setToolTip("在系统文件管理器中打开导出目录")
         self._open_dir_btn.clicked.connect(self.open_export_dir_requested.emit)
         bottom_row.addWidget(self._open_dir_btn, 1)
 
@@ -316,6 +295,14 @@ class GlossaryHubRightSidebar(QWidget):
 
     def _apply_theme_qss(self) -> None:
         self.setStyleSheet(_compile_right_sidebar_qss(self._theme))
+        resolver = make_theme_icon_resolver(
+            self._theme,
+            normal_attr="text_primary",
+            active_attr="text_primary",
+            checked_attr="accent_primary",
+            disabled_attr="text_muted",
+        )
+        self._export_btn.setIcon(make_tinted_icon("download", resolver))
 
     def _on_theme_changed(self, _resolved: str) -> None:
         self._apply_theme_qss()

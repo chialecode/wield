@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from PySide6.QtCore import QPoint, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFrame,
@@ -33,6 +33,7 @@ from wield.sdk.chat_types import ChatSearchHit, ChatSession
 from wield.ui_kit.icons import make_tinted_icon
 from wield.ui_kit.markdown.blocks import to_svg11_color
 from wield.ui_kit.theme import WieldTheme
+from wield.ui_kit.widgets import make_action_button
 
 _ROLE_SESSION_ID = int(Qt.ItemDataRole.UserRole) + 1
 _ROLE_IS_PINNED = int(Qt.ItemDataRole.UserRole) + 2
@@ -42,6 +43,7 @@ _ROLE_IS_HEADER = int(Qt.ItemDataRole.UserRole) + 3
 def _compile_left_sidebar_qss(theme: WieldTheme) -> str:
     t = theme.tokens
     hc_border = f"1px solid {t.border_hairline}" if theme.high_contrast else "none"
+    search_border = f"1px solid {t.border_strong}" if theme.high_contrast else "1px solid transparent"
     return f"""
 QWidget#AiWorkbenchLeftSidebar {{
     background: transparent;
@@ -53,40 +55,26 @@ QLabel#AiSidebarTitle {{
     background: transparent;
 }}
 QLineEdit#AiWorkbenchSearchInput {{
-    background-color: {t.surface_subtle};
+    background-color: {t.surface_input};
     color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 8px;
-    padding: 6px 10px;
+    border: {search_border};
+    border-radius: 10px;
+    padding: 6px 12px;
     font-size: 13px;
+}}
+QLineEdit#AiWorkbenchSearchInput:hover {{
+    background-color: {t.surface_input_hover};
 }}
 QLineEdit#AiWorkbenchSearchInput:focus {{
+    background-color: {t.surface_input_focus};
     border: 2px solid {t.accent_primary};
-    outline: none;
-}}
-QPushButton#AiNewChatBtn {{
-    background-color: {t.accent_primary};
-    color: {t.accent_text};
-    border: none;
-    border-radius: 8px;
-    padding: 7px 12px;
-    font-size: 13px;
-    font-weight: 600;
-}}
-QPushButton#AiNewChatBtn:hover {{
-    background-color: {t.accent_hover};
-}}
-QPushButton#AiNewChatBtn:pressed {{
-    background-color: {t.accent_pressed};
-}}
-QPushButton#AiNewChatBtn:focus {{
-    border: 2px solid {t.accent_primary};
+    padding: 5px 11px;
     outline: none;
 }}
 QListWidget#AiWorkbenchSessionList {{
     background: transparent;
     border: {hc_border};
-    border-radius: 8px;
+    border-radius: 10px;
     outline: none;
     padding: 2px 0px;
 }}
@@ -98,16 +86,16 @@ QListWidget#AiWorkbenchSessionList::item {{
     background: transparent;
     color: {t.text_secondary};
     border: none;
-    border-radius: 8px;
-    padding: 7px 10px;
-    margin: 1px 0px;
+    border-radius: 9px;
+    padding: 9px 11px;
+    margin: 2px 0px;
 }}
 QListWidget#AiWorkbenchSessionList::item:hover {{
     background-color: {t.surface_hover};
     color: {t.text_primary};
 }}
 QListWidget#AiWorkbenchSessionList::item:selected {{
-    background-color: {t.surface_selected};
+    background-color: {t.accent_soft};
     color: {t.text_primary};
     font-weight: 600;
 }}
@@ -116,50 +104,17 @@ QListWidget#AiWorkbenchSessionList::item:disabled {{
     color: {t.text_muted};
     font-size: 11px;
     font-weight: 600;
-    padding: 6px 6px 2px 6px;
-}}
-QPushButton#AiSidebarGhostBtn {{
-    background: transparent;
-    color: {t.text_secondary};
-    border: none;
-    border-radius: 7px;
-    padding: 5px 8px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QPushButton#AiSidebarGhostBtn:hover {{
-    background-color: {t.surface_hover};
-    color: {t.text_primary};
-}}
-QPushButton#AiSidebarGhostBtn:disabled {{
-    color: {t.text_muted};
-}}
-QPushButton#AiSidebarDangerBtn {{
-    background: transparent;
-    color: {t.text_secondary};
-    border: none;
-    border-radius: 7px;
-    padding: 5px 8px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QPushButton#AiSidebarDangerBtn:hover {{
-    background-color: {t.status_err_hover_bg};
-    color: {t.status_err};
-}}
-QPushButton#AiSidebarDangerBtn:disabled {{
-    color: {t.text_muted};
-}}
-QPushButton#AiSidebarGhostBtn:focus,
-QPushButton#AiSidebarDangerBtn:focus {{
-    border: 2px solid {t.accent_primary};
-    outline: none;
+    padding: 8px 6px 3px 6px;
 }}
 QLabel#AiSidebarEmptyHint {{
     font-size: 12px;
     color: {t.text_muted};
     background: transparent;
-    padding: 10px 6px;
+    padding: 12px 6px;
+}}
+QPushButton#AiSidebarGhostBtn,
+QPushButton#AiSidebarDangerBtn {{
+    padding: 4px 5px;
 }}
 """
 
@@ -190,21 +145,26 @@ class AiWorkbenchLeftSidebar(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 14, 12, 12)
+        root.setContentsMargins(14, 14, 14, 12)
         root.setSpacing(10)
 
         header = QLabel("大模型工作台", self)
         header.setObjectName("AiSidebarTitle")
         root.addWidget(header)
 
-        self._new_btn = QPushButton("新建对话", self)
-        self._new_btn.setObjectName("AiNewChatBtn")
-        self._new_btn.setMinimumHeight(34)
-        self._new_btn.setIconSize(QSize(15, 15))
-        self._new_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._new_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._new_btn.setAccessibleName("新建对话")
-        self._new_btn.setToolTip("新建一段空白对话")
+        self._new_btn = make_action_button(
+            "新建对话",
+            variant="primary",
+            size="md",
+            icon_name="plus",
+            icon_size=15,
+            theme=self._theme,
+            tooltip="新建一段空白对话",
+            accessible_name="新建对话",
+            object_name="AiNewChatBtn",
+            parent=self,
+        )
+        self._new_btn.setMinimumHeight(36)
         self._new_btn.clicked.connect(self.new_session_requested.emit)
         root.addWidget(self._new_btn)
 
@@ -212,7 +172,7 @@ class AiWorkbenchLeftSidebar(QWidget):
         self._search_input.setObjectName("AiWorkbenchSearchInput")
         self._search_input.setPlaceholderText("搜索会话或历史消息...")
         self._search_input.setClearButtonEnabled(True)
-        self._search_input.setMinimumHeight(32)
+        self._search_input.setMinimumHeight(34)
         self._search_input.setAccessibleName("搜索会话和消息历史")
         self._search_input.textChanged.connect(self.search_changed.emit)
         root.addWidget(self._search_input)
@@ -231,42 +191,63 @@ class AiWorkbenchLeftSidebar(QWidget):
         self._list_widget.customContextMenuRequested.connect(self._on_context_menu)
         root.addWidget(self._list_widget, 1)
 
-        self._empty_hint = QLabel("暂无历史对话。\n点击上方「新建对话」或在右侧直接输入消息开始。", self)
+        self._empty_hint = QLabel("暂无历史对话，点击「新建对话」开始。", self)
         self._empty_hint.setObjectName("AiSidebarEmptyHint")
         self._empty_hint.setWordWrap(True)
         self._empty_hint.setVisible(False)
         root.addWidget(self._empty_hint)
 
         actions = QHBoxLayout()
-        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setContentsMargins(0, 2, 0, 0)
         actions.setSpacing(4)
 
-        self._rename_btn = QPushButton("重命名", self)
-        self._rename_btn.setObjectName("AiSidebarGhostBtn")
+        self._rename_btn = make_action_button(
+            "重命名",
+            variant="ghost",
+            size="sm",
+            icon_name="edit",
+            icon_size=13,
+            theme=self._theme,
+            tooltip="重命名当前选中对话",
+            accessible_name="重命名当前对话",
+            object_name="AiSidebarGhostBtn",
+            parent=self,
+        )
         self._rename_btn.setMinimumHeight(30)
-        self._rename_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._rename_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._rename_btn.setAccessibleName("重命名当前对话")
         self._rename_btn.setEnabled(False)
         self._rename_btn.clicked.connect(self._on_rename_clicked)
         actions.addWidget(self._rename_btn, 1)
 
-        self._pin_btn = QPushButton("置顶", self)
-        self._pin_btn.setObjectName("AiSidebarGhostBtn")
+        self._pin_btn = make_action_button(
+            "置顶",
+            variant="ghost",
+            size="sm",
+            icon_name="pin",
+            icon_size=13,
+            theme=self._theme,
+            tooltip="置顶或取消置顶当前对话",
+            accessible_name="置顶或取消置顶当前对话",
+            object_name="AiSidebarGhostBtn",
+            parent=self,
+        )
         self._pin_btn.setMinimumHeight(30)
-        self._pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._pin_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._pin_btn.setAccessibleName("置顶或取消置顶当前对话")
         self._pin_btn.setEnabled(False)
         self._pin_btn.clicked.connect(self._on_pin_clicked)
         actions.addWidget(self._pin_btn, 1)
 
-        self._delete_btn = QPushButton("删除", self)
-        self._delete_btn.setObjectName("AiSidebarDangerBtn")
+        self._delete_btn = make_action_button(
+            "删除",
+            variant="danger-ghost",
+            size="sm",
+            icon_name="trash",
+            icon_size=13,
+            theme=self._theme,
+            tooltip="永久删除当前选中对话",
+            accessible_name="删除当前对话",
+            object_name="AiSidebarDangerBtn",
+            parent=self,
+        )
         self._delete_btn.setMinimumHeight(30)
-        self._delete_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._delete_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._delete_btn.setAccessibleName("删除当前对话")
         self._delete_btn.setEnabled(False)
         self._delete_btn.clicked.connect(self._on_delete_clicked)
         actions.addWidget(self._delete_btn, 1)
@@ -303,13 +284,11 @@ class AiWorkbenchLeftSidebar(QWidget):
     def apply_theme(self, theme: WieldTheme) -> None:
         self._theme = theme
         self.setStyleSheet(_compile_left_sidebar_qss(theme))
-        t = theme.tokens
-        self._new_btn.setIcon(make_tinted_icon("plus", to_svg11_color(t.accent_text)))
         self._refresh_list_icons()
 
     def _refresh_list_icons(self) -> None:
         t = self._theme.tokens
-        pin_icon = make_tinted_icon("pin", to_svg11_color(t.accent_primary))
+        pin_icon = make_tinted_icon("pin", to_svg11_color(t.text_primary))
         chat_icon = make_tinted_icon("chat", to_svg11_color(t.text_muted))
         for idx in range(self._list_widget.count()):
             item = self._list_widget.item(idx)
@@ -394,7 +373,7 @@ class AiWorkbenchLeftSidebar(QWidget):
             if not has_items and self._search_input.text().strip():
                 self._empty_hint.setText("未找到匹配的会话或消息内容。")
             elif not has_items:
-                self._empty_hint.setText("暂无历史对话。\n点击上方「新建对话」或在右侧直接输入消息开始。")
+                self._empty_hint.setText("暂无历史对话，点击「新建对话」开始。")
         finally:
             self._syncing = False
 

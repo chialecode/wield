@@ -33,6 +33,7 @@ from pygments.lexers.special import TextLexer
 from pygments.styles import get_style_by_name
 from PySide6.QtCore import (
     QByteArray,
+    QLineF,
     QObject,
     QRectF,
     QRunnable,
@@ -49,6 +50,7 @@ from PySide6.QtGui import (
     QGuiApplication,
     QImage,
     QPainter,
+    QPainterPath,
     QPaintEvent,
     QPalette,
     QPen,
@@ -88,16 +90,12 @@ from wield.ui_kit.markdown.splitter import (
 )
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY, WieldColorTokens
+from wield.ui_kit.widgets import apply_button_variant, parse_token_color
 
 ClipboardCopier = Callable[[str], None]
 
 STREAM_FLUSH_INTERVAL_MS = 33
 STREAM_FLUSH_MAX_CHARS = 512
-
-_RGBA_RE = re.compile(
-    r"^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([0-9]*\.?[0-9]+)\s*)?\)$",
-    re.IGNORECASE,
-)
 
 _MD_RENDERER = markdown_it.MarkdownIt("commonmark", {"html": False}).enable("table").enable("strikethrough")
 _PYGMENTS_FORMAT_CACHE: dict[bool, dict[Any, QTextCharFormat]] = {}
@@ -107,16 +105,7 @@ _PYGMENTS_TOKEN_KEYS_CACHE: dict[bool, frozenset[Any]] = {}
 
 def parse_theme_color(color_str: str) -> QColor:
     """Parse `#RRGGBB`, `#AARRGGBB`, or CSS `rgba(r, g, b, a)` token strings into a `QColor`."""
-    cleaned = color_str.strip()
-    match = _RGBA_RE.match(cleaned)
-    if match:
-        r = max(0, min(255, int(match.group(1))))
-        g = max(0, min(255, int(match.group(2))))
-        b = max(0, min(255, int(match.group(3))))
-        raw_alpha = match.group(4)
-        alpha = max(0, min(255, round(float(raw_alpha) * 255))) if raw_alpha is not None else 255
-        return QColor(r, g, b, alpha)
-    return QColor(cleaned)
+    return parse_token_color(color_str)
 
 
 def to_svg11_color(color_str: str) -> str:
@@ -403,16 +392,20 @@ class _RoundedCardFrame(QFrame):
     def __init__(
         self,
         *,
-        radius: float = 8.0,
+        radius: float = 10.0,
         left_rail_width: float = 0.0,
+        header_height: float = 0.0,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._radius = float(radius)
         self._left_rail_width = float(left_rail_width)
+        self._header_height = float(header_height)
         self._fill_color = QColor(Qt.GlobalColor.transparent)
         self._border_color = QColor(Qt.GlobalColor.transparent)
         self._rail_color = QColor(Qt.GlobalColor.transparent)
+        self._header_fill_color = QColor(Qt.GlobalColor.transparent)
+        self._header_divider_color = QColor(Qt.GlobalColor.transparent)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
 
@@ -422,43 +415,61 @@ class _RoundedCardFrame(QFrame):
         fill: QColor,
         border: QColor,
         rail: QColor | None = None,
+        header_fill: QColor | None = None,
+        header_divider: QColor | None = None,
     ) -> None:
         self._fill_color = QColor(fill)
         self._border_color = QColor(border)
         if rail is not None:
             self._rail_color = QColor(rail)
+        if header_fill is not None:
+            self._header_fill_color = QColor(header_fill)
+        if header_divider is not None:
+            self._header_divider_color = QColor(header_divider)
         self.update()
 
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(rect, self._radius, self._radius)
+
         if self._fill_color.alpha() > 0:
-            painter.setBrush(self._fill_color)
-        else:
-            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.fillPath(clip_path, self._fill_color)
+
+        if self._header_height > 0.0 and self._header_fill_color.alpha() > 0:
+            painter.save()
+            painter.setClipPath(clip_path)
+            hdr_rect = QRectF(rect.left(), rect.top(), rect.width(), self._header_height)
+            painter.fillRect(hdr_rect, self._header_fill_color)
+            if self._header_divider_color.alpha() > 0:
+                painter.setPen(QPen(self._header_divider_color, 1.0))
+                y_line = rect.top() + self._header_height
+                painter.drawLine(QLineF(rect.left(), y_line, rect.right(), y_line))
+            painter.restore()
+
         if self._border_color.alpha() > 0:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(self._border_color, 1.0))
-        else:
-            painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(rect, self._radius, self._radius)
+            painter.drawPath(clip_path)
 
         if self._left_rail_width > 0.0 and self._rail_color.alpha() > 0:
             rail_rect = QRectF(
-                rect.left() + 10.0,
-                rect.top() + 34.0,
+                rect.left() + 12.0,
+                rect.top() + 38.0,
                 self._left_rail_width,
-                max(0.0, rect.height() - 44.0),
+                max(0.0, rect.height() - 48.0),
             )
             if rail_rect.height() > 4.0:
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(self._rail_color)
-                painter.drawRoundedRect(rail_rect, 1.0, 1.0)
+                painter.drawRoundedRect(rail_rect, 1.25, 1.25)
         painter.end()
 
 
 class ThinkingBlockWidget(_RoundedCardFrame):
-    """DeepSeek / LM Studio inspired collapsible reasoning card with live stopwatch & left rail."""
+    """DeepSeek / Claude inspired borderless collapsible reasoning card with live stopwatch & left rail."""
 
     toggled_collapsed = Signal(bool)
 
@@ -469,7 +480,7 @@ class ThinkingBlockWidget(_RoundedCardFrame):
         block_id: int = 0,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(radius=8.0, left_rail_width=2.0, parent=parent)
+        super().__init__(radius=10.0, left_rail_width=2.0, parent=parent)
         self._theme = theme
         self.block_id = block_id
         self._sealed = False
@@ -493,23 +504,23 @@ class ThinkingBlockWidget(_RoundedCardFrame):
         self._toggle_btn.setObjectName("WieldThinkingToggleBtn")
         self._toggle_btn.setAutoRaise(True)
         self._toggle_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self._toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._toggle_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._toggle_btn.setIconSize(QSize(14, 14))
         self._toggle_btn.setFont(_make_ui_font(9, bold=True))
         self._toggle_btn.setText("正在思考...")
         self._toggle_btn.setAccessibleName("展开或折叠思考过程")
         self._toggle_btn.setToolTip("点击展开或收起模型推理过程")
+        apply_button_variant(self._toggle_btn, "ghost", size="sm")
         self._toggle_btn.clicked.connect(self.toggle_collapse)
         header_row.addWidget(self._toggle_btn, 0, Qt.AlignmentFlag.AlignLeft)
         header_row.addStretch(1)
 
         self._chevron_btn = QToolButton(self)
-        self._chevron_btn.setAutoRaise(True)
+        self._chevron_btn.setObjectName("WieldIconButton")
+        self._chevron_btn.setAutoRaise(False)
         self._chevron_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._chevron_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._chevron_btn.setIconSize(QSize(14, 14))
-        self._chevron_btn.setFixedSize(22, 22)
+        self._chevron_btn.setFixedSize(28, 28)
         self._chevron_btn.setAccessibleName("折叠思考过程指示图标")
         self._chevron_btn.clicked.connect(self.toggle_collapse)
         header_row.addWidget(self._chevron_btn)
@@ -517,7 +528,7 @@ class ThinkingBlockWidget(_RoundedCardFrame):
 
         self._body_container = QWidget(self)
         body_layout = QVBoxLayout(self._body_container)
-        body_layout.setContentsMargins(14, 2, 4, 2)
+        body_layout.setContentsMargins(16, 2, 6, 4)
         body_layout.setSpacing(0)
 
         self._body_label = QLabel("", self._body_container)
@@ -550,12 +561,11 @@ class ThinkingBlockWidget(_RoundedCardFrame):
     def apply_theme(self, theme: WieldTheme) -> None:
         self._theme = theme
         t = theme.tokens
-        bg = parse_theme_color(t.surface_elevated if theme.is_dark else t.surface_subtle)
-        if not theme.is_dark and bg.alpha() < 255:
-            # Blend subtle tint cleanly on light canvas so card remains legible without QSS.
-            bg = parse_theme_color(t.surface_sidebar)
-        border = parse_theme_color(t.border_hairline_solid)
-        rail = parse_theme_color(t.accent_primary if not self._sealed else t.border_strong_solid)
+        bg = parse_theme_color(t.surface_card if theme.is_dark else t.surface_sidebar)
+        border = (
+            parse_theme_color(t.border_hairline_solid) if theme.high_contrast else QColor(Qt.GlobalColor.transparent)
+        )
+        rail = parse_theme_color(t.border_strong_solid if self._sealed else t.accent_primary)
         self.set_card_colors(fill=bg, border=border, rail=rail)
 
         fg_secondary = parse_theme_color(t.text_secondary)
@@ -638,7 +648,7 @@ class _CodePlainTextEdit(QPlainTextEdit):
 
 
 class CodeBlockWidget(_RoundedCardFrame):
-    """Native code block card with language badge, Copy feedback, wrap toggle, and async Pygments."""
+    """Native code block card with rounded header band, crafted ghost buttons, and async Pygments."""
 
     copied = Signal(str)
 
@@ -651,7 +661,7 @@ class CodeBlockWidget(_RoundedCardFrame):
         clipboard_copier: ClipboardCopier | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(radius=8.0, parent=parent)
+        super().__init__(radius=10.0, header_height=36.0, parent=parent)
         self._theme = theme
         self.block_id = block_id
         self._language = (language or "text").strip() or "text"
@@ -672,14 +682,14 @@ class CodeBlockWidget(_RoundedCardFrame):
 
         self._header = QFrame(self)
         self._header.setObjectName("WieldCodeBlockHeader")
-        self._header.setAutoFillBackground(True)
-        self._header.setFixedHeight(32)
+        self._header.setAutoFillBackground(False)
+        self._header.setFixedHeight(36)
         h_layout = QHBoxLayout(self._header)
-        h_layout.setContentsMargins(12, 0, 8, 0)
+        h_layout.setContentsMargins(14, 0, 8, 0)
         h_layout.setSpacing(6)
 
         self._lang_label = QLabel(f"{self._language} · 0 行", self._header)
-        self._lang_label.setFont(_make_ui_font(9, bold=True))
+        self._lang_label.setFont(_make_mono_font(9))
         h_layout.addWidget(self._lang_label)
         h_layout.addStretch(1)
 
@@ -687,13 +697,11 @@ class CodeBlockWidget(_RoundedCardFrame):
         self._wrap_btn.setObjectName("WieldCodeWrapBtn")
         self._wrap_btn.setAutoRaise(True)
         self._wrap_btn.setCheckable(True)
-        self._wrap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._wrap_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._wrap_btn.setFont(_make_ui_font(9))
         self._wrap_btn.setText("换行")
-        self._wrap_btn.setMinimumHeight(24)
         self._wrap_btn.setAccessibleName("切换代码自动换行")
         self._wrap_btn.setToolTip("切换长代码行自动换行")
+        apply_button_variant(self._wrap_btn, "ghost", size="sm")
         self._wrap_btn.toggled.connect(self.set_word_wrap)
         h_layout.addWidget(self._wrap_btn)
 
@@ -701,14 +709,12 @@ class CodeBlockWidget(_RoundedCardFrame):
         self._copy_btn.setObjectName("WieldCodeCopyBtn")
         self._copy_btn.setAutoRaise(True)
         self._copy_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self._copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._copy_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._copy_btn.setFont(_make_ui_font(9))
         self._copy_btn.setIconSize(QSize(13, 13))
         self._copy_btn.setText("复制")
-        self._copy_btn.setMinimumHeight(24)
         self._copy_btn.setAccessibleName("复制代码块")
         self._copy_btn.setToolTip("复制完整代码到剪贴板")
+        apply_button_variant(self._copy_btn, "ghost", size="sm")
         self._copy_btn.clicked.connect(self.copy_code)
         h_layout.addWidget(self._copy_btn)
         layout.addWidget(self._header)
@@ -722,7 +728,7 @@ class CodeBlockWidget(_RoundedCardFrame):
         self.editor.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.editor.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.editor.setFont(_make_mono_font(10))
-        self.editor.document().setDocumentMargin(10.0)
+        self.editor.document().setDocumentMargin(12.0)
         layout.addWidget(self.editor)
 
         self._copy_reset_timer = QTimer(self)
@@ -756,22 +762,30 @@ class CodeBlockWidget(_RoundedCardFrame):
     def apply_theme(self, theme: WieldTheme) -> None:
         self._theme = theme
         t = theme.tokens
-        card_bg = parse_theme_color(t.surface_elevated if theme.is_dark else t.surface_sidebar)
+        card_bg = parse_theme_color(t.surface_card if theme.is_dark else t.surface_sidebar)
         header_bg = parse_theme_color(t.surface_sidebar if theme.is_dark else t.surface_rail)
         border = parse_theme_color(t.border_hairline_solid)
         fg_primary = parse_theme_color(t.text_primary)
         fg_secondary = parse_theme_color(t.text_secondary)
 
-        self.set_card_colors(fill=card_bg, border=border)
-        self._header.setPalette(_make_block_palette(window_bg=header_bg, text_fg=fg_secondary))
+        self.set_card_colors(
+            fill=card_bg,
+            border=border,
+            header_fill=header_bg,
+            header_divider=border,
+        )
         self._lang_label.setPalette(_make_block_palette(text_fg=fg_secondary))
         self._wrap_btn.setPalette(_make_block_palette(text_fg=fg_secondary))
         self._copy_btn.setPalette(_make_block_palette(text_fg=fg_secondary))
 
-        editor_pal = _make_block_palette(window_bg=card_bg, base_bg=card_bg, text_fg=fg_primary)
+        editor_pal = _make_block_palette(
+            window_bg=QColor(Qt.GlobalColor.transparent),
+            base_bg=QColor(Qt.GlobalColor.transparent),
+            text_fg=fg_primary,
+        )
         self.editor.setPalette(editor_pal)
         self.editor.viewport().setPalette(editor_pal)
-        self.editor.viewport().setAutoFillBackground(True)
+        self.editor.viewport().setAutoFillBackground(False)
 
         self._refresh_copy_icon(copied=self._copy_reset_timer.isActive())
         if self._sealed and self._current_text:
@@ -893,10 +907,10 @@ class CodeBlockWidget(_RoundedCardFrame):
             doc = self.editor.document()
             if doc.blockCount() > 0:
                 effective_lines = max(effective_lines, int(round(doc.size().height())))
-        body_h = min(460, max(42, effective_lines * line_h + 26))
+        body_h = min(480, max(48, effective_lines * line_h + 40))
         if self.editor.height() != body_h:
             self.editor.setFixedHeight(body_h)
-        total_h = body_h + 34
+        total_h = body_h + 38
         if self.height() != total_h:
             self.setFixedHeight(total_h)
 
@@ -913,7 +927,7 @@ class MathBlockWidget(_RoundedCardFrame):
         clipboard_copier: ClipboardCopier | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(radius=8.0, parent=parent)
+        super().__init__(radius=10.0, parent=parent)
         self._theme = theme
         self.block_id = block_id
         self._compiler = compiler if compiler is not None else get_shared_math_compiler()
@@ -928,7 +942,7 @@ class MathBlockWidget(_RoundedCardFrame):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(14, 10, 10, 10)
+        layout.setContentsMargins(16, 12, 10, 12)
         layout.setSpacing(8)
 
         self._label = QLabel("", self)
@@ -940,17 +954,23 @@ class MathBlockWidget(_RoundedCardFrame):
         layout.addWidget(self._label, 1)
 
         self._copy_btn = QToolButton(self)
-        self._copy_btn.setAutoRaise(True)
+        self._copy_btn.setObjectName("WieldIconButton")
+        self._copy_btn.setAutoRaise(False)
         self._copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._copy_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._copy_btn.setIconSize(QSize(13, 13))
-        self._copy_btn.setFixedSize(26, 26)
+        self._copy_btn.setIconSize(QSize(14, 14))
+        self._copy_btn.setFixedSize(28, 28)
         self._copy_btn.setAccessibleName("复制公式 LaTeX 源码")
         self._copy_btn.setToolTip("复制 LaTeX 源码")
         self._copy_btn.clicked.connect(self._copy_tex)
         layout.addWidget(self._copy_btn, 0, Qt.AlignmentFlag.AlignTop)
 
-        self.setMinimumHeight(46)
+        self._copy_reset_timer = QTimer(self)
+        self._copy_reset_timer.setSingleShot(True)
+        self._copy_reset_timer.setInterval(1400)
+        self._copy_reset_timer.timeout.connect(self._reset_copy_icon)
+
+        self.setMinimumHeight(52)
         self.apply_theme(theme)
 
     @property
@@ -968,17 +988,32 @@ class MathBlockWidget(_RoundedCardFrame):
     def apply_theme(self, theme: WieldTheme) -> None:
         self._theme = theme
         t = theme.tokens
-        bg = parse_theme_color(t.surface_elevated if theme.is_dark else t.surface_sidebar)
-        border = parse_theme_color(t.border_hairline_solid)
+        bg = parse_theme_color(t.surface_card if theme.is_dark else t.surface_sidebar)
+        border = (
+            parse_theme_color(t.border_hairline_solid) if theme.high_contrast else QColor(Qt.GlobalColor.transparent)
+        )
         fg = parse_theme_color(t.text_primary)
         self.set_card_colors(fill=bg, border=border)
         self._label.setPalette(_make_block_palette(text_fg=fg))
-        self._copy_btn.setIcon(make_tinted_icon("copy", to_svg11_color(t.text_muted)))
+        self._refresh_copy_icon(copied=self._copy_reset_timer.isActive())
         if self._sealed and self._raw_tex:
             self._schedule_compile()
 
+    def _refresh_copy_icon(self, *, copied: bool) -> None:
+        t = self._theme.tokens
+        if copied:
+            self._copy_btn.setIcon(make_tinted_icon("check", to_svg11_color(t.status_ok)))
+        else:
+            self._copy_btn.setIcon(make_tinted_icon("copy", to_svg11_color(t.text_muted)))
+
     def _copy_tex(self) -> None:
         self._clipboard_copier(self._raw_tex)
+        self._refresh_copy_icon(copied=True)
+        self._copy_reset_timer.start()
+
+    def _reset_copy_icon(self) -> None:
+        if shiboken6.isValid(self):
+            self._refresh_copy_icon(copied=False)
 
     def update_preview(self, tex: str) -> None:
         if self._sealed:
@@ -1039,7 +1074,7 @@ class MathBlockWidget(_RoundedCardFrame):
             pix.setDevicePixelRatio(dpr)
             self._label.setText("")
             self._label.setPixmap(pix)
-            logical_h = max(44, math.ceil(pre_rendered.height() / dpr) + 22)
+            logical_h = max(52, math.ceil(pre_rendered.height() / dpr) + 28)
             self.setFixedHeight(logical_h)
             self.compiled_ok = True
             self.fallback_used = False
@@ -1049,23 +1084,23 @@ class MathBlockWidget(_RoundedCardFrame):
         self.fallback_used = True
         self._label.setPixmap(QPixmap())
         self._label.setText(f"[公式源码] {result.raw_tex}")
-        self.setFixedHeight(max(46, self._label.sizeHint().height() + 24))
+        self.setFixedHeight(max(52, self._label.sizeHint().height() + 28))
 
 
 def _build_prose_css(tokens: WieldColorTokens) -> str:
     return (
         "<style>"
         f"body {{ color: {tokens.text_primary}; margin: 0; padding: 0; }}"
-        "p, li { line-height: 1.62; margin: 3px 0; }"
-        "ul, ol { margin: 4px 0 4px 18px; }"
-        "h1 { font-size: 17px; font-weight: 600; margin: 8px 0 4px 0; }"
-        "h2 { font-size: 15px; font-weight: 600; margin: 7px 0 4px 0; }"
-        "h3, h4 { font-size: 14px; font-weight: 600; margin: 5px 0 3px 0; }"
+        "p, li { line-height: 1.68; margin: 4px 0; }"
+        "ul, ol { margin: 5px 0 5px 18px; }"
+        "h1 { font-size: 18px; font-weight: 600; margin: 10px 0 5px 0; }"
+        "h2 { font-size: 16px; font-weight: 600; margin: 9px 0 4px 0; }"
+        "h3, h4 { font-size: 14px; font-weight: 600; margin: 7px 0 3px 0; }"
         f"a {{ color: {tokens.accent_primary}; text-decoration: none; }}"
-        f"code {{ font-family: {MONO_FONT_FAMILY}; background-color: {tokens.surface_subtle}; "
-        f"color: {tokens.text_primary}; padding: 1px 4px; }}"
+        f"code {{ font-family: {MONO_FONT_FAMILY}; background-color: {tokens.surface_input}; "
+        f"color: {tokens.text_primary}; padding: 2px 5px; }}"
         f"blockquote {{ border-left: 3px solid {tokens.border_strong_solid}; "
-        f"color: {tokens.text_secondary}; margin: 4px 0; padding: 2px 10px; }}"
+        f"color: {tokens.text_secondary}; margin: 6px 0; padding: 3px 12px; }}"
         f"hr {{ border: none; border-top: 1px solid {tokens.border_hairline_solid}; }}"
         "</style>"
     )
@@ -1076,8 +1111,8 @@ def _build_table_css(tokens: WieldColorTokens) -> str:
         "<style>"
         f"body {{ color: {tokens.text_primary}; margin: 0; }}"
         "table { border-collapse: collapse; width: 100%; }"
-        f"th, td {{ border: 1px solid {tokens.border_hairline_solid}; padding: 6px 10px; text-align: left; }}"
-        f"th {{ background-color: {tokens.surface_sidebar}; font-weight: 600; }}"
+        f"th, td {{ border-bottom: 1px solid {tokens.border_hairline_solid}; padding: 8px 12px; text-align: left; }}"
+        f"th {{ background-color: {tokens.surface_sidebar}; color: {tokens.text_secondary}; font-weight: 600; }}"
         "</style>"
     )
 
@@ -1286,7 +1321,7 @@ class TableBlockWidget(_RoundedCardFrame):
         block_id: int = 0,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(radius=8.0, parent=parent)
+        super().__init__(radius=10.0, parent=parent)
         self._theme = theme
         self.block_id = block_id
         self._sealed = False
@@ -1317,7 +1352,7 @@ class TableBlockWidget(_RoundedCardFrame):
     def apply_theme(self, theme: WieldTheme) -> None:
         self._theme = theme
         t = theme.tokens
-        bg = parse_theme_color(t.surface_elevated if theme.is_dark else t.surface_canvas)
+        bg = parse_theme_color(t.surface_card if theme.is_dark else t.surface_canvas)
         border = parse_theme_color(t.border_hairline_solid)
         self.set_card_colors(fill=bg, border=border)
         pal = _make_block_palette(

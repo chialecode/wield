@@ -303,7 +303,7 @@ class GlossaryHubModule(QObject):
         else:
             self._main_panel.set_active_glossary_header(
                 "术语库与专有名词",
-                "粘贴 Bangumi 链接/ID 一键提取专有名词，或点击左侧「+ 新建术语集」开始整理。",
+                "粘贴 Bangumi 链接提取，或点击左侧新建术语集。",
                 has_glossary=False,
             )
             self._main_panel.set_entries(())

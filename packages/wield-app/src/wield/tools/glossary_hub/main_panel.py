@@ -57,7 +57,13 @@ from wield.tools.glossary_hub.controller import (
 from wield.ui_kit.icons import make_tinted_icon
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
-from wield.ui_kit.widgets import repolish_widget
+from wield.ui_kit.widgets import (
+    WieldCheckBox,
+    WieldComboBox,
+    make_action_button,
+    make_info_tip_button,
+    repolish_widget,
+)
 
 COL_ENABLED = 0
 COL_SOURCE = 1
@@ -149,13 +155,13 @@ class _WrappingFlowLayout(QLayout):
 def _compile_main_panel_qss(theme: WieldTheme) -> str:
     t = theme.tokens
     hc_border = f"1px solid {t.border_hairline}" if theme.high_contrast else "none"
-    input_rest_border = f"1px solid {t.border_strong}" if theme.high_contrast else "1px solid transparent"
+    card_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_hairline}"
     return f"""
 QWidget#GlossaryHubMainPanel {{
     background: transparent;
 }}
 QLabel#GlossaryPageTitle {{
-    font-size: 17px;
+    font-size: 18px;
     font-weight: 600;
     color: {t.text_primary};
     background: transparent;
@@ -177,9 +183,9 @@ QLabel#GlossaryPrivacyBannerText {{
     background: transparent;
 }}
 QFrame#GlossaryBangumiPanel {{
-    background-color: {t.surface_subtle};
-    border: {hc_border};
-    border-radius: 10px;
+    background-color: {t.surface_card if theme.is_dark else t.surface_sidebar};
+    border: {card_border};
+    border-radius: 12px;
 }}
 QLabel#GlossaryPanelHeading {{
     font-size: 13px;
@@ -187,109 +193,12 @@ QLabel#GlossaryPanelHeading {{
     color: {t.text_primary};
     background: transparent;
 }}
-QLineEdit#GlossaryBangumiInput,
-QLineEdit#GlossarySearchInput {{
-    background-color: {t.surface_elevated};
-    color: {t.text_primary};
-    border: {input_rest_border};
-    border-radius: 8px;
-    padding: 6px 10px;
-    font-size: 13px;
-}}
-QLineEdit#GlossaryBangumiInput:hover,
-QLineEdit#GlossarySearchInput:hover {{
-    background-color: {t.surface_hover};
-}}
-QLineEdit#GlossaryBangumiInput:focus,
-QLineEdit#GlossarySearchInput:focus {{
-    background-color: {t.surface_elevated};
-    border: 2px solid {t.accent_primary};
-    padding: 5px 9px;
-}}
-QCheckBox#GlossaryOptionCheck {{
-    font-size: 12px;
-    color: {t.text_secondary};
-    spacing: 5px;
-    background: transparent;
-    padding: 2px 4px;
-    border-radius: 6px;
-}}
-QCheckBox#GlossaryOptionCheck:hover {{
-    color: {t.text_primary};
-}}
-QCheckBox#GlossaryOptionCheck:focus {{
-    border: 2px solid {t.accent_primary};
-    outline: none;
-}}
-QPushButton#GlossaryPrimaryBtn {{
-    background-color: {t.accent_primary};
-    color: {t.accent_text};
-    border: none;
-    border-radius: 8px;
-    padding: 6px 14px;
-    font-size: 12px;
-    font-weight: 600;
-}}
-QPushButton#GlossaryPrimaryBtn:hover {{
-    background-color: {t.accent_hover};
-}}
-QPushButton#GlossaryPrimaryBtn:pressed {{
-    background-color: {t.accent_pressed};
-}}
-QPushButton#GlossaryPrimaryBtn:disabled {{
-    background-color: {t.surface_selected};
-    color: {t.text_muted};
-}}
-QPushButton#GlossaryTonalBtn {{
-    background-color: {t.surface_subtle};
-    color: {t.text_primary};
-    border: {hc_border};
-    border-radius: 8px;
-    padding: 5px 10px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QPushButton#GlossaryTonalBtn:hover {{
-    background-color: {t.surface_hover};
-}}
-QPushButton#GlossaryTonalBtn:disabled {{
-    color: {t.text_muted};
-}}
-QPushButton#GlossaryGhostBtn {{
-    background: transparent;
-    color: {t.text_secondary};
-    border: none;
-    border-radius: 7px;
-    padding: 5px 9px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QPushButton#GlossaryGhostBtn:hover {{
-    background-color: {t.surface_hover};
-    color: {t.text_primary};
-}}
-QPushButton#GlossaryGhostBtn:disabled {{
-    color: {t.text_muted};
-}}
-QPushButton#GlossaryDangerGhostBtn {{
-    background: transparent;
-    color: {t.text_secondary};
-    border: none;
-    border-radius: 6px;
-    padding: 4px 8px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QPushButton#GlossaryDangerGhostBtn:hover {{
-    background-color: {t.status_err_hover_bg};
-    color: {t.status_err};
-}}
 QPushButton#GlossaryCategoryPill {{
     background: transparent;
     color: {t.text_secondary};
     border: none;
-    border-radius: 7px;
-    padding: 5px 10px;
+    border-radius: 8px;
+    padding: 5px 12px;
     font-size: 12px;
     font-weight: 500;
 }}
@@ -298,14 +207,10 @@ QPushButton#GlossaryCategoryPill:hover {{
     color: {t.text_primary};
 }}
 QPushButton#GlossaryCategoryPill:checked {{
-    background-color: {t.surface_selected};
+    background-color: {t.accent_soft};
     color: {t.text_primary};
     font-weight: 600;
 }}
-QPushButton#GlossaryPrimaryBtn:focus,
-QPushButton#GlossaryTonalBtn:focus,
-QPushButton#GlossaryGhostBtn:focus,
-QPushButton#GlossaryDangerGhostBtn:focus,
 QPushButton#GlossaryCategoryPill:focus,
 QComboBox#GlossaryCellCategoryCombo:focus,
 QTableWidget#GlossaryEntriesTable:focus,
@@ -334,9 +239,9 @@ QLabel#GlossaryImportStatus[tone="ok"] {{
     color: {t.status_ok};
 }}
 QFrame#GlossarySearchResultsBox {{
-    background-color: {t.surface_elevated};
-    border: 1px solid {t.border_hairline};
-    border-radius: 8px;
+    background-color: {t.surface_card};
+    border: {card_border};
+    border-radius: 10px;
 }}
 QListWidget#GlossarySearchResultsList {{
     background: transparent;
@@ -346,52 +251,59 @@ QListWidget#GlossarySearchResultsList {{
 QListWidget#GlossarySearchResultsList::item {{
     background: transparent;
     color: {t.text_primary};
-    border-radius: 6px;
-    padding: 6px 8px;
+    border-radius: 7px;
+    padding: 6px 9px;
 }}
 QListWidget#GlossarySearchResultsList::item:hover {{
     background-color: {t.surface_hover};
 }}
 QListWidget#GlossarySearchResultsList::item:selected {{
-    background-color: {t.surface_selected};
+    background-color: {t.accent_soft};
+    color: {t.text_primary};
 }}
 QTableWidget#GlossaryEntriesTable {{
-    background-color: {t.surface_canvas};
+    background-color: {t.surface_card};
     alternate-background-color: {t.surface_subtle};
     color: {t.text_primary};
-    border: 1px solid {t.border_hairline};
-    border-radius: 8px;
-    gridline-color: {t.border_hairline};
-    selection-background-color: {t.surface_selected};
+    border: {card_border};
+    border-radius: 12px;
+    gridline-color: transparent;
+    selection-background-color: {t.accent_soft};
     selection-color: {t.text_primary};
     font-size: 13px;
 }}
+QTableWidget#GlossaryEntriesTable::item {{
+    border-bottom: 1px solid {t.border_hairline};
+    padding: 4px 6px;
+}}
 QTableWidget#GlossaryEntriesTable QHeaderView::section {{
-    background-color: {t.surface_subtle};
+    background-color: {t.surface_sidebar};
     color: {t.text_secondary};
     border: none;
-    border-bottom: 1px solid {t.border_hairline};
-    padding: 6px 8px;
+    border-bottom: 1px solid {t.border_hairline_solid};
+    padding: 8px 8px;
     font-size: 12px;
     font-weight: 600;
 }}
 QComboBox#GlossaryCellCategoryCombo {{
     background: transparent;
     color: {t.text_primary};
-    border: none;
-    border-radius: 6px;
-    padding: 2px 6px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    padding: 2px 20px 2px 6px;
+    min-height: 24px;
     font-size: 12px;
 }}
 QComboBox#GlossaryCellCategoryCombo:hover {{
     background-color: {t.surface_hover};
+    border-color: transparent;
 }}
 QLabel#GlossaryTableEmptyHint {{
     font-family: {MONO_FONT_FAMILY};
     font-size: 12px;
     color: {t.text_muted};
     background: transparent;
-    padding: 12px;
+    padding: 14px;
 }}
 """
 
@@ -430,24 +342,35 @@ class GlossaryHubMainPanel(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(12)
 
         # ---- Page Header ----
         header_col = QVBoxLayout()
         header_col.setContentsMargins(0, 0, 0, 0)
-        header_col.setSpacing(2)
+        header_col.setSpacing(3)
+
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(6)
 
         self._title_label = QLabel("术语库与专有名词", self)
         self._title_label.setObjectName("GlossaryPageTitle")
         self._title_label.setWordWrap(True)
         self._title_label.setMinimumWidth(0)
-        header_col.addWidget(self._title_label)
+        title_row.addWidget(self._title_label)
 
-        self._subtitle_label = QLabel(
+        title_tip = make_info_tip_button(
             "从 Bangumi 官方 API v0 一键提取作品、角色、声优与爱称，本地离线编辑并复用于 LLM 字幕润色与 ASR 热词。",
-            self,
+            theme=self._theme,
+            accessible_name="术语库功能说明",
+            parent=self,
         )
+        title_row.addWidget(title_tip)
+        title_row.addStretch(1)
+        header_col.addLayout(title_row)
+
+        self._subtitle_label = QLabel("支持 Bangumi 链接一键提取与本地离线精校。", self)
         self._subtitle_label.setObjectName("GlossaryPageSubtitle")
         self._subtitle_label.setWordWrap(True)
         self._subtitle_label.setMinimumWidth(0)
@@ -475,43 +398,52 @@ class GlossaryHubMainPanel(QWidget):
         self._privacy_banner.setVisible(False)
         root.addWidget(self._privacy_banner)
 
-        # ---- Compact Bangumi Import Bar ----
+        # ---- Floating Bangumi Import Card ----
         bangumi_box = QFrame(self)
         bangumi_box.setObjectName("GlossaryBangumiPanel")
         bangumi_layout = QVBoxLayout(bangumi_box)
-        bangumi_layout.setContentsMargins(12, 10, 12, 10)
-        bangumi_layout.setSpacing(8)
+        bangumi_layout.setContentsMargins(14, 12, 14, 12)
+        bangumi_layout.setSpacing(10)
 
         input_row = QHBoxLayout()
         input_row.setContentsMargins(0, 0, 0, 0)
-        input_row.setSpacing(6)
+        input_row.setSpacing(8)
 
         self._bangumi_input = QLineEdit(bangumi_box)
         self._bangumi_input.setObjectName("GlossaryBangumiInput")
+        self._bangumi_input.setProperty("wieldControl", True)
         self._bangumi_input.setMinimumSize(0, 34)
-        self._bangumi_input.setPlaceholderText(
-            "粘贴 Bangumi 链接 / 条目 ID（如 bgm.tv/subject/428735）或输入关键词搜索..."
-        )
+        self._bangumi_input.setPlaceholderText("粘贴 Bangumi 链接 / ID 或输入关键词搜索...")
         self._bangumi_input.setAccessibleName("Bangumi 条目链接、ID 或关键词输入框")
         self._bangumi_input.returnPressed.connect(self._on_bangumi_submit)
         input_row.addWidget(self._bangumi_input, 1)
 
-        self._import_btn = QPushButton("导入 / 搜索", bangumi_box)
-        self._import_btn.setObjectName("GlossaryPrimaryBtn")
-        self._import_btn.setMinimumSize(84, 34)
-        self._import_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._import_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._import_btn.setAccessibleName("从 Bangumi 导入或搜索条目")
-        self._import_btn.setToolTip("输入链接/ID 直接提取专有名词，输入关键词搜索 Bangumi 条目")
+        self._import_btn = make_action_button(
+            "导入 / 搜索",
+            variant="primary",
+            size="md",
+            icon_name="search",
+            icon_size=14,
+            theme=self._theme,
+            tooltip="输入链接/ID 直接提取专有名词，输入关键词搜索 Bangumi 条目",
+            accessible_name="从 Bangumi 导入或搜索条目",
+            object_name="GlossaryPrimaryBtn",
+            parent=bangumi_box,
+        )
+        self._import_btn.setMinimumSize(94, 34)
         self._import_btn.clicked.connect(self._on_bangumi_submit)
         input_row.addWidget(self._import_btn, 0)
 
-        self._cancel_btn = QPushButton("取消", bangumi_box)
-        self._cancel_btn.setObjectName("GlossaryDangerGhostBtn")
+        self._cancel_btn = make_action_button(
+            "取消",
+            variant="danger-ghost",
+            size="md",
+            theme=self._theme,
+            accessible_name="取消当前 Bangumi 提取或搜索",
+            object_name="GlossaryDangerGhostBtn",
+            parent=bangumi_box,
+        )
         self._cancel_btn.setMinimumSize(52, 34)
-        self._cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._cancel_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._cancel_btn.setAccessibleName("取消当前 Bangumi 提取或搜索")
         self._cancel_btn.setVisible(False)
         self._cancel_btn.clicked.connect(self.bangumi_cancel_requested.emit)
         input_row.addWidget(self._cancel_btn, 0)
@@ -520,8 +452,8 @@ class GlossaryHubMainPanel(QWidget):
 
         # Wrapping row for extraction layer checkboxes & multi-subject merge toggle
         opts_wrap = QWidget(bangumi_box)
-        opts_flow = _WrappingFlowLayout(opts_wrap, h_spacing=8, v_spacing=4)
-        opts_flow.setContentsMargins(0, 0, 0, 0)
+        opts_flow = _WrappingFlowLayout(opts_wrap, h_spacing=12, v_spacing=6)
+        opts_flow.setContentsMargins(2, 0, 2, 0)
 
         self._chk_work = self._make_option_checkbox("作品", checked=True, parent=opts_wrap)
         self._chk_characters = self._make_option_checkbox("角色", checked=True, parent=opts_wrap)
@@ -530,8 +462,17 @@ class GlossaryHubMainPanel(QWidget):
         self._chk_merge = self._make_option_checkbox("合并到当前术语集", checked=False, parent=opts_wrap)
         self._chk_merge.setToolTip("勾选后将新提取的条目智能去重合并到左侧当前选中的术语集（保留手动编辑）")
 
+        bangumi_tip = make_info_tip_button(
+            "支持粘贴 bgm.tv/subject/<ID> 链接、纯数字条目 ID 或中文/日文关键词；"
+            "勾选「合并到当前术语集」可跨多季作品自动去重并保留手动译名。",
+            theme=self._theme,
+            accessible_name="Bangumi 提取规则说明",
+            parent=opts_wrap,
+        )
+
         for chk in (self._chk_work, self._chk_characters, self._chk_seiyuu, self._chk_staff, self._chk_merge):
             opts_flow.addWidget(chk)
+        opts_flow.addWidget(bangumi_tip)
         bangumi_layout.addWidget(opts_wrap)
 
         # Slim progress bar + status readout
@@ -554,32 +495,42 @@ class GlossaryHubMainPanel(QWidget):
         self._search_results_box = QFrame(bangumi_box)
         self._search_results_box.setObjectName("GlossarySearchResultsBox")
         sr_layout = QVBoxLayout(self._search_results_box)
-        sr_layout.setContentsMargins(8, 6, 8, 8)
+        sr_layout.setContentsMargins(10, 8, 10, 8)
         sr_layout.setSpacing(6)
 
         sr_header = QHBoxLayout()
         sr_header.setContentsMargins(2, 0, 2, 0)
         sr_header.setSpacing(6)
-        self._search_results_title = QLabel("搜索结果（点击选中并提取）", self._search_results_box)
+        self._search_results_title = QLabel("搜索结果（双击或点击提取）", self._search_results_box)
         self._search_results_title.setObjectName("GlossaryPanelHeading")
         self._search_results_title.setMinimumWidth(0)
         sr_header.addWidget(self._search_results_title, 1)
 
-        self._extract_selected_btn = QPushButton("提取所选条目", self._search_results_box)
-        self._extract_selected_btn.setObjectName("GlossaryTonalBtn")
-        self._extract_selected_btn.setMinimumHeight(32)
-        self._extract_selected_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._extract_selected_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._extract_selected_btn.setAccessibleName("提取当前选中的 Bangumi 搜索条目")
+        self._extract_selected_btn = make_action_button(
+            "提取所选条目",
+            variant="tonal",
+            size="sm",
+            icon_name="download",
+            icon_size=13,
+            theme=self._theme,
+            accessible_name="提取当前选中的 Bangumi 搜索条目",
+            object_name="GlossaryTonalBtn",
+            parent=self._search_results_box,
+        )
+        self._extract_selected_btn.setMinimumHeight(30)
         self._extract_selected_btn.clicked.connect(self._on_extract_selected_result)
         sr_header.addWidget(self._extract_selected_btn)
 
-        self._dismiss_results_btn = QPushButton("收起", self._search_results_box)
-        self._dismiss_results_btn.setObjectName("GlossaryGhostBtn")
-        self._dismiss_results_btn.setMinimumHeight(32)
-        self._dismiss_results_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._dismiss_results_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._dismiss_results_btn.setAccessibleName("收起 Bangumi 搜索结果")
+        self._dismiss_results_btn = make_action_button(
+            "收起",
+            variant="ghost",
+            size="sm",
+            theme=self._theme,
+            accessible_name="收起 Bangumi 搜索结果",
+            object_name="GlossaryGhostBtn",
+            parent=self._search_results_box,
+        )
+        self._dismiss_results_btn.setMinimumHeight(30)
         self._dismiss_results_btn.clicked.connect(lambda: self._search_results_box.setVisible(False))
         sr_header.addWidget(self._dismiss_results_btn)
         sr_layout.addLayout(sr_header)
@@ -614,7 +565,7 @@ class GlossaryHubMainPanel(QWidget):
             pill = QPushButton(label, pills_wrap)
             pill.setObjectName("GlossaryCategoryPill")
             pill.setCheckable(True)
-            pill.setMinimumSize(44, 32)
+            pill.setMinimumSize(44, 30)
             pill.setCursor(Qt.CursorShape.PointingHandCursor)
             pill.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             pill.setAccessibleName(f"按类别筛选：{label}")
@@ -634,36 +585,52 @@ class GlossaryHubMainPanel(QWidget):
 
         self._search_input = QLineEdit(self)
         self._search_input.setObjectName("GlossarySearchInput")
+        self._search_input.setProperty("wieldControl", True)
         self._search_input.setMinimumSize(0, 32)
-        self._search_input.setPlaceholderText("筛选词条：原文、读音、译名、别名或备注...")
+        self._search_input.setPlaceholderText("筛选词条：原文、读音、译名或备注...")
         self._search_input.setAccessibleName("词条关键词筛选框")
         self._search_input.textChanged.connect(self.search_filter_changed.emit)
         toolbar.addWidget(self._search_input, 1)
 
-        self._add_entry_btn = QPushButton("+ 添加词条", self)
-        self._add_entry_btn.setObjectName("GlossaryTonalBtn")
-        self._add_entry_btn.setMinimumSize(76, 32)
-        self._add_entry_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._add_entry_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._add_entry_btn.setAccessibleName("手动添加新词条")
+        self._add_entry_btn = make_action_button(
+            "添加词条",
+            variant="tonal",
+            size="sm",
+            icon_name="plus",
+            icon_size=13,
+            theme=self._theme,
+            tooltip="向当前术语集手动添加一条新词条",
+            accessible_name="手动添加新词条",
+            object_name="GlossaryTonalBtn",
+            parent=self,
+        )
+        self._add_entry_btn.setMinimumSize(82, 32)
         self._add_entry_btn.clicked.connect(self.add_entry_requested.emit)
         toolbar.addWidget(self._add_entry_btn, 0)
 
-        self._select_all_btn = QPushButton("全选", self)
-        self._select_all_btn.setObjectName("GlossaryGhostBtn")
+        self._select_all_btn = make_action_button(
+            "全选",
+            variant="ghost",
+            size="sm",
+            theme=self._theme,
+            accessible_name="启用全部筛选词条",
+            object_name="GlossaryGhostBtn",
+            parent=self,
+        )
         self._select_all_btn.setMinimumSize(44, 32)
-        self._select_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._select_all_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._select_all_btn.setAccessibleName("启用全部筛选词条")
         self._select_all_btn.clicked.connect(lambda: self.select_all_requested.emit(True))
         toolbar.addWidget(self._select_all_btn, 0)
 
-        self._deselect_all_btn = QPushButton("全不选", self)
-        self._deselect_all_btn.setObjectName("GlossaryGhostBtn")
+        self._deselect_all_btn = make_action_button(
+            "全不选",
+            variant="ghost",
+            size="sm",
+            theme=self._theme,
+            accessible_name="停用全部筛选词条",
+            object_name="GlossaryGhostBtn",
+            parent=self,
+        )
         self._deselect_all_btn.setMinimumSize(52, 32)
-        self._deselect_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._deselect_all_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._deselect_all_btn.setAccessibleName("停用全部筛选词条")
         self._deselect_all_btn.clicked.connect(lambda: self.select_all_requested.emit(False))
         toolbar.addWidget(self._deselect_all_btn, 0)
 
@@ -673,11 +640,12 @@ class GlossaryHubMainPanel(QWidget):
         self._table = QTableWidget(0, 7, self)
         self._table.setObjectName("GlossaryEntriesTable")
         self._table.setHorizontalHeaderLabels(["启用", "原文", "读音与别名", "目标译名", "类别", "备注", "操作"])
+        self._table.setShowGrid(False)
         self._table.setAlternatingRowColors(True)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._table.verticalHeader().setVisible(False)
-        self._table.verticalHeader().setDefaultSectionSize(36)
+        self._table.verticalHeader().setDefaultSectionSize(40)
         self._table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self._table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self._table.setAccessibleName("术语词条编辑表")
@@ -686,23 +654,23 @@ class GlossaryHubMainPanel(QWidget):
         header.setStretchLastSection(False)
         header.setMinimumSectionSize(38)
         header.setSectionResizeMode(COL_ENABLED, QHeaderView.ResizeMode.Fixed)
-        self._table.setColumnWidth(COL_ENABLED, 44)
+        self._table.setColumnWidth(COL_ENABLED, 42)
         header.setSectionResizeMode(COL_SOURCE, QHeaderView.ResizeMode.Interactive)
-        self._table.setColumnWidth(COL_SOURCE, 130)
+        self._table.setColumnWidth(COL_SOURCE, 108)
         header.setSectionResizeMode(COL_READING_ALIASES, QHeaderView.ResizeMode.Interactive)
-        self._table.setColumnWidth(COL_READING_ALIASES, 140)
+        self._table.setColumnWidth(COL_READING_ALIASES, 128)
         header.setSectionResizeMode(COL_TARGET, QHeaderView.ResizeMode.Interactive)
-        self._table.setColumnWidth(COL_TARGET, 110)
+        self._table.setColumnWidth(COL_TARGET, 96)
         header.setSectionResizeMode(COL_CATEGORY, QHeaderView.ResizeMode.Fixed)
-        self._table.setColumnWidth(COL_CATEGORY, 88)
+        self._table.setColumnWidth(COL_CATEGORY, 110)
         header.setSectionResizeMode(COL_NOTES, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(COL_ACTION, QHeaderView.ResizeMode.Fixed)
-        self._table.setColumnWidth(COL_ACTION, 52)
+        self._table.setColumnWidth(COL_ACTION, 46)
 
         self._table.itemChanged.connect(self._on_table_item_changed)
         root.addWidget(self._table, 1)
 
-        self._table_empty_lbl = QLabel("当前术语集暂无词条。可粘贴 Bangumi 链接一键提取，或点击「+ 添加词条」。", self)
+        self._table_empty_lbl = QLabel("当前术语集暂无词条，可粘贴 Bangumi 链接提取或点击「添加词条」。", self)
         self._table_empty_lbl.setObjectName("GlossaryTableEmptyHint")
         self._table_empty_lbl.setWordWrap(True)
         self._table_empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -710,12 +678,10 @@ class GlossaryHubMainPanel(QWidget):
         root.addWidget(self._table_empty_lbl)
 
     def _make_option_checkbox(self, label: str, *, checked: bool, parent: QWidget) -> QCheckBox:
-        chk = QCheckBox(label, parent)
+        chk = WieldCheckBox(label, theme=self._theme, parent=parent)
         chk.setObjectName("GlossaryOptionCheck")
         chk.setChecked(checked)
-        chk.setMinimumHeight(28)
-        chk.setCursor(Qt.CursorShape.PointingHandCursor)
-        chk.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        chk.setMinimumHeight(26)
         chk.setAccessibleName(f"提取选项：{label}")
         return chk
 
@@ -946,9 +912,8 @@ class GlossaryHubMainPanel(QWidget):
                 self._table.setItem(row_idx, COL_TARGET, tgt_item)
 
                 # Col 4: Category dropdown
-                cat_combo = QComboBox()
+                cat_combo = WieldComboBox(theme=self._theme)
                 cat_combo.setObjectName("GlossaryCellCategoryCombo")
-                cat_combo.setFocusPolicy(Qt.FocusPolicy.TabFocus)
                 cat_combo.setAccessibleName(f"{entry.source_term} 的词条类别")
                 for cat in GLOSSARY_CATEGORY_ORDER:
                     cat_combo.addItem(GLOSSARY_CATEGORY_LABELS_ZH[cat], cat.value)
@@ -963,14 +928,19 @@ class GlossaryHubMainPanel(QWidget):
                 notes_item.setData(Qt.ItemDataRole.UserRole, entry.entry_id)
                 self._table.setItem(row_idx, COL_NOTES, notes_item)
 
-                # Col 6: Delete button
-                del_btn = QPushButton("删")
-                del_btn.setObjectName("GlossaryDangerGhostBtn")
-                del_btn.setMinimumSize(32, 32)
-                del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                del_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-                del_btn.setAccessibleName(f"删除词条 {entry.source_term}")
-                del_btn.setToolTip(f"删除词条「{entry.source_term}」")
+                # Col 6: Delete icon button
+                del_btn = make_action_button(
+                    "",
+                    variant="danger-ghost",
+                    size="sm",
+                    icon_name="trash",
+                    icon_size=14,
+                    theme=self._theme,
+                    tooltip=f"删除词条「{entry.source_term}」",
+                    accessible_name=f"删除词条 {entry.source_term}",
+                    object_name="GlossaryDangerGhostBtn",
+                )
+                del_btn.setFixedSize(32, 32)
                 del_btn.clicked.connect(self._make_delete_handler(entry.entry_id))
                 self._table.setCellWidget(row_idx, COL_ACTION, del_btn)
         finally:

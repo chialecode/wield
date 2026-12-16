@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFrame,
@@ -29,11 +29,13 @@ from wield.sdk.glossary_types import GlossarySet
 from wield.tools.glossary_hub.controller import GlossaryHubSummary
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
+from wield.ui_kit.widgets import make_action_button
 
 
 def _compile_left_sidebar_qss(theme: WieldTheme) -> str:
     t = theme.tokens
     hc_border = f"1px solid {t.border_hairline}" if theme.high_contrast else "none"
+    card_border = f"1px solid {t.border_strong}" if theme.high_contrast else f"1px solid {t.border_hairline}"
     return f"""
 QWidget#GlossaryHubLeftSidebar {{
     background: transparent;
@@ -49,90 +51,40 @@ QLabel#GlossarySidebarGroupLabel {{
     font-weight: 600;
     color: {t.text_muted};
     background: transparent;
-    padding: 2px 4px;
-}}
-QPushButton#GlossaryNewSetBtn {{
-    background-color: {t.surface_subtle};
-    color: {t.text_primary};
-    border: {hc_border};
-    border-radius: 8px;
-    padding: 6px 12px;
-    font-size: 13px;
-    font-weight: 600;
-}}
-QPushButton#GlossaryNewSetBtn:hover {{
-    background-color: {t.surface_hover};
-}}
-QPushButton#GlossaryNewSetBtn:pressed {{
-    background-color: {t.surface_selected};
-}}
-QPushButton#GlossarySidebarGhostBtn {{
-    background: transparent;
-    color: {t.text_secondary};
-    border: none;
-    border-radius: 7px;
-    padding: 5px 10px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QPushButton#GlossarySidebarGhostBtn:hover {{
-    background-color: {t.surface_hover};
-    color: {t.text_primary};
-}}
-QPushButton#GlossarySidebarGhostBtn:disabled {{
-    color: {t.text_muted};
-}}
-QPushButton#GlossarySidebarDangerBtn {{
-    background: transparent;
-    color: {t.text_secondary};
-    border: none;
-    border-radius: 7px;
-    padding: 5px 10px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-QPushButton#GlossarySidebarDangerBtn:hover {{
-    background-color: {t.status_err_hover_bg};
-    color: {t.status_err};
-}}
-QPushButton#GlossarySidebarDangerBtn:disabled {{
-    color: {t.text_muted};
-}}
-QPushButton#GlossaryNewSetBtn:focus,
-QPushButton#GlossarySidebarGhostBtn:focus,
-QPushButton#GlossarySidebarDangerBtn:focus,
-QListWidget#GlossarySetList:focus {{
-    border: 2px solid {t.accent_primary};
-    outline: none;
+    padding: 4px 4px 2px 4px;
 }}
 QListWidget#GlossarySetList {{
     background: transparent;
     border: {hc_border};
-    border-radius: 8px;
+    border-radius: 10px;
     outline: none;
     padding: 2px 0px;
+}}
+QListWidget#GlossarySetList:focus {{
+    border: 2px solid {t.accent_primary};
+    outline: none;
 }}
 QListWidget#GlossarySetList::item {{
     background: transparent;
     color: {t.text_secondary};
     border: none;
-    border-radius: 8px;
-    padding: 8px 10px;
-    margin: 1px 0px;
+    border-radius: 9px;
+    padding: 8px 11px;
+    margin: 2px 0px;
 }}
 QListWidget#GlossarySetList::item:hover {{
     background-color: {t.surface_hover};
     color: {t.text_primary};
 }}
 QListWidget#GlossarySetList::item:selected {{
-    background-color: {t.surface_selected};
+    background-color: {t.accent_soft};
     color: {t.text_primary};
     font-weight: 600;
 }}
-QFrame#GlossarySidebarDivider {{
-    background-color: {t.border_hairline};
-    min-height: 1px;
-    max-height: 1px;
+QFrame#GlossaryStatsCard {{
+    background-color: {t.surface_card};
+    border: {card_border};
+    border-radius: 10px;
 }}
 QLabel#GlossaryStatLabel {{
     font-size: 12px;
@@ -179,24 +131,30 @@ class GlossaryHubLeftSidebar(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 14, 12, 12)
+        root.setContentsMargins(14, 14, 14, 12)
         root.setSpacing(10)
 
         header_row = QHBoxLayout()
-        header_row.setContentsMargins(4, 0, 4, 0)
+        header_row.setContentsMargins(2, 0, 2, 0)
         header_row.setSpacing(6)
         title = QLabel("术语库", self)
         title.setObjectName("GlossarySidebarTitle")
         header_row.addWidget(title, 1)
         root.addLayout(header_row)
 
-        self._new_btn = QPushButton("+ 新建术语集", self)
-        self._new_btn.setObjectName("GlossaryNewSetBtn")
-        self._new_btn.setMinimumHeight(34)
-        self._new_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._new_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._new_btn.setAccessibleName("新建术语集")
-        self._new_btn.setToolTip("新建一个空白术语集，可手动录入词条或合并多个 Bangumi 条目")
+        self._new_btn = make_action_button(
+            "新建术语集",
+            variant="primary",
+            size="md",
+            icon_name="plus",
+            icon_size=15,
+            theme=self._theme,
+            tooltip="新建一个空白术语集，可手动录入词条或合并多个 Bangumi 条目",
+            accessible_name="新建术语集",
+            object_name="GlossaryNewSetBtn",
+            parent=self,
+        )
+        self._new_btn.setMinimumHeight(36)
         self._new_btn.clicked.connect(self.create_glossary_requested.emit)
         root.addWidget(self._new_btn)
 
@@ -215,48 +173,57 @@ class GlossaryHubLeftSidebar(QWidget):
         self._list_widget.currentItemChanged.connect(self._on_current_item_changed)
         root.addWidget(self._list_widget, 1)
 
-        self._empty_hint = QLabel("暂无术语集。\n可点击上方「+ 新建术语集」或在右侧粘贴 Bangumi 链接一键提取。", self)
+        self._empty_hint = QLabel("暂无术语集，点击「新建术语集」或在右侧粘贴 Bangumi 链接提取。", self)
         self._empty_hint.setObjectName("GlossarySidebarEmptyHint")
         self._empty_hint.setWordWrap(True)
         self._empty_hint.setVisible(False)
         root.addWidget(self._empty_hint)
 
         action_row = QHBoxLayout()
-        action_row.setContentsMargins(0, 0, 0, 0)
-        action_row.setSpacing(6)
+        action_row.setContentsMargins(0, 2, 0, 0)
+        action_row.setSpacing(4)
 
-        self._rename_btn = QPushButton("重命名", self)
-        self._rename_btn.setObjectName("GlossarySidebarGhostBtn")
+        self._rename_btn = make_action_button(
+            "重命名",
+            variant="ghost",
+            size="sm",
+            icon_name="edit",
+            icon_size=13,
+            theme=self._theme,
+            tooltip="修改当前选中术语集的名称",
+            accessible_name="重命名当前术语集",
+            object_name="GlossarySidebarGhostBtn",
+            parent=self,
+        )
         self._rename_btn.setMinimumSize(56, 32)
-        self._rename_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._rename_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._rename_btn.setAccessibleName("重命名当前术语集")
-        self._rename_btn.setToolTip("修改当前选中术语集的名称")
         self._rename_btn.setEnabled(False)
         self._rename_btn.clicked.connect(self._on_rename_clicked)
         action_row.addWidget(self._rename_btn, 1)
 
-        self._delete_btn = QPushButton("删除", self)
-        self._delete_btn.setObjectName("GlossarySidebarDangerBtn")
+        self._delete_btn = make_action_button(
+            "删除",
+            variant="danger-ghost",
+            size="sm",
+            icon_name="trash",
+            icon_size=13,
+            theme=self._theme,
+            tooltip="永久删除当前术语集及其包含的所有词条与绑定关系",
+            accessible_name="删除当前术语集",
+            object_name="GlossarySidebarDangerBtn",
+            parent=self,
+        )
         self._delete_btn.setMinimumSize(56, 32)
-        self._delete_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._delete_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._delete_btn.setAccessibleName("删除当前术语集")
-        self._delete_btn.setToolTip("永久删除当前术语集及其包含的所有词条与绑定关系")
         self._delete_btn.setEnabled(False)
         self._delete_btn.clicked.connect(self._on_delete_clicked)
         action_row.addWidget(self._delete_btn, 1)
 
         root.addLayout(action_row)
 
-        divider = QFrame(self)
-        divider.setObjectName("GlossarySidebarDivider")
-        root.addWidget(divider)
-
-        stats_box = QWidget(self)
+        stats_box = QFrame(self)
+        stats_box.setObjectName("GlossaryStatsCard")
         stats_layout = QVBoxLayout(stats_box)
-        stats_layout.setContentsMargins(4, 2, 4, 2)
-        stats_layout.setSpacing(4)
+        stats_layout.setContentsMargins(12, 9, 12, 9)
+        stats_layout.setSpacing(5)
 
         sets_row = QHBoxLayout()
         sets_row.setContentsMargins(0, 0, 0, 0)
@@ -322,7 +289,6 @@ class GlossaryHubLeftSidebar(QWidget):
                 label = f"{gset.name}\n{gset.enabled_entry_count}/{gset.entry_count} 启用 · {provider_tag}"
                 item = QListWidgetItem(label)
                 item.setData(Qt.ItemDataRole.UserRole, gset.glossary_id)
-                item.setSizeHint(QSize(0, 48))
                 tip_lines = [gset.name, f"启用词条：{gset.enabled_entry_count} / {gset.entry_count}"]
                 if gset.source_refs:
                     tip_lines.append("来源：" + ", ".join(gset.source_refs))
