@@ -173,6 +173,7 @@ class GlossaryHubController:
         config_manager: ConfigManager | None = None,
         config: WieldConfig | None = None,
         bangumi_client: BangumiApiClient | None = None,
+        access_token_getter: Callable[[], str] | None = None,
         clipboard_copier: Callable[[str], None] | None = None,
     ) -> None:
         self._store = glossary_store
@@ -189,6 +190,7 @@ class GlossaryHubController:
         self._privacy_lock: bool = bool(self._config.privacy_lock)
         self._network_config: NetworkConfig = self._config.network.model_copy(deep=True)
         self._clipboard_copier = clipboard_copier
+        self._access_token_getter = access_token_getter
 
         self._bangumi_client: BangumiApiClient = (
             bangumi_client
@@ -196,6 +198,7 @@ class GlossaryHubController:
             else BangumiApiClient(
                 privacy_lock_getter=lambda: self.privacy_lock,
                 network_config_getter=self._get_network_config,
+                access_token_getter=access_token_getter,
             )
         )
 

@@ -2,7 +2,7 @@
 
 Wield 的本地 AI 推理与显存仲裁控制面（`wield-gateway`）是一个 **零 CUDA 加载** 的轻量化 FastAPI/Uvicorn 本地服务：它本身不导入 PyTorch、ONNX Runtime 或任何 GPU 驱动库，仅负责任务编排、SSE 事件广播、硬件遥测与通过独立子进程（Windows Per-Slot Job Object）隔离执行重推理。
 
-本文档覆盖当前 MVP-1 **已实际实现** 的全部 HTTP 与 SSE 契约，与 `packages/wield-gateway/src/wield/gateway/app.py` 及 `packages/wield-sdk/src/wield/sdk/{events,gateway_types}.py` 严格一致。
+本文档覆盖当前 MVP-1 **已实际实现** 的全部 13 个 HTTP 与 SSE 契约，与 `packages/wield-gateway/src/wield/gateway/app.py` 及 `packages/wield-sdk/src/wield/sdk/{events,gateway_types,llm_types,vault_types}.py` 严格一致。
 
 ## 监听地址与运行态发现
 
@@ -38,9 +38,11 @@ Wield 的本地 AI 推理与显存仲裁控制面（`wield-gateway`）是一个 
 | `POST /internal/vram/panic-free` | `200` | — | 一键紧急清显存：取消活跃 ASR 任务并 `< 1.5s` 终止全部 Per-Slot Job Object |
 | `GET /internal/privacy-lock` | `200` | — | 查询当前纯离线隐私锁开关、原因与局域网白名单 |
 | `POST /internal/privacy-lock` | `200` | `422` | 切换纯离线隐私锁状态并广播 `privacy.lock_changed` 事件 |
+| `POST /internal/llm/chat` | `200` | `400`、`403`、`422`、`502`、`504` | 经网关受保护传输层调用云端 OpenAI 兼容或本机 Ollama/LM Studio 聊天补全（严格按 `secret_id` 从 `vault.enc` 解析密钥，禁止请求体传入明文 API Key） |
+| `POST /internal/llm/test` | `200` | `400`、`403`、`422`、`502`、`504` | 测试 LLM 提供商连通性并拉取可用模型列表（支持瞬态草稿 `api_key_override`，严禁落盘或记入日志） |
 | `POST /internal/shutdown` | `200` | `409` | 请求网关优雅停机（网关配有 `instance_id` 时须传入一致值，省略或不匹配均返回 `409`） |
 
-> **规划边界声明**：OpenAI 兼容接口（`/v1/*`）与 MCP 协议接口（`/mcp`）属于后续里程碑规划（MVP-2 / V1 / V2），**当前尚未暴露**；SDK 中的 `GATEWAY_ASSETS_PATH`（`/internal/assets`）目前仅为保留常量，无激活路由。
+> **规划边界声明**：以上共 **13** 个已激活路由。对外 OpenAI 兼容接口（`/v1/*`）与 MCP 协议接口（`/mcp`）属于后续里程碑规划（MVP-2 / V1 / V2），**当前尚未暴露**；SDK 中的 `GATEWAY_ASSETS_PATH`（`/internal/assets`）目前仅为保留常量，无激活路由。
 
 ## 核心接口请求与响应契约
 
@@ -98,7 +100,42 @@ Wield 的本地 AI 推理与显存仲裁控制面（`wield-gateway`）是一个 
 - **`POST /internal/privacy-lock`** 接收 `{"enabled": bool, "reason": str}`，返回 `{"enabled": bool, "reason": str, "changed": bool}`，状态变化时自动向所有 SSE 订阅者广播 `privacy.lock_changed`。
 - **`POST /internal/shutdown`** 接收 JSON `{"instance_id": "...", "reason": "..."}`；当网关实例配置了非空 `instance_id` 时（经由 `wield.gateway` 启动默认始终自动生成 UUID），省略 `instance_id` 或传入值不一致均会拒绝停机并返回 HTTP `409`。
 
-### 5. 离线隐私锁统一错误信封（HTTP `403`）
+### 5. 内部 LLM 聊天补全与连通性探测（`POST /internal/llm/chat`、`POST /internal/llm/test`）
+
+两项接口均统一经由 `OfflineGuardedTransport` 发起上游请求，强制启用 `trust_env=False`（仅对非回环外网地址按 `config.toml` `[network]` 解析代理）、单次响应体 `8 MiB` 上限，并禁止自动跟随 3xx 重定向防止凭据跨域泄露。所有 Pydantic 请求模型启用 `extra="forbid"`。
+
+#### `POST /internal/llm/chat` 请求体（`LlmChatHttpRequest`）
+
+| 字段 | 类型 | 必填 / 默认 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `provider_id` | 字符串 | `""` | 可选提供商标识（用于诊断元数据） |
+| `kind` | 字符串 | `"openai_compat"` | `"openai_compat"` \| `"ollama"` \| `"lm_studio"` |
+| `base_url` | 字符串 | 必填 | 上游根地址（仅限 `http://` / `https://`，拒绝内嵌账号密码、查询参数与锚点） |
+| `model` | 字符串 | 必填 | 目标模型名 |
+| `messages` | 对象数组 | 必填（至少 1 条） | `{ "role": "system" \| "user" \| "assistant", "content": "..." }` |
+| `secret_id` | 字符串 | `""` | `vault.enc` 中的密钥 ID（如 `llm:<provider_id>:api_key`）；**严禁在 `/internal/llm/chat` 传入明文 API Key** |
+| `temperature` | 浮点数 | `0.2` | 采样温度，范围 `0.0..2.0` |
+| `max_tokens` | 整数 \| null | `null` | 可选最大输出 Token 数（`>= 1`） |
+| `timeout_sec` | 浮点数 | `60.0` | 请求超时秒数，范围 `1.0..600.0` |
+| `response_format_json` | 布尔 | `false` | 为 `true` 时向上游附带 JSON 输出约束（不支持时自动回退文本解析） |
+
+成功返回 HTTP `200`，包含 `content`、`model`、`finish_reason`、`prompt_tokens`、`completion_tokens`、`total_tokens` 与 `latency_ms`。
+
+#### `POST /internal/llm/test` 请求体（`LlmTestHttpRequest`）
+
+| 字段 | 类型 | 必填 / 默认 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `provider_id` | 字符串 | `""` | 可选提供商标识 |
+| `kind` | 字符串 | `"openai_compat"` | `"openai_compat"` \| `"ollama"` \| `"lm_studio"` |
+| `base_url` | 字符串 | 必填 | 上游根地址（同上严格校验） |
+| `model` | 字符串 | `""` | 可选指定测试模型名 |
+| `secret_id` | 字符串 | `""` | 已保存于 `vault.enc` 的密钥 ID |
+| `api_key_override` | 字符串 | `""` | 仅限设置页未保存草稿的瞬态密钥覆盖（内存中单次使用，绝不落盘、不回显、不记入日志） |
+| `timeout_sec` | 浮点数 | `15.0` | 探测超时秒数，范围 `1.0..120.0` |
+
+成功返回 HTTP `200`，包含 `ok`、`message`、`available_models`（模型 ID 列表）、`latency_ms`、`is_loopback` 与 `provider_kind`。当纯离线隐私锁开启时，访问公网云端地址将被传输层拦截并返回下方 HTTP `403` 信封；访问本机回环地址（如 `http://127.0.0.1:11434/v1` 或 `http://127.0.0.1:1234/v1`）则离线可用。
+
+### 6. 离线隐私锁统一错误信封（HTTP `403`）
 
 任何经由网关发起、触碰非回环网络目标的请求在隐私锁激活时均由全局异常处理器拦截，返回 HTTP `403 Forbidden`：
 

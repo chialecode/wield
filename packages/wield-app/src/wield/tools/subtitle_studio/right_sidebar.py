@@ -23,7 +23,7 @@ from PySide6.QtCore import (
     QVariantAnimation,
     Signal,
 )
-from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QGuiApplication, QKeyEvent, QPainter
+from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QFontMetrics, QGuiApplication, QKeyEvent, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListView,
     QMenu,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSizePolicy,
@@ -47,6 +48,12 @@ from PySide6.QtWidgets import (
 )
 
 from wield.sdk.glossary_types import GlossarySet
+from wield.sdk.llm_types import (
+    VALID_SUBTITLE_DISPLAY_MODES,
+    VALID_SUBTITLE_TRANSLATION_MODES,
+    SubtitleDisplayMode,
+    SubtitleTranslationMode,
+)
 from wield.sdk.media_types import SubtitleSearchHit, TranscriptSegment
 from wield.tools.subtitle_studio.control_bar import (
     AsrHotwordsDialog,
@@ -70,7 +77,248 @@ from wield.ui_kit.widgets import repolish_widget
 
 CROSS_SEARCH_DEBOUNCE_MS = 200
 SUBTITLE_ROW_MIN_HEIGHT = 54
-SEARCH_HIT_ROW_HEIGHT = 62
+SEARCH_HIT_ROW_HEIGHT = 76
+
+DISPLAY_MODE_OPTIONS: tuple[tuple[SubtitleDisplayMode, str], ...] = (
+    ("bilingual_tgt_top", "上中下日"),
+    ("bilingual_src_top", "上日下中"),
+    ("original", "原字幕"),
+    ("translation_only", "仅译文"),
+)
+
+TRANSLATION_MODE_OPTIONS: tuple[tuple[SubtitleTranslationMode, str, str], ...] = (
+    ("polish_and_translate", "两阶段：润色 + 翻译", "润色翻译"),
+    ("polish_only", "仅原文润色", "润色原文"),
+    ("translate_only", "直接翻译", "直接翻译"),
+)
+
+
+def resolve_segment_card_lines(seg: TranscriptSegment, mode: SubtitleDisplayMode) -> tuple[str, str, bool]:
+    """Resolve `(primary_text, secondary_text, has_polish)` for a timeline row under `mode`."""
+    source = seg.effective_source_text
+    translated = seg.translated_text.strip()
+    if mode == "original":
+        return source, "", seg.has_polish
+    if mode == "translation_only":
+        if translated:
+            return translated, "", False
+        return source, "", seg.has_polish
+    if mode == "bilingual_src_top":
+        if translated:
+            return source, translated, seg.has_polish
+        return source, "", seg.has_polish
+    # Default: `bilingual_tgt_top`
+    if translated:
+        return translated, source, seg.has_polish
+    return source, "", seg.has_polish
+
+
+def format_search_hit_snippets(hit: SubtitleSearchHit) -> tuple[str, str]:
+    """Return `(primary_snippet, secondary_snippet)` for a bilingual cross-recording FTS5 search hit."""
+    translated = hit.translated_text.strip()
+    polished = hit.polished_text.strip()
+    raw = hit.text.strip()
+    if translated:
+        return translated, polished or raw
+    if polished and polished != raw:
+        return polished, raw
+    return raw, ""
+
+
+def _compile_segment_edit_dialog_qss(theme: WieldTheme) -> str:
+    t = theme.tokens
+    return f"""
+QDialog#SubtitleSegmentEditDialog {{
+    background-color: {t.surface_canvas};
+    color: {t.text_primary};
+}}
+QLabel#SubtitleEditTitle {{
+    font-size: 15px;
+    font-weight: 600;
+    color: {t.text_primary};
+    background: transparent;
+}}
+QLabel#SubtitleEditLabel {{
+    font-size: 12px;
+    font-weight: 600;
+    color: {t.text_primary};
+    background: transparent;
+}}
+QLabel#SubtitleEditRawBox {{
+    font-size: 12px;
+    color: {t.text_secondary};
+    background-color: {t.surface_subtle};
+    border-radius: 8px;
+    padding: 8px 10px;
+}}
+QPlainTextEdit#SubtitleEditField {{
+    background-color: {t.surface_subtle};
+    color: {t.text_primary};
+    border: 1px solid {t.border_hairline};
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 13px;
+}}
+QPlainTextEdit#SubtitleEditField:focus {{
+    background-color: {t.surface_elevated};
+    border: 2px solid {t.accent_primary};
+}}
+QPushButton#SubtitleEditPrimaryBtn {{
+    background-color: {t.accent_primary};
+    color: {t.accent_text};
+    border: none;
+    border-radius: 7px;
+    padding: 6px 14px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+QPushButton#SubtitleEditPrimaryBtn:hover {{
+    background-color: {t.accent_hover};
+}}
+QPushButton#SubtitleEditGhostBtn {{
+    background: transparent;
+    color: {t.text_secondary};
+    border: none;
+    border-radius: 7px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QPushButton#SubtitleEditGhostBtn:hover {{
+    background-color: {t.surface_hover};
+    color: {t.text_primary};
+}}
+"""
+
+
+class SubtitleSegmentEditDialog(QDialog):
+    """Themed modal dialog for inline editing a segment's polished source and translated Chinese text."""
+
+    def __init__(
+        self,
+        *,
+        segment: TranscriptSegment,
+        theme: WieldTheme,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._segment = segment
+        self._theme = theme
+        self._revert_requested = False
+
+        self.setObjectName("SubtitleSegmentEditDialog")
+        self.setWindowTitle(f"编辑字幕 #{segment.index + 1}")
+        self.setModal(True)
+        self.setMinimumSize(460, 360)
+        self.resize(520, 400)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(10)
+
+        ts_range = f"[{format_time_hms(segment.start_ms)} - {format_time_hms(segment.end_ms)}]"
+        title = QLabel(f"编辑字幕 #{segment.index + 1}  {ts_range}", self)
+        title.setObjectName("SubtitleEditTitle")
+        root.addWidget(title)
+
+        raw_lbl = QLabel("原始 ASR 转写（只读保留）", self)
+        raw_lbl.setObjectName("SubtitleEditLabel")
+        root.addWidget(raw_lbl)
+
+        self._raw_label = QLabel(segment.text, self)
+        self._raw_label.setObjectName("SubtitleEditRawBox")
+        self._raw_label.setWordWrap(True)
+        self._raw_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        root.addWidget(self._raw_label)
+
+        pol_lbl = QLabel("润色原文（留空则沿用原始转写）", self)
+        pol_lbl.setObjectName("SubtitleEditLabel")
+        root.addWidget(pol_lbl)
+
+        self._polished_edit = QPlainTextEdit(self)
+        self._polished_edit.setObjectName("SubtitleEditField")
+        self._polished_edit.setPlainText(segment.effective_source_text)
+        self._polished_edit.setFixedHeight(78)
+        self._polished_edit.setAccessibleName("润色原文输入框")
+        self._polished_edit.setToolTip("编辑当前句的润色原文；不会覆盖底层原始 ASR 转写记录")
+        root.addWidget(self._polished_edit)
+
+        trans_lbl = QLabel("中文译文", self)
+        trans_lbl.setObjectName("SubtitleEditLabel")
+        root.addWidget(trans_lbl)
+
+        self._translated_edit = QPlainTextEdit(self)
+        self._translated_edit.setObjectName("SubtitleEditField")
+        self._translated_edit.setPlainText(segment.translated_text)
+        self._translated_edit.setFixedHeight(78)
+        self._translated_edit.setAccessibleName("中文译文输入框")
+        self._translated_edit.setToolTip("编辑当前句的中文译文，保存后将同步更新播放器画面字幕与双语全文索引")
+        root.addWidget(self._translated_edit)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 4, 0, 0)
+        btn_row.setSpacing(8)
+
+        self._revert_btn = QPushButton("恢复原始转写", self)
+        self._revert_btn.setObjectName("SubtitleEditGhostBtn")
+        self._revert_btn.setMinimumSize(32, 34)
+        self._revert_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._revert_btn.setAccessibleName("恢复此句为原始 ASR 转写")
+        self._revert_btn.setToolTip("清空此句的润色与译文层，恢复为原始 ASR 转写文本")
+        self._revert_btn.setEnabled(segment.has_polish or segment.has_translation)
+        self._revert_btn.clicked.connect(self._on_revert_clicked)
+        btn_row.addWidget(self._revert_btn, 0)
+
+        btn_row.addStretch(1)
+
+        self._cancel_btn = QPushButton("取消", self)
+        self._cancel_btn.setObjectName("SubtitleEditGhostBtn")
+        self._cancel_btn.setMinimumSize(32, 34)
+        self._cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._cancel_btn.setAccessibleName("取消字幕编辑")
+        self._cancel_btn.setToolTip("关闭对话框且不保存修改")
+        self._cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self._cancel_btn, 0)
+
+        self._save_btn = QPushButton("保存修改", self)
+        self._save_btn.setObjectName("SubtitleEditPrimaryBtn")
+        self._save_btn.setMinimumSize(32, 34)
+        self._save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._save_btn.setAccessibleName("保存字幕文本修改")
+        self._save_btn.setToolTip("保存润色原文与中文译文至本地数据库")
+        self._save_btn.clicked.connect(self.accept)
+        btn_row.addWidget(self._save_btn, 0)
+
+        root.addLayout(btn_row)
+        self.setStyleSheet(_compile_segment_edit_dialog_qss(self._theme))
+
+    @property
+    def revert_requested(self) -> bool:
+        return self._revert_requested
+
+    @property
+    def polished_edit(self) -> QPlainTextEdit:
+        return self._polished_edit
+
+    @property
+    def translated_edit(self) -> QPlainTextEdit:
+        return self._translated_edit
+
+    def _on_revert_clicked(self) -> None:
+        self._revert_requested = True
+        self.accept()
+
+    def result_values(self) -> tuple[str | None, str | None]:
+        """Return `(polished_text_or_none, translated_text_or_none)` reflecting edits."""
+        new_pol = self._polished_edit.toPlainText().strip()
+        new_trans = self._translated_edit.toPlainText().strip()
+        # Preserve empty polished_text if user did not change raw ASR text.
+        if not self._segment.has_polish and new_pol == self._segment.text.strip():
+            eff_pol: str | None = None
+        else:
+            eff_pol = "" if new_pol == self._segment.text.strip() else new_pol
+        eff_trans: str | None = new_trans if new_trans != self._segment.translated_text.strip() else None
+        return eff_pol, eff_trans
 
 
 class SubtitleRoles(IntEnum):
@@ -81,6 +329,10 @@ class SubtitleRoles(IntEnum):
     SUBTITLE_TEXT = int(Qt.ItemDataRole.UserRole) + 3
     RAW_INDEX = int(Qt.ItemDataRole.UserRole) + 4
     IS_ACTIVE = int(Qt.ItemDataRole.UserRole) + 5
+    PRIMARY_TEXT = int(Qt.ItemDataRole.UserRole) + 6
+    SECONDARY_TEXT = int(Qt.ItemDataRole.UserRole) + 7
+    IS_POLISHED = int(Qt.ItemDataRole.UserRole) + 8
+    HAS_TRANSLATION = int(Qt.ItemDataRole.UserRole) + 9
 
 
 class SearchHitRoles(IntEnum):
@@ -90,6 +342,7 @@ class SearchHitRoles(IntEnum):
     DISPLAY_NAME = int(Qt.ItemDataRole.UserRole) + 2
     TIMESTAMP_TEXT = int(Qt.ItemDataRole.UserRole) + 3
     SNIPPET_TEXT = int(Qt.ItemDataRole.UserRole) + 4
+    SECONDARY_SNIPPET = int(Qt.ItemDataRole.UserRole) + 5
 
 
 class SubtitleListModel(QAbstractListModel):
@@ -101,6 +354,20 @@ class SubtitleListModel(QAbstractListModel):
         self._visible_indices: list[int] | None = None  # None when unfiltered (direct O(1) mapping)
         self._filter_query: str = ""
         self._active_raw_index: int = -1
+        self._display_mode: SubtitleDisplayMode = "bilingual_tgt_top"
+
+    @property
+    def display_mode(self) -> SubtitleDisplayMode:
+        return self._display_mode
+
+    def set_display_mode(self, mode: SubtitleDisplayMode) -> None:
+        if mode == self._display_mode:
+            return
+        self._display_mode = mode
+        rows = self.rowCount()
+        if rows > 0:
+            self.dataChanged.emit(self.index(0, 0), self.index(rows - 1, 0))
+            self.layoutChanged.emit()
 
     @property
     def total_segment_count(self) -> int:
@@ -117,6 +384,27 @@ class SubtitleListModel(QAbstractListModel):
         self.beginResetModel()
         self._segments = list(segments)
         self._active_raw_index = -1
+        self._rebuild_filter_indices_locked()
+        self.endResetModel()
+
+    def update_segments_in_place(self, segments: Sequence[TranscriptSegment]) -> None:
+        """Update bilingual text layers in place while preserving active row highlight & scroll position."""
+        incoming = list(segments)
+        same_shape = (
+            self._visible_indices is None
+            and len(incoming) == len(self._segments)
+            and all(a.index == b.index for a, b in zip(self._segments, incoming, strict=False))
+        )
+        if same_shape:
+            self._segments = incoming
+            if incoming:
+                self.dataChanged.emit(self.index(0, 0), self.index(len(incoming) - 1, 0))
+                self.layoutChanged.emit()
+            return
+        prev_active = self._active_raw_index
+        self.beginResetModel()
+        self._segments = incoming
+        self._active_raw_index = prev_active if 0 <= prev_active < len(incoming) else -1
         self._rebuild_filter_indices_locked()
         self.endResetModel()
 
@@ -162,7 +450,13 @@ class SubtitleListModel(QAbstractListModel):
     def _matches_filter(self, segment: TranscriptSegment) -> bool:
         if not self._filter_query:
             return True
-        return self._filter_query in segment.text.lower() or self._filter_query in format_time_hms(segment.start_ms)
+        q = self._filter_query
+        return (
+            q in segment.text.lower()
+            or (bool(segment.polished_text) and q in segment.polished_text.lower())
+            or (bool(segment.translated_text) and q in segment.translated_text.lower())
+            or q in format_time_hms(segment.start_ms)
+        )
 
     def _rebuild_filter_indices_locked(self) -> None:
         if not self._filter_query:
@@ -229,16 +523,31 @@ class SubtitleListModel(QAbstractListModel):
             return None
         seg = self._segments[raw_idx]
         ts = f"[{format_time_hms(seg.start_ms)}]"
+        primary, secondary, is_polished = resolve_segment_card_lines(seg, self._display_mode)
         if role == int(Qt.ItemDataRole.DisplayRole):
-            return f"{ts} {seg.text}"
+            return f"{ts} {primary}" + (f" | {secondary}" if secondary else "")
         if role == int(Qt.ItemDataRole.ToolTipRole):
-            return f"[{format_time_hms(seg.start_ms)} - {format_time_hms(seg.end_ms)}]\n{seg.text}"
+            lines = [f"[{format_time_hms(seg.start_ms)} - {format_time_hms(seg.end_ms)}]"]
+            if seg.translated_text.strip():
+                lines.append(f"译文：{seg.translated_text.strip()}")
+            if seg.polished_text.strip():
+                lines.append(f"润色：{seg.polished_text.strip()}")
+            lines.append(f"原文：{seg.text}")
+            return "\n".join(lines)
         if role == int(SubtitleRoles.SEGMENT):
             return seg
         if role == int(SubtitleRoles.TIMESTAMP_TEXT):
             return ts
         if role == int(SubtitleRoles.SUBTITLE_TEXT):
             return seg.text
+        if role == int(SubtitleRoles.PRIMARY_TEXT):
+            return primary
+        if role == int(SubtitleRoles.SECONDARY_TEXT):
+            return secondary
+        if role == int(SubtitleRoles.IS_POLISHED):
+            return is_polished
+        if role == int(SubtitleRoles.HAS_TRANSLATION):
+            return seg.has_translation
         if role == int(SubtitleRoles.RAW_INDEX):
             return raw_idx
         if role == int(SubtitleRoles.IS_ACTIVE):
@@ -247,7 +556,7 @@ class SubtitleListModel(QAbstractListModel):
 
 
 class SubtitleItemDelegate(QStyledItemDelegate):
-    """Fluent delegate drawing monospace `[HH:MM:SS]` + wrapped Mandarin text via `WieldTheme` tokens."""
+    """Fluent delegate drawing monospace `[HH:MM:SS]` + wrapped single/bilingual text via `WieldTheme` tokens."""
 
     _MAX_CACHE_ENTRIES = 8_192
 
@@ -261,9 +570,10 @@ class SubtitleItemDelegate(QStyledItemDelegate):
         super().__init__(parent)
         self._theme = theme
         self._view: QAbstractItemView | None = view
-        self._size_cache: dict[tuple[str, int], QSize] = {}
+        self._size_cache: dict[tuple[str, str, int], QSize] = {}
         self._cached_font_key: str = ""
         self._cached_fm: QFontMetrics | None = None
+        self._cached_sec_fm: QFontMetrics | None = None
 
     def set_view(self, view: QAbstractItemView | None) -> None:
         self._view = view
@@ -273,6 +583,7 @@ class SubtitleItemDelegate(QStyledItemDelegate):
         self._size_cache.clear()
         self._cached_font_key = ""
         self._cached_fm = None
+        self._cached_sec_fm = None
 
     def _viewport_width(self, option: QStyleOptionViewItem) -> int:
         view = self._view
@@ -301,24 +612,41 @@ class SubtitleItemDelegate(QStyledItemDelegate):
         f.setWeight(QFont.Weight.DemiBold if active else QFont.Weight.Normal)
         return f
 
+    def _secondary_font(self, base: QFont) -> QFont:
+        f = QFont(base)
+        f.setPixelSize(12)
+        f.setWeight(QFont.Weight.Normal)
+        return f
+
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex) -> QSize:
-        text = str(index.data(int(SubtitleRoles.SUBTITLE_TEXT)) or "")
+        primary_obj = index.data(int(SubtitleRoles.PRIMARY_TEXT))
+        primary = (
+            str(primary_obj) if primary_obj is not None else str(index.data(int(SubtitleRoles.SUBTITLE_TEXT)) or "")
+        )
+        secondary = str(index.data(int(SubtitleRoles.SECONDARY_TEXT)) or "")
         vp_w = self._viewport_width(option)
         avail_w = max(140, vp_w - 32) if vp_w > 40 else 260
 
         font_key = option.font.key()
-        if font_key != self._cached_font_key or self._cached_fm is None:
+        if font_key != self._cached_font_key or self._cached_fm is None or self._cached_sec_fm is None:
             self._size_cache.clear()
             self._cached_font_key = font_key
             self._cached_fm = QFontMetrics(self._text_font(option.font, True))
+            self._cached_sec_fm = QFontMetrics(self._secondary_font(option.font))
 
-        cache_key = (text, avail_w)
+        cache_key = (primary, secondary, avail_w)
         cached = self._size_cache.get(cache_key)
         if cached is not None:
             return QSize(cached)
 
-        bounds = self._cached_fm.boundingRect(QRect(0, 0, avail_w, 10_000), Qt.TextFlag.TextWordWrap, text)
-        height = max(SUBTITLE_ROW_MIN_HEIGHT, bounds.height() + 38)
+        bounds = self._cached_fm.boundingRect(QRect(0, 0, avail_w, 10_000), Qt.TextFlag.TextWordWrap, primary)
+        body_h = bounds.height()
+        if secondary:
+            sec_bounds = self._cached_sec_fm.boundingRect(
+                QRect(0, 0, avail_w, 10_000), Qt.TextFlag.TextWordWrap, secondary
+            )
+            body_h += 4 + sec_bounds.height()
+        height = max(SUBTITLE_ROW_MIN_HEIGHT, body_h + 38)
         result = QSize(avail_w + 32, height)
         if len(self._size_cache) >= self._MAX_CACHE_ENTRIES:
             self._size_cache.clear()
@@ -337,6 +665,9 @@ class SubtitleItemDelegate(QStyledItemDelegate):
         is_active = bool(index.data(int(SubtitleRoles.IS_ACTIVE)))
         is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
         is_hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        primary_obj = index.data(int(SubtitleRoles.PRIMARY_TEXT))
+        primary = str(primary_obj) if primary_obj is not None else seg.text
+        secondary = str(index.data(int(SubtitleRoles.SECONDARY_TEXT)) or "")
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -361,7 +692,7 @@ class SubtitleItemDelegate(QStyledItemDelegate):
         left = int(card_rect.x()) + 12
         width = max(40, int(card_rect.width()) - 22)
 
-        # Monospace timestamp line
+        # Monospace timestamp line + subtle bilingual/polish badge on top right
         ts_font = self._mono_font(option.font)
         painter.setFont(ts_font)
         painter.setPen(QColor(tokens.text_primary if is_active else tokens.text_muted))
@@ -373,16 +704,56 @@ class SubtitleItemDelegate(QStyledItemDelegate):
             f"{ts_prefix}[{format_time_hms(seg.start_ms)}]",
         )
 
-        # Mandarin subtitle text
+        badge_text = ""
+        if seg.has_polish and seg.has_translation:
+            badge_text = "润色·双语"
+        elif seg.has_translation:
+            badge_text = "双语"
+        elif seg.has_polish:
+            badge_text = "润色"
+        if badge_text:
+            badge_font = QFont(option.font)
+            badge_font.setPixelSize(10)
+            badge_font.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(badge_font)
+            painter.setPen(QColor(tokens.accent_primary if seg.has_translation else tokens.text_muted))
+            painter.drawText(
+                ts_rect,
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                badge_text,
+            )
+
+        # Primary subtitle text
         txt_font = self._text_font(option.font, is_active)
         painter.setFont(txt_font)
         painter.setPen(QColor(tokens.text_primary))
-        txt_rect = QRect(left, int(card_rect.y()) + 24, width, max(18, int(card_rect.height()) - 28))
-        painter.drawText(
-            txt_rect,
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
-            seg.text,
-        )
+        top_text_y = int(card_rect.y()) + 24
+        if secondary:
+            prim_fm = QFontMetrics(txt_font)
+            prim_bounds = prim_fm.boundingRect(QRect(0, 0, width, 10_000), Qt.TextFlag.TextWordWrap, primary)
+            prim_h = max(18, prim_bounds.height())
+            painter.drawText(
+                QRect(left, top_text_y, width, prim_h + 2),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                primary,
+            )
+            sec_y = top_text_y + prim_h + 4
+            sec_h = max(16, int(card_rect.bottom()) - sec_y - 4)
+            sec_font = self._secondary_font(option.font)
+            painter.setFont(sec_font)
+            painter.setPen(QColor(tokens.text_secondary))
+            painter.drawText(
+                QRect(left, sec_y, width, sec_h),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                secondary,
+            )
+        else:
+            txt_rect = QRect(left, top_text_y, width, max(18, int(card_rect.height()) - 28))
+            painter.drawText(
+                txt_rect,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                primary,
+            )
 
         painter.restore()
 
@@ -416,10 +787,17 @@ class SearchHitListModel(QAbstractListModel):
         if hit is None:
             return None
         ts = f"[{format_time_hms(hit.start_ms)}]"
+        primary_snip, secondary_snip = format_search_hit_snippets(hit)
         if role == int(Qt.ItemDataRole.DisplayRole):
-            return f"{hit.display_name} {ts} {hit.text}"
+            return f"{hit.display_name} {ts} {primary_snip}" + (f" | {secondary_snip}" if secondary_snip else "")
         if role == int(Qt.ItemDataRole.ToolTipRole):
-            return f"{hit.display_name} {ts}\n{hit.text}"
+            lines = [f"{hit.display_name} {ts}"]
+            if hit.translated_text.strip():
+                lines.append(f"译文：{hit.translated_text.strip()}")
+            if hit.polished_text.strip():
+                lines.append(f"润色：{hit.polished_text.strip()}")
+            lines.append(f"原文：{hit.text}")
+            return "\n".join(lines)
         if role == int(SearchHitRoles.HIT):
             return hit
         if role == int(SearchHitRoles.DISPLAY_NAME):
@@ -427,7 +805,9 @@ class SearchHitListModel(QAbstractListModel):
         if role == int(SearchHitRoles.TIMESTAMP_TEXT):
             return ts
         if role == int(SearchHitRoles.SNIPPET_TEXT):
-            return hit.text
+            return primary_snip
+        if role == int(SearchHitRoles.SECONDARY_SNIPPET):
+            return secondary_snip
         return None
 
 
@@ -503,18 +883,33 @@ class SearchHitDelegate(QStyledItemDelegate):
             ts_text,
         )
 
-        # Line 2: Subtitle snippet
+        # Line 2: Primary bilingual/original snippet
+        primary_snip, secondary_snip = format_search_hit_snippets(hit)
         snip_font = QFont(option.font)
         snip_font.setPixelSize(13)
         snip_fm = QFontMetrics(snip_font)
         painter.setFont(snip_font)
         painter.setPen(QColor(tokens.text_primary))
-        elided_snip = snip_fm.elidedText(hit.text, Qt.TextElideMode.ElideRight, width)
+        elided_snip = snip_fm.elidedText(primary_snip, Qt.TextElideMode.ElideRight, width)
         painter.drawText(
-            QRect(left, int(card_rect.y()) + 29, width, 22),
+            QRect(left, int(card_rect.y()) + 27, width, 20),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             elided_snip,
         )
+
+        # Line 3: Secondary bilingual snippet (when translated/polished differs from raw)
+        if secondary_snip:
+            sec_font = QFont(option.font)
+            sec_font.setPixelSize(11)
+            sec_fm = QFontMetrics(sec_font)
+            painter.setFont(sec_font)
+            painter.setPen(QColor(tokens.text_secondary))
+            elided_sec = sec_fm.elidedText(secondary_snip, Qt.TextElideMode.ElideRight, width)
+            painter.drawText(
+                QRect(left, int(card_rect.y()) + 48, width, 18),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                elided_sec,
+            )
 
         painter.restore()
 
@@ -534,6 +929,15 @@ class SubtitleRightSidebar(QWidget):
     glossary_binding_changed = Signal(str, object)  # (scope_kind, glossary_id | None)
     export_srt_requested = Signal()
     export_txt_requested = Signal(bool)  # include_timestamps
+    export_variant_requested = Signal(str, bool)  # (SubtitleExportVariant, include_timestamps)
+    translate_clicked = Signal()
+    cancel_translate_clicked = Signal()
+    retry_translate_failed_clicked = Signal()
+    translation_mode_changed = Signal(str)  # SubtitleTranslationMode
+    display_mode_changed = Signal(str)  # SubtitleDisplayMode
+    edit_segment_requested = Signal(int, object, object)  # (segment_index, polished | None, translated | None)
+    retranslate_segments_requested = Signal(object)  # list[int]
+    revert_segment_requested = Signal(int)  # segment_index
     open_module_requested = Signal(str)
 
     def __init__(
@@ -558,6 +962,10 @@ class SubtitleRightSidebar(QWidget):
         self._scroll_anim: QVariantAnimation | None = None
 
         self._is_transcribing = False
+        self._is_translating = False
+        self._translation_mode: SubtitleTranslationMode = "polish_and_translate"
+        self._display_mode: SubtitleDisplayMode = "bilingual_tgt_top"
+        self._failed_batch_indices: tuple[int, ...] = ()
         self._asr_language = "zh"
         self._asr_prompt = ""
         self._available_glossaries: list[GlossarySet] = []
@@ -611,6 +1019,46 @@ class SubtitleRightSidebar(QWidget):
         return self._export_btn
 
     @property
+    def export_menu(self) -> QMenu:
+        return self._export_menu
+
+    @property
+    def translate_button(self) -> QPushButton:
+        return self._translate_btn
+
+    @property
+    def translate_retry_button(self) -> QPushButton:
+        return self._translate_retry_btn
+
+    @property
+    def translate_options_button(self) -> QToolButton:
+        return self._translate_options_btn
+
+    @property
+    def display_mode_combo(self) -> QComboBox:
+        return self._display_mode_combo
+
+    @property
+    def display_mode(self) -> SubtitleDisplayMode:
+        return self._display_mode
+
+    @property
+    def translation_mode(self) -> SubtitleTranslationMode:
+        return self._translation_mode
+
+    @property
+    def translation_progress_box(self) -> QFrame:
+        return self._translation_progress_box
+
+    @property
+    def translation_progress_label(self) -> _ElidedLabel:
+        return self._translation_progress_label
+
+    @property
+    def translation_progress_bar(self) -> QProgressBar:
+        return self._translation_progress_bar
+
+    @property
     def asr_control_widgets(self) -> tuple[QWidget, ...]:
         return (
             self._asr_model_label,
@@ -619,6 +1067,9 @@ class SubtitleRightSidebar(QWidget):
             self._transcribe_btn,
             self._missing_deps_btn,
             self._export_btn,
+            self._translate_btn,
+            self._translate_retry_btn,
+            self._translate_options_btn,
         )
 
     @property
@@ -698,8 +1149,8 @@ class SubtitleRightSidebar(QWidget):
         self._asr_card = QFrame(self)
         self._asr_card.setObjectName("SubtitleAsrControlCard")
         asr_layout = QVBoxLayout(self._asr_card)
-        asr_layout.setContentsMargins(10, 8, 10, 8)
-        asr_layout.setSpacing(6)
+        asr_layout.setContentsMargins(10, 6, 10, 6)
+        asr_layout.setSpacing(4)
 
         row_meta = QHBoxLayout()
         row_meta.setContentsMargins(0, 0, 0, 0)
@@ -770,18 +1221,88 @@ class SubtitleRightSidebar(QWidget):
         self._export_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._export_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._export_btn.setAccessibleName("导出字幕文件")
-        self._export_btn.setToolTip("将当前字幕导出为标准 .srt 或纯文本 .txt")
+        self._export_btn.setToolTip("导出原文、润色、译文或双语 SRT / ASS / TXT 字幕")
         self._export_menu = QMenu(self._export_btn)
-        self._action_export_srt = QAction("导出标准 .srt 字幕", self._export_menu)
-        self._action_export_txt = QAction("导出纯文本 .txt", self._export_menu)
-        self._action_export_txt_ts = QAction("导出含时间戳 .txt", self._export_menu)
+        self._action_export_srt = QAction("导出原文字幕 (.srt)", self._export_menu)
+        self._action_export_txt = QAction("导出纯文本 (.txt)", self._export_menu)
+        self._action_export_txt_ts = QAction("导出含时间戳 (.txt)", self._export_menu)
+        self._action_export_polished_srt = QAction("导出润色字幕 (.srt)", self._export_menu)
+        self._action_export_translated_srt = QAction("导出译文字幕 (.srt)", self._export_menu)
+        self._action_export_bi_srt_tgt = QAction("导出双语字幕 上中下日 (.srt)", self._export_menu)
+        self._action_export_bi_srt_src = QAction("导出双语字幕 上日下中 (.srt)", self._export_menu)
+        self._action_export_bi_ass_tgt = QAction("导出双语 ASS 上中下日 (.ass)", self._export_menu)
+        self._action_export_bi_ass_src = QAction("导出双语 ASS 上日下中 (.ass)", self._export_menu)
         self._export_menu.addAction(self._action_export_srt)
         self._export_menu.addAction(self._action_export_txt)
         self._export_menu.addAction(self._action_export_txt_ts)
+        self._export_menu.addSeparator()
+        self._export_menu.addAction(self._action_export_polished_srt)
+        self._export_menu.addAction(self._action_export_translated_srt)
+        self._export_menu.addSeparator()
+        self._export_menu.addAction(self._action_export_bi_srt_tgt)
+        self._export_menu.addAction(self._action_export_bi_srt_src)
+        self._export_menu.addAction(self._action_export_bi_ass_tgt)
+        self._export_menu.addAction(self._action_export_bi_ass_src)
         self._export_btn.setMenu(self._export_menu)
         row_cta.addWidget(self._export_btn, 0)
 
         asr_layout.addLayout(row_cta)
+
+        # Row 3: Compact AI Bilingual Polish / Translate action bar (clean at 240px & 960x640!)
+        row_translate = QHBoxLayout()
+        row_translate.setContentsMargins(0, 0, 0, 0)
+        row_translate.setSpacing(6)
+
+        self._translate_btn = QPushButton("润色翻译", self._asr_card)
+        self._translate_btn.setObjectName("SubtitleTranslateBtn")
+        self._translate_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._translate_btn.setMinimumSize(72, 32)
+        self._translate_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._translate_btn.setProperty("translating", False)
+        self._translate_btn.setAccessibleName("开始或取消 AI 字幕润色翻译")
+        self._translate_btn.setToolTip("调用已配置的大模型服务并结合绑定术语集执行两阶段日文润色与中文翻译")
+        row_translate.addWidget(self._translate_btn, 1)
+
+        self._translate_retry_btn = QPushButton("重试", self._asr_card)
+        self._translate_retry_btn.setObjectName("SubtitleWarnButton")
+        self._translate_retry_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._translate_retry_btn.setMinimumSize(44, 32)
+        self._translate_retry_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._translate_retry_btn.setAccessibleName("重试失败的字幕翻译批次")
+        self._translate_retry_btn.setToolTip("仅重试上次 AI 翻译中失败的字幕批次")
+        self._translate_retry_btn.setVisible(False)
+        row_translate.addWidget(self._translate_retry_btn, 0)
+
+        self._translate_options_btn = _CompactToolButton("选项", self._asr_card)
+        self._translate_options_btn.setObjectName("SubtitleExportButton")
+        self._translate_options_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._translate_options_btn.setMinimumSize(44, 32)
+        self._translate_options_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._translate_options_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._translate_options_btn.setAccessibleName("AI 润色翻译模式与选项")
+        self._translate_options_btn.setToolTip("切换润色/翻译模式、查看已绑定术语集或前往 LLM 服务设置")
+        self._translate_options_menu = QMenu(self._translate_options_btn)
+        self._translate_mode_group = QActionGroup(self._translate_options_menu)
+        self._translate_mode_group.setExclusive(True)
+        self._translate_mode_actions: dict[SubtitleTranslationMode, QAction] = {}
+        for mode_key, mode_label, _btn_text in TRANSLATION_MODE_OPTIONS:
+            act = QAction(mode_label, self._translate_options_menu)
+            act.setCheckable(True)
+            act.setChecked(mode_key == self._translation_mode)
+            act.setData(mode_key)
+            self._translate_mode_group.addAction(act)
+            self._translate_options_menu.addAction(act)
+            self._translate_mode_actions[mode_key] = act
+        self._translate_options_menu.addSeparator()
+        self._translate_glossary_status_action = QAction("术语集：未绑定", self._translate_options_menu)
+        self._translate_glossary_status_action.setEnabled(False)
+        self._translate_options_menu.addAction(self._translate_glossary_status_action)
+        self._action_open_llm_settings = QAction("配置大模型（LLM）服务...", self._translate_options_menu)
+        self._translate_options_menu.addAction(self._action_open_llm_settings)
+        self._translate_options_btn.setMenu(self._translate_options_menu)
+        row_translate.addWidget(self._translate_options_btn, 0)
+
+        asr_layout.addLayout(row_translate)
 
         # Compact strictly single-line dismissible notice/error strip (never dumps multi-line logs onto video!)
         self._notice_bar = QFrame(self._asr_card)
@@ -806,6 +1327,15 @@ class SubtitleRightSidebar(QWidget):
         self._notice_action_btn.setToolTip("切换到模型与组件下载管理页")
         self._notice_action_btn.setVisible(False)
         notice_layout.addWidget(self._notice_action_btn, 0)
+
+        self._notice_llm_btn = QPushButton("配置 LLM", self._notice_bar)
+        self._notice_llm_btn.setObjectName("SubtitleQueueLinkButton")
+        self._notice_llm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._notice_llm_btn.setMinimumSize(32, 26)
+        self._notice_llm_btn.setAccessibleName("前往设置中心配置大模型服务")
+        self._notice_llm_btn.setToolTip("打开设置中心「大模型（LLM）服务」配置云端或本机 Ollama")
+        self._notice_llm_btn.setVisible(False)
+        notice_layout.addWidget(self._notice_llm_btn, 0)
 
         self._notice_logs_btn = QPushButton("查看日志", self._notice_bar)
         self._notice_logs_btn.setObjectName("SubtitleQueueLinkButton")
@@ -834,17 +1364,35 @@ class SubtitleRightSidebar(QWidget):
         # ---- Tab 1: Current Recording Subtitle Timeline ----
         tab1 = QWidget(self._tabs)
         t1_layout = QVBoxLayout(tab1)
-        t1_layout.setContentsMargins(10, 10, 10, 10)
-        t1_layout.setSpacing(8)
+        t1_layout.setContentsMargins(10, 6, 10, 8)
+        t1_layout.setSpacing(5)
+
+        filter_row = QHBoxLayout()
+        filter_row.setContentsMargins(0, 0, 0, 0)
+        filter_row.setSpacing(6)
 
         self._timeline_filter = QLineEdit(tab1)
         self._timeline_filter.setObjectName("SubtitleSearchInput")
-        self._timeline_filter.setPlaceholderText("筛选当前字幕...")
+        self._timeline_filter.setPlaceholderText("筛选字幕（原文/润色/译文）...")
         self._timeline_filter.setClearButtonEnabled(True)
         self._timeline_filter.setMinimumHeight(32)
         self._timeline_filter.setAccessibleName("筛选当前字幕")
-        self._timeline_filter.setToolTip("在当前录播已识别的字幕中即时筛选关键词")
-        t1_layout.addWidget(self._timeline_filter)
+        self._timeline_filter.setToolTip("在当前录播已识别的原文、润色与译文字幕中即时筛选关键词")
+        filter_row.addWidget(self._timeline_filter, 1)
+
+        self._display_mode_combo = QComboBox(tab1)
+        self._display_mode_combo.setObjectName("SubtitleFlatComboBox")
+        self._display_mode_combo.setMinimumSize(72, 32)
+        self._display_mode_combo.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._display_mode_combo.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._display_mode_combo.setAccessibleName("双语字幕显示模式")
+        self._display_mode_combo.setToolTip(
+            "切换播放器画面与时间轴字幕显示模式（上中下日 / 上日下中 / 原字幕 / 仅译文）"
+        )
+        for dm_key, dm_label in DISPLAY_MODE_OPTIONS:
+            self._display_mode_combo.addItem(dm_label, dm_key)
+        filter_row.addWidget(self._display_mode_combo, 0)
+        t1_layout.addLayout(filter_row)
 
         meta_row = QHBoxLayout()
         meta_row.setContentsMargins(2, 0, 2, 0)
@@ -915,6 +1463,33 @@ class SubtitleRightSidebar(QWidget):
         prog_layout.addWidget(self._progress_bar)
         t1_layout.addWidget(self._progress_box)
 
+        # Compact AI bilingual translation progress card
+        self._translation_progress_box = QFrame(tab1)
+        self._translation_progress_box.setObjectName("SubtitleProgressBox")
+        self._translation_progress_box.setVisible(False)
+        tprog_layout = QVBoxLayout(self._translation_progress_box)
+        tprog_layout.setContentsMargins(8, 6, 8, 6)
+        tprog_layout.setSpacing(4)
+
+        self._translation_progress_label = _ElidedLabel(
+            "正在进行 AI 润色/翻译...", max_width=10_000, parent=self._translation_progress_box
+        )
+        self._translation_progress_label.setObjectName("WieldMonoText")
+        self._translation_progress_label.setWordWrap(False)
+        self._translation_progress_label.setMinimumHeight(20)
+        self._translation_progress_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        tprog_layout.addWidget(self._translation_progress_label)
+
+        self._translation_progress_bar = QProgressBar(self._translation_progress_box)
+        self._translation_progress_bar.setObjectName("SubtitleAsrProgressBar")
+        self._translation_progress_bar.setRange(0, 100)
+        self._translation_progress_bar.setValue(0)
+        self._translation_progress_bar.setTextVisible(False)
+        self._translation_progress_bar.setFixedHeight(6)
+        self._translation_progress_bar.setAccessibleName("AI 润色翻译进度条")
+        tprog_layout.addWidget(self._translation_progress_bar)
+        t1_layout.addWidget(self._translation_progress_box)
+
         # Virtualized streaming subtitle QListView (SinglePass + cached exact viewport width eliminates
         # mid-list height recalculation jumps on >120 wrapped rows)
         self._subtitle_view = QListView(tab1)
@@ -941,11 +1516,11 @@ class SubtitleRightSidebar(QWidget):
 
         self._cross_search_input = QLineEdit(tab2)
         self._cross_search_input.setObjectName("SubtitleSearchInput")
-        self._cross_search_input.setPlaceholderText("跨所有已识别录播搜索关键词...")
+        self._cross_search_input.setPlaceholderText("跨录播搜索原文/润色/译文关键词...")
         self._cross_search_input.setClearButtonEnabled(True)
         self._cross_search_input.setMinimumHeight(32)
         self._cross_search_input.setAccessibleName("跨录播字幕全文检索")
-        self._cross_search_input.setToolTip("在全部已转写录播的 FTS5 索引中搜索中文/英文关键词，点击命中直跳播放")
+        self._cross_search_input.setToolTip("在全部已转写录播的双语 FTS5 索引中搜索中/日/英关键词，点击命中直跳播放")
         t2_layout.addWidget(self._cross_search_input)
 
         self._hit_count_label = QLabel("输入关键词检索全部已识别录播", tab2)
@@ -972,15 +1547,41 @@ class SubtitleRightSidebar(QWidget):
         self._hotwords_btn.clicked.connect(self.open_hotwords_dialog)
         self._transcribe_btn.clicked.connect(self._on_transcribe_clicked)
         self._missing_deps_btn.clicked.connect(lambda: self.open_module_requested.emit("model_hub"))
-        self._action_export_srt.triggered.connect(self.export_srt_requested.emit)
-        self._action_export_txt.triggered.connect(lambda: self.export_txt_requested.emit(False))
-        self._action_export_txt_ts.triggered.connect(lambda: self.export_txt_requested.emit(True))
+        self._action_export_srt.triggered.connect(self._on_export_srt_triggered)
+        self._action_export_txt.triggered.connect(lambda: self._on_export_txt_triggered(False))
+        self._action_export_txt_ts.triggered.connect(lambda: self._on_export_txt_triggered(True))
+        self._action_export_polished_srt.triggered.connect(
+            lambda: self.export_variant_requested.emit("polished_srt", False)
+        )
+        self._action_export_translated_srt.triggered.connect(
+            lambda: self.export_variant_requested.emit("translated_srt", False)
+        )
+        self._action_export_bi_srt_tgt.triggered.connect(
+            lambda: self.export_variant_requested.emit("bilingual_srt_tgt_top", False)
+        )
+        self._action_export_bi_srt_src.triggered.connect(
+            lambda: self.export_variant_requested.emit("bilingual_srt_src_top", False)
+        )
+        self._action_export_bi_ass_tgt.triggered.connect(
+            lambda: self.export_variant_requested.emit("bilingual_ass_tgt_top", False)
+        )
+        self._action_export_bi_ass_src.triggered.connect(
+            lambda: self.export_variant_requested.emit("bilingual_ass_src_top", False)
+        )
+        self._translate_btn.clicked.connect(self._on_translate_clicked)
+        self._translate_retry_btn.clicked.connect(self.retry_translate_failed_clicked.emit)
+        for mode_key, act in self._translate_mode_actions.items():
+            act.triggered.connect(lambda _checked=False, mk=mode_key: self.set_translation_mode(mk, emit_signal=True))
+        self._action_open_llm_settings.triggered.connect(lambda: self.open_module_requested.emit("settings_center:llm"))
+        self._display_mode_combo.currentIndexChanged.connect(self._on_display_mode_combo_changed)
         self._notice_action_btn.clicked.connect(lambda: self.open_module_requested.emit("model_hub"))
+        self._notice_llm_btn.clicked.connect(lambda: self.open_module_requested.emit("settings_center:llm"))
         self._notice_logs_btn.clicked.connect(lambda: self.open_module_requested.emit("settings_center:logs"))
         self._notice_dismiss_btn.clicked.connect(self.clear_notice)
 
         self._timeline_filter.textChanged.connect(self._on_timeline_filter_changed)
         self._subtitle_view.clicked.connect(self._on_subtitle_row_clicked)
+        self._subtitle_view.doubleClicked.connect(self.open_edit_segment_dialog)
         self._subtitle_view.customContextMenuRequested.connect(self._on_subtitle_context_menu)
         self._subtitle_view.installEventFilter(self)
         self._back_to_current_btn.clicked.connect(lambda _checked=False: self.reattach_follow_play(scroll=True))
@@ -1039,6 +1640,16 @@ class SubtitleRightSidebar(QWidget):
         self._back_to_current_btn.setVisible(False)
         self._subtitle_delegate.invalidate_size_cache()
         self._subtitle_model.set_segments(segments)
+        self._update_segment_count_label()
+
+    def update_segments_in_place(self, segments: Sequence[TranscriptSegment]) -> None:
+        """Refresh updated bilingual/polished segments without resetting follow-play or scroll."""
+        self._subtitle_delegate.invalidate_size_cache()
+        self._subtitle_model.update_segments_in_place(segments)
+        self._subtitle_view.scheduleDelayedItemsLayout()
+        vp = self._subtitle_view.viewport()
+        if vp is not None:
+            vp.update()
         self._update_segment_count_label()
 
     def append_streaming_segment(self, segment: TranscriptSegment) -> None:
@@ -1375,6 +1986,150 @@ class SubtitleRightSidebar(QWidget):
         self._hotwords_btn.setToolTip("\n".join(tip_lines))
         repolish_widget(self._hotwords_btn)
         self._hotwords_btn.updateGeometry()
+        if self._bound_glossary_names:
+            self._translate_glossary_status_action.setText(f"已绑定术语集：{'、'.join(self._bound_glossary_names)}")
+        else:
+            self._translate_glossary_status_action.setText("术语集：未绑定（点「热词」可绑定）")
+
+    # ------------------------------------------------------------------
+    # Bilingual AI Translation Controls & Display Mode
+    # ------------------------------------------------------------------
+
+    def _on_export_srt_triggered(self) -> None:
+        self.export_srt_requested.emit()
+        self.export_variant_requested.emit("srt", False)
+
+    def _on_export_txt_triggered(self, include_timestamps: bool) -> None:
+        self.export_txt_requested.emit(bool(include_timestamps))
+        self.export_variant_requested.emit("txt", bool(include_timestamps))
+
+    def _on_translate_clicked(self) -> None:
+        if self._is_translating:
+            self.cancel_translate_clicked.emit()
+        else:
+            self.translate_clicked.emit()
+
+    def _refresh_translate_button_label(self) -> None:
+        if self._is_translating:
+            self._translate_btn.setText("取消翻译")
+            self._translate_btn.setAccessibleName("取消当前 AI 字幕润色翻译")
+        else:
+            label = "AI 润色翻译"
+            for mode_key, _menu_label, btn_label in TRANSLATION_MODE_OPTIONS:
+                if mode_key == self._translation_mode:
+                    label = btn_label
+                    break
+            self._translate_btn.setText(label)
+            self._translate_btn.setAccessibleName(f"开始{label}")
+        self._translate_btn.setProperty("translating", self._is_translating)
+        repolish_widget(self._translate_btn)
+        self._translate_btn.updateGeometry()
+
+    def set_translation_mode(self, mode: SubtitleTranslationMode | str, *, emit_signal: bool = False) -> None:
+        cleaned = str(mode).strip()
+        if cleaned not in VALID_SUBTITLE_TRANSLATION_MODES:
+            return
+        typed_mode: SubtitleTranslationMode
+        if cleaned == "polish_only":
+            typed_mode = "polish_only"
+        elif cleaned == "translate_only":
+            typed_mode = "translate_only"
+        else:
+            typed_mode = "polish_and_translate"
+        changed = typed_mode != self._translation_mode
+        self._translation_mode = typed_mode
+        for mk, act in self._translate_mode_actions.items():
+            act.blockSignals(True)
+            act.setChecked(mk == typed_mode)
+            act.blockSignals(False)
+        self._refresh_translate_button_label()
+        if emit_signal and changed:
+            self.translation_mode_changed.emit(typed_mode)
+
+    def _on_display_mode_combo_changed(self, index: int) -> None:
+        raw = self._display_mode_combo.itemData(index)
+        if isinstance(raw, str) and raw in VALID_SUBTITLE_DISPLAY_MODES:
+            self.set_display_mode(raw, emit_signal=True)
+
+    def set_display_mode(self, mode: SubtitleDisplayMode | str, *, emit_signal: bool = False) -> None:
+        cleaned = str(mode).strip()
+        if cleaned not in VALID_SUBTITLE_DISPLAY_MODES:
+            return
+        typed_mode: SubtitleDisplayMode
+        if cleaned == "original":
+            typed_mode = "original"
+        elif cleaned == "translation_only":
+            typed_mode = "translation_only"
+        elif cleaned == "bilingual_src_top":
+            typed_mode = "bilingual_src_top"
+        else:
+            typed_mode = "bilingual_tgt_top"
+        changed = typed_mode != self._display_mode
+        self._display_mode = typed_mode
+        self._display_mode_combo.blockSignals(True)
+        idx = self._display_mode_combo.findData(typed_mode)
+        if idx >= 0:
+            self._display_mode_combo.setCurrentIndex(idx)
+        self._display_mode_combo.blockSignals(False)
+        self._subtitle_delegate.invalidate_size_cache()
+        self._subtitle_model.set_display_mode(typed_mode)
+        self._subtitle_view.scheduleDelayedItemsLayout()
+        vp = self._subtitle_view.viewport()
+        if vp is not None:
+            vp.update()
+        if emit_signal and changed:
+            self.display_mode_changed.emit(typed_mode)
+
+    def update_translation_state(self, state: object) -> None:
+        """Update AI polish/translate controls and progress card from `TranslationStateSnapshot`."""
+        active = bool(getattr(state, "active", False))
+        completed_batches = max(0, int(getattr(state, "completed_batches", 0) or 0))
+        total_batches = max(0, int(getattr(state, "total_batches", 0) or 0))
+        completed_segments = max(0, int(getattr(state, "completed_segments", 0) or 0))
+        total_segments = max(0, int(getattr(state, "total_segments", 0) or 0))
+        raw_failed = getattr(state, "failed_batch_indices", ())
+        failed = tuple(int(x) for x in raw_failed) if isinstance(raw_failed, Sequence) else ()
+        status_text = str(getattr(state, "status_text", "") or "").strip()
+
+        self._is_translating = active
+        self._failed_batch_indices = failed
+        self._refresh_translate_button_label()
+        self._translate_retry_btn.setVisible((not active) and bool(failed))
+        if failed:
+            self._translate_retry_btn.setToolTip(f"重试上次失败的 {len(failed)} 个字幕翻译批次")
+
+        show_box = active or bool(failed)
+        self._translation_progress_box.setVisible(show_box)
+        if not show_box:
+            if self._translation_progress_bar.maximum() != 100:
+                self._translation_progress_bar.setRange(0, 100)
+            self._translation_progress_bar.setValue(0)
+            return
+
+        if active and total_batches <= 0 and total_segments <= 0:
+            if self._translation_progress_bar.maximum() != 0:
+                self._translation_progress_bar.setRange(0, 0)
+        else:
+            if self._translation_progress_bar.maximum() != 100:
+                self._translation_progress_bar.setRange(0, 100)
+            if total_segments > 0:
+                pct = max(0, min(100, int(round((completed_segments / float(total_segments)) * 100.0))))
+            elif total_batches > 0:
+                pct = max(0, min(100, int(round((completed_batches / float(total_batches)) * 100.0))))
+            else:
+                pct = 0
+            self._translation_progress_bar.setValue(pct)
+
+        if status_text:
+            line = status_text
+        elif active and total_batches > 0:
+            line = f"AI 润色翻译中 · {completed_batches}/{total_batches} 批（{completed_segments}/{total_segments} 句）"
+        elif failed:
+            line = f"AI 翻译存在 {len(failed)} 个失败批次（可点击「重试」）"
+        else:
+            line = "正在进行 AI 润色/翻译..."
+        self._translation_progress_label.set_full_text(line)
+        self._translation_progress_label.setToolTip(line)
 
     def set_readiness(
         self,
@@ -1428,6 +2183,7 @@ class SubtitleRightSidebar(QWidget):
         message: str,
         *,
         show_model_hub_button: bool = False,
+        show_llm_settings_button: bool = False,
         show_logs_button: bool = False,
     ) -> None:
         """Display a strictly single-line elided status or error banner inside the right sidebar."""
@@ -1440,6 +2196,7 @@ class SubtitleRightSidebar(QWidget):
         self._notice_label.set_full_text(single_line)
         self._notice_label.setToolTip(single_line)
         self._notice_action_btn.setVisible(bool(show_model_hub_button))
+        self._notice_llm_btn.setVisible(bool(show_llm_settings_button))
         self._notice_logs_btn.setVisible(bool(show_logs_button))
         self._notice_bar.setVisible(True)
 
@@ -1448,6 +2205,7 @@ class SubtitleRightSidebar(QWidget):
         self._notice_label.set_full_text("")
         self._notice_label.setToolTip("")
         self._notice_action_btn.setVisible(False)
+        self._notice_llm_btn.setVisible(False)
         self._notice_logs_btn.setVisible(False)
 
     def update_asr_state(self, state: AsrStateSnapshot) -> None:
@@ -1531,34 +2289,110 @@ class SubtitleRightSidebar(QWidget):
                 self._ensure_row_anchored_without_jump(vis_row)
         self.segment_clicked.emit(seg)
 
-    def _on_subtitle_context_menu(self, pos: QPoint) -> None:
-        index = self._subtitle_view.indexAt(pos)
+    def build_edit_segment_dialog(
+        self,
+        segment: TranscriptSegment,
+        parent: QWidget | None = None,
+    ) -> SubtitleSegmentEditDialog:
+        """Build a themed inline edit dialog for `segment` (testable without blocking `exec()`)."""
+        return SubtitleSegmentEditDialog(
+            segment=segment,
+            theme=self._theme,
+            parent=parent if parent is not None else self,
+        )
+
+    def open_edit_segment_dialog(self, index: QModelIndex) -> bool:
+        """Open inline subtitle edit dialog on double-click or context-menu trigger."""
         if not index.isValid():
-            return
+            return False
         seg = index.data(int(SubtitleRoles.SEGMENT))
         if not isinstance(seg, TranscriptSegment):
-            return
+            return False
+        dlg = self.build_edit_segment_dialog(seg, self)
+        try:
+            code = dlg.exec()
+            if code != int(QDialog.DialogCode.Accepted):
+                return False
+            if dlg.revert_requested:
+                self.revert_segment_requested.emit(seg.index)
+                return True
+            eff_pol, eff_trans = dlg.result_values()
+            if eff_pol is not None or eff_trans is not None:
+                self.edit_segment_requested.emit(seg.index, eff_pol, eff_trans)
+                return True
+            return False
+        finally:
+            dlg.deleteLater()
+
+    def build_subtitle_context_menu(self, index: QModelIndex) -> QMenu | None:
+        """Construct the timeline row context menu (jump, edit, retranslate, revert, copy)."""
+        if not index.isValid():
+            return None
+        seg = index.data(int(SubtitleRoles.SEGMENT))
+        if not isinstance(seg, TranscriptSegment):
+            return None
         pidx = QPersistentModelIndex(index)
         menu = QMenu(self)
-        try:
-            act_jump = QAction("跳转到此处播放", menu)
-            act_jump.triggered.connect(
-                lambda _checked=False, target=pidx: (
-                    self._on_subtitle_row_clicked(self._subtitle_model.index(target.row(), target.column()))
-                    if target.isValid()
-                    else None
+
+        act_jump = QAction("跳转到此处播放", menu)
+        act_jump.triggered.connect(
+            lambda _checked=False, target=pidx: (
+                self._on_subtitle_row_clicked(self._subtitle_model.index(target.row(), target.column()))
+                if target.isValid()
+                else None
+            )
+        )
+        act_edit = QAction("编辑字幕文本", menu)
+        act_edit.triggered.connect(
+            lambda _checked=False, target=pidx: (
+                self.open_edit_segment_dialog(self._subtitle_model.index(target.row(), target.column()))
+                if target.isValid()
+                else None
+            )
+        )
+        act_retranslate = QAction("重译此句", menu)
+        act_retranslate.triggered.connect(
+            lambda _checked=False, seg_idx=seg.index: self.retranslate_segments_requested.emit((seg_idx,))
+        )
+        act_revert = QAction("恢复原始转写", menu)
+        act_revert.setEnabled(seg.has_polish or seg.has_translation)
+        act_revert.triggered.connect(
+            lambda _checked=False, seg_idx=seg.index: self.revert_segment_requested.emit(seg_idx)
+        )
+
+        act_copy_text = QAction("复制字幕文本", menu)
+        act_copy_text.triggered.connect(lambda _checked=False, s=seg: self._copy_to_clipboard(s.effective_source_text))
+        act_copy_ts = QAction("复制 [HH:MM:SS] 字幕", menu)
+        act_copy_ts.triggered.connect(
+            lambda _checked=False, s=seg: self._copy_to_clipboard(
+                f"[{format_time_hms(s.start_ms)}] {s.effective_source_text}"
+            )
+        )
+
+        menu.addAction(act_jump)
+        menu.addSeparator()
+        menu.addAction(act_edit)
+        menu.addAction(act_retranslate)
+        menu.addAction(act_revert)
+        menu.addSeparator()
+        menu.addAction(act_copy_text)
+        menu.addAction(act_copy_ts)
+        if seg.has_translation:
+            act_copy_bi = QAction("复制双语字幕", menu)
+            act_copy_bi.triggered.connect(
+                lambda _checked=False, s=seg: self._copy_to_clipboard(
+                    f"{s.translated_text.strip()}\n{s.effective_source_text}"
                 )
             )
-            act_copy_text = QAction("复制字幕文本", menu)
-            act_copy_text.triggered.connect(lambda _checked=False, s=seg: self._copy_to_clipboard(s.text))
-            act_copy_ts = QAction("复制 [HH:MM:SS] 字幕", menu)
-            act_copy_ts.triggered.connect(
-                lambda _checked=False, s=seg: self._copy_to_clipboard(f"[{format_time_hms(s.start_ms)}] {s.text}")
-            )
-            menu.addAction(act_jump)
-            menu.addSeparator()
-            menu.addAction(act_copy_text)
-            menu.addAction(act_copy_ts)
+            menu.addAction(act_copy_bi)
+        return menu
+
+    def _on_subtitle_context_menu(self, pos: QPoint) -> None:
+        index = self._subtitle_view.indexAt(pos)
+        menu = self.build_subtitle_context_menu(index)
+        if menu is None:
+            return
+        try:
             viewport = self._subtitle_view.viewport()
             if viewport is not None:
                 with contextlib.suppress(RuntimeError):
@@ -1605,8 +2439,10 @@ class SubtitleRightSidebar(QWidget):
 
 __all__ = [
     "CROSS_SEARCH_DEBOUNCE_MS",
+    "DISPLAY_MODE_OPTIONS",
     "SEARCH_HIT_ROW_HEIGHT",
     "SUBTITLE_ROW_MIN_HEIGHT",
+    "TRANSLATION_MODE_OPTIONS",
     "SearchHitDelegate",
     "SearchHitListModel",
     "SearchHitRoles",
@@ -1614,4 +2450,7 @@ __all__ = [
     "SubtitleListModel",
     "SubtitleRightSidebar",
     "SubtitleRoles",
+    "SubtitleSegmentEditDialog",
+    "format_search_hit_snippets",
+    "resolve_segment_card_lines",
 ]

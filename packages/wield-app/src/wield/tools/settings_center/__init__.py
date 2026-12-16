@@ -8,16 +8,22 @@ without Qt GUI dependencies. Qt widgets are loaded lazily via PEP 562 `__getattr
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+import re
 from typing import TYPE_CHECKING, Literal
 
 from wield.core.config import (
     AsrEngineName,
     ConfigManager,
     CustomAsrModelEntry,
+    LlmConfig,
+    LlmPromptStyle,
+    LlmProviderEntry,
+    LlmProviderKind,
     ProxyMode,
+    SubtitleTranslationMode,
     ThemeMode,
     WieldConfig,
 )
@@ -34,16 +40,18 @@ from wield.media.asset_catalog import (
 )
 from wield.media.downloader import AssetDownloader
 from wield.media.network import validate_proxy_url
+from wield.sdk.llm_types import validate_llm_base_url
 from wield.sdk.model_types import AssetInstallStatus, AssetKind
 
 if TYPE_CHECKING:
     from wield.tools.settings_center.left_sidebar import (
         SettingsCenterLeftSidebar as SettingsCenterLeftSidebar,
     )
+    from wield.tools.settings_center.llm_page import LlmSettingsPage as LlmSettingsPage
     from wield.tools.settings_center.module import SettingsCenterModule as SettingsCenterModule
     from wield.tools.settings_center.panel import SettingsCenterPanel as SettingsCenterPanel
 
-SettingsCategoryId = Literal["appearance", "storage", "network", "sources", "asr", "logs", "about"]
+SettingsCategoryId = Literal["appearance", "storage", "network", "sources", "asr", "llm", "logs", "about"]
 
 SETTINGS_CATEGORIES: tuple[tuple[SettingsCategoryId, str, str], ...] = (
     ("appearance", "外观与界面", "切换浅色、深色或跟随系统外观，并按需控制强调色风格"),
@@ -51,6 +59,11 @@ SETTINGS_CATEGORIES: tuple[tuple[SettingsCategoryId, str, str], ...] = (
     ("network", "网络与代理", "配置出站代理模式、绕过规则与连通性探测，严格服从纯离线隐私锁"),
     ("sources", "下载源与工具", "官方源直连策略、自定义端点覆写与本机外部工具路径"),
     ("asr", "语音识别（ASR）", "配置字幕工坊离线语音识别的默认模型、语言、静音检测与线程数"),
+    (
+        "llm",
+        "大模型（LLM）服务",
+        "配置云端 OpenAI 兼容 API 与本机 Ollama / LM Studio，加密托管密钥并设置双语字幕默认参数",
+    ),
     ("logs", "运行日志", "查看网关、ASR 与主程序运行日志，支持按来源、级别与关键词筛选"),
     ("about", "关于与许可", "查看版本通道摘要、MIT 许可证与第三方开源软件声明"),
 )
@@ -90,6 +103,77 @@ _CURATED_ASR_OPTION_LABELS: dict[str, str] = {
 }
 
 ASR_LANGUAGE_PRESETS: tuple[str, ...] = ("zh", "auto", "en", "ja", "ko", "yue")
+
+LLM_PROVIDER_KIND_OPTIONS: tuple[tuple[LlmProviderKind, str], ...] = (
+    ("openai_compat", "OpenAI 兼容云端"),
+    ("ollama", "本机 Ollama"),
+    ("lm_studio", "本机 LM Studio"),
+)
+
+LLM_TRANSLATION_MODE_OPTIONS: tuple[tuple[SubtitleTranslationMode, str], ...] = (
+    ("polish_and_translate", "两阶段：日文润色 + 中文翻译（推荐）"),
+    ("polish_only", "仅原文润色（去口语废词与专有名词校对）"),
+    ("translate_only", "直接翻译（跳过原文润色）"),
+)
+
+LLM_PROMPT_STYLE_OPTIONS: tuple[tuple[LlmPromptStyle, str], ...] = (
+    ("anime_radio", "动画 / 声优电台风格（推荐）"),
+    ("general", "通用字幕翻译风格"),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class LlmProviderPreset:
+    """One-click LLM provider preset template (zero secrets, loopback presets work offline)."""
+
+    preset_id: str
+    label: str
+    display_name: str
+    kind: LlmProviderKind
+    base_url: str
+    model: str
+    timeout_sec: float = 60.0
+    temperature: float = 0.2
+    requires_api_key: bool = True
+
+
+LLM_PROVIDER_PRESETS: tuple[LlmProviderPreset, ...] = (
+    LlmProviderPreset(
+        preset_id="openai-compat",
+        label="OpenAI 兼容云端",
+        display_name="OpenAI 兼容云端",
+        kind="openai_compat",
+        base_url="https://api.openai.com/v1",
+        model="gpt-4o-mini",
+        timeout_sec=60.0,
+        temperature=0.2,
+        requires_api_key=True,
+    ),
+    LlmProviderPreset(
+        preset_id="ollama-local",
+        label="本机 Ollama",
+        display_name="本机 Ollama",
+        kind="ollama",
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen2.5:14b",
+        timeout_sec=120.0,
+        temperature=0.2,
+        requires_api_key=False,
+    ),
+    LlmProviderPreset(
+        preset_id="lm-studio-local",
+        label="本机 LM Studio",
+        display_name="本机 LM Studio",
+        kind="lm_studio",
+        base_url="http://127.0.0.1:1234/v1",
+        model="",
+        timeout_sec=120.0,
+        temperature=0.2,
+        requires_api_key=False,
+    ),
+)
+
+_PROVIDER_ID_CLEAN_RE = re.compile(r"[^a-z0-9._-]+")
 
 _FALLBACK_MIT_SUMMARY = (
     "MIT License\n\n"
@@ -139,11 +223,85 @@ def parse_settings_category(category_id: str) -> SettingsCategoryId:
         return "sources"
     if category_id == "asr":
         return "asr"
+    if category_id == "llm":
+        return "llm"
     if category_id == "logs":
         return "logs"
     if category_id == "about":
         return "about"
     raise KeyError(f"Unknown settings category: {category_id!r}")
+
+
+def make_llm_secret_id(provider_id: str) -> str:
+    """Build the canonical `vault.enc` secret identifier for an LLM provider profile."""
+    cleaned = provider_id.strip()
+    if not cleaned:
+        raise ValueError("provider_id must not be empty")
+    return f"llm:{cleaned}"
+
+
+def generate_unique_provider_id(base_slug: str, existing_ids: Collection[str]) -> str:
+    """Return a clean, whitespace-free, unique `provider_id` based on `base_slug`."""
+    cleaned = _PROVIDER_ID_CLEAN_RE.sub("-", base_slug.strip().lower()).strip("-._")
+    stem = cleaned or "llm-provider"
+    used = {item.strip() for item in existing_ids if item.strip()}
+    if stem not in used:
+        return stem
+    counter = 2
+    while f"{stem}-{counter}" in used:
+        counter += 1
+    return f"{stem}-{counter}"
+
+
+def create_provider_from_preset(
+    preset: LlmProviderPreset,
+    existing_ids: Collection[str] = (),
+) -> LlmProviderEntry:
+    """Instantiate a validated `LlmProviderEntry` draft from a preset template."""
+    provider_id = generate_unique_provider_id(preset.preset_id, existing_ids)
+    suffix = provider_id[len(preset.preset_id) :] if provider_id.startswith(preset.preset_id) else ""
+    display_name = preset.display_name if not suffix else f"{preset.display_name} ({suffix.lstrip('-')})"
+    return LlmProviderEntry(
+        provider_id=provider_id,
+        display_name=display_name,
+        kind=preset.kind,
+        base_url=preset.base_url,
+        model=preset.model,
+        secret_id="",
+        enabled=True,
+        timeout_sec=preset.timeout_sec,
+        temperature=preset.temperature,
+    )
+
+
+def format_llm_base_url_error_zh(exc: ValueError) -> str:
+    """Translate `validate_llm_base_url` errors into concise, actionable Chinese messages."""
+    raw = str(exc)
+    lower = raw.lower()
+    if "credentials" in lower:
+        return "禁止在 API 地址中内嵌账号密码（user:pass@），请使用下方的安全 API Key 输入框。"
+    if "unsupported llm base url scheme" in lower:
+        return "仅支持 http:// 或 https:// 协议的 OpenAI 兼容服务地址。"
+    if "missing a valid hostname" in lower:
+        return "API 地址缺少有效主机名（例如 https://api.openai.com/v1 或 http://127.0.0.1:11434/v1）。"
+    if "query" in lower or "fragment" in lower:
+        return "API 根地址不能包含查询参数（?）或锚点（#）。"
+    if "whitespace or control" in lower:
+        return "API 地址不能包含空格或控制字符。"
+    if "port" in lower:
+        return "API 地址端口无效，请填写合法端口（1–65535）。"
+    if "must not be empty" in lower:
+        return "请填写有效的 API 根地址。"
+    return f"API 根地址格式无效：{raw}"
+
+
+def validate_llm_base_url_input(url: str) -> tuple[str, str | None]:
+    """Validate draft LLM base URL input and return `(normalized_url, chinese_error_or_none)`."""
+    try:
+        normalized = validate_llm_base_url(url)
+    except ValueError as exc:
+        return "", format_llm_base_url_error_zh(exc)
+    return normalized, None
 
 
 def parse_proxy_mode(mode: str) -> ProxyMode:
@@ -536,6 +694,7 @@ def apply_settings_update(
     asr_vad_enabled: bool | None = None,
     asr_use_forced_aligner: bool | None = None,
     asr_num_threads: int | None = None,
+    llm_config: LlmConfig | None = None,
 ) -> WieldConfig:
     """Validate and atomically persist updated settings into `config.toml`."""
     validated_hf: str | None = None
@@ -639,6 +798,8 @@ def apply_settings_update(
             cfg.asr.use_forced_aligner = bool(asr_use_forced_aligner)
         if asr_num_threads is not None:
             cfg.asr.num_threads = max(1, min(64, int(asr_num_threads)))
+        if llm_config is not None:
+            cfg.llm = LlmConfig.model_validate(llm_config.model_dump(mode="python"))
         return cfg
 
     return config_manager.update(_apply)
@@ -649,6 +810,10 @@ def __getattr__(name: str) -> object:
         from wield.tools.settings_center.left_sidebar import SettingsCenterLeftSidebar
 
         return SettingsCenterLeftSidebar
+    if name == "LlmSettingsPage":
+        from wield.tools.settings_center.llm_page import LlmSettingsPage
+
+        return LlmSettingsPage
     if name == "SettingsCenterPanel":
         from wield.tools.settings_center.panel import SettingsCenterPanel
 
@@ -664,7 +829,13 @@ __all__ = [
     "ASR_ENGINE_OPTIONS",
     "ASR_LANGUAGE_PRESETS",
     "AsrModelOption",
+    "LLM_PROMPT_STYLE_OPTIONS",
+    "LLM_PROVIDER_KIND_OPTIONS",
+    "LLM_PROVIDER_PRESETS",
+    "LLM_TRANSLATION_MODE_OPTIONS",
     "LegalDocuments",
+    "LlmProviderPreset",
+    "LlmSettingsPage",
     "LogLevelFilter",
     "LogSource",
     "PROXY_MODE_OPTIONS",
@@ -678,14 +849,18 @@ __all__ = [
     "THEME_MODE_OPTIONS",
     "apply_settings_update",
     "config_supports_follow_system_accent",
+    "create_provider_from_preset",
     "default_model_id_for_engine",
     "engine_matches_model_id",
+    "format_llm_base_url_error_zh",
     "format_proxy_url_error_zh",
+    "generate_unique_provider_id",
     "get_follow_system_accent",
     "list_asr_model_options",
     "list_installed_asr_model_options",
     "load_legal_documents",
     "locate_legal_file",
+    "make_llm_secret_id",
     "parse_asr_engine",
     "parse_proxy_mode",
     "parse_settings_category",
@@ -695,5 +870,6 @@ __all__ = [
     "resolve_effective_models_dir",
     "resolve_engine_for_model_id",
     "resolve_runtime_version",
+    "validate_llm_base_url_input",
     "validate_proxy_url_input",
 ]

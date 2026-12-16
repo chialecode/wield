@@ -138,6 +138,7 @@ class GlossaryHubModule(QObject):
         config_manager: ConfigManager | None = None,
         config: WieldConfig | None = None,
         bangumi_client: BangumiApiClient | None = None,
+        access_token_getter: Callable[[], str] | None = None,
         controller: GlossaryHubController | None = None,
         clipboard_copier: ClipboardCopier | None = None,
         directory_opener: DirectoryOpener | None = None,
@@ -157,6 +158,7 @@ class GlossaryHubModule(QObject):
                 config_manager=config_manager,
                 config=config,
                 bangumi_client=bangumi_client,
+                access_token_getter=access_token_getter,
                 clipboard_copier=eff_copier,
             )
         )

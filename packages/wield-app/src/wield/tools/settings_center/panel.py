@@ -7,8 +7,9 @@ Displays a single active category page inside a `QStackedWidget` paired with
 3. `network` — 网络与代理（纯离线隐私锁与回环直连声明、代理模式、系统代理探测、手动代理校验、NO_PROXY 与连通性测试）
 4. `sources` — 下载源与工具（DEC-019 官方源说明、自定义 `HF_ENDPOINT`、手动 `ffmpeg`/`mpv` 路径）
 5. `asr` — 语音识别（ASR）（仅列出本地已下载的精选与自定义 HF 模型、语言、VAD、字级对齐与线程数）
-6. `logs` — 运行日志（查看并筛选 `gateway.log` 与 `app.log`，支持自动刷新、复制与打开日志目录）
-7. `about` — 关于与许可（版本与通道摘要、MIT 声明、`LICENSE` 与 `THIRD-PARTY-NOTICES.txt` 只读阅读器）
+6. `llm` — 大模型（LLM）服务（OpenAI 兼容与 Ollama / LM Studio 配置、AES-256-GCM 密钥托管、连通测试与翻译默认项）
+7. `logs` — 运行日志（查看并筛选 `gateway.log` 与 `app.log`，支持自动刷新、复制与打开日志目录）
+8. `about` — 关于与许可（版本与通道摘要、MIT 声明、`LICENSE` 与 `THIRD-PARTY-NOTICES.txt` 只读阅读器）
 """
 
 from __future__ import annotations
@@ -68,6 +69,7 @@ from wield.core.config import (
 )
 from wield.core.lifecycle import resolve_launcher_exe
 from wield.core.paths import WieldPaths
+from wield.core.vault import SecretVault
 from wield.media.asset_catalog import OFFICIAL_HUGGINGFACE_BASE
 from wield.media.network import (
     OfflinePrivacyBlockedError,
@@ -75,6 +77,7 @@ from wield.media.network import (
     detect_system_proxy,
     test_endpoint_connectivity,
 )
+from wield.sdk.vault_types import VaultError, redact_secrets_in_text
 from wield.tools.settings_center import (
     ASR_LANGUAGE_PRESETS,
     PROXY_MODE_OPTIONS,
@@ -102,6 +105,7 @@ from wield.tools.settings_center import (
     resolve_runtime_version,
     validate_proxy_url_input,
 )
+from wield.tools.settings_center.llm_page import LlmSettingsPage, LlmTestHandler, VaultResetConfirmer
 from wield.ui_kit.theme import WieldTheme
 from wield.ui_kit.tokens import MONO_FONT_FAMILY
 from wield.ui_kit.widgets import repolish_widget
@@ -651,6 +655,7 @@ class SettingsCenterPanel(QWidget):
     config_changed = Signal(object)
     category_changed = Signal(str)
     open_module_requested = Signal(str)
+    vault_changed = Signal()
     _connectivity_probe_finished = Signal(int, bool, int, str, bool)
 
     def __init__(
@@ -669,6 +674,10 @@ class SettingsCenterPanel(QWidget):
         system_proxy_detector: SystemProxyDetector | None = None,
         connectivity_tester: ConnectivityTester | None = None,
         connectivity_transport: httpx.BaseTransport | None = None,
+        vault: SecretVault | None = None,
+        gateway_base_url_getter: Callable[[], str] | None = None,
+        llm_test_handler: LlmTestHandler | None = None,
+        confirm_vault_reset_handler: VaultResetConfirmer | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -699,6 +708,10 @@ class SettingsCenterPanel(QWidget):
         )
         self._connectivity_tester = connectivity_tester
         self._connectivity_transport = connectivity_transport
+        self._vault = vault
+        self._gateway_base_url_getter = gateway_base_url_getter
+        self._llm_test_handler = llm_test_handler
+        self._confirm_vault_reset_handler = confirm_vault_reset_handler
 
         self._config: WieldConfig = self._config_manager.load()
         self._privacy_lock: bool = bool(self._config.privacy_lock)
@@ -743,6 +756,7 @@ class SettingsCenterPanel(QWidget):
             "network": self._build_network_page,
             "sources": self._build_sources_page,
             "asr": self._build_asr_page,
+            "llm": self._build_llm_page,
             "logs": self._build_logs_page,
             "about": self._build_about_page,
         }
@@ -778,8 +792,8 @@ class SettingsCenterPanel(QWidget):
         self._save_btn = _make_btn(
             "保存设置",
             object_name="SettingsPrimaryBtn",
-            accessible_name="保存目录、网络代理、下载源与 ASR 设置",
-            tooltip="校验并原子写入 config.toml（完整保留用户注释）",
+            accessible_name="保存目录、网络代理、下载源、ASR 与 LLM 设置",
+            tooltip="校验并原子写入 config.toml（完整保留用户注释，密钥仅加密写入 vault.enc）",
             parent=self._footer_bar,
         )
         self._save_btn.clicked.connect(self.save_settings)
@@ -1556,7 +1570,29 @@ class SettingsCenterPanel(QWidget):
         return scroll
 
     # ------------------------------------------------------------------
-    # Category 6: 运行日志
+    # Category 6: 大模型（LLM）服务
+    # ------------------------------------------------------------------
+
+    def _build_llm_page(self) -> QWidget:
+        scroll, body, layout = self._create_category_page("llm")
+        self._llm_page = LlmSettingsPage(
+            paths=self._paths,
+            theme=self._theme,
+            vault=self._vault,
+            gateway_base_url_getter=self._gateway_base_url_getter,
+            llm_test_handler=self._llm_test_handler,
+            confirm_vault_reset_handler=self._confirm_vault_reset_handler,
+            privacy_lock=self._privacy_lock,
+            parent=body,
+        )
+        self._llm_page.vault_changed.connect(self.vault_changed.emit)
+        self._llm_page.status_feedback.connect(lambda msg, is_err: self._set_feedback(msg, error=is_err))
+        layout.addWidget(self._llm_page)
+        layout.addStretch(1)
+        return scroll
+
+    # ------------------------------------------------------------------
+    # Category 7: 运行日志
     # ------------------------------------------------------------------
 
     def _build_logs_page(self) -> QWidget:
@@ -2063,6 +2099,14 @@ class SettingsCenterPanel(QWidget):
         return self._asr_threads_spin
 
     @property
+    def llm_page(self) -> LlmSettingsPage:
+        return self._llm_page
+
+    def set_gateway_base_url(self, base_url: str) -> None:
+        """Update the live L1 gateway base URL used by LLM connection testing."""
+        self._llm_page.set_gateway_base_url(base_url)
+
+    @property
     def reset_button(self) -> QPushButton:
         return self._reset_btn
 
@@ -2128,6 +2172,8 @@ class SettingsCenterPanel(QWidget):
         self._footer_bar.setVisible(valid not in {"logs", "about"})
         if valid == "network":
             self._refresh_connectivity_target_hint()
+        elif valid == "llm":
+            self._llm_page.refresh_vault_state()
         elif valid == "logs":
             self.refresh_logs()
         self._sync_logs_timer()
@@ -2239,9 +2285,10 @@ class SettingsCenterPanel(QWidget):
     # ------------------------------------------------------------------
 
     def set_privacy_lock(self, enabled: bool) -> None:
-        """Update live Offline Privacy Lock status shown on the Network & Proxy banner."""
+        """Update live Offline Privacy Lock status shown on the Network & Proxy banner and LLM page."""
         self._privacy_lock = bool(enabled)
         self._refresh_privacy_banner()
+        self._llm_page.set_privacy_lock(self._privacy_lock)
 
     def _refresh_privacy_banner(self) -> None:
         locked = self._privacy_lock
@@ -2547,6 +2594,7 @@ class SettingsCenterPanel(QWidget):
         self._asr_vad_check.setChecked(bool(config.asr.vad_enabled))
         self._asr_forced_aligner_check.setChecked(bool(config.asr.use_forced_aligner))
         self._asr_threads_spin.setValue(int(config.asr.num_threads))
+        self._llm_page.load_from_config(config)
 
     def reload_from_disk(self) -> None:
         loaded = self._config_manager.load()
@@ -2642,6 +2690,17 @@ class SettingsCenterPanel(QWidget):
             self._follow_accent_check.isChecked() if config_supports_follow_system_accent(self._config) else None
         )
 
+        llm_config, llm_err = self._llm_page.validate_and_build_config()
+        if llm_err is not None or llm_config is None:
+            self._set_feedback(f"配置校验失败：{llm_err or 'LLM 配置无效'}", error=True)
+            return False
+
+        try:
+            llm_config = self._llm_page.commit_pending_secrets(llm_config)
+        except VaultError as exc:
+            self._set_feedback(f"密钥保存失败：{redact_secrets_in_text(str(exc))}", error=True)
+            return False
+
         try:
             updated = apply_settings_update(
                 self._config_manager,
@@ -2659,6 +2718,7 @@ class SettingsCenterPanel(QWidget):
                 asr_vad_enabled=self._asr_vad_check.isChecked(),
                 asr_use_forced_aligner=self._asr_forced_aligner_check.isChecked(),
                 asr_num_threads=self._asr_threads_spin.value(),
+                llm_config=llm_config,
             )
         except ValueError as exc:
             self._set_feedback(f"配置校验失败：{exc}", error=True)

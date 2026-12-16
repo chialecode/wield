@@ -19,14 +19,15 @@ Wield 默认坚持本地优先与隐私可控：你可以随时开启 **纯离�
 开启后全应用立即呈现一致的 **青色（Teal）安全状态标识**：
 - 顶部标题栏右侧亮起 **「纯离线锁」** 徽章；
 - 底部状态栏切换为青色 **「纯离线锁」** 按钮；
-- 设置中心「网络与代理」页展示青色离线横幅；
-- 术语库的 Bangumi 导入与模型中心的在线下载/Hugging Face 搜索自动禁用。
+- 设置中心「网络与代理」与「大模型（LLM）服务」页展示青色离线横幅；
+- 术语库的 Bangumi 导入、模型中心的在线下载/Hugging Face 搜索，以及云端 OpenAI 兼容 LLM 请求自动禁用。
 
 ### 传输层物理阻断机制
 
 纯离线隐私锁并非仅靠隐藏 UI 按钮实现，而是在底层 HTTP 客户端统一通过 `OfflineGuardedTransport` 强制拦截：
 
 - **本地回环直连不受阻断**：L0 桌面端与 L1 本地网关之间的 `127.0.0.1`、`::1`、`localhost` 通信始终强制 `trust_env=False` 直连，既不受系统代理干扰，也不会被纯离线隐私锁阻断。
+- **云端 LLM 0 字节拦截 vs 本机 Ollama / LM Studio 离线放行**：纯离线隐私锁激活时，任何指向公网域名或云端 OpenAI 兼容 API 的 `/internal/llm/chat` 与 `/internal/llm/test` 请求都会在建立外网 Socket 前被物理拦截并返回 HTTP `403`（`error: "offline_privacy_lock_active"`，外发 **0 字节**）；而指向本机回环地址的本地模型服务（如 `http://127.0.0.1:11434/v1` 的 Ollama 与 `http://127.0.0.1:1234/v1` 的 LM Studio）仍可完全离线执行字幕润色与双语翻译。
 - **可选局域网白名单**：`PrivacyLockState` 内部预留 `allowed_lan_ips` 字段（默认空集合，仅严格校验 IPv4/IPv6 字面量且必须属于 RFC1918/ULA 私有网段）。
 - **一切非回环目标 0 字节拦截**：任何试图访问公网域名或非白名单 IP 的请求都会在建立 Socket 连接前直接抛出 `OfflinePrivacyBlockedError`，若经由 L1 网关触发则返回 HTTP `403`（`error: "offline_privacy_lock_active"`）。
 - **优先级高于代理设置**：一旦纯离线隐私锁激活，无论 `[network]` 中配置了系统代理还是手动代理，均被物理覆盖，不会有任何数据包经由代理外发。
@@ -68,6 +69,14 @@ Wield 默认坚持本地优先与隐私可控：你可以随时开启 **纯离�
 | `[tool_paths]` | 模型中心资产卡片「指定本地路径…」 | 直接指向本机已有 `ffmpeg` / `mpv` 可执行文件，适合完全离线内网环境 |
 
 > 即使配置了自定义镜像源或覆写 URL，内置资产清单中声明了 SHA-256 摘要的文件仍会在落盘前强制校验完整性；校验不匹配的文件会被拒绝替换现有资产。
+
+## 加密密钥库与凭据卫生（`vault.enc` + `keyring`）
+
+所有第三方敏感凭据（云端 LLM API Key、可选的 Bangumi Access Token）均与声明式配置严格分离，遵循信封加密隔离规范：
+
+- **32 字节主密钥 + AES-256-GCM 信封加密**：全部真实密钥经随机 12 字节 Nonce 与绑定渠道/密钥库 ID 的 AAD 加密写入 `<channel_root>/secrets/vault.enc`；主密钥仅 32 字节（Base64 44 字符），在标准安装模式下存放于操作系统凭据管理器（`keyring`，服务名按通道隔离为 `app.desktop.<channel>.vault`），在 Windows 便携模式下通过受当前用户保护的 DPAPI 加密存放于 `vault.dpapi.key`，彻底规避 Windows Credential Manager 2,560 字节单条上限。
+- **`config.toml` 与日志零明文**：`config.toml` 仅保存非敏感引用标识 `secret_id`；设置页加载时密钥输入框始终留空，仅在占位符显示不可逆脱敏提示（如 `已配置（sk-…abcd），留空保持不变`）；所有网关错误消息与诊断日志均经过正则脱敏，绝不回显或落盘明文凭据。
+- **损坏安全隔离与显式恢复**：若 `vault.enc` 遭外部篡改、跨通道迁移或系统主密钥缺失，系统绝不会静默覆盖原有文件；设置中心「大模型（LLM）服务」页会弹出恢复横幅，仅在用户二次确认点击「备份并重置密钥库」后将原文件备份为 `vault.enc.corrupt.<UTC时间戳>.bak` 并重建干净密钥库。
 
 ## 常见网络排查
 

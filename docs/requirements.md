@@ -255,7 +255,7 @@ flowchart TD
 | `FR-VIS-001` | 模块 4：屏幕视觉与语言套件 | `<150~200ms` 热态截屏冻结框选、Windows 多屏混合 HiDPI 零偏移、置顶贴图与基础标注脱敏 | MVP-2 | 待实现 |
 | `FR-VIS-002` | 模块 4：屏幕视觉与语言套件 | 离线轻量印刷体 OCR（MVP-2）与 VLM 复杂公式/表格升级、Umi 式批量图片/扫描 PDF 双层可搜索 OCR（V1） | MVP-2 / V1 | 待实现 |
 | `FR-VIS-003` | 模块 4：屏幕视觉与语言套件 | 独立「术语库（`glossary_hub`）」管理模块与 Bangumi API v0 专有名词提取器（[DEC-027](decisions.md#dec-027)，MVP-1/MVP-2 提前落地，支持一键复制 LLM Prompt、导出与字幕工坊绑定）；无侵入划词与截图翻译、文本预处理（MVP-2）、多引擎并排对比与 Anki 导出（V1） | MVP-1 / MVP-2 / V1 | 本阶段 |
-| `FR-VIS-004` | 模块 4：屏幕视觉与语言套件 | 字幕工坊（MVP-1 已合入：万级 `.mp4`/`.ts`/`.flv` 虚拟化浏览 + 独立 `mpv.exe` 臂长内嵌播放 + GY/T 301/357 画面锚定与双语排版 + 强制 `silero-vad` ONNX + 11 种离线 ASR 引擎含 `sherpa-onnx` 与 `envs/asr-torch-cuda` [`Qwen3-ASR-1.7B` 热词注入 + `litagin/anime-whisper`] + 快捷源语言切换 + 任务队列暂停/重排 + 跨录播 FTS5 检索与 SRT/ASS/TXT 导出；MVP-1 在研 `旧记录 56`：LLM 凭据信封 `vault.enc` 与 OpenAI 兼容/Ollama 两阶段润色翻译；V1：拆离与无主窗直达） | MVP-1 / V1 | 本阶段 |
+| `FR-VIS-004` | 模块 4：屏幕视觉与语言套件 | 字幕工坊（MVP-1 已实现：万级 `.mp4`/`.ts`/`.flv` 虚拟化浏览 + 独立 `mpv.exe` 臂长内嵌播放 + GY/T 301/357 画面锚定与 4 态单/双语切换 + 强制 `silero-vad` ONNX + 11 种离线 ASR 引擎含 `sherpa-onnx` 与 `envs/asr-torch-cuda` [`Qwen3-ASR-1.7B` 热词注入 + `litagin/anime-whisper`] + 快捷源语言切换 + 任务队列暂停/重排 + 信封加密 `vault.enc` 与云端 OpenAI 兼容/本机 Ollama·LM Studio 两阶段润色与双语翻译 `旧记录 56` + 双击精校/单句重译/回退原转写 + 跨录播双语 FTS5 检索与单/双语 SRT·ASS·TXT 导出；V1：拆离与无主窗直达） | MVP-1 / V1 | 已实现 |
 | `FR-VIS-005` | 模块 4：屏幕视觉与语言套件 | UI 控件探测、高级活贴图/长截图/轻录屏、按住说话实时离线听写上屏、Windows 双路内录会议纪要（V1）与说话人分离（V2） | V1 / V2 | 待实现 |
 | `FR-EXT-001` | 模块 5：延伸工具与独立底座 | 宿主级 P0 剪贴板历史与隐私格式过滤底座（MVP-2）、V1 Smart Detection 智能嗅探与一步动作推荐 | MVP-2 / V1 | 待实现 |
 | `FR-EXT-002` | 模块 5：延伸工具与独立底座 | 5 区原生主工作台壳与官方固定选择性独立运行清单（MVP-1 模式 A 与 `ToolManifest` 固化 / MVP-2 模式 D / V1 拆离、`wield://`、桌面快捷方式、右键多选聚合与热键冲突看板） | MVP-1 / V1 | 本阶段 |

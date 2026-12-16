@@ -128,13 +128,14 @@ def _exec_gui_case_in_subprocess(func_name: str, tmp_path: Path) -> None:
 # =============================================================================
 
 
-def test_settings_center_seven_categories_zero_pyside6_zero_hex_and_zero_cross_tool_imports() -> None:
+def test_settings_center_eight_categories_zero_pyside6_zero_hex_and_zero_cross_tool_imports() -> None:
     assert [(cid, label) for cid, label, _sub in SETTINGS_CATEGORIES] == [
         ("appearance", "外观与界面"),
         ("storage", "存储与路径"),
         ("network", "网络与代理"),
         ("sources", "下载源与工具"),
         ("asr", "语音识别（ASR）"),
+        ("llm", "大模型（LLM）服务"),
         ("logs", "运行日志"),
         ("about", "关于与许可"),
     ]
@@ -514,16 +515,16 @@ def _gui_case_sidebar_proxy_roundtrip_validation_and_privacy_banner(tmp_path: Pa
     win.show()
     qapp.processEvents()
 
-    # 1. All 7 categorized pages switch cleanly via left sidebar clicks
+    # 1. All 8 categorized pages switch cleanly via left sidebar clicks
     seen_indices: list[int] = []
-    ordered_cats = ("appearance", "storage", "network", "sources", "asr", "logs", "about")
+    ordered_cats = ("appearance", "storage", "network", "sources", "asr", "llm", "logs", "about")
     for cat_id in ordered_cats:
         settings.left_sidebar.category_button(cat_id).click()
         qapp.processEvents()
         assert settings.left_sidebar.active_category == cat_id
         assert settings.panel.current_category == cat_id
         seen_indices.append(settings.panel.category_stack.currentIndex())
-    assert seen_indices == [0, 1, 2, 3, 4, 5, 6]
+    assert seen_indices == [0, 1, 2, 3, 4, 5, 6, 7]
 
     # Keyboard navigation traverses storage -> network cleanly
     storage_btn = settings.left_sidebar.category_button("storage")

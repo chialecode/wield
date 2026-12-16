@@ -42,6 +42,7 @@ import shiboken6
 from wield.media.mpv_backend import is_valid_native_window
 from wield.media.player_protocol import VideoFrameGeometry
 from wield.platform import WindowChromeBackend, create_window_chrome_backend
+from wield.sdk.llm_types import VALID_SUBTITLE_DISPLAY_MODES, SubtitleDisplayMode
 from wield.sdk.media_types import MediaFileEntry, PlaybackSnapshot, PlaybackState, TranscriptSegment
 from wield.tools.subtitle_studio.controller import (
     DependencyReadiness,
@@ -57,11 +58,13 @@ from wield.tools.subtitle_studio.gb_subtitle import (
     GB_DEFAULT_RES_Y,
     GB_HORIZONTAL_SAFE_MARGIN_RATIO,
     GB_PRIMARY_FILL_RGB,
+    GB_PRIMARY_FONT_FAMILY,
     GB_SECONDARY_FILL_RGB,
     GbSubtitleLayout,
     VideoFrameBox,
     build_mpv_gb_ass_overlay,
     compute_gb_subtitle_layout,
+    resolve_gb_secondary_font,
 )
 from wield.tools.subtitle_studio.immersive_bar import BilibiliImmersiveBar
 from wield.ui_kit.icons import make_tinted_icon
@@ -580,6 +583,7 @@ class SubtitlePlayerPanel(QWidget):
         self._snapshot = PlaybackSnapshot()
         self._active_segment: TranscriptSegment | None = None
         self._subtitles_enabled = True
+        self._subtitle_display_mode: SubtitleDisplayMode = "bilingual_tgt_top"
         self._video_frame_geometry: VideoFrameGeometry | None = None
         self._overlay_resolution: tuple[int, int] = (GB_DEFAULT_RES_X, GB_DEFAULT_RES_Y)
         self._last_ass_overlay: str = ""
@@ -615,6 +619,10 @@ class SubtitlePlayerPanel(QWidget):
     @property
     def subtitles_enabled(self) -> bool:
         return self._subtitles_enabled
+
+    @property
+    def subtitle_display_mode(self) -> SubtitleDisplayMode:
+        return self._subtitle_display_mode
 
     @property
     def active_video_subtitle_lines(self) -> tuple[str, ...]:
@@ -761,6 +769,24 @@ class SubtitlePlayerPanel(QWidget):
             self._immersive_bar.set_subtitles_enabled(flag, emit_signal=False)
             self._refresh_video_subtitle()
 
+    def set_subtitle_display_mode(self, mode: SubtitleDisplayMode | str) -> None:
+        """Switch video overlay display mode (`original`, `translation_only`, or bilingual)."""
+        cleaned = str(mode).strip()
+        if cleaned not in VALID_SUBTITLE_DISPLAY_MODES:
+            return
+        typed_mode: SubtitleDisplayMode
+        if cleaned == "original":
+            typed_mode = "original"
+        elif cleaned == "translation_only":
+            typed_mode = "translation_only"
+        elif cleaned == "bilingual_src_top":
+            typed_mode = "bilingual_src_top"
+        else:
+            typed_mode = "bilingual_tgt_top"
+        if typed_mode != self._subtitle_display_mode:
+            self._subtitle_display_mode = typed_mode
+            self._refresh_video_subtitle()
+
     def set_media_entry(self, entry: MediaFileEntry | None) -> None:
         self._current_entry = entry
         if entry is None:
@@ -856,16 +882,53 @@ class SubtitlePlayerPanel(QWidget):
         return (osd_w, osd_h, VideoFrameBox(*geom.as_frame_box()))
 
     def _refresh_video_subtitle(self) -> None:
+        primary_font_family = GB_PRIMARY_FONT_FAMILY
         if self._subtitles_enabled and self._active_segment is not None:
-            translated = self._active_segment.translated_text.strip()
-            if translated:
-                primary_text = translated
-                secondary_text = self._active_segment.text
-                secondary_lang = self._active_segment.language
-            else:
-                primary_text = self._active_segment.text
+            seg = self._active_segment
+            source_text = seg.effective_source_text.strip()
+            translated = seg.translated_text.strip()
+            src_lang = seg.language
+            mode = self._subtitle_display_mode
+
+            if mode == "original":
+                primary_text = source_text
                 secondary_text = ""
                 secondary_lang = ""
+                primary_font_family = resolve_gb_secondary_font(src_lang, source_text)
+            elif mode == "translation_only":
+                if translated:
+                    primary_text = translated
+                    secondary_text = ""
+                    secondary_lang = ""
+                    primary_font_family = GB_PRIMARY_FONT_FAMILY
+                else:
+                    primary_text = source_text
+                    secondary_text = ""
+                    secondary_lang = ""
+                    primary_font_family = resolve_gb_secondary_font(src_lang, source_text)
+            elif mode == "bilingual_src_top":
+                if translated:
+                    primary_text = source_text
+                    secondary_text = translated
+                    secondary_lang = "zh"
+                    primary_font_family = resolve_gb_secondary_font(src_lang, source_text)
+                else:
+                    primary_text = source_text
+                    secondary_text = ""
+                    secondary_lang = ""
+                    primary_font_family = resolve_gb_secondary_font(src_lang, source_text)
+            else:
+                # Default: `bilingual_tgt_top` (Chinese translation primary TOP, source secondary BOTTOM)
+                if translated:
+                    primary_text = translated
+                    secondary_text = source_text
+                    secondary_lang = src_lang
+                    primary_font_family = GB_PRIMARY_FONT_FAMILY
+                else:
+                    primary_text = source_text
+                    secondary_text = ""
+                    secondary_lang = ""
+                    primary_font_family = resolve_gb_secondary_font(src_lang, source_text)
         else:
             primary_text = ""
             secondary_text = ""
@@ -875,6 +938,7 @@ class SubtitlePlayerPanel(QWidget):
             primary_text,
             secondary_text=secondary_text,
             secondary_lang=secondary_lang,
+            primary_font_family=primary_font_family,
         )
         native_mpv = self._is_real_native_mpv_active()
         self._video_surface.set_gb_subtitle_layout(layout, render_in_qt=not native_mpv)

@@ -28,12 +28,33 @@ num_threads = 4
 [subtitle_studio]
 library_roots = []
 last_opened_root = ""
-library_view_mode = "tree"     # "tree"（原始目录层级） | "flat"（扁平列表）
+library_view_mode = "tree"                 # "tree"（原始目录层级） | "flat"（扁平列表）
+subtitle_display_mode = "bilingual_tgt_top" # "original" | "translation_only" | "bilingual_src_top" | "bilingual_tgt_top"
 default_speed = 1.0
 auto_follow_subtitle = true
 left_sidebar_visible = true
 right_sidebar_visible = true
 bottom_bar_visible = true
+
+[llm]
+default_translation_provider_id = ""       # 默认字幕翻译提供商 provider_id
+batch_size = 20                            # 单批送入 LLM 的字幕句数（1..200）
+context_window = 3                         # 前后上下文参考句数（0..20）
+translation_mode = "polish_and_translate"  # "polish_only" | "polish_and_translate" | "translate_only"
+enable_reflection = false                  # 是否启用二次反思校对
+prompt_style = "anime_radio"               # "anime_radio"（动画/声优电台） | "general"（通用）
+
+# 云端 OpenAI 兼容或本机 Ollama / LM Studio 提供商配置（可重复多条；严禁写入明文 API Key）
+# [[llm.providers]]
+# provider_id = "ollama-local"
+# display_name = "本机 Ollama"
+# kind = "ollama"                          # "openai_compat" | "ollama" | "lm_studio"
+# base_url = "http://127.0.0.1:11434/v1"
+# model = "qwen2.5:14b"
+# secret_id = ""                           # 对应加密 vault.enc 中的密钥 ID（本机回环可留空）
+# enabled = true
+# timeout_sec = 60.0
+# temperature = 0.2
 
 [tool_paths]
 # 手动指向本机已有可执行文件，留空则由模型中心管理
@@ -93,11 +114,41 @@ bottom_bar_visible = true
 | `library_roots` | 字符串数组 | `[]` | 已添加的本地录播根目录列表 |
 | `last_opened_root` | 字符串 | `""` | 上次选中的录播目录筛选路径 |
 | `library_view_mode` | 字符串 | `"tree"` | 左侧录播目录栏布局模式，可选 `"tree"`（原始子目录层级）或 `"flat"`（扁平文件列表） |
+| `subtitle_display_mode` | 字符串 | `"bilingual_tgt_top"` | 画面叠加与字幕时间轴默认显示模式：`"original"`（原字幕）、`"translation_only"`（仅译文）、`"bilingual_src_top"`（上日下中 / 上原下译）、`"bilingual_tgt_top"`（上中下日 / 上译下原） |
 | `default_speed` | 浮点数 | `1.0` | 默认播放倍速，有限浮点数范围 `0.25..4.0`（拒绝布尔值及 `NaN`/`Inf`） |
 | `auto_follow_subtitle` | 布尔 | `true` | 播放时右侧时间轴是否自动滚动跟随当前字幕 |
 | `left_sidebar_visible` | 布尔 | `true` | 左侧录播目录栏初始展开状态 |
 | `right_sidebar_visible` | 布尔 | `true` | 右侧字幕与搜索栏初始展开状态 |
 | `bottom_bar_visible` | 布尔 | `true` | 底部辅助面板初始展开状态 |
+
+### `[llm]` 与 `[[llm.providers]]` 大模型服务与双语字幕翻译配置
+
+> **凭据隔离原则**：`config.toml` **永不存储明文 API Key 或 Bangumi Access Token**。所有密钥均由 `SecretVault` 通过 AES-256-GCM 加密写入 `<channel_root>/secrets/vault.enc`（主密钥由 OS 凭据管理器 `keyring` 或便携 DPAPI 托管），`[[llm.providers]]` 仅保存非敏感引用键 `secret_id`。
+
+`[llm]` 顶层字段：
+
+| 键名 | 类型 | 默认值 | 校验规则与说明 |
+| :--- | :--- | :--- | :--- |
+| `default_translation_provider_id` | 字符串 | `""` | 字幕工坊默认使用的 `provider_id`（留空时自动回退至首个已启用提供商） |
+| `batch_size` | 整数 | `20` | 每次送入 LLM 批处理的字幕条数，严格整数范围 `1..200` |
+| `context_window` | 整数 | `3` | 批处理前后附带的只读上下文句数，严格整数范围 `0..20` |
+| `translation_mode` | 字符串 | `"polish_and_translate"` | 可选 `"polish_and_translate"`（润色 + 翻译）、`"polish_only"`（仅润色原文）、`"translate_only"`（直接翻译） |
+| `enable_reflection` | 布尔 | `false` | 严格布尔值；为 `true` 时在直译后执行二次自然度反思校对 |
+| `prompt_style` | 字符串 | `"anime_radio"` | 提示词风格预设，可选 `"anime_radio"`（日语动画 / 声优电台口语）或 `"general"`（通用影视与播客） |
+
+`[[llm.providers]]` 每个提供商条目包含以下字段（`provider_id` 不可重复）：
+
+| 键名 | 类型 | 必填 / 默认 | 校验规则与说明 |
+| :--- | :--- | :--- | :--- |
+| `provider_id` | 字符串 | 必填（唯一非空） | 内部唯一标识（不含空白与控制字符） |
+| `display_name` | 字符串 | 必填（非空） | 设置中心与下拉框展示名称 |
+| `kind` | 字符串 | `"openai_compat"` | 可选 `"openai_compat"`、`"ollama"`、`"lm_studio"` |
+| `base_url` | 字符串 | 必填 | OpenAI 兼容根地址（仅限 `http://` / `https://`，拒绝内嵌账号密码、查询参数与锚点） |
+| `model` | 字符串 | `""` | 默认调用的模型 ID（可在设置页点击「测试连接并拉取模型」自动填充） |
+| `secret_id` | 字符串 | `""` | `vault.enc` 密钥索引 ID（如 `llm:<provider_id>:api_key`；本机免鉴权 Ollama/LM Studio 可留空） |
+| `enabled` | 布尔 | `true` | 严格布尔值；是否允许作为可用翻译提供商 |
+| `timeout_sec` | 浮点数 | `60.0` | 单次请求超时秒数，有限浮点数范围 `1.0..600.0` |
+| `temperature` | 浮点数 | `0.2` | 采样温度，有限浮点数范围 `0.0..2.0` |
 
 ### `[tool_paths]` 与 `[custom_download_urls]`
 

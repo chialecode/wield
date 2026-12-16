@@ -28,7 +28,7 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import psutil
@@ -38,7 +38,7 @@ from PySide6.QtWidgets import QApplication
 import shiboken6
 
 from wield.core.config import ConfigManager, ThemeMode, WieldConfig, config_path_for
-from wield.core.gateway_boot import GatewayCoordinator
+from wield.core.gateway_boot import GatewayCoordinator, read_gateway_discovery
 from wield.core.glossary_store import GlossaryStore
 from wield.core.lifecycle import channel_display_name, resolve_launcher_exe, resolve_runtime_version
 from wield.core.logging_setup import configure_app_logging
@@ -59,6 +59,10 @@ from wield.sdk.gateway_types import (
     GATEWAY_VRAM_STATUS_PATH,
     GatewayDiscovery,
 )
+from wield.sdk.vault_types import BANGUMI_TOKEN_SECRET_ID, VaultError
+
+if TYPE_CHECKING:
+    from wield.core.vault import SecretVault
 from wield.tools.glossary_hub.module import GlossaryHubModule
 from wield.tools.model_hub.controller import (
     ModelHubListener,
@@ -142,6 +146,7 @@ class WieldDesktopShell(QObject):
         auto_start_gateway: bool = True,
         gateway_coordinator: GatewayCoordinator | None = None,
         gateway_preferred_port: int = DEFAULT_GATEWAY_PORT,
+        vault: SecretVault | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -162,6 +167,14 @@ class WieldDesktopShell(QObject):
 
         self._media_store = MediaStore(self._base_paths.workspace / "workspace.db")
         self._glossary_store = GlossaryStore(self._base_paths.workspace / "workspace.db")
+        if vault is not None:
+            self._vault: SecretVault = vault
+        else:
+            from wield.core.vault import create_default_vault
+
+            self._vault = create_default_vault(self._base_paths)
+        self._state_lock = threading.RLock()
+        self._gateway_discovery: GatewayDiscovery | None = None
 
         effective_chrome_backend = chrome_backend if chrome_backend is not None else create_window_chrome_backend()
         expected_backdrop = predict_system_backdrop(effective_chrome_backend, backdrop)
@@ -202,6 +215,7 @@ class WieldDesktopShell(QObject):
             config=self._config,
             config_manager=self._config_manager,
             paths=self._effective_paths,
+            vault=self._vault,
             readiness_checker=self._check_studio_readiness,
             parent=self,
         )
@@ -211,6 +225,7 @@ class WieldDesktopShell(QObject):
             theme=self._theme,
             config_manager=self._config_manager,
             config=self._config,
+            access_token_getter=self._read_bangumi_token,
             parent=self,
         )
         self._model_hub = ModelHubModule(
@@ -227,6 +242,8 @@ class WieldDesktopShell(QObject):
             version=self._version,
             legal_documents=legal_docs,
             on_theme_changed=self._on_theme_mode_changed,
+            vault=self._vault,
+            gateway_base_url_getter=self._current_gateway_base_url,
             parent=self,
         )
 
@@ -264,10 +281,8 @@ class WieldDesktopShell(QObject):
                 launcher_exe=self._launcher_exe,
             )
         )
-        self._state_lock = threading.RLock()
         self._privacy_lock_state: bool = bool(self._config.privacy_lock)
         self._user_toggled_privacy_lock: bool = False
-        self._gateway_discovery: GatewayDiscovery | None = None
         self._stop_event = threading.Event()
         self._gateway_thread: threading.Thread | None = None
         self._vram_poll_thread: threading.Thread | None = None
@@ -324,6 +339,10 @@ class WieldDesktopShell(QObject):
     @property
     def glossary_store(self) -> GlossaryStore:
         return self._glossary_store
+
+    @property
+    def vault(self) -> SecretVault:
+        return self._vault
 
     @property
     def theme(self) -> WieldTheme:
@@ -390,11 +409,14 @@ class WieldDesktopShell(QObject):
             self._on_window_state_change(True)
 
     def is_busy(self) -> tuple[bool, str]:
-        """Return `(True, reason)` if active transcription or asset downloads would be interrupted."""
+        """Return `(True, reason)` if active transcription, translation, or downloads would be interrupted."""
         if self._closed:
             return False, ""
         if self._subtitle_studio.controller.asr_state.active:
             return True, "正在进行离线字幕识别"
+        trans_state = getattr(self._subtitle_studio.controller, "translation_state", None)
+        if trans_state is not None and bool(getattr(trans_state, "active", False)):
+            return True, "正在进行 AI 字幕润色/翻译"
         hub_summary = self._model_hub.controller.summary()
         if hub_summary.active_download_count > 0 or hub_summary.bundle_running:
             return True, "正在下载模型或组件"
@@ -411,6 +433,7 @@ class WieldDesktopShell(QObject):
         self._model_hub.asset_changed.connect(self._on_model_hub_asset_changed)
         self._model_hub.config_changed.connect(self._on_model_hub_config_changed)
         self._settings_center.config_changed.connect(self._on_settings_config_changed)
+        self._settings_center.vault_changed.connect(self._on_settings_vault_changed)
         self._settings_center.open_module_requested.connect(self._on_open_module_requested)
         self._subtitle_studio.open_module_requested.connect(self._on_open_module_requested)
 
@@ -441,6 +464,25 @@ class WieldDesktopShell(QObject):
             )
         )
 
+    def _read_bangumi_token(self) -> str:
+        """Read optional Bangumi Access Token from `SecretVault` without exposing raw errors to UI."""
+        try:
+            return (self._vault.get_secret(BANGUMI_TOKEN_SECRET_ID) or "").strip()
+        except VaultError:
+            logger.warning("Unable to read Bangumi access token from vault", exc_info=False)
+            return ""
+
+    def _current_gateway_base_url(self) -> str:
+        """Return the live L1 Gateway base URL or discover it from `<run>/gateway.json`."""
+        with self._state_lock:
+            disc = self._gateway_discovery
+        if disc is not None and disc.base_url:
+            return disc.base_url
+        discovered = read_gateway_discovery(self._base_paths.run)
+        if discovered is not None and discovered.base_url:
+            return discovered.base_url
+        return ""
+
     def _check_studio_readiness(self) -> DependencyReadiness:
         return inspect_studio_dependencies(self._effective_paths, self._config)
 
@@ -463,6 +505,7 @@ class WieldDesktopShell(QObject):
         ctrl = self._subtitle_studio.controller
         ctrl._config = self._config
         ctrl._paths = self._effective_paths
+        self._subtitle_studio.refresh_llm_config(self._config)
         self._sync_subtitle_player_paths()
 
     def _on_open_module_requested(self, target: str) -> None:
@@ -756,6 +799,11 @@ class WieldDesktopShell(QObject):
         finally:
             self._syncing_config = False
 
+    def _on_settings_vault_changed(self) -> None:
+        if self._closed:
+            return
+        self._subtitle_studio.refresh_llm_config(self._config)
+
     def _on_theme_mode_changed(self, _mode: ThemeMode) -> None:
         app_inst = QApplication.instance()
         if isinstance(app_inst, QApplication):
@@ -936,9 +984,10 @@ class WieldDesktopShell(QObject):
             self._user_toggled_privacy_lock = True
             self._privacy_lock_state = flag
         self._persist_privacy_lock(flag)
-        # Ensure ModelHub & GlossaryHub enforce lock immediately (idempotent with register_on).
+        # Ensure ModelHub, GlossaryHub & SettingsCenter enforce lock immediately (idempotent with register_on).
         self._model_hub.set_privacy_lock(flag)
         self._glossary_hub.set_privacy_lock(flag)
+        self._settings_center.set_privacy_lock(flag)
         self._post_privacy_lock_async(flag, reason="user_toggle")
 
     def _post_privacy_lock_async(self, enabled: bool, *, reason: str) -> None:
@@ -1144,6 +1193,7 @@ class WieldDesktopShell(QObject):
             port=disc_obj.port,
         )
         self._bind_studio_gateway_url(disc_obj.base_url)
+        self._settings_center.set_gateway_base_url(disc_obj.base_url)
 
     def _on_gateway_boot_failed(self, detail: str) -> None:
         if self._closed:
@@ -1156,17 +1206,16 @@ class WieldDesktopShell(QObject):
         )
 
     def _bind_studio_gateway_url(self, base_url: str) -> None:
-        """Bind `SubtitleStudioController`'s HTTP ASR client to the live gateway URL."""
+        """Bind `SubtitleStudioController`'s HTTP ASR & LLM clients to the live gateway URL."""
         ctrl = self._subtitle_studio.controller
-        if ctrl.uses_injected_gateway:
-            return
-        existing = ctrl._gateway_client
-        if isinstance(existing, HttpAsrGatewayClient) and existing.base_url == base_url.rstrip("/"):
-            return
-        if existing is not None:
-            with contextlib.suppress(Exception):
-                existing.close()
-        ctrl._gateway_client = HttpAsrGatewayClient(base_url=base_url)
+        if not ctrl.uses_injected_gateway:
+            existing = ctrl._gateway_client
+            if not (isinstance(existing, HttpAsrGatewayClient) and existing.base_url == base_url.rstrip("/")):
+                if existing is not None:
+                    with contextlib.suppress(Exception):
+                        existing.close()
+                ctrl._gateway_client = HttpAsrGatewayClient(base_url=base_url)
+        self._subtitle_studio.set_gateway_base_url(base_url)
 
     def _apply_vram_status_snapshot(self, payload_obj: object) -> None:
         if self._closed or not isinstance(payload_obj, dict):
@@ -1238,6 +1287,7 @@ class WieldDesktopShell(QObject):
         self._glossary_hub.apply_gateway_event(event_obj)
 
         if isinstance(event_obj.payload, PrivacyLockChangedEvent):
+            self._settings_center.set_privacy_lock(event_obj.payload.enabled)
             if bool(self._config.privacy_lock) != bool(event_obj.payload.enabled):
                 self._persist_privacy_lock(event_obj.payload.enabled)
 

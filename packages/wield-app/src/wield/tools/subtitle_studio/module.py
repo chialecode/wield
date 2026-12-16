@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import contextlib
+import importlib
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 
 from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication
@@ -17,6 +19,11 @@ from wield.core.media_store import LibraryRoot, MediaStore
 from wield.core.paths import WieldPaths
 from wield.media.player_protocol import MediaPlayerBackend, VideoFrameGeometry
 from wield.platform import TrashResult, open_directory_in_file_manager
+from wield.sdk.llm_types import (
+    VALID_SUBTITLE_DISPLAY_MODES,
+    SubtitleDisplayMode,
+    SubtitleExportVariant,
+)
 from wield.sdk.media_types import (
     MediaFileEntry,
     PlaybackSnapshot,
@@ -29,7 +36,6 @@ from wield.tools.subtitle_studio.controller import (
     AsrGatewayClient,
     AsrStateSnapshot,
     DependencyReadiness,
-    ExportFormat,
     SourceFileDeleteItemResult,
     SourceFileDeleteSummary,
     SubtitleStudioController,
@@ -352,6 +358,35 @@ QPushButton#SubtitlePrimaryCta[transcribing="true"]:hover {{
     color: {t.status_err};
 }}
 
+QPushButton#SubtitleTranslateBtn {{
+    background-color: {t.surface_subtle};
+    color: {t.text_primary};
+    border: none;
+    border-radius: 7px;
+    padding: 4px 8px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QPushButton#SubtitleTranslateBtn:hover {{
+    background-color: {t.surface_selected};
+}}
+
+QPushButton#SubtitleTranslateBtn:focus {{
+    border: 2px solid {t.accent_primary};
+    outline: none;
+}}
+
+QPushButton#SubtitleTranslateBtn[translating="true"] {{
+    background-color: {t.surface_selected};
+    color: {t.accent_primary};
+}}
+
+QPushButton#SubtitleTranslateBtn[translating="true"]:hover {{
+    background-color: {t.status_err_hover_bg};
+    color: {t.status_err};
+}}
+
 QSlider#SubtitleTimelineSlider::groove:horizontal,
 QSlider#SubtitleVolumeSlider::groove:horizontal {{
     height: 4px;
@@ -541,6 +576,8 @@ class _ControllerSignalBridge(QObject):
     segment_appended = Signal(str, object, float, int, int)
     asr_state_changed = Signal(object)  # AsrStateSnapshot
     asr_options_changed = Signal(str, str)  # (effective_language, prompt)
+    translation_state_changed = Signal(object)  # TranslationStateSnapshot
+    segments_updated = Signal(str, object)  # (media_key, list[TranscriptSegment])
     glossary_bindings_changed = Signal()
     pointer_activity = Signal(bool)
     frame_geometry_changed = Signal(object)  # VideoFrameGeometry | None
@@ -565,6 +602,9 @@ class SubtitleStudioModule(QObject):
         paths: WieldPaths | None = None,
         player: MediaPlayerBackend | None = None,
         gateway_client: AsrGatewayClient | None = None,
+        llm_client: object | None = None,
+        gateway_base_url: str | None = None,
+        vault: object | None = None,
         readiness_checker: Callable[[], DependencyReadiness] | None = None,
         controller: SubtitleStudioController | None = None,
         reveal_file_handler: Callable[[Path], bool] | None = None,
@@ -579,6 +619,9 @@ class SubtitleStudioModule(QObject):
     ) -> None:
         super().__init__(parent)
         self._theme = theme
+        self._vault = vault
+        self._gateway_base_url: str = (gateway_base_url or "").strip().rstrip("/")
+        self._uses_injected_llm_client: bool = llm_client is not None
         self._reveal_file_handler = reveal_file_handler
         self._open_folder_handler = open_folder_handler
         self._copy_path_handler = copy_path_handler
@@ -611,6 +654,8 @@ class SubtitleStudioModule(QObject):
         self._right_sidebar = SubtitleRightSidebar(theme=theme)
         self._unsubscribe_pointer: Callable[[], None] = lambda: None
         self._unsubscribe_frame_geometry: Callable[[], None] = lambda: None
+        self._unsubscribe_translation_state: Callable[[], None] = lambda: None
+        self._unsubscribe_segments_updated: Callable[[], None] = lambda: None
 
         self._shortcut_filter = SubtitleShortcutFilter(
             self._player_panel,
@@ -622,6 +667,11 @@ class SubtitleStudioModule(QObject):
         self._wire_controller_bridge()
         self._wire_ui_actions()
         self._apply_module_qss()
+        self.refresh_llm_config()
+        if llm_client is not None:
+            self.set_llm_client(llm_client)
+        elif self._gateway_base_url:
+            self.set_gateway_base_url(self._gateway_base_url)
         self.refresh_readiness()
         self._theme.theme_changed.connect(self._on_theme_changed)
 
@@ -678,6 +728,16 @@ class SubtitleStudioModule(QObject):
         self._controller.add_asr_options_listener(self._bridge.asr_options_changed.emit)
         self._controller.add_glossary_bindings_listener(self._bridge.glossary_bindings_changed.emit)
         self._controller.add_error_listener(self._bridge.error_occurred.emit)
+        add_trans_listener = getattr(self._controller, "add_translation_state_listener", None)
+        if callable(add_trans_listener):
+            unsub_trans = add_trans_listener(self._bridge.translation_state_changed.emit)
+            if callable(unsub_trans):
+                self._unsubscribe_translation_state = cast(Callable[[], None], unsub_trans)
+        add_seg_upd = getattr(self._controller, "add_segments_updated_listener", None)
+        if callable(add_seg_upd):
+            unsub_seg = add_seg_upd(self._bridge.segments_updated.emit)
+            if callable(unsub_seg):
+                self._unsubscribe_segments_updated = cast(Callable[[], None], unsub_seg)
         self._unsubscribe_pointer = self._controller.add_player_pointer_listener(self._bridge.pointer_activity.emit)
         self._unsubscribe_frame_geometry = self._controller.player.add_frame_geometry_listener(
             self._bridge.frame_geometry_changed.emit
@@ -690,6 +750,8 @@ class SubtitleStudioModule(QObject):
         self._bridge.segment_appended.connect(self._on_segment_appended)
         self._bridge.asr_state_changed.connect(self._on_asr_state_changed)
         self._bridge.asr_options_changed.connect(self._on_asr_options_changed)
+        self._bridge.translation_state_changed.connect(self._on_translation_state_changed)
+        self._bridge.segments_updated.connect(self._on_segments_updated)
         self._bridge.glossary_bindings_changed.connect(self.refresh_glossaries)
         self._bridge.pointer_activity.connect(self._on_pointer_activity)
         self._bridge.frame_geometry_changed.connect(self._on_frame_geometry_changed)
@@ -735,14 +797,20 @@ class SubtitleStudioModule(QObject):
         bar.volume_changed.connect(self._controller.set_volume)
         bar.mute_toggled.connect(self._controller.set_muted)
 
-        # Right sidebar -> ASR controls, hotwords, export, timeline & cross-file search
+        # Right sidebar -> ASR controls, AI translation, display mode, hotwords, export, timeline & search
         self._right_sidebar.transcribe_clicked.connect(self._on_start_current_transcription)
         self._right_sidebar.cancel_transcribe_clicked.connect(self._controller.cancel_active_transcription)
         self._right_sidebar.asr_language_changed.connect(self._controller.set_asr_language)
         self._right_sidebar.asr_prompt_changed.connect(self._controller.set_asr_prompt)
         self._right_sidebar.glossary_binding_changed.connect(self._on_glossary_binding_changed)
-        self._right_sidebar.export_srt_requested.connect(lambda: self._handle_export_action("srt", False))
-        self._right_sidebar.export_txt_requested.connect(lambda ts: self._handle_export_action("txt", ts))
+        self._right_sidebar.export_variant_requested.connect(self._handle_export_action)
+        self._right_sidebar.translate_clicked.connect(self._on_start_translation)
+        self._right_sidebar.cancel_translate_clicked.connect(self._on_cancel_translation)
+        self._right_sidebar.retry_translate_failed_clicked.connect(self._on_retry_failed_translation)
+        self._right_sidebar.display_mode_changed.connect(self._on_display_mode_changed)
+        self._right_sidebar.edit_segment_requested.connect(self._on_edit_segment_requested)
+        self._right_sidebar.retranslate_segments_requested.connect(self._on_retranslate_segments)
+        self._right_sidebar.revert_segment_requested.connect(self._on_revert_segment_requested)
         self._right_sidebar.open_module_requested.connect(self.open_module_requested.emit)
         self._right_sidebar.segment_clicked.connect(self._on_subtitle_segment_clicked)
         self._right_sidebar.search_query_requested.connect(self._on_cross_search_requested)
@@ -942,14 +1010,91 @@ class SubtitleStudioModule(QObject):
             return None
         return self.copy_raw_path(str(target))
 
+    def set_llm_client(self, client: object) -> None:
+        """Attach an `LlmGatewayClient` implementation to the underlying controller."""
+        self._uses_injected_llm_client = True
+        setter = getattr(self._controller, "set_llm_client", None)
+        if callable(setter):
+            setter(client)
+
+    def set_gateway_base_url(self, base_url: str) -> None:
+        """Bind a live L1 gateway URL to an `HttpLlmGatewayClient` lazily (zero top-level import)."""
+        cleaned = base_url.strip().rstrip("/")
+        if not cleaned:
+            return
+        self._gateway_base_url = cleaned
+        if self._uses_injected_llm_client:
+            return
+        setter = getattr(self._controller, "set_llm_client", None)
+        if not callable(setter):
+            return
+        try:
+            translator_mod = importlib.import_module("wield.core.subtitle_translator")
+            client_cls = getattr(translator_mod, "HttpLlmGatewayClient", None)
+            if callable(client_cls):
+                client = client_cls(base_url=cleaned, paths=self._controller.paths)
+                setter(client)
+        except ImportError:
+            pass
+
+    def refresh_llm_config(self, config: WieldConfig | None = None) -> None:
+        """Sync bilingual display mode & default LLM translation mode onto player and sidebar."""
+        cfg = config if config is not None else self._controller.config
+        ctrl_mode = getattr(self._controller, "subtitle_display_mode", None)
+        raw_mode = (
+            ctrl_mode
+            if isinstance(ctrl_mode, str) and ctrl_mode in VALID_SUBTITLE_DISPLAY_MODES
+            else cfg.subtitle_studio.subtitle_display_mode
+        )
+        self._player_panel.set_subtitle_display_mode(raw_mode)
+        self._right_sidebar.set_display_mode(raw_mode, emit_signal=False)
+        self._right_sidebar.set_translation_mode(cfg.llm.translation_mode, emit_signal=False)
+
+    def _build_translation_options(self, *, target_indices: tuple[int, ...] | None = None) -> object | None:
+        """Build `TranslationOptions` from `config.llm` + right-sidebar mode (returns None if core module absent)."""
+        try:
+            translator_mod = importlib.import_module("wield.core.subtitle_translator")
+            opts_cls = getattr(translator_mod, "TranslationOptions", None)
+        except ImportError:
+            return None
+        if not callable(opts_cls):
+            return None
+
+        llm_cfg = self._controller.config.llm
+        provider_id = llm_cfg.default_translation_provider_id.strip()
+        model = ""
+        selected_provider = None
+        if provider_id:
+            selected_provider = next((p for p in llm_cfg.providers if p.provider_id == provider_id and p.enabled), None)
+        if selected_provider is None:
+            selected_provider = next((p for p in llm_cfg.providers if p.enabled), None)
+        if selected_provider is not None:
+            provider_id = selected_provider.provider_id
+            model = selected_provider.model
+
+        return opts_cls(
+            provider_id=provider_id,
+            model=model,
+            mode=self._right_sidebar.translation_mode,
+            prompt_style=llm_cfg.prompt_style,
+            batch_size=int(llm_cfg.batch_size),
+            context_window=int(llm_cfg.context_window),
+            enable_reflection=bool(llm_cfg.enable_reflection),
+            resume_unfinished=target_indices is None,
+            target_indices=target_indices,
+            source_language=self._controller.effective_asr_language or "ja",
+            target_language="zh-CN",
+        )
+
     def export_subtitles(
         self,
         *,
-        fmt: ExportFormat = "srt",
+        fmt: SubtitleExportVariant = "srt",
         output_path: Path | None = None,
         include_timestamps: bool = False,
     ) -> Path:
-        exported = self._controller.export_current_subtitles(
+        export_fn: Any = self._controller.export_current_subtitles
+        exported: Path = export_fn(
             output_path=output_path,
             fmt=fmt,
             include_timestamps=include_timestamps,
@@ -957,10 +1102,11 @@ class SubtitleStudioModule(QObject):
         self.export_completed.emit(str(exported))
         return exported
 
-    def _handle_export_action(self, fmt: ExportFormat, include_timestamps: bool) -> None:
+    def _handle_export_action(self, fmt: str, include_timestamps: bool) -> None:
         if self._controller.current_media is None:
             self._right_sidebar.set_notice("请先选择一条已识别字幕的录播再导出。")
             return
+        variant = cast(SubtitleExportVariant, fmt)
         quiet = (
             os.environ.get("WIELD_QUIET", "").strip() == "1"
             or os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
@@ -970,18 +1116,40 @@ class SubtitleStudioModule(QObject):
             out_dir = default_export_dir(self._controller.paths)
             out_dir.mkdir(parents=True, exist_ok=True)
             stem = Path(self._controller.current_media.display_name).stem
-            suffix = ".srt" if fmt == "srt" else ".txt"
-            filt = "SubRip 字幕 (*.srt)" if fmt == "srt" else "纯文本字幕 (*.txt)"
+            if variant == "txt":
+                default_name = f"{stem}.txt"
+                filt = "纯文本字幕 (*.txt)"
+            elif variant.startswith("bilingual_ass"):
+                default_name = f"{stem}.bilingual.ass"
+                filt = "ASS 双语字幕 (*.ass)"
+            elif variant.startswith("bilingual_srt"):
+                default_name = f"{stem}.bilingual.srt"
+                filt = "SubRip 双语字幕 (*.srt)"
+            elif variant == "polished_srt":
+                default_name = f"{stem}.polished.srt"
+                filt = "SubRip 润色字幕 (*.srt)"
+            elif variant == "translated_srt":
+                default_name = f"{stem}.zh.srt"
+                filt = "SubRip 译文字幕 (*.srt)"
+            else:
+                default_name = f"{stem}.srt"
+                filt = "SubRip 字幕 (*.srt)"
             chosen, _ = QFileDialog.getSaveFileName(
                 self._right_sidebar,
                 "导出字幕文件",
-                str(out_dir / f"{stem}{suffix}"),
+                str(out_dir / default_name),
                 filt,
             )
             if not chosen:
                 return
             target_path = Path(chosen)
-        exported = self.export_subtitles(fmt=fmt, output_path=target_path, include_timestamps=include_timestamps)
+        try:
+            exported = self.export_subtitles(
+                fmt=variant, output_path=target_path, include_timestamps=include_timestamps
+            )
+        except Exception as exc:
+            self._right_sidebar.set_notice(f"导出字幕失败：{exc}", show_logs_button=True)
+            return
         self._right_sidebar.set_notice(f"已导出字幕：{exported.name}")
 
     # ------------------------------------------------------------------
@@ -1071,6 +1239,125 @@ class SubtitleStudioModule(QObject):
         self._right_sidebar.set_asr_language(language)
         self._right_sidebar.set_asr_prompt(prompt)
 
+    def _on_display_mode_changed(self, mode: str) -> None:
+        if mode not in VALID_SUBTITLE_DISPLAY_MODES:
+            return
+        typed_mode = cast(SubtitleDisplayMode, mode)
+        self._player_panel.set_subtitle_display_mode(typed_mode)
+        self._right_sidebar.set_display_mode(typed_mode, emit_signal=False)
+        setter = getattr(self._controller, "set_subtitle_display_mode", None)
+        if callable(setter):
+            setter(typed_mode, persist_config=True)
+        else:
+            self._controller.config.subtitle_studio.subtitle_display_mode = typed_mode
+
+    def _on_start_translation(self) -> None:
+        if self._controller.current_media is None:
+            self._right_sidebar.set_notice("请先选择一条已识别字幕的录播再启动 AI 润色/翻译。")
+            return
+        has_provider = any(p.enabled for p in self._controller.config.llm.providers)
+        has_injected_client = (
+            getattr(self._controller, "llm_client", None) is not None and self._uses_injected_llm_client
+        )
+        if not has_provider and not has_injected_client:
+            self._right_sidebar.set_notice(
+                "尚未配置可用的大模型（LLM）服务，请先在设置中心添加云端 API 或本机 Ollama。",
+                show_llm_settings_button=True,
+            )
+            return
+        start_fn = getattr(self._controller, "start_translation", None)
+        if not callable(start_fn):
+            self._right_sidebar.set_notice("当前版本暂未挂载字幕翻译引擎。")
+            return
+        self._right_sidebar.clear_notice()
+        start_fn(None, options=self._build_translation_options())
+
+    def _on_cancel_translation(self) -> None:
+        cancel_fn = getattr(self._controller, "cancel_translation", None)
+        if callable(cancel_fn):
+            cancel_fn()
+
+    def _on_retry_failed_translation(self) -> None:
+        retry_fn = getattr(self._controller, "retry_failed_translation_batches", None)
+        if callable(retry_fn):
+            self._right_sidebar.clear_notice()
+            retry_fn(None)
+
+    def _on_retranslate_segments(self, indices_obj: object) -> None:
+        if not isinstance(indices_obj, Sequence) or isinstance(indices_obj, str | bytes):
+            return
+        indices = tuple(int(i) for i in indices_obj)
+        if not indices:
+            return
+        retrans_fn = getattr(self._controller, "retranslate_segments", None)
+        if not callable(retrans_fn):
+            return
+        self._right_sidebar.clear_notice()
+        retrans_fn(indices, options=self._build_translation_options(target_indices=indices))
+
+    def _on_edit_segment_requested(
+        self,
+        segment_index: int,
+        polished_obj: object,
+        translated_obj: object,
+    ) -> None:
+        edit_fn = getattr(self._controller, "edit_segment_text", None)
+        if not callable(edit_fn):
+            return
+        polished = polished_obj if isinstance(polished_obj, str) else None
+        translated = translated_obj if isinstance(translated_obj, str) else None
+        updated = edit_fn(int(segment_index), polished_text=polished, translated_text=translated)
+        if isinstance(updated, TranscriptSegment):
+            self._right_sidebar.append_streaming_segment(updated)
+            active_idx = self._controller.active_segment_index
+            segs = self._right_sidebar.subtitle_model.all_segments()
+            if 0 <= active_idx < len(segs) and segs[active_idx].index == updated.index:
+                self._player_panel.set_active_caption(updated)
+            self._right_sidebar.set_notice(f"已更新第 {segment_index + 1} 句字幕文本。")
+
+    def _on_revert_segment_requested(self, segment_index: int) -> None:
+        revert_fn = getattr(self._controller, "revert_segment_to_raw", None)
+        if not callable(revert_fn):
+            return
+        reverted = revert_fn(int(segment_index))
+        if isinstance(reverted, TranscriptSegment):
+            self._right_sidebar.append_streaming_segment(reverted)
+            active_idx = self._controller.active_segment_index
+            segs = self._right_sidebar.subtitle_model.all_segments()
+            if 0 <= active_idx < len(segs) and segs[active_idx].index == reverted.index:
+                self._player_panel.set_active_caption(reverted)
+            self._right_sidebar.set_notice(f"已将第 {segment_index + 1} 句恢复为原始 ASR 转写。")
+
+    def _on_translation_state_changed(self, state_obj: object) -> None:
+        self._right_sidebar.update_translation_state(state_obj)
+        err_msg = str(getattr(state_obj, "error_message", "") or "").strip()
+        if err_msg:
+            lower = err_msg.lower()
+            needs_llm_settings = (
+                "llm" in lower
+                or "provider" in lower
+                or "vault" in lower
+                or "api" in lower
+                or "密钥" in err_msg
+                or "未配置" in err_msg
+            )
+            self._right_sidebar.set_notice(
+                err_msg,
+                show_llm_settings_button=needs_llm_settings,
+                show_logs_button=True,
+            )
+
+    def _on_segments_updated(self, media_key: str, segments_obj: object) -> None:
+        if media_key != self._controller.current_media_key:
+            return
+        if not isinstance(segments_obj, Sequence) or isinstance(segments_obj, str | bytes):
+            return
+        segments = [seg for seg in segments_obj if isinstance(seg, TranscriptSegment)]
+        self._right_sidebar.update_segments_in_place(segments)
+        active_idx = self._controller.active_segment_index
+        if 0 <= active_idx < len(segments):
+            self._player_panel.set_active_caption(segments[active_idx])
+
     def _on_error_occurred(self, message: str) -> None:
         lower_msg = message.lower()
         needs_hub = (
@@ -1080,7 +1367,13 @@ class SubtitleStudioModule(QObject):
             or "asr-torch-cuda" in lower_msg
             or "asr-env-" in lower_msg
         )
-        self._right_sidebar.set_notice(message, show_model_hub_button=needs_hub, show_logs_button=True)
+        needs_llm = "llm" in lower_msg or "vault" in lower_msg or "大模型" in message or "密钥" in message
+        self._right_sidebar.set_notice(
+            message,
+            show_model_hub_button=needs_hub,
+            show_llm_settings_button=needs_llm,
+            show_logs_button=True,
+        )
 
     def _confirm_overwrite_existing_subtitles(self, entry: MediaFileEntry) -> bool:
         """Ask before wiping existing subtitles on a single recording (default = Cancel)."""
@@ -1509,6 +1802,12 @@ class SubtitleStudioModule(QObject):
 
     def close(self) -> None:
         """Cleanly terminate background directory scanners, SSE listeners, immersive overlay, and owned player."""
+        with contextlib.suppress(Exception):
+            self._unsubscribe_translation_state()
+        self._unsubscribe_translation_state = lambda: None
+        with contextlib.suppress(Exception):
+            self._unsubscribe_segments_updated()
+        self._unsubscribe_segments_updated = lambda: None
         self._unsubscribe_pointer()
         self._unsubscribe_pointer = lambda: None
         self._unsubscribe_frame_geometry()

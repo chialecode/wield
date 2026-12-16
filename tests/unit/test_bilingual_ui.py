@@ -1,0 +1,1074 @@
+"""Unit & offscreen GUI tests for Issue #56 Wave 2B: Settings LLM Service Page,
+Subtitle Studio Bilingual UI, Glossary Hub Bangumi Token Vault Wiring, and App Shell Integration.
+
+Pure-Python checks have zero top-level `PySide6` imports so headless Linux CI runs them without
+`libEGL.so.1`. `@pytest.mark.gui` tests execute real offscreen Qt widgets in an isolated child
+process (100% executed on Windows; skipped on Linux only if `libEGL.so.1` / `libGL.so.1` is absent).
+"""
+
+from __future__ import annotations
+
+import ast
+from collections.abc import Callable
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from typing import Any, cast
+
+import httpx
+import pytest
+
+from wield.core.config import ConfigManager, LlmConfig, LlmProviderEntry, WieldConfig, config_path_for, load_config
+from wield.core.glossary_store import GlossaryStore
+from wield.core.paths import WieldPaths, resolve_paths
+from wield.core.vault import InMemoryMasterKeyProvider, SecretVault
+from wield.media.bangumi_client import BangumiApiClient
+from wield.platform import NullWindowChromeBackend
+from wield.sdk.llm_types import LlmTestRequest, LlmTestResponse, SubtitleDisplayMode
+from wield.sdk.media_types import SubtitleSearchHit, TranscriptSegment
+from wield.sdk.vault_types import BANGUMI_TOKEN_SECRET_ID, mask_secret_hint
+from wield.tools.glossary_hub.controller import GlossaryHubController
+from wield.tools.settings_center import (
+    LLM_PROMPT_STYLE_OPTIONS,
+    LLM_PROVIDER_KIND_OPTIONS,
+    LLM_PROVIDER_PRESETS,
+    LLM_TRANSLATION_MODE_OPTIONS,
+    SETTINGS_CATEGORIES,
+    apply_settings_update,
+    create_provider_from_preset,
+    generate_unique_provider_id,
+    make_llm_secret_id,
+    validate_llm_base_url_input,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+HEX_COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}\b")
+_SKIP_NO_EGL_EXIT_CODE = 77
+
+
+def _synthetic_api_key(tag: str = "demo") -> str:
+    # Build synthetic test tokens dynamically so repository hygiene scans never see literal secrets.
+    return "sk-" + tag + "-" + ("9a8b7c6d" * 3) + "xy12"
+
+
+def _synthetic_bangumi_token() -> str:
+    return "bgm_" + ("tok12345" * 3) + "z999"
+
+
+def _make_paths(tmp_path: Path) -> WieldPaths:
+    env: dict[str, str] = {"WIELD_HOME": str(tmp_path / "wield_home")}
+    paths = resolve_paths(channel="wield-dev-test", env=env, source_run=False)
+    paths.ensure_dirs()
+    return paths
+
+
+def _make_vault(paths: WieldPaths) -> tuple[SecretVault, InMemoryMasterKeyProvider]:
+    provider = InMemoryMasterKeyProvider()
+    vault = SecretVault(paths.secrets, channel=paths.channel, key_provider=provider)
+    return vault, provider
+
+
+def _create_offscreen_qapp():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ.setdefault("WIELD_QUIET", "1")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return cast(QApplication, app)
+
+
+def _exec_gui_case_in_subprocess(func_name: str, tmp_path: Path) -> None:
+    """Run a real PySide6 offscreen test function in an isolated child Python process."""
+    runner = (
+        "import importlib.util, os, pathlib, sys\n"
+        "os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')\n"
+        "os.environ.setdefault('WIELD_QUIET', '1')\n"
+        "try:\n"
+        "    import PySide6.QtWidgets\n"
+        "except ImportError as exc:\n"
+        "    msg = str(exc)\n"
+        "    if sys.platform.startswith('linux') and ('libEGL.so.1' in msg or 'libGL.so.1' in msg):\n"
+        "        print(f'headless Linux runner lacks OpenGL/EGL shared library required by PySide6: {msg}')\n"
+        f"        raise SystemExit({_SKIP_NO_EGL_EXIT_CODE})\n"
+        "    raise\n"
+        "spec = importlib.util.spec_from_file_location('_wield_bilingual_ui_gui_child', sys.argv[1])\n"
+        "assert spec is not None and spec.loader is not None\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules[spec.name] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "getattr(mod, sys.argv[2])(pathlib.Path(sys.argv[3]))\n"
+    )
+    env = dict(os.environ)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env["WIELD_QUIET"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONUTF8"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", runner, str(Path(__file__).resolve()), func_name, str(tmp_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+        timeout=60.0,
+        check=False,
+    )
+    if proc.returncode == _SKIP_NO_EGL_EXIT_CODE and sys.platform.startswith("linux"):
+        pytest.skip(proc.stdout.strip() or "headless Linux runner lacks EGL for PySide6")
+    if proc.returncode != 0:
+        detail = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part)
+        pytest.fail(f"Isolated GUI test {func_name} exited with {proc.returncode}:\n{detail}")
+
+
+# =============================================================================
+# 1. Pure-Python Guardrails, LLM Presets/Validation & Glossary Token Wiring
+# =============================================================================
+
+
+def test_bilingual_ui_source_guardrails_zero_hex_zero_ctypes_and_file_count() -> None:
+    settings_dir = REPO_ROOT / "packages" / "wield-app" / "src" / "wield" / "tools" / "settings_center"
+    studio_dir = REPO_ROOT / "packages" / "wield-app" / "src" / "wield" / "tools" / "subtitle_studio"
+    glossary_dir = REPO_ROOT / "packages" / "wield-app" / "src" / "wield" / "tools" / "glossary_hub"
+
+    # Subtitle Studio MUST remain at exact 11 `.py` files.
+    studio_py_files = sorted(studio_dir.glob("*.py"))
+    assert len(studio_py_files) == 11, [p.name for p in studio_py_files]
+
+    # Zero `#RRGGBB` literals, zero `ctypes`/`winreg`, zero WebView, zero cross-tool imports.
+    checked_files = (
+        *sorted(settings_dir.glob("*.py")),
+        studio_dir / "right_sidebar.py",
+        studio_dir / "player_panel.py",
+        studio_dir / "module.py",
+        glossary_dir / "controller.py",
+        glossary_dir / "module.py",
+    )
+    for py_file in checked_files:
+        source = py_file.read_text(encoding="utf-8")
+        assert HEX_COLOR_RE.findall(source) == [], f"Hardcoded hex literal found in {py_file}"
+        tree = ast.parse(source, filename=str(py_file))
+        own_tool = py_file.parent.name
+        for node in ast.walk(tree):
+            modules: list[str] = []
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                modules = [node.module]
+            for mod in modules:
+                root = mod.split(".")[0].lower()
+                assert root not in {"ctypes", "winreg", "pywebview"}, f"Forbidden import {mod} in {py_file.name}"
+                assert "webengine" not in mod.lower(), f"WebEngine import in {py_file.name}"
+                if mod.startswith("wield.tools."):
+                    parts = mod.split(".")
+                    if len(parts) >= 3:
+                        assert parts[2] == own_tool, f"Cross-tool import {mod} in {py_file.name}"
+
+    # settings_center/__init__.py MUST stay free of PySide6 and heavy crypto/keyring eager imports.
+    init_tree = ast.parse((settings_dir / "__init__.py").read_text(encoding="utf-8"))
+    for node in ast.walk(init_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0].lower() not in {"pyside6", "cryptography", "keyring"}
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0].lower() not in {"pyside6", "cryptography", "keyring"}
+
+
+def test_settings_llm_presets_validation_and_config_roundtrip(tmp_path: Path) -> None:
+    cat_ids = [cid for cid, _label, _sub in SETTINGS_CATEGORIES]
+    assert "llm" in cat_ids
+    assert cat_ids[0] == "appearance"
+    assert cat_ids[-1] == "about"
+    assert len(cat_ids) == 8
+
+    assert [k for k, _ in LLM_PROVIDER_KIND_OPTIONS] == ["openai_compat", "ollama", "lm_studio"]
+    assert [m for m, _ in LLM_TRANSLATION_MODE_OPTIONS] == [
+        "polish_and_translate",
+        "polish_only",
+        "translate_only",
+    ]
+    assert [s for s, _ in LLM_PROMPT_STYLE_OPTIONS] == ["anime_radio", "general"]
+    assert [p.preset_id for p in LLM_PROVIDER_PRESETS] == [
+        "openai-compat",
+        "ollama-local",
+        "lm-studio-local",
+    ]
+    presets_by_id = {p.preset_id: p for p in LLM_PROVIDER_PRESETS}
+
+    ollama = create_provider_from_preset(presets_by_id["ollama-local"])
+    assert ollama.kind == "ollama"
+    assert ollama.base_url == "http://127.0.0.1:11434/v1"
+    assert ollama.secret_id == ""
+
+    lm_studio = create_provider_from_preset(presets_by_id["lm-studio-local"])
+    assert lm_studio.kind == "lm_studio"
+    assert lm_studio.base_url == "http://127.0.0.1:1234/v1"
+    assert lm_studio.secret_id == ""
+
+    cloud = create_provider_from_preset(presets_by_id["openai-compat"])
+    assert cloud.kind == "openai_compat"
+    assert cloud.secret_id == ""
+    assert make_llm_secret_id(cloud.provider_id) == f"llm:{cloud.provider_id}"
+
+    # Unique provider_id de-duplication
+    assert generate_unique_provider_id("ollama-local", {"ollama-local", "ollama-local-2"}) == "ollama-local-3"
+
+    # Base URL validation
+    norm, err = validate_llm_base_url_input("https://api.example.test/v1/")
+    assert err is None and norm == "https://api.example.test/v1"
+    _, empty_err = validate_llm_base_url_input("   ")
+    assert empty_err is not None and "API 根地址" in empty_err
+    _, ftp_err = validate_llm_base_url_input("ftp://127.0.0.1:11434/v1")
+    assert ftp_err is not None and "http://" in ftp_err
+    cred_url = "https://" + "u" + ":" + "p" + "@api.example.test/v1"
+    _, cred_err = validate_llm_base_url_input(cred_url)
+    assert cred_err is not None and "账号密码" in cred_err
+    _, query_err = validate_llm_base_url_input("https://api.example.test/v1?x=1")
+    assert query_err is not None and "查询参数" in query_err
+
+    # Config persistence round-trip via apply_settings_update
+    paths = _make_paths(tmp_path)
+    cfg_path = config_path_for(paths)
+    mgr = ConfigManager(cfg_path)
+    llm_cfg = LlmConfig(
+        default_translation_provider_id=ollama.provider_id,
+        translation_mode="polish_only",
+        prompt_style="general",
+        batch_size=15,
+        context_window=4,
+        enable_reflection=True,
+        providers=[ollama, cloud],
+    )
+    saved = apply_settings_update(mgr, llm_config=llm_cfg)
+    assert saved.llm.default_translation_provider_id == ollama.provider_id
+    assert saved.llm.translation_mode == "polish_only"
+    assert saved.llm.prompt_style == "general"
+    assert saved.llm.batch_size == 15
+    assert saved.llm.context_window == 4
+    assert saved.llm.enable_reflection is True
+    assert [p.provider_id for p in saved.llm.providers] == [ollama.provider_id, cloud.provider_id]
+
+
+def test_glossary_hub_controller_wires_bangumi_access_token_getter(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+    vault, _provider = _make_vault(paths)
+    token_value = _synthetic_bangumi_token()
+    vault.set_secret(BANGUMI_TOKEN_SECRET_ID, token_value)
+
+    seen_auth_headers: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_auth_headers.append(request.headers.get("Authorization", ""))
+        return httpx.Response(200, json={"data": [], "total": 0}, request=request)
+
+    store = GlossaryStore(paths.workspace / "workspace.db")
+    try:
+        ctrl = GlossaryHubController(
+            glossary_store=store,
+            paths=paths,
+            config=WieldConfig(privacy_lock=False),
+            access_token_getter=lambda: vault.get_secret(BANGUMI_TOKEN_SECRET_ID) or "",
+        )
+        # Swap underlying client transport to an offline mock transport while keeping controller's getter!
+        ctrl._bangumi_client = BangumiApiClient(
+            privacy_lock_getter=lambda: ctrl.privacy_lock,
+            network_config_getter=ctrl._get_network_config,
+            access_token_getter=ctrl._access_token_getter,
+            inner_transport=httpx.MockTransport(_handler),
+        )
+        results = ctrl._bangumi_client.search_subjects("frieren")
+        assert results == []
+        assert seen_auth_headers == [f"Bearer {token_value}"]
+
+        # Deleting from vault immediately stops sending Authorization header on next request.
+        vault.delete_secret(BANGUMI_TOKEN_SECRET_ID)
+        ctrl._bangumi_client.search_subjects("frieren")
+        assert seen_auth_headers == [f"Bearer {token_value}", ""]
+    finally:
+        store.close()
+
+
+# =============================================================================
+# 2. Isolated Offscreen Qt GUI Test Cases (`@pytest.mark.gui`)
+# =============================================================================
+
+
+def _wait_until(qapp: Any, predicate: Callable[[], bool], *, timeout_sec: float = 4.0) -> None:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        qapp.processEvents()
+        if predicate():
+            return
+        time.sleep(0.015)
+    raise AssertionError("Condition was not satisfied before timeout")
+
+
+def _gui_case_llm_settings_page_crud_vault_test_and_audit(tmp_path: Path) -> None:
+    from PySide6.QtWidgets import QAbstractButton, QLineEdit
+
+    from wield.tools.settings_center import SettingsCenterModule
+    from wield.ui_kit.theme import WieldTheme
+
+    qapp = _create_offscreen_qapp()
+    paths = _make_paths(tmp_path)
+    cfg_path = config_path_for(paths)
+    vault, _key_provider = _make_vault(paths)
+
+    theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    theme.apply_to_application(qapp)
+
+    test_calls: list[LlmTestRequest] = []
+    mode_flag = {"offline": False}
+
+    def _fake_llm_test(req: LlmTestRequest) -> LlmTestResponse:
+        test_calls.append(req)
+        if mode_flag["offline"] and not req.base_url.startswith("http://127.0.0.1"):
+            return LlmTestResponse(
+                ok=False,
+                message="纯离线隐私锁已开启，已阻断云端 LLM 请求（0 字节外发）。",
+                available_models=(),
+                latency_ms=0,
+                status_code=403,
+                is_local_loopback=False,
+            )
+        return LlmTestResponse(
+            ok=True,
+            message="连接成功，发现 2 个可用模型",
+            available_models=("gpt-4o-mini", "deepseek-chat"),
+            latency_ms=42,
+            status_code=200,
+            is_local_loopback=req.base_url.startswith("http://127.0.0.1"),
+        )
+
+    settings = SettingsCenterModule(
+        paths=paths,
+        theme=theme,
+        vault=vault,
+        llm_test_handler=_fake_llm_test,
+    )
+    settings.select_category("llm")
+    settings.panel.resize(980, 760)
+    settings.panel.show()
+    qapp.processEvents()
+
+    page = settings.llm_page
+    assert page is not None
+
+    # 1. Add all 3 presets: OpenAI compat, Ollama, LM Studio
+    page.preset_buttons["openai-compat"].click()
+    page.preset_buttons["ollama-local"].click()
+    page.preset_buttons["lm-studio-local"].click()
+    qapp.processEvents()
+
+    built_cfg, built_err = page.validate_and_build_config()
+    assert built_err is None and built_cfg is not None
+    providers = built_cfg.providers
+    assert len(providers) == 3
+    assert [p.kind for p in providers] == ["openai_compat", "ollama", "lm_studio"]
+    assert providers[1].base_url == "http://127.0.0.1:11434/v1"
+    assert providers[2].base_url == "http://127.0.0.1:1234/v1"
+
+    # Select OpenAI compat provider (index 0) and verify password echo mode + blank on load
+    page.provider_list.setCurrentRow(0)
+    qapp.processEvents()
+    assert page.api_key_input.echoMode() == QLineEdit.EchoMode.Password
+    assert page.api_key_input.text() == ""
+    assert page.bangumi_token_input.echoMode() == QLineEdit.EchoMode.Password
+    assert page.bangumi_token_input.text() == ""
+
+    # 2. Test connection with UNSAVED draft API key -> passes api_key_override & populates model combo!
+    draft_key = _synthetic_api_key("cloud")
+    page.base_url_input.setText("https://api.example.test/v1")
+    page.api_key_input.setText(draft_key)
+    qapp.processEvents()
+
+    page.test_connection_button.click()
+    _wait_until(qapp, lambda: page.test_connection_button.isEnabled())
+    assert len(test_calls) == 1
+    assert test_calls[0].api_key_override == draft_key
+    assert page.test_result_label.property("tone") == "ok"
+    assert page.model_combo.count() >= 2
+    assert page.model_combo.currentText() == "gpt-4o-mini"
+
+    # 3. Save API key to SecretVault + save Bangumi token -> blank input, masked placeholder, NEVER echoes raw key!
+    page.save_api_key_button.click()
+    qapp.processEvents()
+    assert page.api_key_input.text() == ""
+    expected_hint = mask_secret_hint(draft_key)
+    assert expected_hint in page.api_key_input.placeholderText()
+    assert "留空保持不变" in page.api_key_input.placeholderText()
+    assert draft_key not in page.api_key_input.placeholderText()
+    assert draft_key not in page.api_key_status_label.text()
+    expected_secret_id = make_llm_secret_id(providers[0].provider_id)
+    assert vault.get_secret(expected_secret_id) == draft_key
+
+    # Re-test connection AFTER saving key (input is now blank) -> api_key_override MUST be empty!
+    page.test_connection_button.click()
+    _wait_until(qapp, lambda: page.test_connection_button.isEnabled())
+    assert len(test_calls) == 2
+    assert test_calls[1].api_key_override == ""
+    assert test_calls[1].secret_id == expected_secret_id
+
+    # Offline privacy lock -> cloud test blocked cleanly with tone == "lock"
+    mode_flag["offline"] = True
+    settings.set_privacy_lock(True)
+    qapp.processEvents()
+    page.test_connection_button.click()
+    _wait_until(qapp, lambda: page.test_connection_button.isEnabled())
+    assert page.test_result_label.property("tone") == "lock"
+    assert "离线" in page.test_result_label.text()
+    settings.set_privacy_lock(False)
+    mode_flag["offline"] = False
+    qapp.processEvents()
+
+    # Bangumi Access Token vault save & clear
+    bgm_token = _synthetic_bangumi_token()
+    page.bangumi_token_input.setText(bgm_token)
+    page.save_bangumi_token_button.click()
+    qapp.processEvents()
+    assert page.bangumi_token_input.text() == ""
+    assert mask_secret_hint(bgm_token) in page.bangumi_token_input.placeholderText()
+    assert bgm_token not in page.bangumi_token_input.placeholderText()
+    assert vault.get_secret(BANGUMI_TOKEN_SECRET_ID) == bgm_token
+
+    # 4. Configure default translation settings & save config.toml (ZERO raw secrets on disk!)
+    page.default_provider_combo.setCurrentIndex(1)  # OpenAI provider
+    page.translation_mode_combo.setCurrentIndex(1)  # polish_only
+    page.prompt_style_combo.setCurrentIndex(1)  # general
+    page.batch_size_spin.setValue(25)
+    page.context_window_spin.setValue(5)
+    page.reflection_check.setChecked(True)
+    qapp.processEvents()
+
+    assert settings.panel.save_settings() is True
+    qapp.processEvents()
+
+    loaded = load_config(cfg_path)
+    assert len(loaded.llm.providers) == 3
+    assert loaded.llm.default_translation_provider_id == providers[0].provider_id
+    assert loaded.llm.translation_mode == "polish_only"
+    assert loaded.llm.prompt_style == "general"
+    assert loaded.llm.batch_size == 25
+    assert loaded.llm.context_window == 5
+    assert loaded.llm.enable_reflection is True
+    raw_toml = cfg_path.read_text(encoding="utf-8")
+    assert draft_key not in raw_toml
+    assert bgm_token not in raw_toml
+
+    # 5. Clear secrets from vault + delete a provider
+    page.clear_api_key_button.click()
+    page.clear_bangumi_token_button.click()
+    qapp.processEvents()
+    assert vault.get_secret(expected_secret_id) is None
+    assert vault.get_secret(BANGUMI_TOKEN_SECRET_ID) is None
+
+    page.provider_list.setCurrentRow(2)  # LM Studio
+    page.delete_provider_button.click()
+    qapp.processEvents()
+    after_del_cfg, after_del_err = page.validate_and_build_config()
+    assert after_del_err is None and after_del_cfg is not None
+    assert len(after_del_cfg.providers) == 2
+
+    # 6. Accessibility & >=32x32 hit-target audit across LlmSettingsPage
+    for btn in page.findChildren(QAbstractButton):
+        if not btn.isVisibleTo(page):
+            continue
+        assert btn.accessibleName().strip(), f"Missing accessibleName on {btn.text()!r}"
+        assert btn.toolTip().strip(), f"Missing toolTip on {btn.text()!r}"
+        assert max(btn.width(), btn.minimumWidth()) >= 32, f"Narrow button {btn.text()!r}"
+        assert max(btn.height(), btn.minimumHeight()) >= 32, f"Short button {btn.text()!r}"
+
+    settings.panel.close()
+    settings.panel.deleteLater()
+
+
+def _gui_case_llm_settings_vault_corruption_and_missing_key_recovery(tmp_path: Path) -> None:
+    from wield.tools.settings_center import SettingsCenterModule
+    from wield.ui_kit.theme import WieldTheme
+
+    qapp = _create_offscreen_qapp()
+    paths = _make_paths(tmp_path)
+    vault, key_provider = _make_vault(paths)
+
+    # Seed a valid secret then corrupt vault.enc on disk
+    vault.set_secret("llm:openai-compat:api_key", _synthetic_api_key("orig"))
+    corrupt_bytes = b"{not-valid-vault-json!!!"
+    vault.vault_path.write_bytes(corrupt_bytes)
+
+    confirm_decision = {"allow": False}
+    confirm_prompts: list[tuple[str, str]] = []
+
+    def _confirm_reset(title: str, body: str) -> bool:
+        confirm_prompts.append((title, body))
+        return confirm_decision["allow"]
+
+    theme = WieldTheme(mode="light", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    theme.apply_to_application(qapp)
+
+    settings = SettingsCenterModule(
+        paths=paths,
+        theme=theme,
+        vault=vault,
+        confirm_vault_reset_handler=_confirm_reset,
+    )
+    settings.select_category("llm")
+    settings.panel.show()
+    qapp.processEvents()
+
+    page = settings.llm_page
+    assert page is not None
+    # Recovery banner MUST appear and broken file MUST NOT be silently overwritten!
+    assert page.vault_error_banner.isVisibleTo(page) is True
+    assert vault.vault_path.read_bytes() == corrupt_bytes
+
+    # Declining confirmation keeps broken file untouched
+    page.vault_reset_button.click()
+    qapp.processEvents()
+    assert len(confirm_prompts) == 1
+    assert vault.vault_path.is_file()
+    assert vault.vault_path.read_bytes() == corrupt_bytes
+    assert page.vault_error_banner.isVisibleTo(page) is True
+
+    # Explicit user confirmation backs up to vault.enc.corrupt.*.bak and clears error banner!
+    confirm_decision["allow"] = True
+    page.vault_reset_button.click()
+    qapp.processEvents()
+    assert len(confirm_prompts) == 2
+    backups = sorted(paths.secrets.glob("vault.enc.corrupt.*.bak"))
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == corrupt_bytes
+    assert not vault.vault_path.exists()
+    assert page.vault_error_banner.isVisibleTo(page) is False
+
+    # Saving a new secret now succeeds cleanly!
+    fresh_key = _synthetic_api_key("recovered")
+    vault.set_secret(BANGUMI_TOKEN_SECRET_ID, fresh_key)
+    page.refresh_vault_state()
+    qapp.processEvents()
+    assert page.vault_error_banner.isVisibleTo(page) is False
+
+    # Simulate VaultKeyMissingError (delete master keys while vault.enc exists) -> banner re-appears!
+    key_provider._keys.clear()
+    page.refresh_vault_state()
+    qapp.processEvents()
+    assert page.vault_error_banner.isVisibleTo(page) is True
+    assert "主密钥" in page.vault_error_label.text() or "丢失" in page.vault_error_label.text()
+
+    settings.panel.close()
+    settings.panel.deleteLater()
+
+
+def _gui_case_subtitle_studio_bilingual_widgets_and_compact_layout(tmp_path: Path) -> None:
+    from PySide6.QtCore import QPoint
+
+    from wield.tools.subtitle_studio.module import compile_subtitle_studio_qss
+    from wield.tools.subtitle_studio.player_panel import SubtitlePlayerPanel
+    from wield.tools.subtitle_studio.right_sidebar import (
+        SubtitleRightSidebar,
+        SubtitleSegmentEditDialog,
+        format_search_hit_snippets,
+        resolve_segment_card_lines,
+    )
+    from wield.ui_kit.theme import WieldTheme
+
+    qapp = _create_offscreen_qapp()
+    theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    theme.apply_to_application(qapp)
+
+    seg_bilingual = TranscriptSegment(
+        index=0,
+        start_ms=1000,
+        end_ms=4000,
+        text="おはよう みんな",
+        polished_text="おはよう、みんな！",
+        translated_text="大家早上好！",
+    )
+    seg_no_trans = TranscriptSegment(
+        index=1,
+        start_ms=4500,
+        end_ms=8000,
+        text="ラジオの時間です",
+        polished_text="ラジオの時間ですよ。",
+        translated_text="",
+    )
+
+    # 1. Pure-helper card line layout across all 4 display modes
+    assert resolve_segment_card_lines(seg_bilingual, "original") == ("おはよう、みんな！", "", True)
+    assert resolve_segment_card_lines(seg_bilingual, "translation_only") == ("大家早上好！", "", False)
+    assert resolve_segment_card_lines(seg_bilingual, "bilingual_tgt_top") == (
+        "大家早上好！",
+        "おはよう、みんな！",
+        True,
+    )
+    assert resolve_segment_card_lines(seg_bilingual, "bilingual_src_top") == (
+        "おはよう、みんな！",
+        "大家早上好！",
+        True,
+    )
+    # Fallback to effective_source_text when translation is empty
+    assert resolve_segment_card_lines(seg_no_trans, "translation_only") == ("ラジオの時間ですよ。", "", True)
+    assert resolve_segment_card_lines(seg_no_trans, "bilingual_tgt_top") == ("ラジオの時間ですよ。", "", True)
+
+    # 2. PlayerPanel respects all 4 SubtitleDisplayMode values & refreshes overlay immediately
+    overlay_events: list[str] = []
+    player_panel = SubtitlePlayerPanel(theme=theme)
+    player_panel.subtitle_overlay_changed.connect(overlay_events.append)
+    player_panel.set_active_caption(seg_bilingual)
+
+    player_panel.set_subtitle_display_mode("bilingual_tgt_top")
+    assert player_panel.subtitle_display_mode == "bilingual_tgt_top"
+    layout_tgt = player_panel.video_surface.gb_subtitle_layout
+    assert layout_tgt is not None
+    assert "".join(layout_tgt.lines) == "大家早上好！"
+    assert "".join(layout_tgt.secondary_lines) == "おはよう、みんな！"
+
+    player_panel.set_subtitle_display_mode("bilingual_src_top")
+    layout_src = player_panel.video_surface.gb_subtitle_layout
+    assert layout_src is not None
+    assert "".join(layout_src.lines) == "おはよう、みんな！"
+    assert "".join(layout_src.secondary_lines) == "大家早上好！"
+
+    player_panel.set_subtitle_display_mode("original")
+    layout_orig = player_panel.video_surface.gb_subtitle_layout
+    assert layout_orig is not None
+    assert "".join(layout_orig.lines) == "おはよう、みんな！"
+    assert layout_orig.secondary_lines == ()
+
+    player_panel.set_subtitle_display_mode("translation_only")
+    layout_only = player_panel.video_surface.gb_subtitle_layout
+    assert layout_only is not None
+    assert "".join(layout_only.lines) == "大家早上好！"
+    assert layout_only.secondary_lines == ()
+    assert len(overlay_events) >= 4
+
+    # Fallback to effective_source_text when translated_text is empty
+    player_panel.set_active_caption(seg_no_trans)
+    layout_fb = player_panel.video_surface.gb_subtitle_layout
+    assert layout_fb is not None
+    assert "".join(layout_fb.lines) == "ラジオの時間ですよ。"
+    assert layout_fb.secondary_lines == ()
+
+    # 3. RightSidebar display-mode switcher, bilingual cards, filter, edit dialog, context menu, search, export
+    sidebar = SubtitleRightSidebar(theme=theme)
+    sidebar.setStyleSheet(compile_subtitle_studio_qss(theme.tokens))
+    sidebar.set_segments([seg_bilingual, seg_no_trans])
+    sidebar.show()
+    qapp.processEvents()
+
+    mode_events: list[str] = []
+    sidebar.display_mode_changed.connect(mode_events.append)
+    sidebar.display_mode_combo.setCurrentIndex(sidebar.display_mode_combo.findData("bilingual_src_top"))
+    qapp.processEvents()
+    assert sidebar.display_mode == "bilingual_src_top"
+    assert mode_events == ["bilingual_src_top"]
+
+    # Filter matches translated text as well as raw/polished text
+    sidebar.subtitle_model.set_filter_query("大家早上好")
+    assert sidebar.subtitle_model.rowCount() == 1
+    assert sidebar.subtitle_model.segment_at_row(0) == seg_bilingual
+    sidebar.subtitle_model.set_filter_query("")
+    assert sidebar.subtitle_model.rowCount() == 2
+
+    # In-place update preserves model & updates bilingual fields
+    updated_seg1 = TranscriptSegment(
+        index=1,
+        start_ms=4500,
+        end_ms=8000,
+        text="ラジオの時間です",
+        polished_text="ラジオの時間ですよ。",
+        translated_text="广播时间到啦。",
+    )
+    sidebar.update_segments_in_place([seg_bilingual, updated_seg1])
+    assert sidebar.subtitle_model.segment_at_row(1) == updated_seg1
+
+    # Inline edit dialog exposes raw text read-only & updated polished/translated values
+    dlg = SubtitleSegmentEditDialog(segment=seg_bilingual, theme=theme, parent=sidebar)
+    assert dlg._raw_label.text() == "おはよう みんな"
+    dlg.polished_edit.setPlainText("おはよう、みんな！")
+    dlg.translated_edit.setPlainText("各位早上好！")
+    assert dlg.result_values() == ("おはよう、みんな！", "各位早上好！")
+    dlg.close()
+    dlg.deleteLater()
+
+    # Right-click context menu contains expected actions and emits signals cleanly
+    retranslate_events: list[tuple[int, ...]] = []
+    revert_events: list[int] = []
+    sidebar.retranslate_segments_requested.connect(retranslate_events.append)
+    sidebar.revert_segment_requested.connect(revert_events.append)
+
+    menu = sidebar.build_subtitle_context_menu(sidebar.subtitle_model.index(0, 0))
+    assert menu is not None
+    action_texts = [a.text() for a in menu.actions() if not a.isSeparator()]
+    assert any("编辑字幕" in t for t in action_texts)
+    assert any("重译此句" in t for t in action_texts)
+    assert any("恢复原始转写" in t for t in action_texts)
+    for act in menu.actions():
+        if "重译此句" in act.text():
+            act.trigger()
+        elif "恢复原始转写" in act.text():
+            act.trigger()
+    qapp.processEvents()
+    assert retranslate_events == [(0,)]
+    assert revert_events == [0]
+    menu.deleteLater()
+
+    # Bilingual FTS5 search hit formatting & model
+    hit = SubtitleSearchHit(
+        media_key="k1",
+        display_name="ep01.mp4",
+        segment_index=0,
+        start_ms=1000,
+        end_ms=4000,
+        text="おはよう みんな",
+        polished_text="おはよう、みんな！",
+        translated_text="大家早上好！",
+    )
+    primary_snip, secondary_snip = format_search_hit_snippets(hit)
+    assert primary_snip == "大家早上好！"
+    assert secondary_snip == "おはよう、みんな！"
+    sidebar.set_search_results("大家早上好", [hit])
+    assert sidebar.search_hit_model.rowCount() == 1
+
+    # Expanded Export menu offers all 9 variants & emits (variant, include_timestamps)
+    export_events: list[tuple[str, bool]] = []
+    sidebar.export_variant_requested.connect(lambda variant, ts: export_events.append((variant, ts)))
+    export_menu = sidebar.export_button.menu()
+    assert export_menu is not None
+    export_actions = [a for a in export_menu.actions() if not a.isSeparator()]
+    assert len(export_actions) == 9
+    for act in export_actions:
+        act.trigger()
+    qapp.processEvents()
+    assert export_events == [
+        ("srt", False),
+        ("txt", False),
+        ("txt", True),
+        ("polished_srt", False),
+        ("translated_srt", False),
+        ("bilingual_srt_tgt_top", False),
+        ("bilingual_srt_src_top", False),
+        ("bilingual_ass_tgt_top", False),
+        ("bilingual_ass_src_top", False),
+    ]
+
+    # Translation state transitions: idle -> running -> failed (shows retry button)
+    @dataclass(frozen=True)
+    class _UiTransState:
+        active: bool = False
+        status_text: str = ""
+        completed_batches: int = 0
+        total_batches: int = 0
+        completed_segments: int = 0
+        total_segments: int = 0
+        failed_batch_indices: tuple[int, ...] = ()
+
+    sidebar.update_translation_state(
+        _UiTransState(
+            active=True,
+            status_text="正在翻译第 1/2 批…",
+            completed_batches=1,
+            total_batches=2,
+            completed_segments=1,
+            total_segments=2,
+        )
+    )
+    qapp.processEvents()
+    assert "取消" in sidebar.translate_button.text()
+    assert sidebar.translation_progress_box.isVisibleTo(sidebar) is True
+
+    sidebar.update_translation_state(
+        _UiTransState(
+            active=False,
+            status_text="部分失败（1 批待重试）",
+            completed_batches=1,
+            total_batches=2,
+            completed_segments=1,
+            total_segments=2,
+            failed_batch_indices=(1,),
+        )
+    )
+    qapp.processEvents()
+    assert sidebar.translate_retry_button.isVisibleTo(sidebar) is True
+
+    # Compact layout zero-overlap & zero-clipping audit across 1280x800, 960x640, and 240px narrowest width!
+    for width, height in ((400, 740), (310, 580), (240, 580)):
+        sidebar.resize(width, height)
+        sb_layout = sidebar.layout()
+        if sb_layout is not None:
+            sb_layout.activate()
+        qapp.processEvents()
+        visible_ctrls = [w for w in sidebar.asr_control_widgets if w.isVisibleTo(sidebar)]
+        assert len(visible_ctrls) >= 5
+        rects = []
+        for w in visible_ctrls:
+            top_left = w.mapTo(sidebar, QPoint(0, 0))
+            rect = w.rect().translated(top_left)
+            assert rect.width() >= max(24, w.minimumSizeHint().width()), f"Clipped width on {w.objectName()}@{width}"
+            assert rect.height() >= 32, f"Short control {w.objectName()}@{width}: {rect.height()}"
+            assert rect.right() <= sidebar.width(), f"Overflow right on {w.objectName()}@{width}"
+            for prev_name, prev_rect in rects:
+                assert not rect.intersects(prev_rect), (
+                    f"Overlap between {prev_name} and {w.objectName()} at {width}x{height}: {prev_rect} vs {rect}"
+                )
+            rects.append((w.objectName() or type(w).__name__, rect))
+
+    sidebar.close()
+    sidebar.deleteLater()
+    player_panel.close()
+    player_panel.deleteLater()
+
+
+def _gui_case_module_wiring_and_app_shell_vault_integration(tmp_path: Path) -> None:
+    from wield.core.media_store import MediaStore
+    from wield.sdk.gateway_types import GatewayDiscovery
+    from wield.tools.subtitle_studio.controller import SubtitleStudioController
+    from wield.tools.subtitle_studio.module import SubtitleStudioModule
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench.app_shell import WieldDesktopShell
+
+    qapp = _create_offscreen_qapp()
+    paths = _make_paths(tmp_path)
+    vault, _key_provider = _make_vault(paths)
+
+    theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    theme.apply_to_application(qapp)
+
+    # 1. Verify SubtitleStudioModule binds all #36 contract hooks on a controller subclass cleanly!
+    @dataclass(frozen=True)
+    class _FakeTranslationState:
+        active: bool = False
+        media_key: str = ""
+        mode: str = "polish_and_translate"
+        total_segments: int = 0
+        completed_segments: int = 0
+        failed_segments: int = 0
+        status_text: str = ""
+        provider_name: str = ""
+        error_text: str = ""
+        failed_indices: tuple[int, ...] = field(default_factory=tuple)
+
+    class _BilingualContractController(SubtitleStudioController):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._display_mode: SubtitleDisplayMode = "bilingual_tgt_top"
+            self._translation_state = _FakeTranslationState()
+            self._trans_listeners: list[Callable[[object], None]] = []
+            self._seg_upd_listeners: list[Callable[[str, list[TranscriptSegment]], None]] = []
+            self.calls: list[tuple[str, Any]] = []
+
+        @property
+        def subtitle_display_mode(self) -> SubtitleDisplayMode:
+            return self._display_mode
+
+        def set_subtitle_display_mode(
+            self,
+            mode: SubtitleDisplayMode,
+            *,
+            persist_config: bool = True,
+        ) -> SubtitleDisplayMode:
+            self._display_mode = mode
+            self.calls.append(("set_display_mode", (mode, persist_config)))
+            return mode
+
+        @property
+        def translation_state(self) -> _FakeTranslationState:
+            return self._translation_state
+
+        def add_translation_state_listener(self, callback: Callable[[object], None]) -> Callable[[], None]:
+            self._trans_listeners.append(callback)
+            return lambda: self._trans_listeners.remove(callback) if callback in self._trans_listeners else None
+
+        def add_segments_updated_listener(
+            self,
+            callback: Callable[[str, list[TranscriptSegment]], None],
+        ) -> Callable[[], None]:
+            self._seg_upd_listeners.append(callback)
+            return lambda: self._seg_upd_listeners.remove(callback) if callback in self._seg_upd_listeners else None
+
+        def start_translation(self, media_key: str | None = None, *, options: object = None) -> bool:
+            self.calls.append(("start_translation", (media_key, options)))
+            mk = media_key or (self.current_media.media_key if self.current_media is not None else "m1")
+            self._translation_state = _FakeTranslationState(
+                active=True,
+                media_key=mk,
+                total_segments=2,
+                completed_segments=1,
+                status_text="正在翻译 1/2…",
+            )
+            for cb in list(self._trans_listeners):
+                cb(self._translation_state)
+            return True
+
+        def cancel_translation(self) -> bool:
+            self.calls.append(("cancel_translation", None))
+            return True
+
+        def retry_failed_translation_batches(self, media_key: str | None = None) -> bool:
+            self.calls.append(("retry_failed", media_key))
+            return True
+
+        def retranslate_segments(
+            self,
+            segment_indices: tuple[int, ...],
+            *,
+            options: object = None,
+            media_key: str | None = None,
+        ) -> bool:
+            self.calls.append(("retranslate_segments", (tuple(segment_indices), options, media_key)))
+            return True
+
+        def edit_segment_text(
+            self,
+            segment_index: int,
+            *,
+            polished_text: str | None = None,
+            translated_text: str | None = None,
+            media_key: str | None = None,
+        ) -> TranscriptSegment:
+            self.calls.append(("edit_segment", (segment_index, polished_text, translated_text, media_key)))
+            updated = TranscriptSegment(
+                index=segment_index,
+                start_ms=0,
+                end_ms=2000,
+                text="raw",
+                polished_text=polished_text or "",
+                translated_text=translated_text or "",
+            )
+            mk = media_key or (self.current_media.media_key if self.current_media is not None else "m1")
+            for cb in list(self._seg_upd_listeners):
+                cb(mk, [updated])
+            return updated
+
+        def revert_segment_to_raw(self, segment_index: int, *, media_key: str | None = None) -> TranscriptSegment:
+            self.calls.append(("revert_segment", (segment_index, media_key)))
+            return TranscriptSegment(index=segment_index, start_ms=0, end_ms=2000, text="raw")
+
+    from wield.sdk.media_types import MediaFileEntry
+
+    media_store = MediaStore(paths.workspace / "contract_test.db")
+    glossary_store = GlossaryStore(paths.workspace / "contract_test.db")
+    cfg = WieldConfig(
+        llm=LlmConfig(
+            default_translation_provider_id="ollama-local",
+            providers=[
+                LlmProviderEntry(
+                    provider_id="ollama-local",
+                    display_name="本机 Ollama",
+                    kind="ollama",
+                    base_url="http://127.0.0.1:11434/v1",
+                    model="qwen2.5:14b",
+                )
+            ],
+        )
+    )
+    ctrl = _BilingualContractController(
+        media_store=media_store,
+        glossary_store=glossary_store,
+        config=cfg,
+        paths=paths,
+    )
+    ctrl._current_media = MediaFileEntry(
+        media_key="m1",
+        display_name="radio_ep01.mp4",
+        rel_path="radio_ep01.mp4",
+        ext=".mp4",
+    )
+    studio = SubtitleStudioModule(
+        media_store=media_store,
+        glossary_store=glossary_store,
+        theme=theme,
+        config=cfg,
+        paths=paths,
+        vault=vault,
+        controller=ctrl,
+    )
+    qapp.processEvents()
+
+    studio.right_sidebar.display_mode_changed.emit("bilingual_src_top")
+    studio.right_sidebar.translate_clicked.emit()
+    studio.right_sidebar.cancel_translate_clicked.emit()
+    studio.right_sidebar.retry_translate_failed_clicked.emit()
+    studio.right_sidebar.retranslate_segments_requested.emit((0,))
+    studio.right_sidebar.revert_segment_requested.emit(0)
+    studio.right_sidebar.edit_segment_requested.emit(0, "润色句", "译文句")
+    qapp.processEvents()
+
+    call_names = [name for name, _payload in ctrl.calls]
+    assert "set_display_mode" in call_names
+    assert "start_translation" in call_names
+    assert "cancel_translation" in call_names
+    assert "retry_failed" in call_names
+    assert "retranslate_segments" in call_names
+    assert "revert_segment" in call_names
+    assert "edit_segment" in call_names
+    assert studio.main_widget.subtitle_display_mode == "bilingual_src_top"
+    studio.close()
+    glossary_store.close()
+    media_store.close()
+
+    # 2. Verify WieldDesktopShell wires shared SecretVault, Bangumi token getter, and live gateway URL!
+    shell_paths = _make_paths(tmp_path / "shell")
+    shell_vault, _shell_kp = _make_vault(shell_paths)
+    bgm_token = _synthetic_bangumi_token()
+    shell_vault.set_secret(BANGUMI_TOKEN_SECRET_ID, bgm_token)
+
+    shell = WieldDesktopShell(
+        paths=shell_paths,
+        chrome_backend=NullWindowChromeBackend(),
+        auto_start_gateway=False,
+        vault=shell_vault,
+    )
+    try:
+        assert shell.vault is shell_vault
+        assert shell.settings_center.llm_page is not None
+        assert shell.settings_center.llm_page._vault is shell_vault
+        assert shell.subtitle_studio._vault is shell_vault
+
+        # Bangumi token getter wired into GlossaryHub reads live from shell.vault!
+        getter = shell.glossary_hub.controller._access_token_getter
+        assert getter is not None
+        assert getter() == bgm_token
+
+        # Gateway connected event propagates live gateway base URL into SettingsCenter & SubtitleStudio!
+        disc = GatewayDiscovery(
+            host="127.0.0.1",
+            port=11488,
+            pid=os.getpid(),
+            create_time=0.0,
+            instance_id="test-instance-1",
+            channel=shell_paths.channel,
+            launched_by="core",
+        )
+        shell._on_gateway_connected(disc)
+        qapp.processEvents()
+        assert shell.settings_center.llm_page._resolve_gateway_base_url() == "http://127.0.0.1:11488"
+        assert shell.subtitle_studio._gateway_base_url == "http://127.0.0.1:11488"
+    finally:
+        shell.close_all()
+
+
+@pytest.mark.gui
+def test_gui_llm_settings_page_crud_vault_test_and_audit(tmp_path: Path) -> None:
+    _exec_gui_case_in_subprocess("_gui_case_llm_settings_page_crud_vault_test_and_audit", tmp_path)
+
+
+@pytest.mark.gui
+def test_gui_llm_settings_vault_corruption_and_missing_key_recovery(tmp_path: Path) -> None:
+    _exec_gui_case_in_subprocess("_gui_case_llm_settings_vault_corruption_and_missing_key_recovery", tmp_path)
+
+
+@pytest.mark.gui
+def test_gui_subtitle_studio_bilingual_widgets_and_compact_layout(tmp_path: Path) -> None:
+    _exec_gui_case_in_subprocess("_gui_case_subtitle_studio_bilingual_widgets_and_compact_layout", tmp_path)
+
+
+@pytest.mark.gui
+def test_gui_module_wiring_and_app_shell_vault_integration(tmp_path: Path) -> None:
+    _exec_gui_case_in_subprocess("_gui_case_module_wiring_and_app_shell_vault_integration", tmp_path)
