@@ -609,8 +609,11 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
             time.sleep(0.05)
         assert gw_locked is True, "Privacy Lock toggle did not propagate to L1 Gateway"
 
-        # Pause live background telemetry polling before asserting synthetic VRAM/GPU snapshots.
+        # Pause live background telemetry polling and join any in-flight poll before asserting synthetic VRAM snapshots.
         shell._stop_resource_telemetry()
+        vram_t = shell._vram_poll_thread
+        if vram_t is not None and vram_t.is_alive():
+            vram_t.join(timeout=2.0)
         QCoreApplication.processEvents()
 
         # Live SSE / GatewayEvent fan-out updates GlobalStatusBar (VRAM + active jobs) cleanly.

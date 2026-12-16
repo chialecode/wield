@@ -21,7 +21,7 @@ dependencies = [
   "filelock>=3.16",
   "watchfiles>=1.0",
   "keyring>=25.0,<26",
-  "cryptography>=44.0,<47",
+  "cryptography>=51.0.1,<52",
   "comtypes>=1.4; sys_platform == 'win32'",
 ]
 

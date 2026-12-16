@@ -80,7 +80,7 @@ stages (exact locked versions will be added here as they enter `uv.lock`):
 Locked runtime & build-toolchain Apache-2.0 components (full verbatim Apache
 License 2.0 text is reproduced in Section 7 below):
 
-- `cryptography` 46.0.7 (AES-256-GCM envelope encryption) — Apache-2.0 OR BSD-3-Clause
+- `cryptography` 51.0.1 (AES-256-GCM envelope encryption) — Apache-2.0 OR BSD-3-Clause
   Upstream: https://github.com/pyca/cryptography
 - `opentelemetry-api` 1.46.1 — Apache-2.0 (transitive runtime dependency of
   `fastapi` / `starlette` / `uvicorn`)

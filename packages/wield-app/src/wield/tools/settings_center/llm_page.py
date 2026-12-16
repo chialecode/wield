@@ -232,6 +232,34 @@ class _LlmSpinBox(QSpinBox):
         painter.end()
 
 
+class _LlmDoubleSpinBox(QDoubleSpinBox):
+    """Borderless `QDoubleSpinBox` painting crisp theme-tinted up/down chevrons."""
+
+    def __init__(self, *, theme: WieldTheme, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = theme
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(self._theme.tokens.text_secondary), 1.4)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        cx = float(self.width() - 13)
+        cy = float(self.height()) / 2.0
+        up_path = QPainterPath(QPointF(cx - 3.2, cy - 2.6))
+        up_path.lineTo(QPointF(cx, cy - 5.8))
+        up_path.lineTo(QPointF(cx + 3.2, cy - 2.6))
+        down_path = QPainterPath(QPointF(cx - 3.2, cy + 2.6))
+        down_path.lineTo(QPointF(cx, cy + 5.8))
+        down_path.lineTo(QPointF(cx + 3.2, cy + 2.6))
+        painter.drawPath(up_path)
+        painter.drawPath(down_path)
+        painter.end()
+
+
 class _LlmCheckBox(QCheckBox):
     """`QCheckBox` painting a clean rounded indicator strictly from `WieldTheme` tokens."""
 
@@ -317,7 +345,7 @@ QDoubleSpinBox#SettingsDoubleSpin {{
     color: {t.text_primary};
     border: 1px solid transparent;
     border-radius: 8px;
-    padding: 6px 10px;
+    padding: 6px 26px 6px 10px;
     font-size: 13px;
 }}
 QDoubleSpinBox#SettingsDoubleSpin:hover {{
@@ -326,7 +354,26 @@ QDoubleSpinBox#SettingsDoubleSpin:hover {{
 QDoubleSpinBox#SettingsDoubleSpin:focus {{
     background-color: {t.surface_elevated};
     border: 2px solid {t.accent_primary};
-    padding: 5px 9px;
+    padding: 5px 25px 5px 9px;
+}}
+QDoubleSpinBox#SettingsDoubleSpin::up-button,
+QDoubleSpinBox#SettingsDoubleSpin::down-button {{
+    subcontrol-origin: border;
+    width: 24px;
+    border: none;
+    background: transparent;
+}}
+QDoubleSpinBox#SettingsDoubleSpin::up-button {{
+    subcontrol-position: top right;
+}}
+QDoubleSpinBox#SettingsDoubleSpin::down-button {{
+    subcontrol-position: bottom right;
+}}
+QDoubleSpinBox#SettingsDoubleSpin::up-arrow,
+QDoubleSpinBox#SettingsDoubleSpin::down-arrow {{
+    image: none;
+    width: 0px;
+    height: 0px;
 }}
 QPushButton#SettingsDangerBtn {{
     background-color: {t.status_err_hover_bg};
@@ -788,7 +835,7 @@ class LlmSettingsPage(QWidget):
         temp_col.setContentsMargins(0, 0, 0, 0)
         temp_col.setSpacing(4)
         temp_col.addWidget(self._field_label("温度", self._editor_box))
-        self._temperature_spin = QDoubleSpinBox(self._editor_box)
+        self._temperature_spin = _LlmDoubleSpinBox(theme=self._theme, parent=self._editor_box)
         self._temperature_spin.setObjectName("SettingsDoubleSpin")
         self._temperature_spin.setRange(0.0, 2.0)
         self._temperature_spin.setSingleStep(0.1)
