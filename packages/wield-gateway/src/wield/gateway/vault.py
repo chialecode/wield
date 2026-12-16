@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import base64
 import binascii
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+import contextlib
 import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -20,12 +22,14 @@ import threading
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from filelock import FileLock, Timeout
 
 from wield.sdk.vault_types import (
     VAULT_ALG,
     VAULT_DPAPI_KEY_FILENAME,
     VAULT_FILENAME,
     VAULT_LOCAL_KEY_FILENAME,
+    VAULT_LOCK_FILENAME,
     VAULT_MASTER_KEY_BYTES,
     VAULT_SCHEMA_VERSION,
     KeyProviderKind,
@@ -250,7 +254,33 @@ class VaultSecretReader:
 
         raise VaultUnavailableError(f"Unsupported vault key_provider {provider!r} without injected key_resolver")
 
+    @contextlib.contextmanager
+    def _acquire_read_lock(self) -> Iterator[None]:
+        """Coordinate reads with L0 `SecretVault` writers via `.vault.lock` (graceful on read-only dirs)."""
+        lock_path = self._secrets_dir / VAULT_LOCK_FILENAME
+        lock = FileLock(str(lock_path), timeout=5.0)
+        acquired = False
+        try:
+            lock.acquire()
+            acquired = True
+        except Timeout as exc:
+            raise VaultUnavailableError(f"Timed out waiting for credential vault lock ({lock_path.name})") from exc
+        except OSError as exc:
+            # Allow unlocked read fallback only when lock creation fails on a read-only filesystem/directory.
+            if exc.errno not in {errno.EROFS, errno.EACCES, errno.EPERM}:
+                raise VaultUnavailableError(f"Unable to lock credential vault directory: {exc}") from exc
+        try:
+            yield
+        finally:
+            if acquired:
+                with contextlib.suppress(OSError):
+                    lock.release()
+
     def _decrypt_file(self) -> dict[str, str]:
+        with self._acquire_read_lock():
+            return self._decrypt_file_unlocked()
+
+    def _decrypt_file_unlocked(self) -> dict[str, str]:
         try:
             raw_obj = json.loads(self.vault_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, ValueError) as exc:
@@ -311,10 +341,22 @@ class VaultSecretReader:
             sig = (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
             if not force_reload and self._cached_sig == sig:
                 return dict(self._cached_entries)
-            entries = self._decrypt_file()
-            self._cached_sig = sig
-            self._cached_entries = entries
-            return dict(entries)
+            with self._acquire_read_lock():
+                if not self.vault_path.is_file():
+                    self._cached_sig = None
+                    self._cached_entries = {}
+                    return {}
+                try:
+                    locked_st = self.vault_path.stat()
+                except OSError:
+                    self._cached_sig = None
+                    self._cached_entries = {}
+                    return {}
+                locked_sig = (int(locked_st.st_mtime_ns), int(locked_st.st_size), int(locked_st.st_ino))
+                entries = self._decrypt_file_unlocked()
+                self._cached_sig = locked_sig
+                self._cached_entries = entries
+                return dict(entries)
 
     def get_secret(self, secret_id: str) -> str | None:
         """Read and return the decrypted plaintext secret for `secret_id`, hot-reloading on disk updates."""

@@ -13,6 +13,7 @@ zero `ctypes`/`winreg`, zero cross-tool imports) for:
 from __future__ import annotations
 
 from collections.abc import Callable
+import contextlib
 from dataclasses import dataclass
 import json
 import os
@@ -410,7 +411,7 @@ class LlmSettingsPage(QWidget):
     vault_changed = Signal()
     draft_changed = Signal()
     status_feedback = Signal(str, bool)  # (message, is_error)
-    _llm_test_finished = Signal(int, object, bool)  # (req_id, LlmTestResponse, privacy_blocked)
+    _llm_test_finished = Signal(int, str, object, bool)  # (req_id, provider_id, LlmTestResponse, privacy_blocked)
 
     def __init__(
         self,
@@ -439,6 +440,7 @@ class LlmSettingsPage(QWidget):
 
         self._providers: list[_DraftProvider] = []
         self._selected_provider_id: str = ""
+        self._pending_deleted_secret_ids: set[str] = set()
         self._secret_meta_by_id: dict[str, SecretEntryMeta] = {}
         self._vault_error_message: str = ""
         self._syncing_form: bool = False
@@ -1214,6 +1216,8 @@ class LlmSettingsPage(QWidget):
 
     def load_from_config(self, config: WieldConfig) -> None:
         """Populate provider profiles and translation defaults from `config.llm` (keys stay blank)."""
+        self._invalidate_inflight_test()
+        self._pending_deleted_secret_ids.clear()
         self._privacy_lock = bool(config.privacy_lock)
         llm_cfg = config.llm
         self._providers = [_DraftProvider.from_entry(entry) for entry in llm_cfg.providers]
@@ -1356,6 +1360,20 @@ class LlmSettingsPage(QWidget):
             self._bangumi_token_input.clear()
             changed = True
 
+        # 3. Purge unreferenced secrets belonging to deleted provider drafts so re-adding a preset
+        #    with the same `provider_id` can never inherit an old provider's credential.
+        if self._pending_deleted_secret_ids:
+            referenced_ids = {entry.secret_id.strip() for entry in updated_cfg.providers if entry.secret_id.strip()}
+            orphaned_ids = sorted(self._pending_deleted_secret_ids - referenced_ids)
+            for sid in orphaned_ids:
+                try:
+                    if self._vault.delete_secret(sid):
+                        changed = True
+                except VaultError as exc:
+                    self._show_vault_error(exc)
+                    raise
+            self._pending_deleted_secret_ids.clear()
+
         if changed:
             self.refresh_vault_state()
             self.vault_changed.emit()
@@ -1377,6 +1395,7 @@ class LlmSettingsPage(QWidget):
         preset = next((p for p in LLM_PROVIDER_PRESETS if p.preset_id == preset_id), None)
         if preset is None:
             raise KeyError(f"Unknown LLM provider preset: {preset_id!r}")
+        self._invalidate_inflight_test()
         entry = create_provider_from_preset(preset, existing_ids=[p.provider_id for p in self._providers])
         draft = _DraftProvider.from_entry(entry)
         self._providers.append(draft)
@@ -1394,7 +1413,11 @@ class LlmSettingsPage(QWidget):
         draft = self._current_draft()
         if draft is None:
             return False
+        self._invalidate_inflight_test()
         removed_id = draft.provider_id
+        removed_secret_id = draft.secret_id.strip()
+        if removed_secret_id:
+            self._pending_deleted_secret_ids.add(removed_secret_id)
         self._providers = [p for p in self._providers if p.provider_id != removed_id]
         next_id = self._providers[0].provider_id if self._providers else ""
         self._selected_provider_id = next_id
@@ -1469,6 +1492,7 @@ class LlmSettingsPage(QWidget):
         self._default_provider_combo.blockSignals(False)
 
     def _on_provider_row_changed(self, row: int) -> None:
+        self._invalidate_inflight_test()
         item = self._provider_list.item(row) if row >= 0 else None
         raw_id = item.data(Qt.ItemDataRole.UserRole) if item is not None else ""
         self._selected_provider_id = str(raw_id or "")
@@ -1515,7 +1539,8 @@ class LlmSettingsPage(QWidget):
                 self._kind_combo.setCurrentIndex(k_idx if k_idx >= 0 else 0)
                 self._base_url_input.setText(draft.base_url)
                 self._validate_base_url_live()
-                if self._model_combo.findText(draft.model) < 0 and draft.model:
+                self._model_combo.clear()
+                if draft.model:
                     self._model_combo.addItem(draft.model)
                 self._model_combo.setEditText(draft.model)
                 self._timeout_spin.setValue(max(5, min(600, int(round(draft.timeout_sec)))))
@@ -1585,12 +1610,6 @@ class LlmSettingsPage(QWidget):
             return
 
         meta = self._secret_meta_by_id.get(draft.secret_id) if draft.secret_id else None
-        if meta is None:
-            # Also check canonical `llm:<provider_id>` in case secret was stored earlier.
-            fallback_id = make_llm_secret_id(draft.provider_id)
-            meta = self._secret_meta_by_id.get(fallback_id)
-            if meta is not None and meta.configured and not draft.secret_id:
-                draft.secret_id = fallback_id
 
         if meta is not None and meta.configured:
             hint = meta.masked_hint or "••••"
@@ -1641,6 +1660,7 @@ class LlmSettingsPage(QWidget):
             return False
 
         draft.secret_id = secret_id
+        self._pending_deleted_secret_ids.discard(secret_id)
         self._api_key_input.clear()
         self.refresh_vault_state()
         self.vault_changed.emit()
@@ -1655,7 +1675,9 @@ class LlmSettingsPage(QWidget):
         draft = self._current_draft()
         if draft is None:
             return False
-        secret_id = draft.secret_id.strip() or make_llm_secret_id(draft.provider_id)
+        secret_id = draft.secret_id.strip()
+        if not secret_id:
+            return False
         try:
             self._vault.delete_secret(secret_id)
         except VaultError as exc:
@@ -1664,6 +1686,7 @@ class LlmSettingsPage(QWidget):
             return False
 
         draft.secret_id = ""
+        self._pending_deleted_secret_ids.discard(secret_id)
         self._api_key_input.clear()
         self.refresh_vault_state()
         self.vault_changed.emit()
@@ -1711,6 +1734,13 @@ class LlmSettingsPage(QWidget):
     # L1 `/internal/llm/test` Connection Test & Model Discovery
     # ------------------------------------------------------------------
 
+    def _invalidate_inflight_test(self) -> None:
+        """Invalidate any in-flight connection probe so stale callbacks cannot mutate a different provider."""
+        self._test_req_id += 1
+        self._test_busy = False
+        if shiboken6.isValid(self._test_conn_btn):
+            self._test_conn_btn.setEnabled(self._current_draft() is not None)
+
     def _set_test_result(self, message: str, *, tone: str) -> None:
         self._test_result_label.setText(message)
         self._test_result_label.setProperty("tone", tone)
@@ -1731,12 +1761,13 @@ class LlmSettingsPage(QWidget):
             self._set_test_result(f"测试失败：{url_err}", tone="err")
             return False
 
+        tested_provider_id = draft.provider_id
         draft_override = self._api_key_input.text().strip()
         has_saved_secret = bool(draft.secret_id and draft.secret_id in self._secret_meta_by_id)
         req = LlmTestRequest(
             base_url=norm_url,
             kind=draft.kind,
-            provider_id=draft.provider_id,
+            provider_id=tested_provider_id,
             model=self._model_combo.currentText().strip(),
             secret_id=draft.secret_id if has_saved_secret else "",
             api_key_override=draft_override,
@@ -1795,7 +1826,8 @@ class LlmSettingsPage(QWidget):
                 is_local_loopback=resp.is_local_loopback,
             )
             if shiboken6.isValid(self):
-                self._llm_test_finished.emit(req_id, safe_resp, blocked)
+                with contextlib.suppress(RuntimeError):
+                    self._llm_test_finished.emit(req_id, tested_provider_id, safe_resp, blocked)
 
         threading.Thread(
             target=_worker,
@@ -1883,8 +1915,14 @@ class LlmSettingsPage(QWidget):
             False,
         )
 
-    def _on_llm_test_finished(self, req_id: int, resp_obj: object, privacy_blocked: bool) -> None:
-        if req_id != self._test_req_id:
+    def _on_llm_test_finished(
+        self,
+        req_id: int,
+        provider_id: str,
+        resp_obj: object,
+        privacy_blocked: bool,
+    ) -> None:
+        if req_id != self._test_req_id or provider_id != self._selected_provider_id:
             return
         self._test_busy = False
         self._test_conn_btn.setEnabled(self._current_draft() is not None)

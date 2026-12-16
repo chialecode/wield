@@ -1459,6 +1459,293 @@ def _gui_case_e2e_vault_l1_gateway_bilingual_translation_fts5_ui_and_export(tmp_
         stub_thread.join(timeout=2.0)
 
 
+def _gui_case_review_regressions_vault_orphan_test_race_and_media_retry_scope(tmp_path: Path) -> None:
+    """GUI regression coverage for review findings:
+    - P0 #1: Never auto-bind orphaned vault secrets on preset re-add; purge deleted provider secrets on Save.
+    - P1 #2: Invalidate in-flight connection test & clear stale model_combo items on provider switch.
+    - P1 #5: Scope failed-batch retry banner strictly to each media_key across switches & transcript clear.
+    """
+    import threading
+
+    from wield.core.media_store import MediaStore, ScannedMediaRecord
+    from wield.core.subtitle_translator import LlmGatewayError
+    from wield.media.player_protocol import MockMediaPlayerBackend
+    from wield.sdk.llm_types import LlmChatRequest, LlmChatResponse
+    from wield.sdk.media_types import AsrEngineKind, TranscriptStatus
+    from wield.tools.settings_center import SettingsCenterModule
+    from wield.tools.subtitle_studio.module import SubtitleStudioModule
+    from wield.ui_kit.theme import WieldTheme
+
+    qapp = _create_offscreen_qapp()
+    paths = _make_paths(tmp_path / "regressions")
+    vault, _kp = _make_vault(paths)
+    theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    theme.apply_to_application(qapp)
+
+    # ------------------------------------------------------------------
+    # P0 #1 + P1 #2: Orphaned secret isolation, delete-on-save purge, & in-flight test race
+    # ------------------------------------------------------------------
+    orphan_secret = _synthetic_api_key("orphan")
+    vault.set_secret("llm:openai-compat", orphan_secret)
+
+    seen_reqs: list[LlmTestRequest] = []
+    gate_started = threading.Event()
+    gate_release = threading.Event()
+    slow_mode = {"enabled": False}
+
+    def _gated_llm_test(req: LlmTestRequest) -> LlmTestResponse:
+        seen_reqs.append(req)
+        if slow_mode["enabled"]:
+            gate_started.set()
+            gate_release.wait(timeout=3.0)
+            return LlmTestResponse(
+                ok=True,
+                message="Cloud OK",
+                available_models=("cloud-model-1", "cloud-model-2"),
+                latency_ms=30,
+                status_code=200,
+                is_local_loopback=False,
+            )
+        return LlmTestResponse(
+            ok=True,
+            message="Fast OK",
+            available_models=("fast-model-a", "fast-model-b"),
+            latency_ms=5,
+            status_code=200,
+            is_local_loopback=False,
+        )
+
+    settings = SettingsCenterModule(
+        paths=paths,
+        theme=theme,
+        vault=vault,
+        llm_test_handler=_gated_llm_test,
+    )
+    try:
+        settings.select_category("llm")
+        settings.panel.resize(980, 760)
+        settings.panel.show()
+        qapp.processEvents()
+        page = settings.llm_page
+        assert page is not None
+
+        # 1. Pre-existing orphaned `llm:openai-compat` MUST NOT be auto-bound on adding preset!
+        page.preset_buttons["openai-compat"].click()
+        qapp.processEvents()
+        draft0 = page._current_draft()
+        assert draft0 is not None
+        assert draft0.provider_id == "openai-compat"
+        assert draft0.secret_id == ""
+        assert "未配置密钥" in page.api_key_status_label.text()
+
+        # Starting connection test with empty key sends secret_id == "" (never exfiltrates orphan_secret!).
+        page.base_url_input.setText("https://untrusted.example.test/v1")
+        page.test_connection_button.click()
+        _wait_until(qapp, lambda: page.test_connection_button.isEnabled())
+        assert len(seen_reqs) == 1
+        assert seen_reqs[0].secret_id == ""
+        assert seen_reqs[0].api_key_override == ""
+
+        # 2. Save explicit key -> Save Settings -> Delete provider -> Cancel-safe before Save -> Purged on Save!
+        fresh_secret = _synthetic_api_key("fresh")
+        page.api_key_input.setText(fresh_secret)
+        page.save_api_key_button.click()
+        qapp.processEvents()
+        assert vault.get_secret("llm:openai-compat") == fresh_secret
+        assert settings.panel.save_settings() is True
+
+        page.delete_provider_button.click()
+        qapp.processEvents()
+        # Before clicking Save Settings, secret is not yet purged so user could still cancel/reload.
+        assert vault.get_secret("llm:openai-compat") == fresh_secret
+        assert settings.panel.save_settings() is True
+        # After Save Settings, deleted provider's secret MUST be purged from vault.enc!
+        assert vault.get_secret("llm:openai-compat") is None
+
+        # 3. P1 #2: Add Provider A (cloud) + Provider B (Ollama); switch during slow test on A -> zero cross-pollution!
+        page.preset_buttons["openai-compat"].click()
+        page.base_url_input.setText("https://api.example.test/v1")
+        page.model_combo.setEditText("cloud-initial")
+        page.preset_buttons["ollama-local"].click()
+        page.model_combo.setEditText("qwen2.5:14b")
+        qapp.processEvents()
+
+        # Select Provider A (row 0) and start gated slow test
+        page.provider_list.setCurrentRow(0)
+        qapp.processEvents()
+        assert page.model_combo.currentText() == "cloud-initial"
+        slow_mode["enabled"] = True
+        page.test_connection_button.click()
+        assert gate_started.wait(timeout=2.0) is True
+        assert page.test_connection_button.isEnabled() is False
+
+        # Switch to Provider B (row 1) while Provider A's test is still in flight
+        page.provider_list.setCurrentRow(1)
+        qapp.processEvents()
+        assert page.test_connection_button.isEnabled() is True
+        combo_items_b = [page.model_combo.itemText(i) for i in range(page.model_combo.count())]
+        assert combo_items_b == ["qwen2.5:14b"]
+
+        # Release Provider A's slow worker and drain queued Qt signals
+        gate_release.set()
+        for _ in range(10):
+            qapp.processEvents()
+            time.sleep(0.015)
+
+        combo_items_b_after = [page.model_combo.itemText(i) for i in range(page.model_combo.count())]
+        assert combo_items_b_after == ["qwen2.5:14b"]
+        assert page.model_combo.currentText() == "qwen2.5:14b"
+        assert page.test_result_label.text() == ""
+        draft_b = page._current_draft()
+        assert draft_b is not None and draft_b.provider_id == "ollama-local"
+        assert draft_b.model == "qwen2.5:14b"
+    finally:
+        gate_release.set()
+        settings.panel.close()
+        settings.panel.deleteLater()
+
+    # ------------------------------------------------------------------
+    # P1 #5 GUI: Failed-batch retry banner scoped strictly per media_key
+    # ------------------------------------------------------------------
+    media_store = MediaStore(paths.workspace / "retry_scope.db")
+    glossary_store = GlossaryStore(paths.workspace / "retry_scope.db")
+    studio: SubtitleStudioModule | None = None
+    try:
+        rec_dir = tmp_path / "rec_scope"
+        rec_dir.mkdir(parents=True, exist_ok=True)
+        vid_a = rec_dir / "ep_a.mp4"
+        vid_b = rec_dir / "ep_b.mp4"
+        vid_a.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+        vid_b.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+        media_store.register_library_root(rec_dir, label="测试目录")
+        media_store.sync_scanned_records(
+            rec_dir,
+            [
+                ScannedMediaRecord(
+                    abs_path=str(vid_a),
+                    rel_path="ep_a.mp4",
+                    display_name="ep_a.mp4",
+                    ext=".mp4",
+                    size_bytes=vid_a.stat().st_size,
+                    mtime_ns=vid_a.stat().st_mtime_ns,
+                    duration_ms=10_000,
+                ),
+                ScannedMediaRecord(
+                    abs_path=str(vid_b),
+                    rel_path="ep_b.mp4",
+                    display_name="ep_b.mp4",
+                    ext=".mp4",
+                    size_bytes=vid_b.stat().st_size,
+                    mtime_ns=vid_b.stat().st_mtime_ns,
+                    duration_ms=6_000,
+                ),
+            ],
+        )
+        by_name = {e.display_name: e.media_key for e in media_store.query_media_files()}
+        media_a = by_name["ep_a.mp4"]
+        media_b = by_name["ep_b.mp4"]
+
+        for mk, n_segs in ((media_a, 4), (media_b, 2)):
+            media_store.begin_transcription(mk, AsrEngineKind.QWEN3_ASR_TORCH, "qwen3-asr-1.7b-hf")
+            media_store.append_segments(
+                mk,
+                [
+                    TranscriptSegment(
+                        index=i, start_ms=i * 1500, end_ms=(i + 1) * 1500, text=f"セリフ{i}", language="ja"
+                    )
+                    for i in range(n_segs)
+                ],
+            )
+            media_store.finish_transcription(mk, TranscriptStatus.COMPLETED, duration_ms=n_segs * 1500)
+
+        import json as _json
+
+        chat_calls: list[list[int]] = []
+
+        class _PartialFailClient:
+            def chat(self, request: LlmChatRequest) -> LlmChatResponse:
+                user_msg = request.messages[-1].content
+                start = user_msg.index("{")
+                end = user_msg.rindex("}") + 1
+                payload = _json.loads(user_msg[start:end])
+                ids = [int(c["id"]) for c in payload["cues"]]
+                chat_calls.append(ids)
+                if 2 in ids:
+                    raise LlmGatewayError("batch 1 forced failure", status_code=502, error_code="upstream_error")
+                items = [{"id": i, "translated": f"译文{i}"} for i in ids]
+                return LlmChatResponse(content=_json.dumps({"items": items}, ensure_ascii=False))
+
+            def test_connection(self, request: LlmTestRequest) -> LlmTestResponse:
+                del request
+                return LlmTestResponse(ok=True)
+
+            def close(self) -> None:
+                return None
+
+        cfg = WieldConfig(
+            llm=LlmConfig(
+                default_translation_provider_id="ollama-local",
+                batch_size=2,
+                context_window=1,
+                translation_mode="translate_only",
+                providers=[
+                    LlmProviderEntry(
+                        provider_id="ollama-local",
+                        display_name="本机 Ollama",
+                        kind="ollama",
+                        base_url="http://127.0.0.1:11434/v1",
+                        model="qwen2.5:14b",
+                    )
+                ],
+            )
+        )
+        studio = SubtitleStudioModule(
+            media_store=media_store,
+            glossary_store=glossary_store,
+            theme=theme,
+            config=cfg,
+            paths=paths,
+            player=MockMediaPlayerBackend(default_duration_ms=10_000),
+            vault=vault,
+        )
+        studio.controller.set_llm_client(_PartialFailClient(), owned=False)
+        studio.right_sidebar.show()
+        qapp.processEvents()
+
+        # Media A fails batch 1 -> retry button visible on Media A
+        assert studio.open_media(media_a, autoplay=False) is not None
+        qapp.processEvents()
+        studio.right_sidebar.translate_clicked.emit()
+        assert studio.controller.wait_for_translation(timeout_sec=5.0) is True
+        for _ in range(6):
+            qapp.processEvents()
+            time.sleep(0.01)
+        assert studio.right_sidebar.translate_retry_button.isVisibleTo(studio.right_sidebar) is True
+
+        # Switch to Media B -> retry button & progress box MUST hide, and retry click MUST NOT retry Media A!
+        assert studio.open_media(media_b, autoplay=False) is not None
+        qapp.processEvents()
+        assert studio.right_sidebar.translate_retry_button.isVisibleTo(studio.right_sidebar) is False
+        assert studio.right_sidebar.translation_progress_box.isVisibleTo(studio.right_sidebar) is False
+        calls_before = len(chat_calls)
+        studio.right_sidebar.retry_translate_failed_clicked.emit()
+        qapp.processEvents()
+        assert len(chat_calls) == calls_before
+
+        # Switch back to Media A -> retry button reappears; clear transcript -> hides cleanly!
+        assert studio.open_media(media_a, autoplay=False) is not None
+        qapp.processEvents()
+        assert studio.right_sidebar.translate_retry_button.isVisibleTo(studio.right_sidebar) is True
+        assert studio.controller.clear_media_transcript(media_a) > 0
+        qapp.processEvents()
+        assert studio.right_sidebar.translate_retry_button.isVisibleTo(studio.right_sidebar) is False
+    finally:
+        if studio is not None:
+            studio.close()
+        glossary_store.close()
+        media_store.close()
+
+
 @pytest.mark.gui
 def test_gui_llm_settings_page_crud_vault_test_and_audit(tmp_path: Path) -> None:
     _exec_gui_case_in_subprocess("_gui_case_llm_settings_page_crud_vault_test_and_audit", tmp_path)
@@ -1482,3 +1769,8 @@ def test_gui_module_wiring_and_app_shell_vault_integration(tmp_path: Path) -> No
 @pytest.mark.gui
 def test_gui_e2e_vault_l1_gateway_bilingual_translation_fts5_ui_and_export(tmp_path: Path) -> None:
     _exec_gui_case_in_subprocess("_gui_case_e2e_vault_l1_gateway_bilingual_translation_fts5_ui_and_export", tmp_path)
+
+
+@pytest.mark.gui
+def test_gui_review_regressions_vault_orphan_test_race_and_media_retry_scope(tmp_path: Path) -> None:
+    _exec_gui_case_in_subprocess("_gui_case_review_regressions_vault_orphan_test_race_and_media_retry_scope", tmp_path)

@@ -1230,6 +1230,129 @@ def test_controller_bilingual_orchestration_edit_revert_export_and_delete_guard(
         mstore.close()
 
 
+def test_controller_close_aborts_owned_client_and_scopes_failed_retries_per_media(tmp_path: Path) -> None:
+    import time
+
+    paths = resolve_paths(channel="wield-dev-test", env={"WIELD_HOME": str(tmp_path / "wield-home")})
+    cfg_mgr = ConfigManager(paths.config / "config.toml")
+    provider = _make_demo_provider()
+    cfg_mgr.save(
+        WieldConfig(
+            llm=LlmConfig(
+                default_translation_provider_id=provider.provider_id,
+                batch_size=2,
+                context_window=1,
+                translation_mode="translate_only",
+                prompt_style="anime_radio",
+                providers=[provider],
+            )
+        )
+    )
+
+    db_path = paths.workspace / "workspace.db"
+    mstore = MediaStore(db_path)
+    gstore = GlossaryStore(db_path)
+    ctrl: SubtitleStudioController | None = None
+    try:
+        dir_a = tmp_path / "a"
+        dir_b = tmp_path / "b"
+        dir_a.mkdir(parents=True, exist_ok=True)
+        dir_b.mkdir(parents=True, exist_ok=True)
+        media_a, _ = _seed_sample_media(mstore, dir_a, count=4)
+        media_b, _ = _seed_sample_media(mstore, dir_b, count=2)
+
+        def _fail_batch1(req: LlmChatRequest, _idx: int) -> LlmChatResponse:
+            payload = _extract_user_json_from_chat_request(req)
+            cues = payload["cues"]
+            assert isinstance(cues, list)
+            ids = [c["id"] for c in cues]
+            if 2 in ids:
+                raise LlmGatewayError("forced batch 1 failure", status_code=502, error_code="upstream_error")
+            items = [{"id": c["id"], "translated": f"T#{c['id']}"} for c in cues]
+            return LlmChatResponse(content=json.dumps({"items": items}, ensure_ascii=False))
+
+        ctrl = SubtitleStudioController(
+            media_store=mstore,
+            glossary_store=gstore,
+            config_manager=cfg_mgr,
+            paths=paths,
+            player=MockMediaPlayerBackend(default_duration_ms=20_000),
+            llm_client=_FakeLlmGatewayClient(_fail_batch1),
+        )
+        assert ctrl.open_media(media_a) is not None
+        assert ctrl.start_translation(media_a) is True
+        assert ctrl.wait_for_translation(timeout_sec=5.0) is True
+        assert ctrl.translation_state_for_media(media_a).failed_batch_indices == (1,)
+
+        # Switching to Media B must NOT inherit Media A's failed batches or trigger Media A retry!
+        assert ctrl.open_media(media_b) is not None
+        assert ctrl.translation_state_for_media(media_b).failed_batch_indices == ()
+        assert ctrl.retry_failed_translation_batches(None) is False
+
+        # Switching back to Media A restores its per-media failed batch state; deleting transcript clears it!
+        assert ctrl.open_media(media_a) is not None
+        assert ctrl.translation_state_for_media(media_a).failed_batch_indices == (1,)
+        assert ctrl.clear_media_transcript(media_a) > 0
+        assert ctrl.translation_state_for_media(media_a).failed_batch_indices == ()
+
+        # Verify controller.close() closes owned LLM client BEFORE waiting & suppresses post-close callbacks.
+        entered_chat = threading.Event()
+        unblock_chat = threading.Event()
+        close_order: list[str] = []
+
+        class _OwnedBlockingClient:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def chat(self, request: LlmChatRequest) -> LlmChatResponse:
+                del request
+                entered_chat.set()
+                unblock_chat.wait(timeout=4.0)
+                close_order.append("chat_exited")
+                raise LlmGatewayError("client closed during teardown", status_code=502)
+
+            def test_connection(self, request: LlmTestRequest) -> LlmTestResponse:
+                del request
+                return LlmTestResponse(ok=True)
+
+            def close(self) -> None:
+                self.closed = True
+                close_order.append("client_closed")
+                unblock_chat.set()
+
+        owned_client = _OwnedBlockingClient()
+        ctrl.set_llm_client(owned_client, owned=True)
+        assert ctrl.open_media(media_b) is not None
+
+        post_close_events: list[str] = []
+        closing_started = False
+        ctrl.add_translation_state_listener(lambda _s: post_close_events.append("state") if closing_started else None)
+        ctrl.add_segments_updated_listener(lambda _m, _s: post_close_events.append("segs") if closing_started else None)
+        ctrl.add_library_listener(lambda: post_close_events.append("lib") if closing_started else None)
+        ctrl.add_error_listener(lambda _e: post_close_events.append("err") if closing_started else None)
+
+        assert ctrl.start_translation(
+            media_b, options=TranslationOptions(mode="translate_only", resume_unfinished=False)
+        )
+        assert entered_chat.wait(timeout=2.0) is True
+
+        closing_started = True
+        t0 = time.monotonic()
+        ctrl.close()
+        elapsed = time.monotonic() - t0
+        ctrl = None
+
+        assert owned_client.closed is True
+        assert close_order and close_order[0] == "client_closed"
+        assert elapsed < 1.0, f"controller.close() should abort owned LLM client immediately, took {elapsed:.2f}s"
+        assert post_close_events == []
+    finally:
+        if ctrl is not None:
+            ctrl.close()
+        gstore.close()
+        mstore.close()
+
+
 class _NullContext:
     def __init__(self, value: MediaStore) -> None:
         self._value = value

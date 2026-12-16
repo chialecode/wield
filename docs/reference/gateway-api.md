@@ -38,8 +38,8 @@ Wield 的本地 AI 推理与显存仲裁控制面（`wield-gateway`）是一个 
 | `POST /internal/vram/panic-free` | `200` | — | 一键紧急清显存：取消活跃 ASR 任务并 `< 1.5s` 终止全部 Per-Slot Job Object |
 | `GET /internal/privacy-lock` | `200` | — | 查询当前纯离线隐私锁开关、原因与局域网白名单 |
 | `POST /internal/privacy-lock` | `200` | `422` | 切换纯离线隐私锁状态并广播 `privacy.lock_changed` 事件 |
-| `POST /internal/llm/chat` | `200` | `400`、`403`、`422`、`502`、`504` | 经网关受保护传输层调用云端 OpenAI 兼容或本机 Ollama/LM Studio 聊天补全（严格按 `secret_id` 从 `vault.enc` 解析密钥，禁止请求体传入明文 API Key） |
-| `POST /internal/llm/test` | `200` | `400`、`403`、`422`、`502`、`504` | 测试 LLM 提供商连通性并拉取可用模型列表（支持瞬态草稿 `api_key_override`，严禁落盘或记入日志） |
+| `POST /internal/llm/chat` | `200` | `400`、`403`、`422`、`502`、`503`、`504` | 经网关受保护传输层调用云端 OpenAI 兼容或本机 Ollama/LM Studio 聊天补全（严格按 `secret_id` 从 `vault.enc` 解析密钥，禁止请求体传入明文 API Key） |
+| `POST /internal/llm/test` | `200` | `400`、`403`、`422`、`502`、`503`、`504` | 测试 LLM 提供商连通性并拉取可用模型列表（支持瞬态草稿 `api_key_override`，严禁落盘或记入日志） |
 | `POST /internal/shutdown` | `200` | `409` | 请求网关优雅停机（网关配有 `instance_id` 时须传入一致值，省略或不匹配均返回 `409`） |
 
 > **规划边界声明**：以上共 **13** 个已激活路由。对外 OpenAI 兼容接口（`/v1/*`）与 MCP 协议接口（`/mcp`）属于后续里程碑规划（MVP-2 / V1 / V2），**当前尚未暴露**；SDK 中的 `GATEWAY_ASSETS_PATH`（`/internal/assets`）目前仅为保留常量，无激活路由。
@@ -113,13 +113,13 @@ Wield 的本地 AI 推理与显存仲裁控制面（`wield-gateway`）是一个 
 | `base_url` | 字符串 | 必填 | 上游根地址（仅限 `http://` / `https://`，拒绝内嵌账号密码、查询参数与锚点） |
 | `model` | 字符串 | 必填 | 目标模型名 |
 | `messages` | 对象数组 | 必填（至少 1 条） | `{ "role": "system" \| "user" \| "assistant", "content": "..." }` |
-| `secret_id` | 字符串 | `""` | `vault.enc` 中的密钥 ID（如 `llm:<provider_id>:api_key`）；**严禁在 `/internal/llm/chat` 传入明文 API Key** |
+| `secret_id` | 字符串 | `""` | `vault.enc` 中的密钥 ID（规范格式 `llm:<provider_id>`）；**严禁在 `/internal/llm/chat` 传入明文 API Key** |
 | `temperature` | 浮点数 | `0.2` | 采样温度，范围 `0.0..2.0` |
 | `max_tokens` | 整数 \| null | `null` | 可选最大输出 Token 数（`>= 1`） |
 | `timeout_sec` | 浮点数 | `60.0` | 请求超时秒数，范围 `1.0..600.0` |
-| `response_format_json` | 布尔 | `false` | 为 `true` 时向上游附带 JSON 输出约束（不支持时自动回退文本解析） |
+| `response_format_json` | 布尔 | `false` | 为 `true` 时向上游请求体附带 `response_format: {"type": "json_object"}` |
 
-成功返回 HTTP `200`，包含 `content`、`model`、`finish_reason`、`prompt_tokens`、`completion_tokens`、`total_tokens` 与 `latency_ms`。
+成功返回 HTTP `200`，包含 `content`、`model`、`provider_id`、`finish_reason`、`prompt_tokens`、`completion_tokens`、`total_tokens` 与 `latency_ms`（若本地 `vault.enc` 损坏或主密钥不可用返回 HTTP `503`）。
 
 #### `POST /internal/llm/test` 请求体（`LlmTestHttpRequest`）
 
@@ -133,7 +133,7 @@ Wield 的本地 AI 推理与显存仲裁控制面（`wield-gateway`）是一个 
 | `api_key_override` | 字符串 | `""` | 仅限设置页未保存草稿的瞬态密钥覆盖（内存中单次使用，绝不落盘、不回显、不记入日志） |
 | `timeout_sec` | 浮点数 | `15.0` | 探测超时秒数，范围 `1.0..120.0` |
 
-成功返回 HTTP `200`，包含 `ok`、`message`、`available_models`（模型 ID 列表）、`latency_ms`、`is_loopback` 与 `provider_kind`。当纯离线隐私锁开启时，访问公网云端地址将被传输层拦截并返回下方 HTTP `403` 信封；访问本机回环地址（如 `http://127.0.0.1:11434/v1` 或 `http://127.0.0.1:1234/v1`）则离线可用。
+成功返回 HTTP `200`，包含 `ok`、`message`、`available_models`（模型 ID 列表）、`latency_ms`、`status_code` 与 `is_local_loopback`。当纯离线隐私锁开启时，访问公网云端地址将被传输层拦截并返回下方 HTTP `403` 信封；访问本机回环地址（如 `http://127.0.0.1:11434/v1` 或 `http://127.0.0.1:1234/v1`）则离线可用。
 
 ### 6. 离线隐私锁统一错误信封（HTTP `403`）
 

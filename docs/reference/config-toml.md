@@ -145,7 +145,7 @@ prompt_style = "anime_radio"               # "anime_radio"（动画/声优电台
 | `kind` | 字符串 | `"openai_compat"` | 可选 `"openai_compat"`、`"ollama"`、`"lm_studio"` |
 | `base_url` | 字符串 | 必填 | OpenAI 兼容根地址（仅限 `http://` / `https://`，拒绝内嵌账号密码、查询参数与锚点） |
 | `model` | 字符串 | `""` | 默认调用的模型 ID（可在设置页点击「测试连接并拉取模型」自动填充） |
-| `secret_id` | 字符串 | `""` | `vault.enc` 密钥索引 ID（如 `llm:<provider_id>:api_key`；本机免鉴权 Ollama/LM Studio 可留空） |
+| `secret_id` | 字符串 | `""` | `vault.enc` 密钥索引 ID（规范格式 `llm:<provider_id>`；本机免鉴权 Ollama/LM Studio 可留空） |
 | `enabled` | 布尔 | `true` | 严格布尔值；是否允许作为可用翻译提供商 |
 | `timeout_sec` | 浮点数 | `60.0` | 单次请求超时秒数，有限浮点数范围 `1.0..600.0` |
 | `temperature` | 浮点数 | `0.2` | 采样温度，有限浮点数范围 `0.0..2.0` |

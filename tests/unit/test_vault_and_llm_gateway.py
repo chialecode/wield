@@ -1118,6 +1118,141 @@ async def test_l1_guarded_transport_honors_live_network_proxy_unlocked_and_zero_
             assert proxy_bytes == bytes_before
 
 
+def test_atomic_write_private_bytes_posix_single_fd_close_on_write_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify POSIX `_atomic_write_private_bytes` never double-closes an fd already owned by `os.fdopen`."""
+    import wield.core.vault as vault_mod
+
+    target = tmp_path / "secret.bin"
+    closed_fds: list[int] = []
+
+    class _FailingHandle:
+        def __init__(self, fd: int) -> None:
+            self._fd = fd
+            self.closed = False
+
+        def __enter__(self) -> _FailingHandle:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            self.closed = True
+
+        def write(self, _data: bytes) -> int:
+            raise OSError("simulated disk full")
+
+        def flush(self) -> None:
+            return None
+
+        def fileno(self) -> int:
+            return self._fd
+
+    # Case 1: os.fdopen succeeds -> handle owns fd; write error must NOT call os.close(fd) a second time.
+    monkeypatch.setattr(vault_mod.os, "name", "posix")
+    monkeypatch.setattr(vault_mod.os, "open", lambda *_a, **_k: 42)
+    monkeypatch.setattr(vault_mod.os, "fdopen", lambda fd, _mode: _FailingHandle(fd))
+    monkeypatch.setattr(vault_mod.os, "close", lambda fd: closed_fds.append(fd))
+    with pytest.raises(OSError, match="simulated disk full"):
+        vault_mod._atomic_write_private_bytes(target, b"payload")
+    assert closed_fds == []
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # Case 2: os.fdopen itself fails -> fd is still owned by caller and MUST be closed once.
+    def _fail_fdopen(_fd: int, _mode: str) -> Any:
+        raise OSError("fdopen failed")
+
+    monkeypatch.setattr(vault_mod.os, "fdopen", _fail_fdopen)
+    with pytest.raises(OSError, match="fdopen failed"):
+        vault_mod._atomic_write_private_bytes(target, b"payload")
+    assert closed_fds == [42]
+
+
+def test_vault_concurrent_l0_writes_and_rotations_with_l1_reader_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `.vault.lock` serializes concurrent L0 writes/rotations against L1 `VaultSecretReader`."""
+    import errno
+    import time
+
+    import wield.gateway.vault as gw_vault_mod
+
+    secrets_dir = tmp_path / "concurrent_secrets"
+    l0_vault = SecretVault(
+        secrets_dir,
+        channel="wield-dev-test",
+        key_provider=LocalFileMasterKeyProvider(secrets_dir),
+    )
+    initial_val = _synth_sk("init")
+    l0_vault.set_secret("llm:concurrent", initial_val)
+    valid_values: set[str] = {initial_val}
+    valid_lock = threading.Lock()
+    stop_event = threading.Event()
+    errors: list[BaseException] = []
+    read_count = 0
+
+    def _writer() -> None:
+        try:
+            for idx in range(24):
+                val = _synth_sk(f"w{idx:02d}")
+                with valid_lock:
+                    valid_values.add(val)
+                l0_vault.set_secret("llm:concurrent", val)
+                if idx % 4 == 3:
+                    l0_vault.rotate_master_key()
+                time.sleep(0.002)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            stop_event.set()
+
+    def _reader(force_invalidate: bool) -> None:
+        nonlocal read_count
+        reader = VaultSecretReader(secrets_dir, channel="wield-dev-test")
+        try:
+            while not stop_event.is_set():
+                if force_invalidate:
+                    reader.invalidate_cache()
+                got = reader.get_secret("llm:concurrent")
+                with valid_lock:
+                    assert got in valid_values, f"Unexpected secret value during concurrent rotation: {got!r}"
+                    read_count += 1
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    writer_t = threading.Thread(target=_writer, daemon=True)
+    reader_a = threading.Thread(target=_reader, args=(False,), daemon=True)
+    reader_b = threading.Thread(target=_reader, args=(True,), daemon=True)
+    writer_t.start()
+    reader_a.start()
+    reader_b.start()
+    writer_t.join(timeout=15.0)
+    stop_event.set()
+    reader_a.join(timeout=5.0)
+    reader_b.join(timeout=5.0)
+
+    assert not errors, f"Concurrent L0/L1 vault access raised errors: {errors!r}"
+    assert read_count > 0
+    final_reader = VaultSecretReader(secrets_dir, channel="wield-dev-test")
+    assert final_reader.get_secret("llm:concurrent") == _synth_sk("w23")
+
+    # Verify read-only filesystem lock failure (`EROFS`) falls back gracefully to unlocked read.
+    class _ReadOnlyLock:
+        def __init__(self, *_a: object, **_k: object) -> None:
+            return None
+
+        def acquire(self) -> None:
+            raise OSError(errno.EROFS, "read-only filesystem")
+
+        def release(self) -> None:
+            return None
+
+    monkeypatch.setattr(gw_vault_mod, "FileLock", _ReadOnlyLock)
+    final_reader.invalidate_cache()
+    assert final_reader.get_secret("llm:concurrent") == _synth_sk("w23")
+
+
 def test_llm_service_module_has_zero_gui_cuda_or_core_imports() -> None:
     """Verify new L1 gateway modules keep strict DAG boundaries."""
     forbidden = {"pyside6", "shiboken6", "pyqt6", "torch", "onnxruntime", "wield.core"}

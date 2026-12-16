@@ -1458,36 +1458,57 @@ class SubtitleStudioController:
         self._error_listeners.append(cb)
 
     def _emit_error(self, message: str) -> None:
+        if self._closed:
+            return
         logger.error("Subtitle Studio error: %s", message)
         with self._lock:
             self._last_error = message
-        for cb in list(self._error_listeners):
+            listeners = list(self._error_listeners)
+        for cb in listeners:
             cb(message)
 
     def _emit_library_changed(self) -> None:
-        for cb in list(self._library_listeners):
+        if self._closed:
+            return
+        with self._lock:
+            listeners = list(self._library_listeners)
+        for cb in listeners:
             cb()
 
     def _emit_roots_changed(self) -> None:
+        if self._closed:
+            return
         roots = self.list_library_roots()
-        for cb in list(self._roots_listeners):
+        with self._lock:
+            listeners = list(self._roots_listeners)
+        for cb in listeners:
             cb(roots)
 
     def _emit_asr_state(self) -> None:
+        if self._closed:
+            return
         with self._lock:
             snap = self._asr_state
-        for cb in list(self._asr_state_listeners):
+            listeners = list(self._asr_state_listeners)
+        for cb in listeners:
             cb(snap)
 
     def _emit_translation_state(self) -> None:
+        if self._closed:
+            return
         with self._lock:
             snap = self._translation_state
-        for cb in list(self._translation_state_listeners):
+            listeners = list(self._translation_state_listeners)
+        for cb in listeners:
             cb(snap)
 
     def _emit_segments_updated(self, media_key: str, segments: Sequence[TranscriptSegment]) -> None:
+        if self._closed:
+            return
         copied = list(segments)
-        for cb in list(self._segments_updated_listeners):
+        with self._lock:
+            listeners = list(self._segments_updated_listeners)
+        for cb in listeners:
             cb(media_key, list(copied))
 
     def _notify_active_playback_caption_if_current(self, media_key: str) -> None:
@@ -1728,9 +1749,14 @@ class SubtitleStudioController:
         existing = self._media_store.get_library_root(root_id)
         if delete_media:
             with self._lock:
-                trans_key = self._translation_state.media_key if self._translation_state.active else ""
-            if trans_key and self.media_root_id_for(trans_key) == root_id:
-                self._cancel_translation_if_targeted((trans_key,))
+                candidate_keys = set(self._failed_translation_batches.keys()) | set(
+                    self._last_translation_options.keys()
+                )
+                if self._translation_state.media_key:
+                    candidate_keys.add(self._translation_state.media_key)
+            targeted_keys = [k for k in candidate_keys if self.media_root_id_for(k) == root_id]
+            if targeted_keys:
+                self._cancel_translation_if_targeted(targeted_keys)
         removed = self._media_store.remove_library_root(root_id, delete_media=delete_media)
         if existing is not None:
             self._config.subtitle_studio.library_roots = [
@@ -2566,6 +2592,25 @@ class SubtitleStudioController:
         thread.join(timeout=max(0.0, float(timeout_sec)))
         return not thread.is_alive()
 
+    def translation_state_for_media(self, media_key: str | None) -> TranslationStateSnapshot:
+        """Return the active translation state (if running) or failed-batch state strictly for `media_key`."""
+        with self._lock:
+            if self._translation_state.active:
+                return self._translation_state
+            if not media_key:
+                return TranslationStateSnapshot()
+            failed = self._failed_translation_batches.get(media_key, ())
+            if not failed:
+                return TranslationStateSnapshot()
+            if self._translation_state.media_key == media_key and self._translation_state.failed_batch_indices:
+                return self._translation_state
+            return TranslationStateSnapshot(
+                active=False,
+                media_key=media_key,
+                failed_batch_indices=failed,
+                status_text=f"AI 翻译存在 {len(failed)} 个失败批次（可点击「重试」）",
+            )
+
     def _cancel_translation_if_targeted(
         self,
         media_keys: Collection[str],
@@ -2575,24 +2620,40 @@ class SubtitleStudioController:
         target_set = {k for k in media_keys if k}
         if not target_set:
             return False
+        stale_state_cleared = False
         with self._lock:
             active_key = self._translation_state.media_key if self._translation_state.active else ""
             is_targeted = bool(active_key and active_key in target_set)
             for k in target_set:
                 self._failed_translation_batches.pop(k, None)
                 self._last_translation_options.pop(k, None)
+            if not is_targeted and self._translation_state.media_key in target_set:
+                self._translation_state = TranslationStateSnapshot()
+                stale_state_cleared = True
+        if stale_state_cleared:
+            self._emit_translation_state()
         if not is_targeted:
             return False
         self.cancel_translation()
         self.wait_for_translation(timeout_sec=wait_timeout_sec)
+        with self._lock:
+            for k in target_set:
+                self._failed_translation_batches.pop(k, None)
+                self._last_translation_options.pop(k, None)
+            if not self._translation_state.active and self._translation_state.media_key in target_set:
+                self._translation_state = TranslationStateSnapshot()
+        self._emit_translation_state()
         return True
 
     def retry_failed_translation_batches(self, media_key: str | None = None) -> bool:
         """Re-run only the failed batch indices from the most recent translation attempt."""
         with self._lock:
-            target_key = (
-                media_key if media_key is not None else (self._translation_state.media_key or self._current_media_key)
-            )
+            if media_key is not None:
+                target_key: str | None = media_key
+            elif self._current_media_key:
+                target_key = self._current_media_key
+            else:
+                target_key = self._translation_state.media_key or None
             if not target_key:
                 return False
             failed_indices = self._failed_translation_batches.get(target_key, ())
@@ -4112,19 +4173,31 @@ class SubtitleStudioController:
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
         with self._lock:
+            self._closed = True
             self._clear_seek_guard_locked()
             trans_cancel = self._translation_cancel
-        if trans_cancel is not None:
-            trans_cancel.set()
-        self.wait_for_translation(timeout_sec=1.5)
-        with self._lock:
             llm_client = self._llm_client
             close_llm = llm_client is not None and not self._injected_llm_client
+            self._roots_listeners.clear()
+            self._library_listeners.clear()
+            self._media_loaded_listeners.clear()
+            self._playback_listeners.clear()
+            self._segment_appended_listeners.clear()
+            self._segments_updated_listeners.clear()
+            self._asr_state_listeners.clear()
+            self._translation_state_listeners.clear()
+            self._display_mode_listeners.clear()
+            self._asr_options_listeners.clear()
+            self._glossary_bindings_listeners.clear()
+            self._error_listeners.clear()
+        if trans_cancel is not None:
+            trans_cancel.set()
+        # Close owned HTTP LLM client BEFORE waiting so any in-flight request aborts immediately.
         if close_llm and llm_client is not None:
             with contextlib.suppress(Exception):
                 llm_client.close()
+        self.wait_for_translation(timeout_sec=1.5)
         self._sse_stop.set()
         if self._gateway_client is not None and not self._injected_gateway:
             with contextlib.suppress(Exception):

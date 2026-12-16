@@ -1163,6 +1163,7 @@ class SubtitleStudioModule(QObject):
             self._player_panel.set_media_entry(None)
             self._right_sidebar.set_segments([])
             self._player_panel.set_active_caption(None)
+            self._right_sidebar.update_translation_state(self._controller.translation_state_for_media(None))
             self.refresh_glossaries()
 
     def _on_media_loaded(self, entry_obj: object, _path_obj: object, segments_obj: object) -> None:
@@ -1176,6 +1177,7 @@ class SubtitleStudioModule(QObject):
         self._left_sidebar.set_active_media_key(entry_obj.media_key)
         self._player_panel.set_media_entry(entry_obj)
         self._right_sidebar.set_segments(segments)
+        self._right_sidebar.update_translation_state(self._controller.translation_state_for_media(entry_obj.media_key))
         active_idx = self._controller.active_segment_index
         if active_idx >= 0:
             self._right_sidebar.set_active_segment_index(active_idx, force_scroll=True)
@@ -1295,6 +1297,12 @@ class SubtitleStudioModule(QObject):
             self._right_sidebar.set_notice(f"已将第 {segment_index + 1} 句恢复为原始 ASR 转写。")
 
     def _on_translation_state_changed(self, state_obj: object) -> None:
+        active = bool(getattr(state_obj, "active", False))
+        state_media_key = str(getattr(state_obj, "media_key", "") or "")
+        current_key = self._controller.current_media_key or ""
+        if not active and state_media_key != current_key:
+            self._right_sidebar.update_translation_state(self._controller.translation_state_for_media(current_key))
+            return
         self._right_sidebar.update_translation_state(state_obj)
         err_msg = str(getattr(state_obj, "error_message", "") or "").strip()
         if err_msg:

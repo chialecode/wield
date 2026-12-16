@@ -94,14 +94,18 @@ def _atomic_write_private_bytes(path: Path, data: bytes) -> None:
     try:
         if os.name != "nt":
             fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd_owned = True
             try:
-                with os.fdopen(fd, "wb") as handle:
+                handle = os.fdopen(fd, "wb")
+                fd_owned = False
+                with handle:
                     handle.write(data)
                     handle.flush()
                     os.fsync(handle.fileno())
             except BaseException:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
+                if fd_owned:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
                 raise
             with contextlib.suppress(OSError):
                 os.chmod(tmp_path, 0o600)
