@@ -28,6 +28,7 @@ num_threads = 4
 [subtitle_studio]
 library_roots = []
 last_opened_root = ""
+library_view_mode = "tree"     # "tree"（原始目录层级） | "flat"（扁平列表）
 default_speed = 1.0
 auto_follow_subtitle = true
 left_sidebar_visible = true
@@ -91,6 +92,7 @@ bottom_bar_visible = true
 | :--- | :--- | :--- | :--- |
 | `library_roots` | 字符串数组 | `[]` | 已添加的本地录播根目录列表 |
 | `last_opened_root` | 字符串 | `""` | 上次选中的录播目录筛选路径 |
+| `library_view_mode` | 字符串 | `"tree"` | 左侧录播目录栏布局模式，可选 `"tree"`（原始子目录层级）或 `"flat"`（扁平文件列表） |
 | `default_speed` | 浮点数 | `1.0` | 默认播放倍速，有限浮点数范围 `0.25..4.0`（拒绝布尔值及 `NaN`/`Inf`） |
 | `auto_follow_subtitle` | 布尔 | `true` | 播放时右侧时间轴是否自动滚动跟随当前字幕 |
 | `left_sidebar_visible` | 布尔 | `true` | 左侧录播目录栏初始展开状态 |

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import os
 from pathlib import Path
 from typing import Literal
@@ -16,6 +16,7 @@ from wield.core.glossary_store import GlossaryStore
 from wield.core.media_store import LibraryRoot, MediaStore
 from wield.core.paths import WieldPaths
 from wield.media.player_protocol import MediaPlayerBackend, VideoFrameGeometry
+from wield.platform import TrashResult, open_directory_in_file_manager
 from wield.sdk.media_types import (
     MediaFileEntry,
     PlaybackSnapshot,
@@ -29,6 +30,8 @@ from wield.tools.subtitle_studio.controller import (
     AsrStateSnapshot,
     DependencyReadiness,
     ExportFormat,
+    SourceFileDeleteItemResult,
+    SourceFileDeleteSummary,
     SubtitleStudioController,
     default_export_dir,
     reveal_path_in_file_manager,
@@ -161,11 +164,18 @@ QPushButton#SubtitleGhostButton:disabled {{
 }}
 
 QListView#SubtitleFileListView,
+QTreeView#SubtitleFileTreeView,
 QListView#SubtitleTimelineListView,
 QListView#SubtitleSearchHitListView {{
     background: transparent;
     border: none;
     outline: none;
+}}
+
+QTreeView#SubtitleFileTreeView::branch {{
+    background: transparent;
+    border-image: none;
+    image: none;
 }}
 
 QFrame#SubtitleSidebarFooter {{
@@ -563,6 +573,8 @@ class SubtitleStudioModule(QObject):
         confirm_overwrite_handler: Callable[[MediaFileEntry], bool] | None = None,
         confirm_batch_overwrite_handler: Callable[[int, int], BatchOverwriteChoice] | None = None,
         confirm_cache_action_handler: Callable[[str, str], bool] | None = None,
+        confirm_delete_source_handler: Callable[[Sequence[MediaFileEntry]], bool] | None = None,
+        trash_file_handler: Callable[[Path], TrashResult] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -573,6 +585,8 @@ class SubtitleStudioModule(QObject):
         self._confirm_overwrite_handler = confirm_overwrite_handler
         self._confirm_batch_overwrite_handler = confirm_batch_overwrite_handler
         self._confirm_cache_action_handler = confirm_cache_action_handler
+        self._confirm_delete_source_handler = confirm_delete_source_handler
+        self._trash_file_handler = trash_file_handler
         self._controller = (
             controller
             if controller is not None
@@ -600,7 +614,8 @@ class SubtitleStudioModule(QObject):
 
         self._shortcut_filter = SubtitleShortcutFilter(
             self._player_panel,
-            vertical_blocked_widgets=(self._left_sidebar.list_view,),
+            vertical_blocked_widgets=(self._left_sidebar.list_view, self._left_sidebar.tree_view),
+            horizontal_blocked_widgets=(self._left_sidebar.tree_view,),
             parent=self,
         )
         self._install_shortcut_filters()
@@ -687,14 +702,18 @@ class SubtitleStudioModule(QObject):
     def _wire_ui_actions(self) -> None:
         # Left sidebar -> controller
         self._left_sidebar.media_selected.connect(self.open_media)
+        self._left_sidebar.view_mode_changed.connect(self._on_view_mode_changed)
         self._left_sidebar.reveal_in_explorer_requested.connect(self.reveal_media_in_explorer)
         self._left_sidebar.open_containing_folder_requested.connect(self.open_media_folder)
+        self._left_sidebar.open_folder_path_requested.connect(self.open_folder_path)
         self._left_sidebar.copy_file_path_requested.connect(self.copy_media_path)
+        self._left_sidebar.copy_raw_path_requested.connect(self.copy_raw_path)
         self._left_sidebar.transcribe_single_requested.connect(self._on_transcribe_single)
         self._left_sidebar.batch_transcribe_requested.connect(self._on_enqueue_batch)
         self._left_sidebar.enqueue_selected_requested.connect(self._on_enqueue_batch)
         self._left_sidebar.clear_transcript_requested.connect(self._on_clear_transcript_requested)
         self._left_sidebar.remove_media_entry_requested.connect(self._on_remove_media_entry_requested)
+        self._left_sidebar.delete_source_files_requested.connect(self.delete_source_files)
         self._left_sidebar.manage_cache_requested.connect(self.open_cache_manager)
 
         # Pure Player panel shortcuts, native GB subtitle overlay & missing mpv CTA
@@ -849,7 +868,7 @@ class SubtitleStudioModule(QObject):
         return entry
 
     def reveal_media_in_explorer(self, media_key: str) -> bool:
-        """Reveal and select the local media file in Windows Explorer (or open parent folder)."""
+        """Reveal and select the local media file in the OS file manager (or open parent folder if missing)."""
         target = self._controller.media_store.get_media_path(media_key)
         if target is None:
             self._right_sidebar.set_notice("未找到该录播的本地文件路径。")
@@ -863,23 +882,48 @@ class SubtitleStudioModule(QObject):
         return ok
 
     def open_media_folder(self, media_key: str) -> bool:
-        """Open the containing directory of `media_key` via OS file manager."""
+        """Open the containing directory and select `media_key` when present; fall back to parent dir if missing."""
         target = self._controller.media_store.get_media_path(media_key)
         if target is None:
             self._right_sidebar.set_notice("未找到该录播的本地文件夹。")
             return False
+        if target.is_file():
+            return self.reveal_media_in_explorer(media_key)
         folder = target if target.is_dir() else target.parent
         if not folder.exists():
             self._right_sidebar.set_notice(f"所在文件夹不存在：{folder}")
             return False
-        handler = self._open_folder_handler if self._open_folder_handler is not None else _default_open_directory
-        return bool(handler(folder))
+        if self._open_folder_handler is not None:
+            return bool(self._open_folder_handler(folder))
+        ok = open_directory_in_file_manager(folder)
+        if not ok and os.environ.get("WIELD_QUIET", "").strip() != "1":
+            ok = _default_open_directory(folder)
+        return ok
 
-    def copy_media_path(self, media_key: str) -> str | None:
-        """Copy normalized local path of `media_key` to clipboard on explicit user click."""
-        target = self._controller.media_store.get_media_path(media_key)
-        if target is None:
+    def open_folder_path(self, raw_path: str) -> bool:
+        """Open an arbitrary local directory path (e.g., from a tree folder row) in the OS file manager."""
+        cleaned = raw_path.strip()
+        if not cleaned:
+            self._right_sidebar.set_notice("未找到对应的本地文件夹路径。")
+            return False
+        target = Path(cleaned).expanduser()
+        folder = target if target.is_dir() else target.parent
+        if not target.exists() or not folder.exists():
+            self._right_sidebar.set_notice(f"文件夹不存在：{target}")
+            return False
+        if self._open_folder_handler is not None:
+            return bool(self._open_folder_handler(folder))
+        ok = open_directory_in_file_manager(folder)
+        if not ok and os.environ.get("WIELD_QUIET", "").strip() != "1":
+            ok = _default_open_directory(folder)
+        return ok
+
+    def copy_raw_path(self, raw_path: str) -> str | None:
+        """Copy normalized local path string to clipboard on explicit user click."""
+        cleaned = raw_path.strip()
+        if not cleaned:
             return None
+        target = Path(cleaned).expanduser()
         normalized = os.path.normpath(str(target))
         if self._copy_path_handler is not None:
             self._copy_path_handler(normalized)
@@ -887,8 +931,16 @@ class SubtitleStudioModule(QObject):
             clipboard = QGuiApplication.clipboard()
             if clipboard is not None:
                 clipboard.setText(normalized)
-        self._right_sidebar.set_notice(f"已复制路径：{target.name}")
+        label = target.name or normalized
+        self._right_sidebar.set_notice(f"已复制路径：{label}")
         return normalized
+
+    def copy_media_path(self, media_key: str) -> str | None:
+        """Copy normalized local path of `media_key` to clipboard on explicit user click."""
+        target = self._controller.media_store.get_media_path(media_key)
+        if target is None:
+            return None
+        return self.copy_raw_path(str(target))
 
     def export_subtitles(
         self,
@@ -942,6 +994,12 @@ class SubtitleStudioModule(QObject):
             self._left_sidebar.reload_roots(typed)
             self.refresh_glossaries()
 
+    def _on_view_mode_changed(self, mode: str) -> None:
+        if mode == "tree":
+            self._controller.set_library_view_mode("tree")
+        elif mode == "flat":
+            self._controller.set_library_view_mode("flat")
+
     def _on_library_changed(self) -> None:
         self._left_sidebar.refresh_list()
         cur = self._controller.current_media
@@ -949,6 +1007,7 @@ class SubtitleStudioModule(QObject):
             self._player_panel.set_media_entry(cur)
         else:
             self._left_sidebar.set_active_media_key(None)
+            self._player_panel.set_media_entry(None)
             self._right_sidebar.set_segments([])
             self._player_panel.set_active_caption(None)
             self.refresh_glossaries()
@@ -1102,6 +1161,196 @@ class SubtitleStudioModule(QObject):
         box.exec()
         return box.clickedButton() is confirm_btn
 
+    def _confirm_delete_source_files(
+        self,
+        entries: Sequence[MediaFileEntry],
+        *,
+        skipped_active_count: int = 0,
+    ) -> bool:
+        """Confirm moving real local source media files to the OS Recycle Bin (default = Cancel)."""
+        if self._confirm_delete_source_handler is not None:
+            return bool(self._confirm_delete_source_handler(entries))
+        if (
+            os.environ.get("WIELD_QUIET", "").strip() == "1"
+            or os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+        ):
+            return False
+
+        box = QMessageBox(self._player_panel)
+        box.setWindowTitle("删除源文件确认")
+        box.setIcon(QMessageBox.Icon.Warning)
+
+        total_segments = sum(max(0, int(e.segment_count)) for e in entries)
+        queued_count = sum(1 for e in entries if self._controller.is_media_queued(e.media_key))
+        includes_current = any(e.media_key == self._controller.current_media_key for e in entries)
+
+        lines: list[str] = []
+        if len(entries) == 1:
+            entry = entries[0]
+            lines.append(f"确认将本地源文件「{entry.display_name}」移入系统回收站？")
+            media_path = self._controller.media_store.get_media_path(entry.media_key)
+            if media_path is not None:
+                lines.append(f"路径：{media_path}")
+        else:
+            lines.append(f"确认将选中的 {len(entries)} 个本地源文件移入系统回收站？")
+            preview_names = [f"· {e.display_name}" for e in entries[:5]]
+            if len(entries) > 5:
+                preview_names.append(f"· …… 等共 {len(entries)} 个文件")
+            lines.extend(preview_names)
+
+        if total_segments > 0:
+            lines.append(f"注意：关联的 {total_segments:,} 条本地字幕缓存与检索索引将同步移除。")
+        if queued_count > 0:
+            lines.append(f"注意：其中 {queued_count} 个录播正在识别队列中等待，删除前将自动移出队列。")
+        if includes_current:
+            lines.append("注意：当前正在播放器中打开该录播，删除前将自动停止播放以释放文件占用。")
+        if skipped_active_count > 0:
+            lines.append(f"提示：另有 {skipped_active_count} 个正在识别中的录播已自动跳过。")
+        lines.append("文件将移入系统回收站（若所在磁盘或网络路径不支持回收站，操作将自动中止，不会永久粉碎）。")
+
+        box.setText("\n".join(lines))
+        confirm_btn = box.addButton("移入回收站", QMessageBox.ButtonRole.DestructiveRole)
+        cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_btn)
+        box.setEscapeButton(cancel_btn)
+        box.exec()
+        return box.clickedButton() is confirm_btn
+
+    def delete_source_files(self, media_keys: Sequence[str] | object) -> SourceFileDeleteSummary:
+        """Confirm and safely move selected local media files to the OS Recycle Bin and remove DB entries."""
+        if isinstance(media_keys, str | bytes) or not isinstance(media_keys, Sequence):
+            return SourceFileDeleteSummary(0, 0, 0, 0, 0, ())
+        keys = list(dict.fromkeys(str(k).strip() for k in media_keys if isinstance(k, str) and str(k).strip()))
+        if not keys:
+            return SourceFileDeleteSummary(0, 0, 0, 0, 0, ())
+
+        entries_map = self._controller.media_store.get_media_files_by_keys(keys)
+        active_asr_keys = [k for k in keys if self._controller.is_media_actively_transcribing(k)]
+        active_set = set(active_asr_keys)
+        candidate_keys = [k for k in keys if k not in active_set]
+
+        if not candidate_keys:
+            skipped_items = tuple(
+                SourceFileDeleteItemResult(
+                    media_key=k,
+                    path=self._controller.media_store.get_media_path(k),
+                    display_name=entries_map[k].display_name if k in entries_map else k,
+                    deleted=False,
+                    skipped_active_asr=True,
+                    error="该录播正在进行离线字幕识别，无法删除源文件，请先取消识别任务",
+                    error_code="active_asr",
+                )
+                for k in keys
+            )
+            self._right_sidebar.set_notice(
+                "所选录播正在进行离线字幕识别，无法删除源文件，请先取消识别任务。",
+                show_logs_button=False,
+            )
+            return SourceFileDeleteSummary(
+                requested_count=len(keys),
+                deleted_count=0,
+                missing_removed_count=0,
+                skipped_active_asr_count=len(keys),
+                failed_count=0,
+                items=skipped_items,
+            )
+
+        candidate_entries = [entries_map[k] for k in candidate_keys if k in entries_map]
+        if not candidate_entries:
+            return SourceFileDeleteSummary(len(keys), 0, 0, len(active_asr_keys), 0, ())
+
+        if not self._confirm_delete_source_files(candidate_entries, skipped_active_count=len(active_asr_keys)):
+            return SourceFileDeleteSummary(
+                requested_count=len(keys),
+                deleted_count=0,
+                missing_removed_count=0,
+                skipped_active_asr_count=0,
+                failed_count=0,
+                items=(),
+            )
+
+        pre_skipped_by_key: dict[str, SourceFileDeleteItemResult] = {
+            k: SourceFileDeleteItemResult(
+                media_key=k,
+                path=self._controller.media_store.get_media_path(k),
+                display_name=entries_map[k].display_name if k in entries_map else k,
+                deleted=False,
+                skipped_active_asr=True,
+                error="该录播正在进行离线字幕识别，无法删除源文件，请先取消识别任务",
+                error_code="active_asr",
+            )
+            for k in active_asr_keys
+        }
+        # Pass ONLY user-confirmed candidate keys so an active-ASR item excluded from the dialog
+        # can NEVER be trashed unconfirmed if its ASR finishes while the modal is open.
+        confirmed_keys = [e.media_key for e in candidate_entries]
+        raw_summary = self._controller.delete_source_files(confirmed_keys, trash_handler=self._trash_file_handler)
+
+        if pre_skipped_by_key:
+            raw_by_key = {item.media_key: item for item in raw_summary.items}
+            merged_items: list[SourceFileDeleteItemResult] = []
+            for k in keys:
+                if k in pre_skipped_by_key:
+                    merged_items.append(pre_skipped_by_key[k])
+                elif k in raw_by_key:
+                    merged_items.append(raw_by_key[k])
+            summary = SourceFileDeleteSummary(
+                requested_count=len(keys),
+                deleted_count=raw_summary.deleted_count,
+                missing_removed_count=raw_summary.missing_removed_count,
+                skipped_active_asr_count=len(pre_skipped_by_key) + raw_summary.skipped_active_asr_count,
+                failed_count=raw_summary.failed_count,
+                items=tuple(merged_items),
+            )
+        else:
+            summary = SourceFileDeleteSummary(
+                requested_count=len(keys),
+                deleted_count=raw_summary.deleted_count,
+                missing_removed_count=raw_summary.missing_removed_count,
+                skipped_active_asr_count=raw_summary.skipped_active_asr_count,
+                failed_count=raw_summary.failed_count,
+                items=raw_summary.items,
+            )
+
+        if summary.failed_count > 0:
+            failed_items = [item for item in summary.items if not item.deleted and not item.skipped_active_asr]
+            first_failed = failed_items[0] if failed_items else None
+            reason = (first_failed.error if first_failed and first_failed.error else None) or "移入系统回收站失败"
+            if summary.deleted_count > 0 or summary.missing_removed_count > 0:
+                ok_total = summary.deleted_count + summary.missing_removed_count
+                msg = f"已移除 {ok_total} 个，失败 {summary.failed_count} 个（{reason}）。"
+            elif first_failed is not None and summary.failed_count == 1:
+                msg = f"无法删除「{first_failed.display_name}」：{reason}。"
+            else:
+                msg = f"{summary.failed_count} 个源文件删除失败：{reason}。"
+            self._right_sidebar.set_notice(msg, show_logs_button=True)
+        elif summary.deleted_count > 0 or summary.missing_removed_count > 0:
+            if (
+                summary.deleted_count == 1
+                and summary.missing_removed_count == 0
+                and summary.skipped_active_asr_count == 0
+            ):
+                trashed_item = next((i for i in summary.items if i.deleted and not i.already_missing), None)
+                name = trashed_item.display_name if trashed_item is not None else "源文件"
+                msg = f"已将「{name}」移入系统回收站。"
+            else:
+                parts: list[str] = []
+                if summary.deleted_count > 0:
+                    parts.append(f"已将 {summary.deleted_count} 个源文件移入系统回收站")
+                if summary.missing_removed_count > 0:
+                    parts.append(f"已清理 {summary.missing_removed_count} 条源文件已缺失的记录")
+                if summary.skipped_active_asr_count > 0:
+                    parts.append(f"已跳过 {summary.skipped_active_asr_count} 个正在识别中的录播")
+                msg = "，".join(parts) + "。"
+            self._right_sidebar.set_notice(msg, show_logs_button=False)
+        elif summary.skipped_active_asr_count > 0:
+            self._right_sidebar.set_notice(
+                "所选录播正在进行离线字幕识别，已跳过删除，请先取消识别任务。",
+                show_logs_button=False,
+            )
+
+        return summary
+
     def _start_or_enqueue_single_guarded(self, media_key: str | None) -> bool:
         target_key = media_key if media_key is not None else self._controller.current_media_key
         if not target_key:
@@ -1212,6 +1461,7 @@ class SubtitleStudioModule(QObject):
             controller=self._controller,
             theme=self._theme,
             open_folder_handler=handler,
+            reveal_file_handler=self._reveal_file_handler,
             confirm_handler=self._confirm_cache_action_handler,
             parent=self._player_panel,
         )

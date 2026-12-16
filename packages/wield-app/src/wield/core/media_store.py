@@ -105,6 +105,15 @@ class ScanResult:
 
 
 @dataclass(frozen=True, slots=True)
+class DirectoryFileCount:
+    """Direct file count for a single `(root_id, dir_rel)` directory bucket."""
+
+    root_id: str | None
+    dir_rel: str
+    direct_file_count: int
+
+
+@dataclass(frozen=True, slots=True)
 class CachedTranscriptEntry:
     """Indexed media record with cached transcript metadata and live source-file presence check."""
 
@@ -224,6 +233,11 @@ def _normalize_extensions(extensions: Sequence[str]) -> frozenset[str]:
 
 def _escape_like_pattern(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _normalize_dir_rel(dir_rel: str) -> str:
+    """Normalize a relative directory path to POSIX `/` separators with no leading/trailing slashes."""
+    return dir_rel.replace("\\", "/").strip("/")
 
 
 def _row_to_library_root(row: sqlite3.Row) -> LibraryRoot:
@@ -804,6 +818,7 @@ class MediaStore:
         self,
         *,
         root_id: str | None = None,
+        root_id_is_null: bool = False,
         query: str = "",
         status: TranscriptStatus | str | None = None,
         ext: str | None = None,
@@ -811,7 +826,9 @@ class MediaStore:
         clauses: list[str] = []
         params: list[object] = []
 
-        if root_id is not None:
+        if root_id_is_null:
+            clauses.append("root_id IS NULL")
+        elif root_id is not None:
             clauses.append("root_id = ?")
             params.append(root_id)
 
@@ -894,6 +911,148 @@ class MediaStore:
         )
         row = self._conn.execute(f"SELECT COUNT(*) FROM media_files {where_sql}", params).fetchone()
         return int(row[0]) if row is not None else 0
+
+    def list_directory_counts(
+        self,
+        *,
+        root_id: str | None = None,
+        query: str = "",
+        status: TranscriptStatus | str | None = None,
+        ext: str | None = None,
+    ) -> list[DirectoryFileCount]:
+        """Aggregate direct file counts per `(root_id, dir_rel)` bucket in one read-only SQL scan."""
+        where_sql, params = self._build_media_where(
+            root_id=root_id,
+            query=query,
+            status=status,
+            ext=ext,
+        )
+        counts: dict[tuple[str | None, str], int] = {}
+        cur = self._conn.execute(f"SELECT root_id, rel_path FROM media_files {where_sql}", params)
+        try:
+            for row in cur:
+                raw_root = row[0]
+                norm_root: str | None = str(raw_root) if raw_root is not None else None
+                rel = str(row[1]).replace("\\", "/").strip("/")
+                dir_rel, _sep, _name = rel.rpartition("/")
+                key = (norm_root, dir_rel)
+                counts[key] = counts.get(key, 0) + 1
+        finally:
+            cur.close()
+
+        items = [
+            DirectoryFileCount(root_id=r_id, dir_rel=d_rel, direct_file_count=cnt)
+            for (r_id, d_rel), cnt in counts.items()
+        ]
+        items.sort(key=lambda item: (item.root_id is None, item.root_id or "", item.dir_rel))
+        return items
+
+    def query_directory_files(
+        self,
+        *,
+        root_id: str | None,
+        dir_rel: str,
+        root_id_is_null: bool = False,
+        query: str = "",
+        status: TranscriptStatus | str | None = None,
+        ext: str | None = None,
+        sort_by: MediaSortField = "display_name",
+        descending: bool = False,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[MediaFileEntry]:
+        """Return a paginated slice of direct child media files inside `(root_id, dir_rel)`."""
+        if limit <= 0:
+            return []
+        safe_offset = max(0, int(offset))
+        sort_col = _SORT_COLUMN_MAP.get(sort_by)
+        if sort_col is None:
+            raise ValueError(f"Unsupported sort_by field: {sort_by!r}")
+        direction = "DESC" if descending else "ASC"
+
+        where_sql, params = self._build_media_where(
+            root_id=root_id,
+            root_id_is_null=root_id_is_null,
+            query=query,
+            status=status,
+            ext=ext,
+        )
+        clauses: list[str] = [where_sql[6:]] if where_sql else []
+
+        norm_dir = _normalize_dir_rel(dir_rel)
+        if not norm_dir:
+            clauses.append("instr(rel_path, '/') = 0")
+        else:
+            # ASCII '/' (47) + 1 == '0' (48): exact prefix range scan on idx_media_files_root_rel.
+            clauses.append("rel_path > ?")
+            clauses.append("rel_path < ?")
+            clauses.append("instr(substr(rel_path, ?), '/') = 0")
+            params.extend((f"{norm_dir}/", f"{norm_dir}0", len(norm_dir) + 2))
+
+        full_where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.extend((int(limit), safe_offset))
+        rows = self._conn.execute(
+            f"""
+            SELECT media_key, display_name, rel_path, ext, size_bytes, mtime_ns,
+                   duration_ms, transcript_status, segment_count
+            FROM media_files
+            {full_where}
+            ORDER BY {sort_col} {direction}, media_key ASC
+            LIMIT ? OFFSET ?
+            """,
+            params,
+        ).fetchall()
+        return [_row_to_media_entry(row) for row in rows]
+
+    def collect_subtree_media_keys(
+        self,
+        *,
+        root_id: str | None,
+        dir_rel: str,
+        root_id_is_null: bool = False,
+        query: str = "",
+        status: TranscriptStatus | str | None = None,
+        ext: str | None = None,
+        sort_by: MediaSortField = "rel_path",
+        descending: bool = False,
+        limit: int = 500,
+    ) -> list[str]:
+        """Collect up to `limit` media keys inside `(root_id, dir_rel)` and all nested subdirectories."""
+        if limit <= 0:
+            return []
+        sort_col = _SORT_COLUMN_MAP.get(sort_by)
+        if sort_col is None:
+            raise ValueError(f"Unsupported sort_by field: {sort_by!r}")
+        direction = "DESC" if descending else "ASC"
+
+        where_sql, params = self._build_media_where(
+            root_id=root_id,
+            root_id_is_null=root_id_is_null,
+            query=query,
+            status=status,
+            ext=ext,
+        )
+        clauses: list[str] = [where_sql[6:]] if where_sql else []
+
+        norm_dir = _normalize_dir_rel(dir_rel)
+        if norm_dir:
+            clauses.append("rel_path > ?")
+            clauses.append("rel_path < ?")
+            params.extend((f"{norm_dir}/", f"{norm_dir}0"))
+
+        full_where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
+        rows = self._conn.execute(
+            f"""
+            SELECT media_key
+            FROM media_files
+            {full_where}
+            ORDER BY {sort_col} {direction}, media_key ASC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+        return [str(row[0]) for row in rows]
 
     def get_media_file(self, media_key: str) -> MediaFileEntry | None:
         row = self._conn.execute(
@@ -1450,6 +1609,7 @@ class MediaStore:
 __all__ = [
     "CachedTranscriptEntry",
     "DEFAULT_MEDIA_EXTENSIONS",
+    "DirectoryFileCount",
     "LibraryRoot",
     "MediaSortField",
     "MediaStore",

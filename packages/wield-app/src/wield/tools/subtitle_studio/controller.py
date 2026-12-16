@@ -19,7 +19,6 @@ import logging
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -28,7 +27,7 @@ import uuid
 
 import httpx
 
-from wield.core.config import ConfigManager, WieldConfig
+from wield.core.config import ConfigManager, LibraryViewMode, WieldConfig
 from wield.core.glossary_store import GlossaryStore, resolve_glossary_store_db_path
 from wield.core.media_store import (
     DEFAULT_MEDIA_EXTENSIONS,
@@ -54,6 +53,12 @@ from wield.media.asset_catalog import (
 from wield.media.downloader import AssetDownloader
 from wield.media.mpv_backend import MpvSubprocessPlayer
 from wield.media.player_protocol import MediaPlayerBackend, MediaPlayerError, MockMediaPlayerBackend
+from wield.platform import (
+    FileOpsBackend,
+    TrashResult,
+    move_path_to_trash,
+    reveal_path_in_file_manager as _platform_reveal_path_in_file_manager,
+)
 from wield.sdk.events import (
     AsrJobCompletedEvent,
     AsrJobFailedEvent,
@@ -378,47 +383,47 @@ def reveal_path_in_file_manager(
     path: Path | str,
     *,
     platform: str | None = None,
+    backend: FileOpsBackend | None = None,
     runner: Callable[[list[str]], object] | None = None,
     open_dir_fallback: Callable[[Path], bool] | None = None,
+    select_directory: bool = False,
+    fallback_to_parent: bool = True,
 ) -> bool:
-    """Reveal and select `path` in the OS file manager (Windows Explorer `/select,<path>`).
+    """Reveal and select `path` in the OS file manager via `wield.platform.reveal_path_in_file_manager`."""
+    return _platform_reveal_path_in_file_manager(
+        path,
+        platform=platform,
+        backend=backend,
+        runner=runner,
+        open_dir_fallback=open_dir_fallback,
+        select_directory=select_directory,
+        fallback_to_parent=fallback_to_parent,
+    )
 
-    Always spawns `explorer.exe` via an argv list (`shell=False`) with zero shell interpolation
-    or manual quote-wrapping. Falls back to opening the parent folder on non-Windows hosts or
-    when the target file no longer exists on disk.
-    """
+
+def _normalize_path_key(path: Path | str | None) -> str:
+    if path is None:
+        return ""
     raw = str(path).strip()
-    if not raw or "\x00" in raw:
-        return False
-    target = Path(raw).expanduser()
-    target_platform = platform if platform is not None else sys.platform
+    if not raw:
+        return ""
+    return os.path.normcase(os.path.normpath(raw))
 
-    if target_platform == "win32" and target.is_file():
-        norm = os.path.normpath(str(target))
-        argv = ["explorer.exe", f"/select,{norm}"]
-        if runner is not None:
-            runner(argv)
-            return True
-        if os.environ.get("WIELD_QUIET", "").strip() == "1":
-            return False
-        try:
-            subprocess.Popen(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                shell=False,
-            )
-            return True
-        except OSError:
-            pass
 
-    folder = target if target.is_dir() else target.parent
-    if not folder.exists():
-        return False
-    if open_dir_fallback is not None:
-        return bool(open_dir_fallback(folder))
-    return False
+def _format_trash_error_zh(error_code: str | None, fallback: str | None = None) -> str:
+    messages: dict[str, str] = {
+        "file_locked": "文件正被其他程序占用，请关闭占用程序后重试",
+        "permission_denied": "无权删除该源文件（权限不足或文件只读）",
+        "trash_unavailable": "当前磁盘或网络路径不支持系统回收站，已中止以防永久删除",
+        "is_directory": "安全保护：不支持直接删除文件夹，仅支持删除媒体文件",
+        "invalid_path": "无效的文件路径，无法删除",
+        "quiet_mode": "安静模式下已禁止执行磁盘删除",
+    }
+    if error_code and error_code in messages:
+        return messages[error_code]
+    if fallback and fallback.strip():
+        return fallback.strip()
+    return "移入系统回收站失败"
 
 
 def resolve_media_store_db_path(store: MediaStore) -> Path | None:
@@ -934,6 +939,35 @@ class AsrQueueEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceFileDeleteItemResult:
+    """Per-item outcome of safely deleting a local media source file to the OS Recycle Bin."""
+
+    media_key: str
+    path: Path | None
+    display_name: str
+    deleted: bool
+    already_missing: bool = False
+    skipped_active_asr: bool = False
+    removed_from_queue: bool = False
+    released_player: bool = False
+    trashed_path: str | None = None
+    error: str | None = None
+    error_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SourceFileDeleteSummary:
+    """Aggregate summary for a single or batch safe source-file deletion request."""
+
+    requested_count: int
+    deleted_count: int
+    missing_removed_count: int
+    skipped_active_asr_count: int
+    failed_count: int
+    items: tuple[SourceFileDeleteItemResult, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class AsrTaskHistoryEntry:
     """In-session completion/failure/cancellation record for the Task Queue view."""
 
@@ -1059,6 +1093,29 @@ class SubtitleStudioController:
     @property
     def paths(self) -> WieldPaths | None:
         return self._paths
+
+    @property
+    def library_view_mode(self) -> LibraryViewMode:
+        """Current persisted left-sidebar directory layout mode (`'tree'` or `'flat'`)."""
+        raw = getattr(self._config.subtitle_studio, "library_view_mode", "tree")
+        return "flat" if raw == "flat" else "tree"
+
+    def set_library_view_mode(
+        self,
+        mode: LibraryViewMode,
+        *,
+        persist_config: bool = True,
+    ) -> LibraryViewMode:
+        """Update and persist the Subtitle Studio directory layout mode (`'tree'` or `'flat'`)."""
+        cleaned = str(mode).strip().lower()
+        if cleaned not in ("tree", "flat"):
+            raise ValueError(f"Unsupported library_view_mode: {mode!r}; expected 'tree' or 'flat'")
+        normalized: LibraryViewMode = "flat" if cleaned == "flat" else "tree"
+        changed = self._config.subtitle_studio.library_view_mode != normalized
+        self._config.subtitle_studio.library_view_mode = normalized
+        if persist_config and changed:
+            self._persist_config()
+        return normalized
 
     @property
     def player(self) -> MediaPlayerBackend:
@@ -2150,6 +2207,264 @@ class SubtitleStudioController:
             self._emit_asr_state()
         return deleted
 
+    def _is_player_holding_media(self, media_key: str, media_path: Path | None) -> bool:
+        with self._lock:
+            is_current = bool(media_key and media_key == self._current_media_key)
+            cur_path_norm = _normalize_path_key(self._current_media_path)
+        snap = self._player.snapshot
+        player_path_norm = _normalize_path_key(snap.media_path)
+        target_path_norm = _normalize_path_key(media_path)
+        player_active = self._player.is_running or bool(player_path_norm) or snap.state != PlaybackState.IDLE
+        if target_path_norm and player_path_norm and target_path_norm == player_path_norm:
+            return True
+        if is_current and player_active:
+            return True
+        return bool(target_path_norm and is_current and cur_path_norm == target_path_norm and player_active)
+
+    def release_media_for_delete(
+        self,
+        media_key: str,
+        media_path: Path | None = None,
+        *,
+        wait_timeout_sec: float = 1.5,
+    ) -> bool:
+        """Stop (and escalate to closing) the playback backend if it holds `media_key` / `media_path`."""
+        resolved_path = media_path
+        if resolved_path is None and media_key:
+            with self._borrow_media_store() as store:
+                resolved_path = store.get_media_path(media_key)
+        if not self._is_player_holding_media(media_key, resolved_path):
+            return False
+
+        with self._lock:
+            self._clear_seek_guard_locked()
+
+        try:
+            self._player.stop()
+        except (FileNotFoundError, MediaPlayerError, OSError):
+            with contextlib.suppress(Exception):
+                self._player.close()
+            return True
+
+        timeout = max(0.0, float(wait_timeout_sec))
+        deadline = time.monotonic() + timeout
+        while self._player.is_running and (
+            self._player.snapshot.state != PlaybackState.IDLE or bool(self._player.snapshot.media_path)
+        ):
+            if time.monotonic() >= deadline:
+                with contextlib.suppress(Exception):
+                    self._player.close()
+                return True
+            time.sleep(0.02)
+
+        # Real `mpv.exe` handles IPC `stop` asynchronously after optimistic IDLE update;
+        # wait briefly so the demuxer closes its Win32 file handle before moving to Recycle Bin.
+        if (
+            isinstance(self._player, MpvSubprocessPlayer)
+            and not self._injected_player
+            and self._player.is_running
+            and timeout > 0.0
+        ):
+            time.sleep(min(0.08, timeout))
+        return True
+
+    def delete_source_files(
+        self,
+        media_keys: Sequence[str],
+        *,
+        trash_handler: Callable[[Path], TrashResult] | None = None,
+    ) -> SourceFileDeleteSummary:
+        """Safely move local source media files to the OS Recycle Bin and remove their DB entries.
+
+        Guards active ASR jobs, dequeues pending items first, releases `mpv.exe` file handles
+        (escalating to `player.close()` if Windows reports `file_locked` right after stopping),
+        and removes SQLite rows only when trashing succeeds or the file is already missing on disk.
+        """
+        dedup_keys = list(dict.fromkeys(str(k).strip() for k in media_keys if isinstance(k, str) and str(k).strip()))
+        if not dedup_keys:
+            return SourceFileDeleteSummary(
+                requested_count=0,
+                deleted_count=0,
+                missing_removed_count=0,
+                skipped_active_asr_count=0,
+                failed_count=0,
+                items=(),
+            )
+
+        with self._borrow_media_store() as store:
+            entries_map = store.get_media_files_by_keys(dedup_keys)
+            paths_map: dict[str, Path | None] = {k: store.get_media_path(k) for k in dedup_keys}
+
+        active_asr_keys: set[str] = set()
+        removed_from_queue_keys: set[str] = set()
+        queue_changed = False
+        with self._lock:
+            active_key = self._active_asr_media_key if self._active_asr_job_id is not None else None
+            for k in dedup_keys:
+                if active_key and k == active_key:
+                    active_asr_keys.add(k)
+            non_active_set = {k for k in dedup_keys if k not in active_asr_keys}
+            if non_active_set:
+                before_q = len(self._asr_queue)
+                removed_from_queue_keys = {k for k in self._asr_queue if k in non_active_set}
+                if removed_from_queue_keys:
+                    self._asr_queue = [k for k in self._asr_queue if k not in non_active_set]
+                unpaused = self._sync_empty_pause_guard_locked()
+                if len(self._asr_queue) != before_q or unpaused:
+                    next_status = "" if (unpaused and not self._asr_state.active) else self._asr_state.status_text
+                    self._asr_state = replace(
+                        self._asr_state,
+                        queue_length=len(self._asr_queue),
+                        queue_paused=self._asr_queue_paused,
+                        status_text=next_status,
+                    )
+                    queue_changed = True
+
+        effective_trash: Callable[[Path], TrashResult] = (
+            trash_handler if trash_handler is not None else move_path_to_trash
+        )
+        is_real_mpv = isinstance(self._player, MpvSubprocessPlayer) and not self._injected_player
+
+        def _invoke_trash(target_path: Path) -> TrashResult:
+            try:
+                return effective_trash(target_path)
+            except OSError as exc:
+                return TrashResult(ok=False, error=str(exc), error_code="trash_failed")
+
+        results: list[SourceFileDeleteItemResult] = []
+        db_keys_to_delete: list[str] = []
+
+        for k in dedup_keys:
+            entry = entries_map.get(k)
+            media_path = paths_map.get(k)
+            display_name = entry.display_name if entry is not None else (media_path.name if media_path else k)
+            was_queued = k in removed_from_queue_keys
+
+            if k in active_asr_keys or self.is_media_actively_transcribing(k):
+                results.append(
+                    SourceFileDeleteItemResult(
+                        media_key=k,
+                        path=media_path,
+                        display_name=display_name,
+                        deleted=False,
+                        skipped_active_asr=True,
+                        removed_from_queue=was_queued,
+                        error="该录播正在进行离线字幕识别，无法删除源文件，请先取消识别任务",
+                        error_code="active_asr",
+                    )
+                )
+                continue
+
+            released_player = self.release_media_for_delete(k, media_path)
+
+            if media_path is None:
+                if entry is not None:
+                    db_keys_to_delete.append(k)
+                results.append(
+                    SourceFileDeleteItemResult(
+                        media_key=k,
+                        path=None,
+                        display_name=display_name,
+                        deleted=True,
+                        already_missing=True,
+                        removed_from_queue=was_queued,
+                        released_player=released_player,
+                    )
+                )
+                continue
+
+            trash_res = _invoke_trash(media_path)
+            if not trash_res.ok and trash_res.error_code == "file_locked" and released_player:
+                if is_real_mpv:
+                    time.sleep(0.12)
+                trash_res = _invoke_trash(media_path)
+                if not trash_res.ok and trash_res.error_code == "file_locked" and self._player.is_running:
+                    with contextlib.suppress(Exception):
+                        self._player.close()
+                    if is_real_mpv:
+                        time.sleep(0.15)
+                    trash_res = _invoke_trash(media_path)
+
+            if trash_res.ok:
+                if entry is not None:
+                    db_keys_to_delete.append(k)
+                results.append(
+                    SourceFileDeleteItemResult(
+                        media_key=k,
+                        path=media_path,
+                        display_name=display_name,
+                        deleted=True,
+                        already_missing=False,
+                        removed_from_queue=was_queued,
+                        released_player=released_player,
+                        trashed_path=trash_res.trashed_path,
+                    )
+                )
+            elif trash_res.error_code == "not_found":
+                if entry is not None:
+                    db_keys_to_delete.append(k)
+                results.append(
+                    SourceFileDeleteItemResult(
+                        media_key=k,
+                        path=media_path,
+                        display_name=display_name,
+                        deleted=True,
+                        already_missing=True,
+                        removed_from_queue=was_queued,
+                        released_player=released_player,
+                    )
+                )
+            else:
+                results.append(
+                    SourceFileDeleteItemResult(
+                        media_key=k,
+                        path=media_path,
+                        display_name=display_name,
+                        deleted=False,
+                        already_missing=False,
+                        removed_from_queue=was_queued,
+                        released_player=released_player,
+                        error=_format_trash_error_zh(trash_res.error_code, trash_res.error),
+                        error_code=trash_res.error_code,
+                    )
+                )
+
+        deleted_key_set: set[str] = {item.media_key for item in results if item.deleted}
+        if db_keys_to_delete:
+            with self._borrow_media_store() as store:
+                store.delete_media_entries(db_keys_to_delete)
+
+        cleared_active = False
+        if deleted_key_set:
+            with self._lock:
+                if self._current_media_key in deleted_key_set:
+                    self._current_media_key = None
+                    self._current_media = None
+                    self._current_media_path = None
+                    self._current_segments = []
+                    self._active_segment_index = -1
+                    self._clear_seek_guard_locked()
+                    cleared_active = True
+
+        if db_keys_to_delete or cleared_active:
+            self._emit_library_changed()
+        if queue_changed:
+            self._emit_asr_state()
+
+        deleted_count = sum(1 for item in results if item.deleted and not item.already_missing)
+        missing_removed_count = sum(1 for item in results if item.deleted and item.already_missing)
+        skipped_active_asr_count = sum(1 for item in results if item.skipped_active_asr)
+        failed_count = sum(1 for item in results if not item.deleted and not item.skipped_active_asr)
+
+        return SourceFileDeleteSummary(
+            requested_count=len(dedup_keys),
+            deleted_count=deleted_count,
+            missing_removed_count=missing_removed_count,
+            skipped_active_asr_count=skipped_active_asr_count,
+            failed_count=failed_count,
+            items=tuple(results),
+        )
+
     def purge_missing_source_media(
         self,
         *,
@@ -3228,6 +3543,8 @@ __all__ = [
     "SEEK_GUARD_TOLERANCE_MS",
     "SEEK_GUARD_WINDOW_SEC",
     "SPEED_PRESETS",
+    "SourceFileDeleteItemResult",
+    "SourceFileDeleteSummary",
     "SubtitleStudioController",
     "asr_engine_display_name",
     "default_export_dir",

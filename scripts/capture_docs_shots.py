@@ -1279,7 +1279,7 @@ def capture_scenes(
                     key_children.extend(
                         [
                             (
-                                _widget_rect_in_window(studio.left_sidebar.list_view, dock, "studio_file_list"),
+                                _widget_rect_in_window(studio.left_sidebar.active_view, dock, "studio_file_list"),
                                 left_box,
                                 120,
                                 200,

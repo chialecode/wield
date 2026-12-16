@@ -23,6 +23,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractButton,
     QAbstractSpinBox,
+    QApplication,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -763,6 +764,7 @@ class SubtitlePlayerPanel(QWidget):
     def set_media_entry(self, entry: MediaFileEntry | None) -> None:
         self._current_entry = entry
         if entry is None:
+            self._snapshot = PlaybackSnapshot()
             self._video_frame_geometry = None
             self._video_surface.set_video_frame_geometry(None)
             self._media_title.setText("未选择录播")
@@ -770,6 +772,7 @@ class SubtitlePlayerPanel(QWidget):
             self._media_status_badge.setText("○ 未转写")
             self._media_status_badge.setProperty("transcriptStatus", "untranscribed")
             repolish_widget(self._media_status_badge)
+            self._immersive_bar.update_playback(self._snapshot)
             self._video_surface.set_overlay_state(
                 visible=True,
                 title="从左侧录播目录选择视频开始浏览",
@@ -942,7 +945,14 @@ class SubtitlePlayerPanel(QWidget):
     # CJK-IME & Input-Safe Scoped Keyboard Shortcuts
     # ------------------------------------------------------------------
 
-    def handle_key_event(self, focus_widget: QWidget | None, event: QKeyEvent, *, allow_vertical: bool = True) -> bool:
+    def handle_key_event(
+        self,
+        focus_widget: QWidget | None,
+        event: QKeyEvent,
+        *,
+        allow_vertical: bool = True,
+        allow_horizontal: bool = True,
+    ) -> bool:
         """Process scoped playback shortcuts, returning True iff handled."""
         if should_ignore_playback_shortcut(focus_widget, event, ime_composing=self._ime_composing):
             return False
@@ -955,11 +965,11 @@ class SubtitlePlayerPanel(QWidget):
             self._immersive_bar.wake_controls()
             self.toggle_pause_requested.emit()
             return True
-        if key == Qt.Key.Key_Left:
+        if allow_horizontal and key == Qt.Key.Key_Left:
             self._immersive_bar.wake_controls()
             self.step_ms_requested.emit(-5_000)
             return True
-        if key == Qt.Key.Key_Right:
+        if allow_horizontal and key == Qt.Key.Key_Right:
             self._immersive_bar.wake_controls()
             self.step_ms_requested.emit(5_000)
             return True
@@ -985,7 +995,7 @@ class SubtitlePlayerPanel(QWidget):
         self._ime_composing = bool(composing)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        if self.handle_key_event(self.focusWidget(), event, allow_vertical=True):
+        if self.handle_key_event(self.focusWidget(), event, allow_vertical=True, allow_horizontal=True):
             event.accept()
             return
         super().keyPressEvent(event)
@@ -1006,11 +1016,13 @@ class SubtitleShortcutFilter(QObject):
         player_panel: SubtitlePlayerPanel,
         *,
         vertical_blocked_widgets: tuple[QWidget, ...] = (),
+        horizontal_blocked_widgets: tuple[QWidget, ...] = (),
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._player_panel = player_panel
         self._vertical_blocked = vertical_blocked_widgets
+        self._horizontal_blocked = horizontal_blocked_widgets
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         ev_type = event.type()
@@ -1021,12 +1033,44 @@ class SubtitleShortcutFilter(QObject):
             return False
 
         if ev_type == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
-            focus_widget = watched if isinstance(watched, QWidget) else None
+            watched_widget = watched if isinstance(watched, QWidget) else None
+            window_focus: QWidget | None = None
+            if watched_widget is not None:
+                top_win = watched_widget.window()
+                if top_win is not None:
+                    wf = top_win.focusWidget()
+                    if isinstance(wf, QWidget):
+                        window_focus = wf
+            app_focus = QApplication.focusWidget()
+            focus_candidates: list[QWidget] = []
+            for cand in (watched_widget, window_focus, app_focus):
+                if isinstance(cand, QWidget) and cand not in focus_candidates:
+                    focus_candidates.append(cand)
+
+            if any(is_text_input_widget(cand) for cand in focus_candidates):
+                return False
+
             allow_vertical = not any(
-                focus_widget is blocked or (focus_widget is not None and blocked.isAncestorOf(focus_widget))
+                cand is blocked or blocked.isAncestorOf(cand)
+                for cand in focus_candidates
                 for blocked in self._vertical_blocked
             )
-            if self._player_panel.handle_key_event(focus_widget, event, allow_vertical=allow_vertical):
+            allow_horizontal = not any(
+                cand is blocked or blocked.isAncestorOf(cand)
+                for cand in focus_candidates
+                for blocked in self._horizontal_blocked
+            )
+            effective_focus = (
+                watched_widget
+                if isinstance(watched_widget, QAbstractButton | QComboBox)
+                else (app_focus if isinstance(app_focus, QWidget) else (window_focus or watched_widget))
+            )
+            if self._player_panel.handle_key_event(
+                effective_focus,
+                event,
+                allow_vertical=allow_vertical,
+                allow_horizontal=allow_horizontal,
+            ):
                 event.accept()
                 return True
         return False

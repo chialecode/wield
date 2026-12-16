@@ -37,6 +37,7 @@ from wield.tools.subtitle_studio.controller import (
     SubtitleStudioController,
     default_export_dir,
     format_file_size,
+    reveal_path_in_file_manager,
 )
 from wield.ui_kit.theme import WieldTheme
 
@@ -174,6 +175,7 @@ class SubtitleCacheManagerDialog(QDialog):
         controller: SubtitleStudioController,
         theme: WieldTheme,
         open_folder_handler: Callable[[Path], bool] | None = None,
+        reveal_file_handler: Callable[[Path], bool] | None = None,
         confirm_handler: Callable[[str, str], bool] | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -184,6 +186,7 @@ class SubtitleCacheManagerDialog(QDialog):
         self._controller = controller
         self._theme = theme
         self._open_folder_handler = open_folder_handler
+        self._reveal_file_handler = reveal_file_handler
         self._confirm_handler = confirm_handler
         self._only_missing = True
         self._entries: list[CachedTranscriptEntry] = []
@@ -227,6 +230,7 @@ class SubtitleCacheManagerDialog(QDialog):
         self._open_db_dir_btn = QPushButton("打开所在文件夹", card)
         self._open_db_dir_btn.setObjectName("CacheActionButton")
         self._open_db_dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._open_db_dir_btn.setToolTip("在资源管理器中打开目录并定位选中 workspace.db")
         self._compact_btn = QPushButton("压缩数据库释放空间", card)
         self._compact_btn.setObjectName("CacheActionButton")
         self._compact_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -365,6 +369,10 @@ class SubtitleCacheManagerDialog(QDialog):
     def db_path_label(self) -> QLabel:
         return self._db_path_label
 
+    @property
+    def open_db_dir_button(self) -> QPushButton:
+        return self._open_db_dir_btn
+
     def set_only_missing(self, only_missing: bool) -> None:
         self._only_missing = bool(only_missing)
         self._missing_chip.setChecked(self._only_missing)
@@ -481,8 +489,28 @@ class SubtitleCacheManagerDialog(QDialog):
     def _on_open_db_dir(self) -> None:
         if self._summary is None or self._summary.db_path is None:
             return
-        folder = self._summary.db_path.parent
-        if self._open_folder_handler is not None:
+        db_path = self._summary.db_path
+        if db_path.is_file():
+            if self._reveal_file_handler is not None:
+                if self._reveal_file_handler(db_path):
+                    return
+            else:
+                fallback_called = False
+
+                def _tracked_fallback(folder_path: Path) -> bool:
+                    nonlocal fallback_called
+                    fallback_called = True
+                    return (
+                        bool(self._open_folder_handler(folder_path)) if self._open_folder_handler is not None else False
+                    )
+
+                fallback = _tracked_fallback if self._open_folder_handler is not None else None
+                if reveal_path_in_file_manager(db_path, open_dir_fallback=fallback):
+                    return
+                if fallback_called:
+                    return
+        folder = db_path.parent
+        if self._open_folder_handler is not None and folder.exists():
             self._open_folder_handler(folder)
 
     def _on_compact_db(self) -> None:

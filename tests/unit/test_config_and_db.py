@@ -102,12 +102,14 @@ def test_config_defaults_and_channel_paths(tmp_path: Path) -> None:
     assert cfg.subtitle_studio == SubtitleStudioConfig(
         library_roots=[],
         last_opened_root="",
+        library_view_mode="tree",
         default_speed=1.0,
         auto_follow_subtitle=True,
         left_sidebar_visible=True,
         right_sidebar_visible=True,
         bottom_bar_visible=True,
     )
+    assert cfg.subtitle_studio.library_view_mode == "tree"
 
 
 def test_config_roundtrip_preserves_comments_and_atomic_write(
@@ -139,6 +141,7 @@ def test_config_roundtrip_preserves_comments_and_atomic_write(
         "[subtitle_studio]\n"
         'library_roots = ["synthetic/recordings"] # primary archive\n'
         'last_opened_root = "synthetic/recordings"\n'
+        'library_view_mode = "tree" # keep view mode comment\n'
         "default_speed = 1.0\n"
         "auto_follow_subtitle = true\n"
         "left_sidebar_visible = true\n"
@@ -151,6 +154,7 @@ def test_config_roundtrip_preserves_comments_and_atomic_write(
     assert loaded.theme == "dark"
     assert loaded.tool_paths["ffmpeg"] == "synthetic/bin/ffmpeg"
     assert loaded.subtitle_studio.library_roots == ["synthetic/recordings"]
+    assert loaded.subtitle_studio.library_view_mode == "tree"
 
     def _mutate(cfg: WieldConfig) -> WieldConfig:
         cfg.theme = "light"
@@ -160,6 +164,7 @@ def test_config_roundtrip_preserves_comments_and_atomic_write(
         cfg.asr.num_threads = 8
         cfg.asr.default_engine = "paraformer"
         cfg.subtitle_studio.library_roots = ["synthetic/recordings", "synthetic/clips"]
+        cfg.subtitle_studio.library_view_mode = "flat"
         cfg.subtitle_studio.default_speed = 1.5
         cfg.subtitle_studio.right_sidebar_visible = False
         return cfg
@@ -184,6 +189,7 @@ def test_config_roundtrip_preserves_comments_and_atomic_write(
         "# tuned thread count",
         "# Subtitle Studio layout",
         "# primary archive",
+        "# keep view mode comment",
     ):
         assert expected_comment in saved_text, f"Missing preserved comment: {expected_comment}"
 
@@ -196,6 +202,7 @@ def test_config_roundtrip_preserves_comments_and_atomic_write(
     assert reloaded.asr.num_threads == 8
     assert reloaded.asr.default_engine == "paraformer"
     assert reloaded.subtitle_studio.library_roots == ["synthetic/recordings", "synthetic/clips"]
+    assert reloaded.subtitle_studio.library_view_mode == "flat"
     assert reloaded.subtitle_studio.default_speed == pytest.approx(1.5)
     assert reloaded.subtitle_studio.right_sidebar_visible is False
 
@@ -218,6 +225,7 @@ def test_config_roundtrip_preserves_comments_and_atomic_write(
         ("invalid_bool_type", b'privacy_lock = "yes"\n'),
         ("invalid_asr_threads", b"[asr]\nnum_threads = -4\n"),
         ("invalid_speed_range", b"[subtitle_studio]\ndefault_speed = 99.0\n"),
+        ("invalid_library_view_mode", b'[subtitle_studio]\nlibrary_view_mode = "grid"\n'),
         ("invalid_utf8_bytes", b"\xff\xfe\x00\x80not-utf8"),
     ],
 )

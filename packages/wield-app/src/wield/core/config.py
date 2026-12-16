@@ -33,6 +33,7 @@ DEFAULT_CONFIG_FILENAME = "config.toml"
 
 ThemeMode = Literal["system", "light", "dark"]
 ProxyMode = Literal["system", "direct", "custom"]
+LibraryViewMode = Literal["tree", "flat"]
 AsrEngineName = Literal[
     "sensevoice",
     "paraformer",
@@ -147,6 +148,7 @@ class SubtitleStudioConfig(BaseModel):
 
     library_roots: list[str] = Field(default_factory=list)
     last_opened_root: str = ""
+    library_view_mode: LibraryViewMode = "tree"
     default_speed: float = Field(default=1.0, ge=0.25, le=4.0)
     auto_follow_subtitle: StrictBool = True
     left_sidebar_visible: StrictBool = True
@@ -520,6 +522,7 @@ __all__ = [
     "ConfigManager",
     "CustomAsrModelEntry",
     "DEFAULT_CONFIG_FILENAME",
+    "LibraryViewMode",
     "NetworkConfig",
     "ProxyMode",
     "SubtitleStudioConfig",

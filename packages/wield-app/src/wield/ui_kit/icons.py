@@ -71,6 +71,23 @@ _RAW_ICON_PATHS: dict[str, str] = {
         '<line x1="12" y1="10.5" x2="12" y2="16.5" />'
         '<line x1="9" y1="13.5" x2="15" y2="13.5" />'
     ),
+    "folder_tree": (
+        '<line x1="3.5" y1="4.5" x2="12" y2="4.5" />'
+        '<path d="M5 4.5v12a2 2 0 0 0 2 2h3.5" />'
+        '<line x1="5" y1="10.5" x2="10.5" y2="10.5" />'
+        '<rect x="10.5" y="7.75" width="9.5" height="5.5" rx="1.5" />'
+        '<rect x="10.5" y="15.75" width="9.5" height="5.5" rx="1.5" />'
+    ),
+    "list_flat": (
+        '<line x1="8.5" y1="6.5" x2="20" y2="6.5" />'
+        '<line x1="8.5" y1="12" x2="20" y2="12" />'
+        '<line x1="8.5" y1="17.5" x2="20" y2="17.5" />'
+        '<circle cx="4.8" cy="6.5" r="1.1" fill="currentColor" stroke="none" />'
+        '<circle cx="4.8" cy="12" r="1.1" fill="currentColor" stroke="none" />'
+        '<circle cx="4.8" cy="17.5" r="1.1" fill="currentColor" stroke="none" />'
+    ),
+    "chevron_right": '<polyline points="9 6 15 12 9 18" />',
+    "chevron_down": '<polyline points="6 9 12 15 18 9" />',
     "sliders": (
         '<line x1="4" y1="7" x2="20" y2="7" />'
         '<line x1="4" y1="12" x2="20" y2="12" />'

@@ -19,7 +19,7 @@ import re
 import sys
 import threading
 import time
-from typing import cast
+from typing import Literal, cast
 
 import httpx
 import pytest
@@ -33,7 +33,7 @@ from wield.core.media_store import (
 from wield.core.paths import resolve_paths
 from wield.media.asset_catalog import sanitize_hf_repo_slug
 from wield.media.player_protocol import MockMediaPlayerBackend, VideoFrameGeometry
-from wield.platform import NullWindowChromeBackend
+from wield.platform import NullWindowChromeBackend, TrashResult
 from wield.sdk.events import (
     AsrJobCompletedEvent,
     AsrJobFailedEvent,
@@ -56,6 +56,7 @@ from wield.tools.subtitle_studio.controller import (
     SPEED_PRESETS,
     DependencyReadiness,
     HttpAsrGatewayClient,
+    SourceFileDeleteSummary,
     SubtitleStudioController,
     default_export_dir,
     find_active_segment_index,
@@ -529,27 +530,49 @@ def test_reveal_path_in_file_manager_uses_safe_argv_without_shell(
     assert captured_argv == [["explorer.exe", f"/select,{os.path.normpath(str(sample))}"]]
     assert '"' not in captured_argv[0][1]
 
-    # 2. Default subprocess.Popen path (with WIELD_QUIET cleared) enforces shell=False and argv list
-    import subprocess
+    # 2. Delegating with an injectable FileOpsBackend passes path & options cleanly without spawning Explorer
+    backend_calls: list[tuple[Path, bool, bool]] = []
 
-    popen_calls: list[tuple[object, dict[str, object]]] = []
+    class _StubFileOpsBackend:
+        @property
+        def is_supported(self) -> bool:
+            return True
 
-    def _fake_popen(argv: object, **kwargs: object) -> object:
-        popen_calls.append((argv, kwargs))
-        return object()
+        def reveal_path(
+            self,
+            path: Path,
+            *,
+            select_directory: bool = False,
+            fallback_to_parent: bool = True,
+            open_dir_fallback: Callable[[Path], bool] | None = None,
+        ) -> bool:
+            del open_dir_fallback
+            backend_calls.append((path, select_directory, fallback_to_parent))
+            return True
 
-    monkeypatch.delenv("WIELD_QUIET", raising=False)
-    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
-    assert reveal_path_in_file_manager(sample, platform="win32") is True
-    assert len(popen_calls) == 1
-    assert popen_calls[0][0] == ["explorer.exe", f"/select,{os.path.normpath(str(sample))}"]
-    assert popen_calls[0][1].get("shell") is False
+        def open_directory(self, directory: Path) -> bool:
+            del directory
+            return True
 
-    # 3. WIELD_QUIET=1 never spawns real explorer.exe when no runner is injected
-    popen_calls.clear()
+        def move_to_trash(self, path: Path, *, allow_directory: bool = False) -> TrashResult:
+            del path, allow_directory
+            return TrashResult(ok=True)
+
+    assert (
+        reveal_path_in_file_manager(
+            sample,
+            platform="win32",
+            backend=_StubFileOpsBackend(),
+            select_directory=False,
+            fallback_to_parent=True,
+        )
+        is True
+    )
+    assert backend_calls == [(sample, False, True)]
+
+    # 3. WIELD_QUIET=1 never spawns real explorer.exe or Win32 Shell when no runner/backend is injected
     monkeypatch.setenv("WIELD_QUIET", "1")
     assert reveal_path_in_file_manager(sample, platform="win32") is False
-    assert popen_calls == []
 
     # 4. Non-Windows or missing file falls back cleanly to opening the parent directory
     fallback_dirs: list[Path] = []
@@ -579,6 +602,227 @@ def test_reveal_path_in_file_manager_uses_safe_argv_without_shell(
     # 5. Empty or null-byte paths are rejected
     assert reveal_path_in_file_manager("", platform="win32", runner=captured_argv.append) is False
     assert reveal_path_in_file_manager("bad\x00path.mp4", platform="win32", runner=captured_argv.append) is False
+
+
+def test_controller_library_view_mode_persistence_and_validation(tmp_path: Path) -> None:
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    cfg_mgr = ConfigManager(paths.config / "config.toml")
+    store = MediaStore(":memory:")
+    ctrl = SubtitleStudioController(
+        media_store=store,
+        config_manager=cfg_mgr,
+        paths=paths,
+        player=MockMediaPlayerBackend(),
+        gateway_client=_FakeAsrGatewayClient(),
+    )
+    try:
+        assert ctrl.library_view_mode == "tree"
+        assert ctrl.config.subtitle_studio.library_view_mode == "tree"
+
+        assert ctrl.set_library_view_mode("flat") == "flat"
+        assert ctrl.library_view_mode == "flat"
+        assert cfg_mgr.load().subtitle_studio.library_view_mode == "flat"
+
+        assert ctrl.set_library_view_mode("tree") == "tree"
+        assert cfg_mgr.load().subtitle_studio.library_view_mode == "tree"
+
+        with pytest.raises(ValueError, match="Unsupported library_view_mode"):
+            ctrl.set_library_view_mode("grid")  # type: ignore[arg-type]
+        assert ctrl.library_view_mode == "tree"
+    finally:
+        ctrl.close()
+        store.close()
+
+
+def test_controller_delete_source_files_safe_lifecycle_unlock_asr_guard_and_errors(tmp_path: Path) -> None:
+    from wield.core.glossary_store import GlossaryStore
+
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    db_path = paths.workspace / "workspace.db"
+    store = MediaStore(db_path)
+    gstore = GlossaryStore(store.connection, owns_connection=False)
+
+    media_root = tmp_path / "archive"
+    media_root.mkdir()
+    clip_active = media_root / "01_正在播放.mp4"
+    clip_queued = media_root / "02_队列中.ts"
+    clip_asr = media_root / "03_正在识别.mp4"
+    clip_retry = media_root / "04_解锁重试.mp4"
+    clip_missing = media_root / "05_磁盘已删.mp4"
+    clip_locked = media_root / "06_外部锁定.flv"
+    clip_unavail = media_root / "07_网络盘禁删.mp4"
+    clip_unrelated = media_root / "08_保留播放.mp4"
+    for fp in (
+        clip_active,
+        clip_queued,
+        clip_asr,
+        clip_retry,
+        clip_missing,
+        clip_locked,
+        clip_unavail,
+        clip_unrelated,
+    ):
+        fp.write_bytes(b"synthetic-media")
+
+    store.scan_directory(media_root)
+    k_active = compute_media_key(clip_active)
+    k_queued = compute_media_key(clip_queued)
+    k_asr = compute_media_key(clip_asr)
+    k_retry = compute_media_key(clip_retry)
+    k_missing = compute_media_key(clip_missing)
+    k_locked = compute_media_key(clip_locked)
+    k_unavail = compute_media_key(clip_unavail)
+    k_unrelated = compute_media_key(clip_unrelated)
+
+    # Seed transcripts + FTS5 + glossary bindings on clip_active and clip_locked to verify cascade vs preservation.
+    gset = gstore.create_glossary("删除级联测试术语库")
+    for k, text in (
+        (k_active, "当前播放待删文件专属词条"),
+        (k_locked, "外部锁定保留文件专属词条"),
+    ):
+        store.begin_transcription(k, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
+        store.append_segments(k, [TranscriptSegment(index=0, start_ms=0, end_ms=2_000, text=text)])
+        store.finish_transcription(k, TranscriptStatus.COMPLETED)
+        gstore.bind_glossary("media", k, gset.glossary_id)
+
+    player = MockMediaPlayerBackend()
+    fake_gw = _FakeAsrGatewayClient()
+    ctrl = SubtitleStudioController(
+        media_store=store,
+        glossary_store=gstore,
+        paths=paths,
+        player=player,
+        gateway_client=fake_gw,
+    )
+    lib_events: list[int] = []
+    asr_events: list[int] = []
+    ctrl.add_library_listener(lambda: lib_events.append(1))
+    ctrl.add_asr_state_listener(lambda snap: asr_events.append(snap.queue_length))
+
+    try:
+        # 1. Open clip_active in player and start ASR on clip_asr with clip_queued waiting in queue.
+        ctrl.open_media(k_active, autoplay=True)
+        assert ctrl.current_media_key == k_active
+        assert player.snapshot.state == PlaybackState.PLAYING
+
+        assert ctrl.enqueue_batch_transcription([k_asr, k_queued], start_sse=False) == 2
+        assert ctrl.is_media_actively_transcribing(k_asr) is True
+        assert ctrl.is_media_queued(k_queued) is True
+
+        trashed_paths: list[Path] = []
+
+        def _ok_trash(p: Path) -> TrashResult:
+            trashed_paths.append(p)
+            p.unlink(missing_ok=True)
+            return TrashResult(ok=True, trashed_path=f"recycle://{p.name}")
+
+        lib_events.clear()
+        asr_events.clear()
+        player.commands.clear()
+        summary = ctrl.delete_source_files([k_active, k_queued, k_asr, k_active], trash_handler=_ok_trash)
+        assert isinstance(summary, SourceFileDeleteSummary)
+        assert summary.requested_count == 3  # deduplicated
+        assert summary.deleted_count == 2
+        assert summary.missing_removed_count == 0
+        assert summary.skipped_active_asr_count == 1
+        assert summary.failed_count == 0
+
+        by_key = {item.media_key: item for item in summary.items}
+        assert by_key[k_active].deleted is True
+        assert by_key[k_active].released_player is True
+        assert by_key[k_active].trashed_path == f"recycle://{clip_active.name}"
+        assert ("stop",) in player.commands
+
+        assert by_key[k_queued].deleted is True
+        assert by_key[k_queued].removed_from_queue is True
+        assert ctrl.is_media_queued(k_queued) is False
+
+        assert by_key[k_asr].deleted is False
+        assert by_key[k_asr].skipped_active_asr is True
+        assert store.get_media_file(k_asr) is not None
+        assert clip_asr.exists()
+
+        # Active media cleared & DB/FTS5/glossary bindings cascaded cleanly for deleted rows.
+        assert ctrl.current_media_key is None
+        assert ctrl.current_media is None
+        assert ctrl.current_segments == ()
+        assert store.get_media_file(k_active) is None
+        assert store.get_media_file(k_queued) is None
+        assert store.search_subtitles("当前播放待删文件专属词条") == []
+        assert gstore.list_bindings(scope_kind="media", scope_key=k_active) == []
+        assert len(lib_events) >= 1
+        assert asr_events[-1] == 0
+
+        # 2. Deleting a missing-on-disk file cleans DB while leaving unrelated active playback untouched!
+        ctrl.open_media(k_unrelated, autoplay=True)
+        clip_missing.unlink()
+        player.commands.clear()
+        missing_summary = ctrl.delete_source_files(
+            [k_missing],
+            trash_handler=lambda _p: TrashResult(ok=False, error="not found", error_code="not_found"),
+        )
+        assert missing_summary.deleted_count == 0
+        assert missing_summary.missing_removed_count == 1
+        assert missing_summary.failed_count == 0
+        assert missing_summary.items[0].deleted is True
+        assert missing_summary.items[0].already_missing is True
+        assert missing_summary.items[0].released_player is False
+        assert store.get_media_file(k_missing) is None
+        assert ctrl.current_media_key == k_unrelated
+        assert player.snapshot.state == PlaybackState.PLAYING
+        assert ("stop",) not in player.commands
+
+        # 3. Transient `file_locked` right after `player.stop()` escalates to `player.close()` and succeeds!
+        ctrl.open_media(k_retry, autoplay=True)
+        player.commands.clear()
+        retry_attempts: list[bool] = []
+
+        def _unlock_after_close(p: Path) -> TrashResult:
+            retry_attempts.append(player.is_running)
+            if player.is_running:
+                return TrashResult(ok=False, error="sharing violation", error_code="file_locked")
+            p.unlink(missing_ok=True)
+            return TrashResult(ok=True, trashed_path=f"recycle://{p.name}")
+
+        retry_summary = ctrl.delete_source_files([k_retry], trash_handler=_unlock_after_close)
+        assert retry_summary.deleted_count == 1
+        assert retry_summary.failed_count == 0
+        assert retry_summary.items[0].released_player is True
+        assert ("stop",) in player.commands
+        assert ("close",) in player.commands
+        assert retry_attempts == [True, True, False]
+        assert store.get_media_file(k_retry) is None
+
+        # 4. Persistent failure (`file_locked` / `trash_unavailable`) preserves DB & transcripts!
+        err_codes: dict[Path, Literal["file_locked", "trash_unavailable"]] = {
+            clip_locked: "file_locked",
+            clip_unavail: "trash_unavailable",
+        }
+        fail_summary = ctrl.delete_source_files(
+            [k_locked, k_unavail],
+            trash_handler=lambda p: TrashResult(
+                ok=False,
+                error="blocked",
+                error_code=err_codes[p],
+            ),
+        )
+        assert fail_summary.deleted_count == 0
+        assert fail_summary.failed_count == 2
+        fail_by_key = {item.media_key: item for item in fail_summary.items}
+        assert fail_by_key[k_locked].error_code == "file_locked"
+        assert "占用" in (fail_by_key[k_locked].error or "")
+        assert fail_by_key[k_unavail].error_code == "trash_unavailable"
+        assert "回收站" in (fail_by_key[k_unavail].error or "")
+        # DB rows, subtitles, and glossary bindings MUST remain intact when trash fails!
+        assert store.get_media_file(k_locked) is not None
+        assert store.get_media_file(k_unavail) is not None
+        assert len(store.search_subtitles("外部锁定保留文件专属词条")) == 1
+        assert len(gstore.list_bindings(scope_kind="media", scope_key=k_locked)) == 1
+    finally:
+        ctrl.close()
+        store.close()
 
 
 def test_http_asr_gateway_client_and_sse_parser_enforce_trust_env_false() -> None:
@@ -2710,6 +2954,8 @@ def test_file_list_right_click_context_menu_selects_row_and_wires_actions(
     qapp.processEvents()
 
     try:
+        module.left_sidebar.set_view_mode("flat", emit_signal=False)
+        qapp.processEvents()
         list_view = module.left_sidebar.list_view
         assert list_view.contextMenuPolicy() == Qt.ContextMenuPolicy.CustomContextMenu
         idx_b = module.left_sidebar.file_model.index(1, 0)
@@ -2746,11 +2992,17 @@ def test_file_list_right_click_context_menu_selects_row_and_wires_actions(
         action_map["开始 AI 字幕识别"].trigger()
         qapp.processEvents()
 
-        assert revealed_paths == [clip_b.resolve()]
-        assert opened_folders == [media_root.resolve()]
+        # Both "在资源管理器中显示" and "打开所在文件夹" select the file when present on disk!
+        assert revealed_paths == [clip_b.resolve(), clip_b.resolve()]
+        assert opened_folders == []
         assert copied_paths == [os.path.normpath(str(clip_b.resolve()))]
         assert len(fake_gw.submitted) == 1
         assert Path(fake_gw.submitted[0][0].media_path).resolve() == clip_b.resolve()
+
+        # When the file is missing on disk, open_media_folder falls back cleanly to opening the parent folder!
+        clip_a.unlink()
+        assert module.open_media_folder(compute_media_key(clip_a.resolve())) is True
+        assert opened_folders == [media_root.resolve()]
     finally:
         module.close()
         win.close()
@@ -3573,6 +3825,404 @@ def test_frame_anchored_osd_dimensions_and_bilingual_rendering_in_mpv_and_qt(qap
         )
         qapp.processEvents()
         assert module.main_widget.video_frame_geometry is None
+    finally:
+        module.close()
+        win.close()
+        win.deleteLater()
+        store.close()
+
+
+@pytest.mark.gui
+def test_shortcut_filter_blocks_horizontal_and_vertical_keys_on_tree_view(qapp) -> None:
+    """SubtitleShortcutFilter lets Left/Right collapse/expand a focused QTreeView instead of seeking video."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QListView, QTreeView, QVBoxLayout, QWidget
+
+    from wield.tools.subtitle_studio.player_panel import SubtitlePlayerPanel, SubtitleShortcutFilter
+    from wield.ui_kit.theme import WieldTheme
+
+    theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    host = QWidget()
+    layout = QVBoxLayout(host)
+    panel = SubtitlePlayerPanel(theme=theme, uses_injected_player=True, parent=host)
+    list_view = QListView(host)
+    tree_view = QTreeView(host)
+    layout.addWidget(panel)
+    layout.addWidget(list_view)
+    layout.addWidget(tree_view)
+
+    step_ms_events: list[int] = []
+    step_sub_events: list[int] = []
+    panel.step_ms_requested.connect(step_ms_events.append)
+    panel.step_subtitle_requested.connect(step_sub_events.append)
+
+    flt = SubtitleShortcutFilter(
+        panel,
+        vertical_blocked_widgets=(list_view, tree_view),
+        horizontal_blocked_widgets=(tree_view,),
+        parent=host,
+    )
+    for w in (host, panel, list_view, tree_view):
+        w.installEventFilter(flt)
+        for child in w.findChildren(QWidget):
+            child.installEventFilter(flt)
+
+    host.show()
+    qapp.processEvents()
+    try:
+        # Tree view focused: Left/Right AND Up/Down must NOT fire playback shortcuts!
+        tree_view.setFocus()
+        qapp.processEvents()
+        QTest.keyClick(tree_view, Qt.Key.Key_Left)
+        QTest.keyClick(tree_view, Qt.Key.Key_Right)
+        QTest.keyClick(tree_view, Qt.Key.Key_Up)
+        QTest.keyClick(tree_view, Qt.Key.Key_Down)
+        qapp.processEvents()
+        assert step_ms_events == []
+        assert step_sub_events == []
+
+        # List view focused: Up/Down blocked, Left/Right still step video!
+        list_view.setFocus()
+        qapp.processEvents()
+        QTest.keyClick(list_view, Qt.Key.Key_Up)
+        QTest.keyClick(list_view, Qt.Key.Key_Down)
+        QTest.keyClick(list_view, Qt.Key.Key_Right)
+        qapp.processEvents()
+        assert step_sub_events == []
+        assert step_ms_events == [5_000]
+
+        # Player panel focused: all 4 arrows active!
+        panel.setFocus()
+        qapp.processEvents()
+        QTest.keyClick(panel, Qt.Key.Key_Left)
+        QTest.keyClick(panel, Qt.Key.Key_Down)
+        qapp.processEvents()
+        assert step_ms_events == [5_000, -5_000]
+        assert step_sub_events == [1]
+    finally:
+        panel.shutdown()
+        host.close()
+        host.deleteLater()
+
+
+@pytest.mark.gui
+def test_module_delete_source_files_quiet_guard_confirm_reset_cache_reveal_and_tree_shortcuts(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    """Issue #82 integration tests: safe delete flow, player reset, cache DB reveal, view mode, and tree Left/Right."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    from wield.tools.subtitle_studio.module import SubtitleStudioModule, compile_subtitle_studio_qss
+    from wield.ui_kit.theme import WieldTheme
+    from wield.workbench import MainDockWindow
+
+    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths.ensure_dirs()
+    cfg_mgr = ConfigManager(paths.config / "config.toml")
+    db_path = paths.workspace / "workspace.db"
+    store = MediaStore(db_path)
+
+    media_root = tmp_path / "studio_root"
+    sub_dir = media_root / "2026-12"
+    sub_dir.mkdir(parents=True)
+    clip_1 = sub_dir / "ep01.mp4"
+    clip_2 = sub_dir / "ep02.ts"
+    clip_3 = sub_dir / "ep03.flv"
+    for fp in (clip_1, clip_2, clip_3):
+        fp.write_bytes(b"media-bytes")
+
+    store.scan_directory(media_root)
+    k1 = compute_media_key(clip_1)
+    k2 = compute_media_key(clip_2)
+    k3 = compute_media_key(clip_3)
+    store.begin_transcription(k1, AsrEngineKind.SENSEVOICE, "sensevoice-small-int8")
+    store.append_segments(k1, [TranscriptSegment(index=0, start_ms=0, end_ms=3_000, text="待删录播测试字幕")])
+    store.finish_transcription(k1, TranscriptStatus.COMPLETED)
+
+    revealed_paths: list[Path] = []
+    opened_folders: list[Path] = []
+    copied_paths: list[str] = []
+    confirm_responses: list[bool] = [False]
+    confirm_seen_names: list[list[str]] = []
+    trash_results_by_name: dict[str, TrashResult] = {}
+
+    def _confirm_handler(entries):
+        confirm_seen_names.append([e.display_name for e in entries])
+        return confirm_responses.pop(0) if confirm_responses else False
+
+    def _trash_handler(p: Path) -> TrashResult:
+        res = trash_results_by_name.get(p.name)
+        if res is not None:
+            return res
+        p.unlink(missing_ok=True)
+        return TrashResult(ok=True, trashed_path=f"recycle://{p.name}")
+
+    player = MockMediaPlayerBackend(default_duration_ms=60_000)
+    fake_gw = _FakeAsrGatewayClient()
+    theme = WieldTheme(mode="dark", use_system_accent=False, chrome_backend=NullWindowChromeBackend())
+    win = MainDockWindow(theme=theme, chrome_backend=NullWindowChromeBackend())
+
+    # 1. Verify QSS styles QTreeView#SubtitleFileTreeView and transparent ::branch without hex literals.
+    qss = compile_subtitle_studio_qss(theme.tokens)
+    assert "QTreeView#SubtitleFileTreeView" in qss
+    assert "QTreeView#SubtitleFileTreeView::branch" in qss
+
+    # 2. Safe quiet/offscreen default: module with NO confirm_delete_source_handler NEVER deletes files!
+    guarded_module = SubtitleStudioModule(
+        media_store=store,
+        theme=theme,
+        config_manager=cfg_mgr,
+        paths=paths,
+        player=MockMediaPlayerBackend(),
+        gateway_client=_FakeAsrGatewayClient(),
+        trash_file_handler=_trash_handler,
+    )
+    try:
+        quiet_res = guarded_module.delete_source_files([k1])
+        assert quiet_res.deleted_count == 0
+        assert store.get_media_file(k1) is not None
+        assert clip_1.exists()
+    finally:
+        guarded_module.close()
+
+    module = SubtitleStudioModule(
+        media_store=store,
+        theme=theme,
+        config_manager=cfg_mgr,
+        paths=paths,
+        player=player,
+        gateway_client=fake_gw,
+        reveal_file_handler=lambda p: revealed_paths.append(p) or True,
+        open_folder_handler=lambda d: opened_folders.append(d) or True,
+        copy_path_handler=copied_paths.append,
+        confirm_delete_source_handler=_confirm_handler,
+        trash_file_handler=_trash_handler,
+    )
+    module.register_on(win)
+    win.resize(1280, 800)
+    win.show()
+    qapp.processEvents()
+
+    try:
+        # 3. View mode signal persists library_view_mode cleanly to config.toml!
+        module.left_sidebar.set_view_mode("flat", emit_signal=True)
+        qapp.processEvents()
+        assert cfg_mgr.load().subtitle_studio.library_view_mode == "flat"
+        module.left_sidebar.set_view_mode("tree", emit_signal=True)
+        qapp.processEvents()
+        assert cfg_mgr.load().subtitle_studio.library_view_mode == "tree"
+
+        # 4. Folder path open & raw path copy signals wire cleanly.
+        assert module.open_folder_path(str(sub_dir)) is True
+        assert opened_folders == [sub_dir]
+        assert module.copy_raw_path(str(sub_dir)) == os.path.normpath(str(sub_dir))
+        assert copied_paths == [os.path.normpath(str(sub_dir))]
+
+        # 5. Cache dialog reveals `workspace.db` via reveal_file_handler and falls back to parent on False!
+        revealed_paths.clear()
+        opened_folders.clear()
+        dlg = module.open_cache_manager()
+        try:
+            dlg.open_db_dir_button.click()
+            qapp.processEvents()
+            assert revealed_paths == [db_path]
+            assert opened_folders == []
+
+            # Simulate reveal returning False -> falls back to open_folder_handler(db_path.parent)
+            dlg._reveal_file_handler = lambda _p: False
+            dlg.open_db_dir_button.click()
+            qapp.processEvents()
+            assert opened_folders == [db_path.parent]
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+
+        # 6. SubtitleShortcutFilter blocks Left/Right/Up/Down on tree_view while main_widget still steps!
+        module.open_media(k1, autoplay=False)
+        qapp.processEvents()
+        player.simulate_position_ms(10_000)
+        qapp.processEvents()
+        tree_view = module.left_sidebar.tree_view
+        tree_view.setFocus()
+        qapp.processEvents()
+        cmds_before = len(player.commands)
+        QTest.keyClick(tree_view, Qt.Key.Key_Left)
+        QTest.keyClick(tree_view, Qt.Key.Key_Right)
+        QTest.keyClick(tree_view, Qt.Key.Key_Up)
+        QTest.keyClick(tree_view, Qt.Key.Key_Down)
+        qapp.processEvents()
+        assert len(player.commands) == cmds_before
+
+        # Focused on main_widget -> Left/Right still step playback ±5s!
+        module.main_widget.setFocus()
+        qapp.processEvents()
+        QTest.keyClick(module.main_widget, Qt.Key.Key_Right)
+        qapp.processEvents()
+        assert player.snapshot.position_ms == 15_000
+
+        # 7. Delete source files: Cancel -> nothing deleted; Confirm -> trashes, resets player title & subtitles!
+        confirm_responses[:] = [False]
+        cancel_res = module.delete_source_files([k1])
+        assert cancel_res.deleted_count == 0
+        assert confirm_seen_names[-1] == ["ep01.mp4"]
+        assert store.get_media_file(k1) is not None
+        assert clip_1.exists()
+
+        confirm_responses[:] = [True]
+        ok_res = module.delete_source_files([k1])
+        qapp.processEvents()
+        assert ok_res.deleted_count == 1
+        assert store.get_media_file(k1) is None
+        assert not clip_1.exists()
+        assert module.controller.current_media is None
+        assert module.main_widget.media_title_label.text() == "未选择录播"
+        assert module.main_widget._snapshot.state == PlaybackState.IDLE
+        assert module.main_widget._snapshot.position_ms == 0
+        assert module.main_widget._snapshot.duration_ms == 0
+        assert module.main_widget.immersive_bar.timeline_slider.value() == 0
+        assert "00:00:00 / 00:00:00" in module.main_widget.immersive_bar.time_label.text()
+        assert module.right_sidebar.subtitle_model.rowCount() == 0
+        assert "回收站" in module.right_sidebar.notice_label.full_text()
+        assert module.right_sidebar.notice_bar.property("errorTone") is False
+
+        # Verify set_media_entry(None) also resets immersive bar snapshot even when mpv was never running
+        module.main_widget.update_playback(
+            PlaybackSnapshot(state=PlaybackState.PAUSED, position_ms=42_000, duration_ms=120_000),
+            None,
+        )
+        assert module.main_widget._snapshot.position_ms == 42_000
+        assert module.main_widget.immersive_bar.timeline_slider.value() > 0
+        module.main_widget.set_media_entry(None)
+        assert module.main_widget._snapshot.state == PlaybackState.IDLE
+        assert module.main_widget._snapshot.position_ms == 0
+        assert module.main_widget._snapshot.duration_ms == 0
+        assert module.main_widget.immersive_bar.timeline_slider.value() == 0
+        assert "00:00:00 / 00:00:00" in module.main_widget.immersive_bar.time_label.text()
+
+        # 8. Delete failure (`file_locked`) preserves DB row and activates errorTone notice!
+        trash_results_by_name[clip_2.name] = TrashResult(ok=False, error="locked", error_code="file_locked")
+        confirm_responses[:] = [True]
+        err_res = module.delete_source_files([k2])
+        qapp.processEvents()
+        assert err_res.failed_count == 1
+        assert store.get_media_file(k2) is not None
+        assert module.right_sidebar.notice_bar.property("errorTone") is True
+        assert "占用" in module.right_sidebar.notice_label.full_text()
+
+        # 9. Active ASR started WHILE confirmation dialog is open is caught by live re-check!
+        def _start_asr_during_confirm(entries):
+            del entries
+            module.controller.start_transcription(k3, start_sse=False)
+            return True
+
+        module._confirm_delete_source_handler = _start_asr_during_confirm
+        race_res = module.delete_source_files([k3])
+        qapp.processEvents()
+        assert race_res.skipped_active_asr_count == 1
+        assert race_res.deleted_count == 0
+        assert store.get_media_file(k3) is not None
+        assert clip_3.exists()
+
+        # 9b. Regression (P0): Mixed batch [k3_active_asr, k2_normal] where k3 finishes ASR DURING modal
+        # MUST NOT trash unconfirmed k3, and MUST merge pre-skipped k3 into summary in original order!
+        clip_4 = sub_dir / "ep04.mp4"
+        clip_4.write_bytes(b"media-bytes-4")
+        store.scan_directory(media_root)
+        k4 = compute_media_key(clip_4)
+        qapp.processEvents()
+
+        mixed_confirm_seen: list[list[str]] = []
+
+        def _finish_asr_during_mixed_confirm(entries):
+            mixed_confirm_seen.append([e.display_name for e in entries])
+            # Cancel/finish k3's active ASR while the confirmation dialog is open!
+            module.controller.cancel_active_transcription()
+            return True
+
+        module._confirm_delete_source_handler = _finish_asr_during_mixed_confirm
+        trash_results_by_name.clear()
+        mixed_res = module.delete_source_files([k3, k4])
+        qapp.processEvents()
+        assert mixed_confirm_seen == [["ep04.mp4"]]
+        assert mixed_res.requested_count == 2
+        assert mixed_res.deleted_count == 1
+        assert mixed_res.skipped_active_asr_count == 1
+        assert mixed_res.failed_count == 0
+        assert [item.media_key for item in mixed_res.items] == [k3, k4]
+        assert mixed_res.items[0].skipped_active_asr is True and mixed_res.items[0].deleted is False
+        assert mixed_res.items[1].deleted is True
+        assert store.get_media_file(k3) is not None and clip_3.exists()
+        assert store.get_media_file(k4) is None and not clip_4.exists()
+
+        # 10. End-to-end UI wiring: view_mode_button click, folder menu actions, Delete key & right-click delete!
+        module._confirm_delete_source_handler = _confirm_handler
+        trash_results_by_name.clear()
+
+        # Toggle via view_mode_button click (tree -> flat -> tree) and verify config persistence
+        assert module.left_sidebar.view_mode == "tree"
+        module.left_sidebar.view_mode_button.click()
+        qapp.processEvents()
+        assert module.left_sidebar.view_mode == "flat"
+        assert cfg_mgr.load().subtitle_studio.library_view_mode == "flat"
+        module.left_sidebar.view_mode_button.click()
+        qapp.processEvents()
+        assert module.left_sidebar.view_mode == "tree"
+        assert cfg_mgr.load().subtitle_studio.library_view_mode == "tree"
+
+        # Folder context menu actions wire straight into SubtitleStudioModule
+        opened_folders.clear()
+        copied_paths.clear()
+        tm = module.left_sidebar.tree_model
+        folder_idx = tm.index(0, 0)
+        assert tm.is_folder_index(folder_idx)
+        folder_menu = module.left_sidebar.build_folder_context_menu(folder_idx)
+        folder_actions = {act.text(): act for act in folder_menu.actions() if not act.isSeparator()}
+        folder_actions["在资源管理器中打开文件夹"].trigger()
+        folder_actions["复制文件夹路径"].trigger()
+        qapp.processEvents()
+        assert opened_folders == [sub_dir.resolve()]
+        assert copied_paths == [os.path.normpath(str(sub_dir.resolve()))]
+        folder_menu.deleteLater()
+
+        # Expand folder, select ep02.ts in tree_view, press Delete key -> confirm -> fake trash handler
+        from PySide6.QtCore import QItemSelectionModel
+
+        tree_view.expand(folder_idx)
+        qapp.processEvents()
+        file_idx_0 = tm.index(0, 0, folder_idx)
+        assert not tm.is_folder_index(file_idx_0)
+        tree_view.setFocus()
+        sel_model = tree_view.selectionModel()
+        assert sel_model is not None
+        sel_model.setCurrentIndex(
+            file_idx_0,
+            QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Current,
+        )
+        qapp.processEvents()
+        confirm_responses[:] = [True]
+        QTest.keyClick(tree_view, Qt.Key.Key_Delete)
+        qapp.processEvents()
+        assert not clip_2.exists()
+        assert store.get_media_file(k2) is None
+
+        # Folder expansion survives refresh; right-click "删除源文件（移入回收站）..." deletes last file & prunes folder
+        folder_idx_after = tm.index(0, 0)
+        assert tree_view.isExpanded(folder_idx_after) is True
+        last_file_idx = tm.index(0, 0, folder_idx_after)
+        last_entry = tm.entry_for_index(last_file_idx)
+        assert last_entry is not None and last_entry.media_key == k3
+        file_menu = module.left_sidebar.build_file_context_menu(last_entry)
+        file_actions = {act.text(): act for act in file_menu.actions() if not act.isSeparator()}
+        confirm_responses[:] = [True]
+        file_actions["删除源文件（移入回收站）..."].trigger()
+        qapp.processEvents()
+        file_menu.deleteLater()
+        assert not clip_3.exists()
+        assert store.get_media_file(k3) is None
+        assert tm.rowCount() == 0
     finally:
         module.close()
         win.close()
