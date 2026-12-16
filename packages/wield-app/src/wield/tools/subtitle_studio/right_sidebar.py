@@ -699,30 +699,26 @@ class SubtitleItemDelegate(QStyledItemDelegate):
         card_rect = QRectF(rect.x() + 4, rect.y() + 3, max(0, rect.width() - 8), max(0, rect.height() - 6))
 
         if is_active:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(parse_token_color(tokens.accent_soft))
-            painter.drawRoundedRect(card_rect, 10.0, 10.0)
-            painter.setBrush(parse_token_color(tokens.accent_primary))
-            bar_h = max(16.0, card_rect.height() - 18.0)
-            bar_y = card_rect.y() + (card_rect.height() - bar_h) / 2.0
-            painter.drawRoundedRect(QRectF(card_rect.x() + 2.5, bar_y, 3.0, bar_h), 1.5, 1.5)
-        elif is_selected:
             painter.setPen(parse_token_color(tokens.border_control))
             painter.setBrush(parse_token_color(tokens.surface_card))
             painter.drawRoundedRect(card_rect.adjusted(0.5, 0.5, -0.5, -0.5), 10.0, 10.0)
+        elif is_selected:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(parse_token_color(tokens.accent_soft))
+            painter.drawRoundedRect(card_rect, 10.0, 10.0)
         elif is_hovered:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(parse_token_color(tokens.surface_hover))
             painter.drawRoundedRect(card_rect, 10.0, 10.0)
 
-        left = int(card_rect.x()) + (14 if is_active else 12)
+        left = int(card_rect.x()) + 12
         right = int(card_rect.right()) - 12
         width = max(40, right - left)
 
-        # Monospace timestamp line + crisp soft pill bilingual/polish badge on top right
+        # Monospace timestamp line + quiet neutral pill bilingual/polish badge on top right
         ts_font = self._mono_font(option.font)
         painter.setFont(ts_font)
-        painter.setPen(parse_token_color(tokens.accent_primary if is_active else tokens.text_muted))
+        painter.setPen(parse_token_color(tokens.text_primary if is_active else tokens.text_muted))
         ts_rect = QRect(left, int(card_rect.y()) + 7, width, 18)
         ts_prefix = "▶ " if is_active else ""
         painter.drawText(
@@ -747,12 +743,10 @@ class SubtitleItemDelegate(QStyledItemDelegate):
             pill_h = 17
             pill_x = right - pill_w
             pill_y = int(card_rect.y()) + 7
-            pill_bg = parse_token_color(
-                (tokens.accent_soft_hover if is_active else tokens.accent_soft)
-                if seg.has_translation
-                else (tokens.surface_card if is_active else tokens.surface_subtle)
+            pill_bg = parse_token_color(tokens.accent_soft if seg.has_translation else tokens.surface_subtle)
+            pill_fg = parse_token_color(
+                tokens.text_primary if (seg.has_translation or is_active) else tokens.text_secondary
             )
-            pill_fg = parse_token_color(tokens.accent_primary if seg.has_translation else tokens.text_secondary)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(pill_bg)
             painter.drawRoundedRect(QRectF(float(pill_x), float(pill_y), float(pill_w), float(pill_h)), 8.5, 8.5)
@@ -920,10 +914,10 @@ class SearchHitDelegate(QStyledItemDelegate):
         ts_x = right - ts_pill_w
         ts_y = int(card_rect.y()) + 7
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(parse_token_color(tokens.surface_card if is_selected else tokens.accent_soft))
+        painter.setBrush(parse_token_color(tokens.surface_card if is_selected else tokens.surface_subtle))
         painter.drawRoundedRect(QRectF(float(ts_x), float(ts_y), float(ts_pill_w), float(ts_pill_h)), 8.5, 8.5)
         painter.setFont(ts_font)
-        painter.setPen(parse_token_color(tokens.accent_primary))
+        painter.setPen(parse_token_color(tokens.text_primary if is_selected else tokens.text_secondary))
         painter.drawText(
             QRect(ts_x, ts_y, ts_pill_w, ts_pill_h),
             Qt.AlignmentFlag.AlignCenter,

@@ -150,24 +150,20 @@ def _paint_media_file_card(
     is_hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
 
     if is_active_media:
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(parse_token_color(tokens.accent_soft))
-        painter.drawRoundedRect(card_rect, 8.0, 8.0)
-        painter.setBrush(parse_token_color(tokens.accent_primary))
-        bar_h = max(18.0, card_rect.height() - 18.0)
-        bar_y = card_rect.y() + (card_rect.height() - bar_h) / 2.0
-        painter.drawRoundedRect(QRectF(card_rect.x() + 2.0, bar_y, 3.0, bar_h), 1.5, 1.5)
-    elif is_selected:
         painter.setPen(parse_token_color(tokens.border_control))
         painter.setBrush(parse_token_color(tokens.surface_card))
         painter.drawRoundedRect(card_rect.adjusted(0.5, 0.5, -0.5, -0.5), 8.0, 8.0)
+    elif is_selected:
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(parse_token_color(tokens.accent_soft))
+        painter.drawRoundedRect(card_rect, 8.0, 8.0)
     elif is_hovered:
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(parse_token_color(tokens.surface_hover))
         painter.drawRoundedRect(card_rect, 8.0, 8.0)
 
     # Row 1: Filename
-    pad_left = 12 if is_active_media else 10
+    pad_left = 10
     pad_right = 10
     content_left = int(card_rect.x()) + pad_left
     content_right = int(card_rect.right()) - pad_right
@@ -1212,14 +1208,14 @@ class MediaTreeItemDelegate(QStyledItemDelegate):
 
         chevron_name = "chevron_down" if is_expanded else "chevron_right"
         chevron_color = _to_svg11_color(
-            tokens.accent_primary if is_selected else (tokens.text_secondary if is_hovered else tokens.text_muted)
+            tokens.text_primary if is_selected else (tokens.text_secondary if is_hovered else tokens.text_muted)
         )
         chevron_pm = render_svg_pixmap(chevron_name, chevron_px, chevron_color, dpr)
         painter.drawPixmap(QRect(left_x, center_y - chevron_px // 2, chevron_px, chevron_px), chevron_pm)
 
         folder_x = left_x + chevron_px + 5
         folder_color = _to_svg11_color(
-            tokens.accent_primary if is_selected else (tokens.text_primary if is_root_folder else tokens.text_secondary)
+            tokens.text_primary if (is_selected or is_root_folder) else tokens.text_secondary
         )
         folder_pm = render_svg_pixmap("folder", folder_px, folder_color, dpr)
         painter.drawPixmap(QRect(folder_x, center_y - folder_px // 2, folder_px, folder_px), folder_pm)
@@ -1249,7 +1245,7 @@ class MediaTreeItemDelegate(QStyledItemDelegate):
                 QRectF(float(count_x), float(count_y), float(count_pill_w), float(count_pill_h)), 8.5, 8.5
             )
             painter.setFont(count_font)
-            painter.setPen(parse_token_color(tokens.accent_primary if is_selected else tokens.text_muted))
+            painter.setPen(parse_token_color(tokens.text_primary if is_selected else tokens.text_muted))
             count_rect = QRect(count_x, count_y, count_pill_w, count_pill_h)
             painter.drawText(count_rect, Qt.AlignmentFlag.AlignCenter, count_text)
 
@@ -1265,11 +1261,7 @@ class MediaTreeItemDelegate(QStyledItemDelegate):
             name_font.setWeight(QFont.Weight.DemiBold if (is_root_folder or is_selected) else QFont.Weight.Medium)
             painter.setFont(name_font)
             painter.setPen(
-                parse_token_color(
-                    tokens.accent_primary
-                    if is_selected
-                    else (tokens.text_primary if is_root_folder else tokens.text_secondary)
-                )
+                parse_token_color(tokens.text_primary if (is_root_folder or is_selected) else tokens.text_secondary)
             )
             name_fm = QFontMetrics(name_font)
             elided_name = name_fm.elidedText(folder_name, Qt.TextElideMode.ElideMiddle, name_w)

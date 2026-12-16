@@ -72,14 +72,6 @@ def _use_floating_tool_overlay() -> bool:
 
 def _compile_immersive_bar_qss(theme: WieldTheme) -> str:
     accent = theme.tokens.accent_primary
-    accent_qc = parse_theme_color(accent)
-    if accent_qc.isValid():
-        r, g, b = accent_qc.red(), accent_qc.green(), accent_qc.blue()
-        accent_glass = f"rgba({r}, {g}, {b}, 0.30)"
-        accent_glass_hover = f"rgba({r}, {g}, {b}, 0.42)"
-    else:
-        accent_glass = "rgba(96, 165, 250, 0.30)"
-        accent_glass_hover = "rgba(96, 165, 250, 0.42)"
     return f"""
 QWidget#SubtitleImmersiveBar {{
     background: transparent;
@@ -111,13 +103,13 @@ QPushButton#ImmersiveSubtitleToggle:pressed {{
 }}
 
 QPushButton#ImmersiveSubtitleToggle:checked {{
-    background-color: {accent_glass};
+    background-color: rgba(255, 255, 255, 0.20);
     color: rgba(255, 255, 255, 1.0);
     font-weight: 600;
 }}
 
 QPushButton#ImmersiveSubtitleToggle:checked:hover {{
-    background-color: {accent_glass_hover};
+    background-color: rgba(255, 255, 255, 0.28);
 }}
 
 QPushButton#ImmersiveIconButton:focus,

@@ -101,7 +101,7 @@ QPushButton#CacheFilterChip:hover {{
 
 QPushButton#CacheFilterChip:checked {{
     background-color: {t.accent_soft};
-    color: {t.accent_primary};
+    color: {t.text_primary};
     font-weight: 600;
 }}
 

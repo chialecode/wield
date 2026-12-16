@@ -172,7 +172,7 @@ QComboBox#SubtitleFlatComboBox QAbstractItemView {{
     border-radius: 10px;
     padding: 4px;
     selection-background-color: {t.accent_soft};
-    selection-color: {t.accent_primary};
+    selection-color: {t.text_primary};
     outline: none;
 }}
 
@@ -193,7 +193,7 @@ QPushButton#SubtitleFilterChip:hover {{
 
 QPushButton#SubtitleFilterChip:checked {{
     background-color: {t.accent_soft};
-    color: {t.accent_primary};
+    color: {t.text_primary};
     border: none;
     font-weight: 600;
 }}
@@ -455,10 +455,10 @@ QTabWidget#SubtitleRightTabs QTabBar::tab {{
 }}
 
 QTabWidget#SubtitleRightTabs QTabBar::tab:selected {{
-    color: {t.accent_primary};
+    color: {t.text_primary};
     font-weight: 600;
     border: none;
-    border-bottom: 2px solid {t.accent_primary};
+    border-bottom: 2px solid {t.text_primary};
 }}
 
 QTabWidget#SubtitleRightTabs QTabBar::tab:hover {{
@@ -467,7 +467,7 @@ QTabWidget#SubtitleRightTabs QTabBar::tab:hover {{
 
 QPushButton#SubtitleActiveFilterPill {{
     background-color: {t.accent_soft};
-    color: {t.accent_primary};
+    color: {t.text_primary};
     border: none;
     border-radius: 10px;
     padding: 2px 10px;
