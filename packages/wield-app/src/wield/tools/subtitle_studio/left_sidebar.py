@@ -60,11 +60,11 @@ AUTO_EXPAND_SEARCH_FOLDER_LIMIT = 100
 LibraryViewMode = Literal["tree", "flat"]
 
 STATUS_FILTER_OPTIONS: tuple[tuple[str, TranscriptStatus | None, str], ...] = (
-    ("全部", None, "显示全部录播文件"),
-    ("未转写", TranscriptStatus.UNTRANSCRIBED, "仅显示尚未生成字幕的录播"),
-    ("转写中", TranscriptStatus.RUNNING, "仅显示正在转写的录播"),
-    ("已转写", TranscriptStatus.COMPLETED, "仅显示已完成字幕识别的录播"),
-    ("失败", TranscriptStatus.FAILED, "仅显示转写失败的录播"),
+    ("全部", None, "显示全部视频文件"),
+    ("未转写", TranscriptStatus.UNTRANSCRIBED, "仅显示尚未生成字幕的视频"),
+    ("转写中", TranscriptStatus.RUNNING, "仅显示正在转写的视频"),
+    ("已转写", TranscriptStatus.COMPLETED, "仅显示已完成字幕识别的视频"),
+    ("失败", TranscriptStatus.FAILED, "仅显示转写失败的视频"),
 )
 
 
@@ -255,12 +255,12 @@ class SubtitleLeftSidebar(QWidget):
         root_layout.setSpacing(0)
 
         # Compact header toolbar: title + [Add Folder] [Filter & Manage Menu] [Rescan] (3 buttons fit 180px)
-        self._header = WieldPaneHeader("录播目录", parent=self)
+        self._header = WieldPaneHeader("视频目录", parent=self)
         self._add_root_btn = WieldIconButton(
             "folder_plus",
             theme=self._theme,
-            accessible_name="添加录播目录",
-            tooltip="添加本地录播文件夹并后台扫描索引",
+            accessible_name="添加视频目录",
+            tooltip="添加本地视频文件夹并后台扫描索引",
             icon_size=15,
             min_hit_size=32,
             parent=self._header,
@@ -278,8 +278,8 @@ class SubtitleLeftSidebar(QWidget):
         self._rescan_btn = WieldIconButton(
             "refresh",
             theme=self._theme,
-            accessible_name="重新扫描当前录播目录",
-            tooltip="重新扫描当前录播目录",
+            accessible_name="重新扫描当前视频目录",
+            tooltip="重新扫描当前视频目录",
             icon_size=15,
             min_hit_size=32,
             parent=self._header,
@@ -305,15 +305,15 @@ class SubtitleLeftSidebar(QWidget):
         self._root_combo.setMinimumHeight(28)
         self._root_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._root_combo.setMinimumContentsLength(6)
-        self._root_combo.setAccessibleName("选择录播根目录")
-        self._root_combo.setToolTip("切换已保存的本地录播根目录")
+        self._root_combo.setAccessibleName("选择视频根目录")
+        self._root_combo.setToolTip("切换已保存的本地视频根目录")
         root_row.addWidget(self._root_combo, 1)
 
         self._view_mode_btn = WieldIconButton(
             "folder_tree" if self._view_mode == "tree" else "list_flat",
             theme=self._theme,
             accessible_name="切换目录层级与扁平列表视图",
-            tooltip="切换录播目录的层级视图与扁平列表视图",
+            tooltip="切换视频目录的层级视图与扁平列表视图",
             icon_size=15,
             min_hit_size=32,
             parent=controls,
@@ -328,17 +328,17 @@ class SubtitleLeftSidebar(QWidget):
         self._search_input.setPlaceholderText("搜索文件名...")
         self._search_input.setClearButtonEnabled(True)
         self._search_input.setMinimumHeight(30)
-        self._search_input.setAccessibleName("搜索录播文件名")
-        self._search_input.setToolTip("按文件名或相对路径实时过滤录播列表")
+        self._search_input.setAccessibleName("搜索视频文件名")
+        self._search_input.setToolTip("按文件名或相对路径实时过滤视频列表")
         ctrl_layout.addWidget(self._search_input)
 
         # Compact single-line count + active filter pill (only shown when non-default filter active)
         meta_row = QHBoxLayout()
         meta_row.setContentsMargins(2, 0, 2, 0)
         meta_row.setSpacing(6)
-        self._status_label = QLabel("共 0 个录播", controls)
+        self._status_label = QLabel("共 0 个视频", controls)
         self._status_label.setObjectName("WieldMutedText")
-        self._status_label.setAccessibleName("录播数量与扫描状态")
+        self._status_label.setAccessibleName("视频数量与扫描状态")
         meta_row.addWidget(self._status_label, 1)
 
         self._active_filter_pill = QPushButton("", controls)
@@ -346,7 +346,7 @@ class SubtitleLeftSidebar(QWidget):
         self._active_filter_pill.setCursor(Qt.CursorShape.PointingHandCursor)
         self._active_filter_pill.setVisible(False)
         self._active_filter_pill.setAccessibleName("清除当前状态筛选")
-        self._active_filter_pill.setToolTip("点击清除状态筛选并显示全部录播")
+        self._active_filter_pill.setToolTip("点击清除状态筛选并显示全部视频")
         meta_row.addWidget(self._active_filter_pill, 0)
         ctrl_layout.addLayout(meta_row)
 
@@ -366,7 +366,7 @@ class SubtitleLeftSidebar(QWidget):
         self._list_view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._list_view.setMouseTracking(True)
         self._list_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self._list_view.setAccessibleName("录播文件列表")
+        self._list_view.setAccessibleName("视频文件列表")
 
         self._tree_view = QTreeView(self._view_stack)
         self._tree_view.setObjectName("SubtitleFileTreeView")
@@ -384,7 +384,7 @@ class SubtitleLeftSidebar(QWidget):
         self._tree_view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._tree_view.setMouseTracking(True)
         self._tree_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self._tree_view.setAccessibleName("录播目录树")
+        self._tree_view.setAccessibleName("视频目录树")
 
         self._view_stack.addWidget(self._list_view)
         self._view_stack.addWidget(self._tree_view)
@@ -402,14 +402,14 @@ class SubtitleLeftSidebar(QWidget):
         self._batch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._batch_btn.setMinimumSize(32, 32)
         self._batch_btn.setAccessibleName("批量识别筛选结果")
-        self._batch_btn.setToolTip("将当前筛选出的录播批量加入离线 AI 字幕识别队列")
+        self._batch_btn.setToolTip("将当前筛选出的视频批量加入离线 AI 字幕识别队列")
 
         self._enqueue_btn = QPushButton("加入队列", footer)
         self._enqueue_btn.setObjectName("SubtitleGhostButton")
         self._enqueue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._enqueue_btn.setMinimumSize(32, 32)
-        self._enqueue_btn.setAccessibleName("将选中录播加入识别队列")
-        self._enqueue_btn.setToolTip("将当前选中的录播加入串行 AI 识别队列")
+        self._enqueue_btn.setAccessibleName("将选中视频加入识别队列")
+        self._enqueue_btn.setToolTip("将当前选中的视频加入串行 AI 识别队列")
 
         footer_layout.addWidget(self._batch_btn, 1)
         footer_layout.addWidget(self._enqueue_btn, 0)
@@ -648,7 +648,7 @@ class SubtitleLeftSidebar(QWidget):
 
         self._root_combo.blockSignals(True)
         self._root_combo.clear()
-        self._root_combo.addItem("全部录播目录", None)
+        self._root_combo.addItem("全部视频目录", None)
         selected_idx = 0
         for idx, root in enumerate(roots, start=1):
             self._root_combo.addItem(root.label, root.root_id)
@@ -718,7 +718,7 @@ class SubtitleLeftSidebar(QWidget):
         menu.addAction(act_cache)
 
         selected_root_id = self._root_combo.currentData()
-        act_remove_root = QAction("移除当前录播目录", menu)
+        act_remove_root = QAction("移除当前视频目录", menu)
         act_remove_root.setEnabled(isinstance(selected_root_id, str) and not self.is_scanning)
         act_remove_root.triggered.connect(lambda _checked=False: self._on_remove_root_clicked())
         menu.addAction(act_remove_root)
@@ -734,7 +734,7 @@ class SubtitleLeftSidebar(QWidget):
 
     def _on_add_root_clicked(self) -> None:
         start_dir = self._controller.config.subtitle_studio.last_opened_root or ""
-        chosen = QFileDialog.getExistingDirectory(self, "选择录播根目录", start_dir)
+        chosen = QFileDialog.getExistingDirectory(self, "选择视频根目录", start_dir)
         if chosen:
             self.add_and_scan_root(Path(chosen))
 
@@ -798,19 +798,19 @@ class SubtitleLeftSidebar(QWidget):
 
         self._scan_thread = thread
         self._scan_worker = worker
-        self._status_label.setText("正在后台扫描录播目录...")
+        self._status_label.setText("正在后台扫描视频目录...")
         self._update_root_action_buttons()
         self.scan_started.emit(str(root_path))
         thread.start()
 
     def _on_scan_progress(self, found: int) -> None:
-        self._status_label.setText(f"正在扫描... 已发现 {found:,} 个录播")
+        self._status_label.setText(f"正在扫描... 已发现 {found:,} 个视频")
 
     def _on_worker_scan_completed(self, result_obj: object) -> None:
         if isinstance(result_obj, ScanResult):
             self.refresh_list()
             self._status_label.setText(
-                f"共 {self._model.total_count:,} 个录播（本次新增 {result_obj.added}，更新 {result_obj.updated}）"
+                f"共 {self._model.total_count:,} 个视频（本次新增 {result_obj.added}，更新 {result_obj.updated}）"
             )
             self.scan_finished.emit(result_obj)
 
@@ -820,7 +820,7 @@ class SubtitleLeftSidebar(QWidget):
             result = self._controller.sync_scanned_records(root_path_str, typed_records)
             self.refresh_list()
             self._status_label.setText(
-                f"共 {self._model.total_count:,} 个录播（本次新增 {result.added}，更新 {result.updated}）"
+                f"共 {self._model.total_count:,} 个视频（本次新增 {result.added}，更新 {result.updated}）"
             )
             self.scan_finished.emit(result)
 
@@ -905,7 +905,7 @@ class SubtitleLeftSidebar(QWidget):
         if self.is_scanning:
             return
         total = self._model.total_count
-        self._status_label.setText(f"共 {total:,} 个录播")
+        self._status_label.setText(f"共 {total:,} 个视频")
         self._batch_btn.setEnabled(total > 0)
 
     def _selected_media_keys_for_view(self, view: QAbstractItemView) -> list[str]:
@@ -1027,7 +1027,7 @@ class SubtitleLeftSidebar(QWidget):
         act_queue.triggered.connect(lambda _checked=False, ks=queue_keys: self.enqueue_selected_requested.emit(ks))
 
         is_active_asr = self._is_media_actively_transcribing(entry.media_key, entry)
-        act_clear_cache = QAction("清除此录播字幕缓存", menu)
+        act_clear_cache = QAction("清除此视频字幕缓存", menu)
         act_clear_cache.setEnabled(
             not is_active_asr and (entry.segment_count > 0 or entry.transcript_status != TranscriptStatus.UNTRANSCRIBED)
         )
@@ -1122,7 +1122,7 @@ class SubtitleLeftSidebar(QWidget):
 
         raw_count = index.data(int(MediaFileRoles.FOLDER_FILE_COUNT))
         file_count = int(raw_count) if isinstance(raw_count, int) else 0
-        act_enqueue_folder = QAction("将此文件夹内录播加入转写队列", menu)
+        act_enqueue_folder = QAction("将此文件夹内视频加入转写队列", menu)
         act_enqueue_folder.setEnabled(folder_key is not None and file_count > 0)
         act_enqueue_folder.triggered.connect(
             lambda _checked=False, fk=folder_key: self._enqueue_folder_subtree_by_key(fk)

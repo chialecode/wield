@@ -323,14 +323,14 @@ class AsrHotwordsDialog(QDialog):
         self._scope_combo.setObjectName("SubtitleHotwordsCombo")
         self._scope_combo.setMinimumHeight(32)
         self._scope_combo.setAccessibleName("术语集绑定作用范围")
-        media_caption = f"当前录播（{current_media_label}）" if current_media_label else "当前录播"
+        media_caption = f"当前视频（{current_media_label}）" if current_media_label else "当前视频"
         root_caption = f"当前目录（{current_root_label}）" if current_root_label else "当前目录"
         if self._has_current_media:
             self._scope_combo.addItem(media_caption, "media")
         if self._has_current_root:
             self._scope_combo.addItem(root_caption, "root")
         if self._scope_combo.count() == 0:
-            self._scope_combo.addItem("请先选择录播或目录", "media")
+            self._scope_combo.addItem("请先选择视频或目录", "media")
             self._scope_combo.setEnabled(False)
         self._scope_combo.currentIndexChanged.connect(self._on_scope_combo_changed)
         bind_row.addWidget(self._scope_combo, 0)
@@ -963,7 +963,7 @@ class SubtitleControlBar(QFrame):
         self._transcribe_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._transcribe_btn.setMinimumHeight(32)
         self._transcribe_btn.setAccessibleName("开始 AI 字幕识别")
-        self._transcribe_btn.setToolTip("调用本地 L1 网关离线识别当前录播字幕并实时推送时间轴")
+        self._transcribe_btn.setToolTip("调用本地 L1 网关离线识别当前视频字幕并实时推送时间轴")
         row3.addWidget(self._transcribe_btn)
 
         # Export button menu (SRT / TXT)
@@ -974,7 +974,7 @@ class SubtitleControlBar(QFrame):
         self._export_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._export_btn.setMinimumHeight(32)
         self._export_btn.setAccessibleName("导出字幕")
-        self._export_btn.setToolTip("将当前录播字幕导出为 SRT 或 TXT 文件")
+        self._export_btn.setToolTip("将当前视频字幕导出为 SRT 或 TXT 文件")
 
         self._export_menu = QMenu(self._export_btn)
         self._action_export_srt = QAction("导出 SRT", self._export_menu)

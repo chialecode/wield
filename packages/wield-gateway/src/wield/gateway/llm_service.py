@@ -27,7 +27,6 @@ from wield.sdk.llm_types import (
     AddrInfoResolver,
     LlmChatRequest,
     LlmChatResponse,
-    LlmProviderKind,
     LlmTestRequest,
     LlmTestResponse,
     is_loopback_host,
@@ -449,7 +448,7 @@ class LlmGatewayService:
         )
 
     async def test_connection(self, request: LlmTestRequest) -> LlmTestResponse:
-        """Probe `/models` (and Ollama `/api/tags` fallback) without logging or echoing any secret."""
+        """Probe `/models` (with silent `/api/tags` fallback on loopback 404/405) without logging any secret."""
         validated_base = validate_llm_base_url(request.base_url)
         self._assert_target_allowed_before_secret_read(validated_base)
         host = urlsplit(validated_base).hostname or ""
@@ -468,8 +467,7 @@ class LlmGatewayService:
 
         models_url = _build_endpoint_url(validated_base, suffix="models")
         probe_urls: list[str] = [models_url]
-        kind: LlmProviderKind = request.kind
-        if kind == "ollama":
+        if local_loopback or request.kind == "ollama":
             tags_url = _build_ollama_tags_url(validated_base)
             if tags_url != models_url:
                 probe_urls.append(tags_url)

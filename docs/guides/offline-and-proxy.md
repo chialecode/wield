@@ -27,7 +27,7 @@ Wield 默认坚持本地优先与隐私可控：你可以随时开启 **纯离�
 纯离线隐私锁并非仅靠隐藏 UI 按钮实现，而是在底层 HTTP 客户端统一通过 `OfflineGuardedTransport` 强制拦截：
 
 - **本地回环直连不受阻断**：L0 桌面端与 L1 本地网关之间的 `127.0.0.1`、`::1`、`localhost` 通信始终强制 `trust_env=False` 直连，既不受系统代理干扰，也不会被纯离线隐私锁阻断。
-- **云端 LLM 0 字节拦截 vs 本机 Ollama / LM Studio 离线放行**：纯离线隐私锁激活时，任何指向公网域名或云端 OpenAI 兼容 API 的 `/internal/llm/chat` 与 `/internal/llm/test` 请求都会在建立外网 Socket 前被物理拦截并返回 HTTP `403`（`error: "offline_privacy_lock_active"`，外发 **0 字节**）；而指向本机回环地址的本地模型服务（如 `http://127.0.0.1:11434/v1` 的 Ollama 与 `http://127.0.0.1:1234/v1` 的 LM Studio）仍可完全离线执行字幕润色与双语翻译。
+- **外部 LLM 0 字节拦截 vs 本机回环服务离线放行**：纯离线隐私锁激活时，任何指向公网域名或外部地址的 `/internal/llm/chat` 与 `/internal/llm/test` 请求都会在建立外网 Socket 前被物理拦截并返回 HTTP `403`（`error: "offline_privacy_lock_active"`，外发 **0 字节**）；而指向本机回环地址的标准 OpenAI 兼容服务（如 `http://127.0.0.1:11434/v1`、`http://127.0.0.1:1234/v1` 等）会自动直连放行，无需 API Key 即可完全离线执行字幕润色与双语翻译。
 - **可选局域网白名单**：`PrivacyLockState` 内部预留 `allowed_lan_ips` 字段（默认空集合，仅严格校验 IPv4/IPv6 字面量且必须属于 RFC1918/ULA 私有网段）。
 - **一切非回环目标 0 字节拦截**：任何试图访问公网域名或非白名单 IP 的请求都会在建立 Socket 连接前直接抛出 `OfflinePrivacyBlockedError`，若经由 L1 网关触发则返回 HTTP `403`（`error: "offline_privacy_lock_active"`）。
 - **优先级高于代理设置**：一旦纯离线隐私锁激活，无论 `[network]` 中配置了系统代理还是手动代理，均被物理覆盖，不会有任何数据包经由代理外发。

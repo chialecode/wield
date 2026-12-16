@@ -778,6 +778,8 @@ async def test_l1_llm_chat_test_privacy_lock_redirect_cap_and_redaction(tmp_path
                     self._write_json(200, {"data": [{"id": "qwen2.5:7b"}, {"id": "gpt-4o-mini"}]})
                 elif self.path == "/ollama-only/v1/models":
                     self._write_json(404, {"error": "not found"})
+                elif self.path == "/ollama-405/v1/models":
+                    self._write_json(405, {"error": "method not allowed"})
                 elif self.path == "/api/tags":
                     self._write_json(200, {"models": [{"name": "qwen2.5:14b"}]})
                 elif self.path == "/redir/models":
@@ -1008,6 +1010,17 @@ async def test_l1_llm_chat_test_privacy_lock_redirect_cap_and_redaction(tmp_path
                 assert ollama_tags.status_code == 200
                 assert ollama_tags.json()["ok"] is True
                 assert ollama_tags.json()["available_models"] == ["qwen2.5:14b"]
+
+                # Unified `kind="openai_compat"` on loopback automatically falls back to `/api/tags` on 404/405!
+                for fallback_prefix in ("ollama-only", "ollama-405"):
+                    compat_fallback = await client.post(
+                        GATEWAY_LLM_TEST_PATH,
+                        json={"kind": "openai_compat", "base_url": f"{stub_url}/{fallback_prefix}/v1"},
+                    )
+                    assert compat_fallback.status_code == 200
+                    assert compat_fallback.json()["ok"] is True
+                    assert compat_fallback.json()["available_models"] == ["qwen2.5:14b"]
+                    assert compat_fallback.json()["is_local_loopback"] is True
 
                 # 10. Corrupt vault.enc surfaces HTTP 503 vault_error cleanly.
                 vault.vault_path.write_text("{corrupt", encoding="utf-8")

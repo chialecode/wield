@@ -80,7 +80,7 @@ Wield 采用 **瘦核心 + 按需下载** 策略，首次安装不包含 FFmpeg�
 | :--- | :--- | :--- | :--- |
 | `subtitle-studio-cpu`（默认） | 轻量 CPU 套件 | `ffmpeg-essentials`、`mpv-win64`、`silero-vad-v5`、`sensevoice-small-int8`、`asr-env-cpu` | 零独显或核显设备，开箱即可离线中英日多语种快速转写 |
 | `subtitle-studio-gpu` | PyTorch CUDA 旗舰套件 | `ffmpeg-essentials`、`mpv-win64`、`silero-vad-v5`、`qwen3-asr-1.7b-hf`、`asr-env-torch-cuda`（可选 `qwen3-forced-aligner-0.6b-hf`） | 8–12 GB+ NVIDIA 显卡，高精度中文/方言/多语种与词级时间戳 |
-| `subtitle-studio-ja-anime` | 日语二次元专精套件 | `ffmpeg-essentials`、`mpv-win64`、`silero-vad-v5`、`anime-whisper-hf`、`asr-env-torch-cuda` | 日语动画、广播剧与生肉录播（MIT 开源 `litagin/anime-whisper`） |
+| `subtitle-studio-ja-anime` | 日语二次元专精套件 | `ffmpeg-essentials`、`mpv-win64`、`silero-vad-v5`、`anime-whisper-hf`、`asr-env-torch-cuda` | 日语动画、广播剧与生肉视频（MIT 开源 `litagin/anime-whisper`） |
 
 ### 关键安装提示
 

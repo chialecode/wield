@@ -94,7 +94,7 @@ class OfflinePrivacyLockError(LlmGatewayError):
         cleaned = redact_secrets_in_text(detail.strip())
         message = (
             f"纯离线隐私锁已开启（{OFFLINE_PRIVACY_ERROR_CODE}）：已阻断云端 LLM 请求。"
-            "如需离线润色/翻译，请切换至本机 Ollama / LM Studio，或关闭全局纯离线隐私锁。"
+            "如需离线润色/翻译，请切换至本机回环（127.0.0.1）OpenAI 兼容服务，或关闭全局纯离线隐私锁。"
         )
         if cleaned and OFFLINE_PRIVACY_ERROR_CODE not in cleaned:
             message = f"{message}（{cleaned}）"
@@ -791,8 +791,8 @@ class SubtitleTranslator:
                     active=False,
                     media_key=media_key,
                     mode=options.mode,
-                    status_text="当前录播暂无字幕可处理",
-                    error_message="当前录播尚未生成字幕，请先执行离线语音识别",
+                    status_text="当前视频暂无字幕可处理",
+                    error_message="当前视频尚未生成字幕，请先执行离线语音识别",
                 )
             )
 
@@ -833,7 +833,7 @@ class SubtitleTranslator:
                     media_key=media_key,
                     mode=options.mode,
                     cancelled=True,
-                    status_text="目标录播已不存在，任务已停止",
+                    status_text="目标视频已不存在，任务已停止",
                 )
             )
 
@@ -1116,7 +1116,7 @@ class SubtitleTranslator:
 
         # Finalize media-level translation status safely.
         if media_deleted:
-            final_status_text = "目标录播已被删除，AI 润色与翻译已安全停止"
+            final_status_text = "目标视频已被删除，AI 润色与翻译已安全停止"
         elif cancelled:
             final_db_status = "cancelled"
             final_status_text = (

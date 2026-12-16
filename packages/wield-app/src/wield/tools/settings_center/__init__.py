@@ -62,7 +62,7 @@ SETTINGS_CATEGORIES: tuple[tuple[SettingsCategoryId, str, str], ...] = (
     (
         "llm",
         "大模型（LLM）服务",
-        "配置云端 OpenAI 兼容 API 与本机 Ollama / LM Studio，加密托管密钥并设置双语字幕默认参数",
+        "配置标准 OpenAI 兼容接口（支持云端与本机回环服务），加密托管密钥并设置双语字幕默认参数",
     ),
     ("logs", "运行日志", "查看网关、ASR 与主程序运行日志，支持按来源、级别与关键词筛选"),
     ("about", "关于与许可", "查看版本通道摘要、MIT 许可证与第三方开源软件声明"),
@@ -104,12 +104,6 @@ _CURATED_ASR_OPTION_LABELS: dict[str, str] = {
 
 ASR_LANGUAGE_PRESETS: tuple[str, ...] = ("zh", "auto", "en", "ja", "ko", "yue")
 
-LLM_PROVIDER_KIND_OPTIONS: tuple[tuple[LlmProviderKind, str], ...] = (
-    ("openai_compat", "OpenAI 兼容云端"),
-    ("ollama", "本机 Ollama"),
-    ("lm_studio", "本机 LM Studio"),
-)
-
 LLM_TRANSLATION_MODE_OPTIONS: tuple[tuple[SubtitleTranslationMode, str], ...] = (
     ("polish_and_translate", "两阶段：日文润色 + 中文翻译（推荐）"),
     ("polish_only", "仅原文润色（去口语废词与专有名词校对）"),
@@ -124,7 +118,7 @@ LLM_PROMPT_STYLE_OPTIONS: tuple[tuple[LlmPromptStyle, str], ...] = (
 
 @dataclass(frozen=True, slots=True)
 class LlmProviderPreset:
-    """One-click LLM provider preset template (zero secrets, loopback presets work offline)."""
+    """Unified OpenAI-compatible LLM provider template (zero secrets; loopback URLs work offline)."""
 
     preset_id: str
     label: str
@@ -140,32 +134,21 @@ class LlmProviderPreset:
 LLM_PROVIDER_PRESETS: tuple[LlmProviderPreset, ...] = (
     LlmProviderPreset(
         preset_id="openai-compat",
-        label="OpenAI 兼容云端",
-        display_name="OpenAI 兼容云端",
+        label="添加服务",
+        display_name="OpenAI 兼容服务",
         kind="openai_compat",
         base_url="https://api.openai.com/v1",
-        model="gpt-4o-mini",
+        model="",
         timeout_sec=60.0,
         temperature=0.2,
         requires_api_key=True,
     ),
     LlmProviderPreset(
-        preset_id="ollama-local",
-        label="本机 Ollama",
-        display_name="本机 Ollama",
-        kind="ollama",
+        preset_id="local-openai",
+        label="添加本机服务",
+        display_name="本机兼容服务",
+        kind="openai_compat",
         base_url="http://127.0.0.1:11434/v1",
-        model="qwen2.5:14b",
-        timeout_sec=120.0,
-        temperature=0.2,
-        requires_api_key=False,
-    ),
-    LlmProviderPreset(
-        preset_id="lm-studio-local",
-        label="本机 LM Studio",
-        display_name="本机 LM Studio",
-        kind="lm_studio",
-        base_url="http://127.0.0.1:1234/v1",
         model="",
         timeout_sec=120.0,
         temperature=0.2,
@@ -830,7 +813,6 @@ __all__ = [
     "ASR_LANGUAGE_PRESETS",
     "AsrModelOption",
     "LLM_PROMPT_STYLE_OPTIONS",
-    "LLM_PROVIDER_KIND_OPTIONS",
     "LLM_PROVIDER_PRESETS",
     "LLM_TRANSLATION_MODE_OPTIONS",
     "LegalDocuments",

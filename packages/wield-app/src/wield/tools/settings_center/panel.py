@@ -7,7 +7,7 @@ Displays a single active category page inside a `QStackedWidget` paired with
 3. `network` — 网络与代理（纯离线隐私锁与回环直连声明、代理模式、系统代理探测、手动代理校验、NO_PROXY 与连通性测试）
 4. `sources` — 下载源与工具（DEC-019 官方源说明、自定义 `HF_ENDPOINT`、手动 `ffmpeg`/`mpv` 路径）
 5. `asr` — 语音识别（ASR）（仅列出本地已下载的精选与自定义 HF 模型、语言、VAD、字级对齐与线程数）
-6. `llm` — 大模型（LLM）服务（OpenAI 兼容与 Ollama / LM Studio 配置、AES-256-GCM 密钥托管、连通测试与翻译默认项）
+6. `llm` — 大模型（LLM）服务（统一 OpenAI 兼容服务配置、AES-256-GCM 密钥托管、连通测试与翻译默认项）
 7. `logs` — 运行日志（查看并筛选 `gateway.log` 与 `app.log`，支持自动刷新、复制与打开日志目录）
 8. `about` — 关于与许可（版本与通道摘要、MIT 声明、`LICENSE` 与 `THIRD-PARTY-NOTICES.txt` 只读阅读器）
 """
@@ -1486,7 +1486,9 @@ class SettingsCenterPanel(QWidget):
         lang_copy.setContentsMargins(0, 0, 0, 0)
         lang_copy.setSpacing(2)
         lang_copy.addWidget(self._field_label("默认识别语言", body))
-        lang_copy.addWidget(self._field_hint("中文录播建议保持 zh，日文声优电台可选 ja，混合语种可切换为 auto。", body))
+        lang_copy.addWidget(
+            self._field_hint("中文视频建议保持 zh，日文声优访谈/电台可选 ja，混合语种可切换为 auto。", body)
+        )
         lang_row.addLayout(lang_copy, 1)
 
         self._asr_language_combo = _CalmComboBox(theme=self._theme, parent=body)
@@ -1516,7 +1518,7 @@ class SettingsCenterPanel(QWidget):
         self._asr_vad_check.setAccessibleName("启用 Silero VAD 语音活动检测")
         self._asr_vad_check.setToolTip("在离线转写前自动切分有效语音段，消除静音与底噪幻觉")
         vad_col.addWidget(self._asr_vad_check)
-        vad_col.addWidget(self._field_hint("在转写前过滤静音段与空白杂音，显著降低长录播字幕幻觉与漂移。", body))
+        vad_col.addWidget(self._field_hint("在转写前过滤静音段与空白杂音，显著降低长视频字幕幻觉与漂移。", body))
         layout.addLayout(vad_col)
 
         # Optional Qwen3-ForcedAligner word/character-level alignment toggle

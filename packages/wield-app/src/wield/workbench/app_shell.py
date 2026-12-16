@@ -552,7 +552,7 @@ class WieldDesktopShell(QObject):
         studio_ctrl = self._subtitle_studio.controller
         asr_state, active_entry, engine, model_id = studio_ctrl.active_asr_context()
         if asr_state.active:
-            title = active_entry.display_name if active_entry is not None else (asr_state.media_key or "当前录播")
+            title = active_entry.display_name if active_entry is not None else (asr_state.media_key or "当前视频")
             model_short = model_id or asr_engine_display_name(engine)
             time_note = ""
             if asr_state.total_ms > 0:

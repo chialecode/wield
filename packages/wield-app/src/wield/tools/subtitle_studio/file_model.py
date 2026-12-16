@@ -43,7 +43,7 @@ DEFAULT_PAGE_SIZE = 200
 MAX_CACHED_PAGES = 32
 MEDIA_ROW_HEIGHT = 58
 FOLDER_ROW_HEIGHT = 34
-UNROOTED_FOLDER_LABEL = "未归属录播"
+UNROOTED_FOLDER_LABEL = "未归属视频"
 
 FolderKey = tuple[str | None, str]
 
@@ -1097,7 +1097,7 @@ class MediaDirectoryTreeModel(QAbstractItemModel):
                 return ptr.recursive_file_count
             if role == int(Qt.ItemDataRole.ToolTipRole):
                 prefix = ptr.abs_path or ptr.name
-                return f"{prefix}\n共 {ptr.recursive_file_count:,} 个录播"
+                return f"{prefix}\n共 {ptr.recursive_file_count:,} 个视频"
             return None
 
         if isinstance(ptr, _FileParentMarker):

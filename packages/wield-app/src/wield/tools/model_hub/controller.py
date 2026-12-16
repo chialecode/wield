@@ -175,7 +175,7 @@ _CURATED_DISPLAY_TITLE_ZH: dict[str, str] = {
 _CURATED_CAPABILITY_ZH: dict[str, str] = {
     "ffmpeg-essentials": "官方独立 ffmpeg / ffprobe 子进程解码抽流，按需下载并臂长隔离执行。",
     "mpv-win64": "官方 Windows x64 mpv.exe 硬解播放引擎，支持 .mp4 / .ts / .flv 毫秒级精准跳转。",
-    "silero-vad-v5": "必选 CPU 静音切分与防幻觉门控模型（官方 Hugging Face 源），保障长录播流式切段。",
+    "silero-vad-v5": "必选 CPU 静音切分与防幻觉门控模型（官方 Hugging Face 源），保障长视频流式切段。",
     "sensevoice-small-int8": "轻量极速默认首选 · CPU ~20× 实时，支持中/英/日/韩/粤原生 ITN 与自动标点。",
     "firered-asr2-ctc-int8": "2026 普通话 SOTA · 强于中英混说与 20+ 方言口音，非自回归 CTC 高吞吐。",
     "qwen3-asr-1.7b-hf": "2026 PyTorch CUDA 旗舰 · 需安装隔离 CUDA 环境 · BF16 约 4.5–5.0 GB 显存",

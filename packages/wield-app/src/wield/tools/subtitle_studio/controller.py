@@ -2443,11 +2443,11 @@ class SubtitleStudioController:
     ) -> bool:
         target_key = media_key if media_key is not None else self.current_media_key
         if not target_key:
-            self._emit_error("请先从左侧录播目录选择一个音视频文件")
+            self._emit_error("请先从左侧视频目录选择一个音视频文件")
             return False
 
         if self.is_media_actively_transcribing(target_key):
-            self._emit_error("该录播正在进行离线字幕识别，请等待转写完成后再执行 AI 润色与翻译")
+            self._emit_error("该视频正在进行离线字幕识别，请等待转写完成后再执行 AI 润色与翻译")
             return False
 
         with self._lock:
@@ -2462,7 +2462,7 @@ class SubtitleStudioController:
         with self._borrow_media_store() as store:
             existing_segments = store.get_segments(target_key)
         if not existing_segments:
-            self._emit_error("当前录播尚未生成字幕，请先执行离线语音识别")
+            self._emit_error("当前视频尚未生成字幕，请先执行离线语音识别")
             return False
 
         provider, resolved_opts, err_msg = self._resolve_translation_provider_and_options(options)
@@ -2686,7 +2686,7 @@ class SubtitleStudioController:
             return False
         target_key = self.current_media_key
         if not target_key:
-            self._emit_error("请先从左侧录播目录选择一个音视频文件")
+            self._emit_error("请先从左侧视频目录选择一个音视频文件")
             return False
 
         llm_cfg = self._effective_llm_config()
@@ -3002,7 +3002,7 @@ class SubtitleStudioController:
                         deleted=False,
                         skipped_active_asr=True,
                         removed_from_queue=was_queued,
-                        error="该录播正在进行离线字幕识别，无法删除源文件，请先取消识别任务",
+                        error="该视频正在进行离线字幕识别，无法删除源文件，请先取消识别任务",
                         error_code="active_asr",
                     )
                 )
@@ -3210,7 +3210,7 @@ class SubtitleStudioController:
                 AsrTaskHistoryEntry(
                     job_id=job_id or f"asr-{uuid.uuid4().hex[:8]}",
                     media_key=media_key,
-                    display_name=resolved_name or media_key or "未命名录播",
+                    display_name=resolved_name or media_key or "未命名视频",
                     engine=self._active_asr_engine,
                     model_id=self._active_asr_model_id,
                     status=status,
@@ -3521,7 +3521,7 @@ class SubtitleStudioController:
                     self._job_media_keys[job_id] = target_key
 
         if not target_key:
-            self._emit_error("请先从左侧录播目录选择一个音视频文件")
+            self._emit_error("请先从左侧视频目录选择一个音视频文件")
             return None
 
         if should_enqueue_instead:

@@ -1104,7 +1104,7 @@ def _gui_case_task_queue_overwrite_guard_cache_dialog_and_compact_sidebar(tmp_pa
     assert done_entry is not None
     ctx = left.build_file_context_menu(done_entry)
     ctx_texts = [act.text() for act in ctx.actions() if not act.isSeparator()]
-    assert "清除此录播字幕缓存" in ctx_texts
+    assert "清除此视频字幕缓存" in ctx_texts
     assert "从字幕库中移除此记录" in ctx_texts
     ctx.deleteLater()
 

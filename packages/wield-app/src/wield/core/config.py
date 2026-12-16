@@ -152,7 +152,7 @@ class LlmProviderEntry(BaseModel):
     """Configured cloud or local OpenAI-compatible LLM provider persisted under `[[llm.providers]]`.
 
     Never persists plaintext API keys: `secret_id` references an entry in encrypted `vault.enc`
-    (or stays empty for unauthenticated loopback providers such as Ollama / LM Studio).
+    (or stays empty for unauthenticated loopback services).
     """
 
     model_config = ConfigDict(extra="ignore", validate_assignment=True)

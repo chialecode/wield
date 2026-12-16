@@ -7,7 +7,7 @@
 | 遇到什么问题 | 文档入口 |
 | :--- | :--- |
 | Windows 系统前提、从源码三步启动、本地 NSIS 3.13 打包安装、模型中心 3 套推荐套件与便携模式 | [快速上手与安装指南](guides/quick-start.md) |
-| 录播库扫描、IME 安全快捷键、11 种离线 ASR 引擎、GY/T 301/357/359 画面锚定字幕、FTS5 检索、SRT/TXT 导出与任务队列 | [字幕工坊使用指南](guides/subtitle-studio.md) |
+| 视频库扫描、IME 安全快捷键、11 种离线 ASR 引擎、GY/T 301/357/359 画面锚定字幕、FTS5 检索、SRT/TXT 导出与任务队列 | [字幕工坊使用指南](guides/subtitle-studio.md) |
 | Bangumi API v0 四层专有名词提取、多条目去重合并、4 种 LLM/热词剪贴板格式、文件导出与字幕工坊热词绑定 | [术语库与 Bangumi 提取指南](guides/glossary-and-bangumi.md) |
 | 0 字节纯离线隐私锁、L0↔L1 回环隔离、`[network]` 代理模式与凭据校验、`HF_ENDPOINT` 与自定义下载源排查 | [纯离线隐私锁与代理配置指南](guides/offline-and-proxy.md) |
 | `wield` 与 `wield.gateway` 全部 CLI 参数、退出码、三渠道（`wield`/`wield-dev`/`wield-dev-test`）隔离、环境变量与官方工具清单 | [CLI、渠道隔离与环境变量参考](reference/cli-and-channels.md) |

@@ -44,14 +44,14 @@ translation_mode = "polish_and_translate"  # "polish_only" | "polish_and_transla
 enable_reflection = false                  # 是否启用二次反思校对
 prompt_style = "anime_radio"               # "anime_radio"（动画/声优电台） | "general"（通用）
 
-# 云端 OpenAI 兼容或本机 Ollama / LM Studio 提供商配置（可重复多条；严禁写入明文 API Key）
+# 标准 OpenAI 兼容服务配置（支持云端与本机回环，可重复多条；严禁写入明文 API Key）
 # [[llm.providers]]
-# provider_id = "ollama-local"
-# display_name = "本机 Ollama"
-# kind = "ollama"                          # "openai_compat" | "ollama" | "lm_studio"
+# provider_id = "local-openai"
+# display_name = "本机兼容服务"
+# kind = "openai_compat"                   # 默认 "openai_compat"（向后兼容旧配置 "ollama" | "lm_studio"）
 # base_url = "http://127.0.0.1:11434/v1"
 # model = "qwen2.5:14b"
-# secret_id = ""                           # 对应加密 vault.enc 中的密钥 ID（本机回环可留空）
+# secret_id = ""                           # 对应加密 vault.enc 中的密钥 ID（本机无鉴权服务可留空）
 # enabled = true
 # timeout_sec = 60.0
 # temperature = 0.2
@@ -111,13 +111,13 @@ prompt_style = "anime_radio"               # "anime_radio"（动画/声优电台
 
 | 键名 | 类型 | 默认值 | 校验规则与说明 |
 | :--- | :--- | :--- | :--- |
-| `library_roots` | 字符串数组 | `[]` | 已添加的本地录播根目录列表 |
-| `last_opened_root` | 字符串 | `""` | 上次选中的录播目录筛选路径 |
-| `library_view_mode` | 字符串 | `"tree"` | 左侧录播目录栏布局模式，可选 `"tree"`（原始子目录层级）或 `"flat"`（扁平文件列表） |
+| `library_roots` | 字符串数组 | `[]` | 已添加的本地视频根目录列表 |
+| `last_opened_root` | 字符串 | `""` | 上次选中的视频目录筛选路径 |
+| `library_view_mode` | 字符串 | `"tree"` | 左侧视频目录栏布局模式，可选 `"tree"`（原始子目录层级）或 `"flat"`（扁平文件列表） |
 | `subtitle_display_mode` | 字符串 | `"bilingual_tgt_top"` | 画面叠加与字幕时间轴默认显示模式：`"original"`（原字幕）、`"translation_only"`（仅译文）、`"bilingual_src_top"`（上日下中 / 上原下译）、`"bilingual_tgt_top"`（上中下日 / 上译下原） |
 | `default_speed` | 浮点数 | `1.0` | 默认播放倍速，有限浮点数范围 `0.25..4.0`（拒绝布尔值及 `NaN`/`Inf`） |
 | `auto_follow_subtitle` | 布尔 | `true` | 播放时右侧时间轴是否自动滚动跟随当前字幕 |
-| `left_sidebar_visible` | 布尔 | `true` | 左侧录播目录栏初始展开状态 |
+| `left_sidebar_visible` | 布尔 | `true` | 左侧视频目录栏初始展开状态 |
 | `right_sidebar_visible` | 布尔 | `true` | 右侧字幕与搜索栏初始展开状态 |
 | `bottom_bar_visible` | 布尔 | `true` | 底部辅助面板初始展开状态 |
 
@@ -142,10 +142,10 @@ prompt_style = "anime_radio"               # "anime_radio"（动画/声优电台
 | :--- | :--- | :--- | :--- |
 | `provider_id` | 字符串 | 必填（唯一非空） | 内部唯一标识（不含空白与控制字符） |
 | `display_name` | 字符串 | 必填（非空） | 设置中心与下拉框展示名称 |
-| `kind` | 字符串 | `"openai_compat"` | 可选 `"openai_compat"`、`"ollama"`、`"lm_studio"` |
-| `base_url` | 字符串 | 必填 | OpenAI 兼容根地址（仅限 `http://` / `https://`，拒绝内嵌账号密码、查询参数与锚点） |
+| `kind` | 字符串 | `"openai_compat"` | 统一默认 `"openai_compat"`（向后兼容旧配置 `"ollama"`、`"lm_studio"`） |
+| `base_url` | 字符串 | 必填 | 标准 OpenAI 兼容根地址（云端或本机 `127.0.0.1` 均可；仅限 `http://` / `https://`，拒绝内嵌账号密码、查询参数与锚点） |
 | `model` | 字符串 | `""` | 默认调用的模型 ID（可在设置页点击「测试连接并拉取模型」自动填充） |
-| `secret_id` | 字符串 | `""` | `vault.enc` 密钥索引 ID（规范格式 `llm:<provider_id>`；本机免鉴权 Ollama/LM Studio 可留空） |
+| `secret_id` | 字符串 | `""` | `vault.enc` 密钥索引 ID（规范格式 `llm:<provider_id>`；本机免鉴权服务可留空） |
 | `enabled` | 布尔 | `true` | 严格布尔值；是否允许作为可用翻译提供商 |
 | `timeout_sec` | 浮点数 | `60.0` | 单次请求超时秒数，有限浮点数范围 `1.0..600.0` |
 | `temperature` | 浮点数 | `0.2` | 采样温度，有限浮点数范围 `0.0..2.0` |

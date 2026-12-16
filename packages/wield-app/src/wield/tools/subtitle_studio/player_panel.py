@@ -146,7 +146,7 @@ class _NativeVideoSurface(QWidget):
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.setSpacing(8)
 
-        self._overlay_title = QLabel("从左侧录播目录选择视频开始浏览", self)
+        self._overlay_title = QLabel("从左侧视频目录选择视频开始浏览", self)
         self._overlay_title.setObjectName("SubtitleViewportOverlayTitle")
         self._overlay_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._overlay_title.setWordWrap(True)
@@ -660,7 +660,7 @@ class SubtitlePlayerPanel(QWidget):
         info_layout.setContentsMargins(4, 0, 4, 0)
         info_layout.setSpacing(10)
 
-        self._media_title = QLabel("未选择录播", self._info_bar)
+        self._media_title = QLabel("未选择视频", self._info_bar)
         self._media_title.setObjectName("SubtitleMediaTitle")
         self._media_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         info_layout.addWidget(self._media_title, 1)
@@ -792,7 +792,7 @@ class SubtitlePlayerPanel(QWidget):
             self._snapshot = PlaybackSnapshot()
             self._video_frame_geometry = None
             self._video_surface.set_video_frame_geometry(None)
-            self._media_title.setText("未选择录播")
+            self._media_title.setText("未选择视频")
             self._media_meta.setText("待加载 · --:--")
             self._media_status_badge.setText("○ 未转写")
             self._media_status_badge.setProperty("transcriptStatus", "untranscribed")
@@ -800,7 +800,7 @@ class SubtitlePlayerPanel(QWidget):
             self._immersive_bar.update_playback(self._snapshot)
             self._video_surface.set_overlay_state(
                 visible=True,
-                title="从左侧录播目录选择视频开始浏览",
+                title="从左侧视频目录选择视频开始浏览",
                 meta="支持 .mp4 / .ts / .flv 毫秒级精准跳转与国标画面实时字幕",
             )
             self.set_active_caption(None)
@@ -924,7 +924,7 @@ class SubtitlePlayerPanel(QWidget):
         if self._current_entry is None:
             self._video_surface.set_overlay_state(
                 visible=True,
-                title="从左侧录播目录选择视频开始浏览",
+                title="从左侧视频目录选择视频开始浏览",
                 meta="支持 .mp4 / .ts / .flv 毫秒级精准跳转与国标画面实时字幕",
             )
             return

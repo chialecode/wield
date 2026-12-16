@@ -165,7 +165,7 @@ def is_loopback_host(host: str | None, *, resolver: AddrInfoResolver | None = No
 
 
 def validate_llm_base_url(url: str) -> str:
-    """Validate an OpenAI-compatible or local Ollama/LM Studio base URL (`http`/`https`, no creds/query/fragment)."""
+    """Validate an OpenAI-compatible (cloud or local loopback) base URL (`http`/`https`, no creds/query/fragment)."""
     cleaned = url.strip()
     if not cleaned:
         raise ValueError("LLM base URL must not be empty")

@@ -631,8 +631,13 @@ def test_left_sidebar_view_toggle_auto_expand_persistence_click_menus_and_delete
             assert not rc_rect.intersects(vm_rect)
             assert vm_rect.right() <= sidebar.width()
 
-            # Root nodes expanded by default (3 top-level: 录播一, 录播二, 未归属录播).
+            # Root nodes expanded by default (3 top-level: 录播一, 录播二, 未归属视频).
+            assert sidebar.root_combo.itemText(0) == "全部视频目录"
             assert sidebar.tree_model.rowCount() == 3
+            assert (
+                sidebar.tree_model.data(sidebar.tree_model.index(2, 0), int(MediaFileRoles.DISPLAY_NAME))
+                == "未归属视频"
+            )
             idx_r1 = sidebar.tree_model.index(0, 0)
             idx_r2 = sidebar.tree_model.index(1, 0)
             idx_unrooted = sidebar.tree_model.index(2, 0)
@@ -701,13 +706,13 @@ def test_left_sidebar_view_toggle_auto_expand_persistence_click_menus_and_delete
             assert "展开子目录" in folder_actions
             assert "在资源管理器中打开文件夹" in folder_actions
             assert "复制文件夹路径" in folder_actions
-            assert "将此文件夹内录播加入转写队列" in folder_actions
+            assert "将此文件夹内视频加入转写队列" in folder_actions
 
             folder_actions["展开子目录"].trigger()
             assert sidebar.tree_view.isExpanded(idx_day02_c) is True
             folder_actions["在资源管理器中打开文件夹"].trigger()
             folder_actions["复制文件夹路径"].trigger()
-            folder_actions["将此文件夹内录播加入转写队列"].trigger()
+            folder_actions["将此文件夹内视频加入转写队列"].trigger()
             expected_month_path = os.path.normpath(str(r1_dir / "2026-12"))
             assert opened_folder_paths == [expected_month_path]
             assert copied_raw_paths == [expected_month_path]
@@ -719,7 +724,7 @@ def test_left_sidebar_view_toggle_auto_expand_persistence_click_menus_and_delete
             unrooted_actions = {act.text(): act for act in unrooted_menu.actions() if not act.isSeparator()}
             assert unrooted_actions["在资源管理器中打开文件夹"].isEnabled() is False
             assert unrooted_actions["复制文件夹路径"].isEnabled() is False
-            assert unrooted_actions["将此文件夹内录播加入转写队列"].isEnabled() is True
+            assert unrooted_actions["将此文件夹内视频加入转写队列"].isEnabled() is True
             unrooted_menu.deleteLater()
 
             # 6. File context menu: single-select, multi-select, and active-ASR disabled guard!
@@ -845,7 +850,7 @@ def test_left_sidebar_view_toggle_auto_expand_persistence_click_menus_and_delete
             assert sidebar.tree_view.isExpanded(refreshed_month) is False
             stale_actions["展开子目录"].trigger()
             assert sidebar.tree_view.isExpanded(refreshed_month) is True
-            stale_actions["将此文件夹内录播加入转写队列"].trigger()
+            stale_actions["将此文件夹内视频加入转写队列"].trigger()
             assert len(enqueue_after_reset) == 1 and len(enqueue_after_reset[0]) >= 2
 
             # Now prune that folder completely via search filter -> stale actions become safe no-ops!
@@ -853,7 +858,7 @@ def test_left_sidebar_view_toggle_auto_expand_persistence_click_menus_and_delete
             enqueue_after_reset.clear()
             stale_actions["折叠此文件夹"].trigger()
             stale_actions["展开子目录"].trigger()
-            stale_actions["将此文件夹内录播加入转写队列"].trigger()
+            stale_actions["将此文件夹内视频加入转写队列"].trigger()
             assert enqueue_after_reset == []
             stale_menu.deleteLater()
 

@@ -401,7 +401,7 @@ class SubtitleCacheManagerDialog(QDialog):
             self._clear_temp_btn.setEnabled(False)
 
         self._stats_label.setText(
-            f"已索引录播 {summary.total_media_count:,} 条 · 已缓存字幕 {summary.cached_transcript_count:,} 条"
+            f"已索引视频 {summary.total_media_count:,} 条 · 已缓存字幕 {summary.cached_transcript_count:,} 条"
             f"（共 {summary.total_segment_count:,} 段）· 源文件已缺失 {summary.missing_source_count:,} 条"
             f"（含字幕缓存 {summary.missing_source_transcript_count:,} 条，"
             f"约 {format_file_size(summary.missing_source_text_bytes)}）"
@@ -563,7 +563,7 @@ class SubtitleCacheManagerDialog(QDialog):
     def _on_delete_selected(self) -> None:
         selected = [row for row in self._selected_rows_meta() if not row[4]]
         if not selected:
-            self._feedback_label.setText("正在转写中的录播不可清除缓存，请先取消识别任务。")
+            self._feedback_label.setText("正在转写中的视频不可清除缓存，请先取消识别任务。")
             return
         missing_keys = [k for k, exists, _, _, _ in selected if not exists]
         existing_keys = [k for k, exists, _, _, _ in selected if exists]
@@ -579,7 +579,7 @@ class SubtitleCacheManagerDialog(QDialog):
             for key in existing_keys:
                 cleared_segs += self._controller.clear_media_transcript(key)
             self._feedback_label.setText(
-                f"已移除 {removed_rows} 条缺失源记录，并清空 {len(existing_keys)} 个录播的 {cleared_segs} 条字幕缓存。"
+                f"已移除 {removed_rows} 条缺失源记录，并清空 {len(existing_keys)} 个视频的 {cleared_segs} 条字幕缓存。"
             )
         except sqlite3.Error as exc:
             self._feedback_label.setText(f"清理字幕缓存失败（数据库忙）：{exc}")

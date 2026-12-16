@@ -939,7 +939,7 @@ class SubtitleStudioModule(QObject):
         """Reveal and select the local media file in the OS file manager (or open parent folder if missing)."""
         target = self._controller.media_store.get_media_path(media_key)
         if target is None:
-            self._right_sidebar.set_notice("未找到该录播的本地文件路径。")
+            self._right_sidebar.set_notice("未找到该视频的本地文件路径。")
             return False
         if self._reveal_file_handler is not None:
             return bool(self._reveal_file_handler(target))
@@ -953,7 +953,7 @@ class SubtitleStudioModule(QObject):
         """Open the containing directory and select `media_key` when present; fall back to parent dir if missing."""
         target = self._controller.media_store.get_media_path(media_key)
         if target is None:
-            self._right_sidebar.set_notice("未找到该录播的本地文件夹。")
+            self._right_sidebar.set_notice("未找到该视频的本地文件夹。")
             return False
         if target.is_file():
             return self.reveal_media_in_explorer(media_key)
@@ -1089,7 +1089,7 @@ class SubtitleStudioModule(QObject):
 
     def _handle_export_action(self, fmt: str, include_timestamps: bool) -> None:
         if self._controller.current_media is None:
-            self._right_sidebar.set_notice("请先选择一条已识别字幕的录播再导出。")
+            self._right_sidebar.set_notice("请先选择一条已识别字幕的视频再导出。")
             return
         variant = cast(SubtitleExportVariant, fmt)
         quiet = (
@@ -1236,13 +1236,13 @@ class SubtitleStudioModule(QObject):
 
     def _on_start_translation(self) -> None:
         if self._controller.current_media is None:
-            self._right_sidebar.set_notice("请先选择一条已识别字幕的录播再启动 AI 润色/翻译。")
+            self._right_sidebar.set_notice("请先选择一条已识别字幕的视频再启动 AI 润色/翻译。")
             return
         has_provider = any(p.enabled for p in self._controller.config.llm.providers)
         has_injected_client = self._controller.llm_client is not None and self._uses_injected_llm_client
         if not has_provider and not has_injected_client:
             self._right_sidebar.set_notice(
-                "尚未配置可用的大模型（LLM）服务，请先在设置中心添加云端 API 或本机 Ollama。",
+                "尚未配置可用的大模型（LLM）服务，请先在设置中心添加 OpenAI 兼容服务。",
                 show_llm_settings_button=True,
             )
             return
@@ -1394,7 +1394,7 @@ class SubtitleStudioModule(QObject):
         uncompleted = max(0, total_count - completed_count)
         if uncompleted > 0:
             box.setText(
-                f"本次选择了 {total_count} 个录播，其中 {completed_count} 个已有字幕。\n"
+                f"本次选择了 {total_count} 个视频，其中 {completed_count} 个已有字幕。\n"
                 "重新识别会覆盖原有字幕，请选择处理方式："
             )
             skip_btn = box.addButton(f"仅识别未完成项（跳过 {completed_count} 个）", QMessageBox.ButtonRole.AcceptRole)
@@ -1410,7 +1410,7 @@ class SubtitleStudioModule(QObject):
                 return "overwrite"
             return "cancel"
 
-        box.setText(f"选中的 {completed_count} 个录播均已有字幕。\n重新识别将覆盖原有字幕内容，是否全部加入队列？")
+        box.setText(f"选中的 {completed_count} 个视频均已有字幕。\n重新识别将覆盖原有字幕内容，是否全部加入队列？")
         overwrite_btn = box.addButton("全部覆盖重新识别", QMessageBox.ButtonRole.AcceptRole)
         cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(cancel_btn)
@@ -1477,11 +1477,11 @@ class SubtitleStudioModule(QObject):
         if total_segments > 0:
             lines.append(f"注意：关联的 {total_segments:,} 条本地字幕缓存与检索索引将同步移除。")
         if queued_count > 0:
-            lines.append(f"注意：其中 {queued_count} 个录播正在识别队列中等待，删除前将自动移出队列。")
+            lines.append(f"注意：其中 {queued_count} 个视频正在识别队列中等待，删除前将自动移出队列。")
         if includes_current:
-            lines.append("注意：当前正在播放器中打开该录播，删除前将自动停止播放以释放文件占用。")
+            lines.append("注意：当前正在播放器中打开该视频，删除前将自动停止播放以释放文件占用。")
         if skipped_active_count > 0:
-            lines.append(f"提示：另有 {skipped_active_count} 个正在识别中的录播已自动跳过。")
+            lines.append(f"提示：另有 {skipped_active_count} 个正在识别中的视频已自动跳过。")
         lines.append("文件将移入系统回收站（若所在磁盘或网络路径不支持回收站，操作将自动中止，不会永久粉碎）。")
 
         box.setText("\n".join(lines))
@@ -1513,13 +1513,13 @@ class SubtitleStudioModule(QObject):
                     display_name=entries_map[k].display_name if k in entries_map else k,
                     deleted=False,
                     skipped_active_asr=True,
-                    error="该录播正在进行离线字幕识别，无法删除源文件，请先取消识别任务",
+                    error="该视频正在进行离线字幕识别，无法删除源文件，请先取消识别任务",
                     error_code="active_asr",
                 )
                 for k in keys
             )
             self._right_sidebar.set_notice(
-                "所选录播正在进行离线字幕识别，无法删除源文件，请先取消识别任务。",
+                "所选视频正在进行离线字幕识别，无法删除源文件，请先取消识别任务。",
                 show_logs_button=False,
             )
             return SourceFileDeleteSummary(
@@ -1552,7 +1552,7 @@ class SubtitleStudioModule(QObject):
                 display_name=entries_map[k].display_name if k in entries_map else k,
                 deleted=False,
                 skipped_active_asr=True,
-                error="该录播正在进行离线字幕识别，无法删除源文件，请先取消识别任务",
+                error="该视频正在进行离线字幕识别，无法删除源文件，请先取消识别任务",
                 error_code="active_asr",
             )
             for k in active_asr_keys
@@ -1616,12 +1616,12 @@ class SubtitleStudioModule(QObject):
                 if summary.missing_removed_count > 0:
                     parts.append(f"已清理 {summary.missing_removed_count} 条源文件已缺失的记录")
                 if summary.skipped_active_asr_count > 0:
-                    parts.append(f"已跳过 {summary.skipped_active_asr_count} 个正在识别中的录播")
+                    parts.append(f"已跳过 {summary.skipped_active_asr_count} 个正在识别中的视频")
                 msg = "，".join(parts) + "。"
             self._right_sidebar.set_notice(msg, show_logs_button=False)
         elif summary.skipped_active_asr_count > 0:
             self._right_sidebar.set_notice(
-                "所选录播正在进行离线字幕识别，已跳过删除，请先取消识别任务。",
+                "所选视频正在进行离线字幕识别，已跳过删除，请先取消识别任务。",
                 show_logs_button=False,
             )
 
@@ -1633,7 +1633,7 @@ class SubtitleStudioModule(QObject):
             self._controller.start_transcription(None)
             return False
         if self._controller.is_media_actively_transcribing(target_key):
-            self._right_sidebar.set_notice("该录播正在识别中，可在「任务队列」查看进度。")
+            self._right_sidebar.set_notice("该视频正在识别中，可在「任务队列」查看进度。")
             return False
         entry = self._controller.media_store.get_media_file(target_key)
         if self._controller.is_media_queued(target_key):
@@ -1692,16 +1692,16 @@ class SubtitleStudioModule(QObject):
         if added > 0:
             if self._controller.is_asr_queue_paused:
                 self._right_sidebar.set_notice(
-                    f"队列已暂停，已将 {added} 个录播加入等待队列（点击「继续」后恢复识别）。"
+                    f"队列已暂停，已将 {added} 个视频加入等待队列（点击「继续」后恢复识别）。"
                 )
             else:
-                self._right_sidebar.set_notice(f"已将 {added} 个录播加入任务队列。")
+                self._right_sidebar.set_notice(f"已将 {added} 个视频加入任务队列。")
         elif skip_completed:
-            self._right_sidebar.set_notice("所选录播均已完成识别，未重复入队。")
+            self._right_sidebar.set_notice("所选视频均已完成识别，未重复入队。")
 
     def _on_clear_transcript_requested(self, media_key: str) -> None:
         if self._controller.is_media_actively_transcribing(media_key):
-            self._right_sidebar.set_notice("该录播正在转写中，请先取消识别后再清除字幕缓存。")
+            self._right_sidebar.set_notice("该视频正在转写中，请先取消识别后再清除字幕缓存。")
             return
         entry = self._controller.media_store.get_media_file(media_key)
         if entry is None:
@@ -1716,7 +1716,7 @@ class SubtitleStudioModule(QObject):
 
     def _on_remove_media_entry_requested(self, media_key: str) -> None:
         if self._controller.is_media_actively_transcribing(media_key):
-            self._right_sidebar.set_notice("该录播正在转写中，请先取消识别后再移除记录。")
+            self._right_sidebar.set_notice("该视频正在转写中，请先取消识别后再移除记录。")
             return
         entry = self._controller.media_store.get_media_file(media_key)
         if entry is None:

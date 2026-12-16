@@ -572,7 +572,7 @@ def _build_synthetic_workspace(base_tmp: Path) -> tuple[Any, Path, str, str]:
     # Populate synthetic transcripts in workspace.db.
     media_store = MediaStore(paths.workspace / "workspace.db")
     try:
-        scan = media_store.sync_scanned_records(media_root, records, label="2026-12 录播归档")
+        scan = media_store.sync_scanned_records(media_root, records, label="2026-12 视频归档")
         first_path = media_root / synthetic_files[0][0]
         second_path = media_root / synthetic_files[1][0]
         third_path = media_root / synthetic_files[2][0]

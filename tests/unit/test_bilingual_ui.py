@@ -34,7 +34,6 @@ from wield.sdk.vault_types import BANGUMI_TOKEN_SECRET_ID, mask_secret_hint
 from wield.tools.glossary_hub.controller import GlossaryHubController
 from wield.tools.settings_center import (
     LLM_PROMPT_STYLE_OPTIONS,
-    LLM_PROVIDER_KIND_OPTIONS,
     LLM_PROVIDER_PRESETS,
     LLM_TRANSLATION_MODE_OPTIONS,
     SETTINGS_CATEGORIES,
@@ -188,7 +187,6 @@ def test_settings_llm_presets_validation_and_config_roundtrip(tmp_path: Path) ->
     assert cat_ids[-1] == "about"
     assert len(cat_ids) == 8
 
-    assert [k for k, _ in LLM_PROVIDER_KIND_OPTIONS] == ["openai_compat", "ollama", "lm_studio"]
     assert [m for m, _ in LLM_TRANSLATION_MODE_OPTIONS] == [
         "polish_and_translate",
         "polish_only",
@@ -197,28 +195,43 @@ def test_settings_llm_presets_validation_and_config_roundtrip(tmp_path: Path) ->
     assert [s for s, _ in LLM_PROMPT_STYLE_OPTIONS] == ["anime_radio", "general"]
     assert [p.preset_id for p in LLM_PROVIDER_PRESETS] == [
         "openai-compat",
-        "ollama-local",
-        "lm-studio-local",
+        "local-openai",
     ]
+    for preset in LLM_PROVIDER_PRESETS:
+        assert preset.kind == "openai_compat"
+        assert "ollama" not in preset.label.lower()
+        assert "lm studio" not in preset.label.lower()
     presets_by_id = {p.preset_id: p for p in LLM_PROVIDER_PRESETS}
 
-    ollama = create_provider_from_preset(presets_by_id["ollama-local"])
-    assert ollama.kind == "ollama"
-    assert ollama.base_url == "http://127.0.0.1:11434/v1"
-    assert ollama.secret_id == ""
-
-    lm_studio = create_provider_from_preset(presets_by_id["lm-studio-local"])
-    assert lm_studio.kind == "lm_studio"
-    assert lm_studio.base_url == "http://127.0.0.1:1234/v1"
-    assert lm_studio.secret_id == ""
+    local_svc = create_provider_from_preset(presets_by_id["local-openai"])
+    assert local_svc.kind == "openai_compat"
+    assert local_svc.base_url == "http://127.0.0.1:11434/v1"
+    assert local_svc.secret_id == ""
 
     cloud = create_provider_from_preset(presets_by_id["openai-compat"])
     assert cloud.kind == "openai_compat"
     assert cloud.secret_id == ""
     assert make_llm_secret_id(cloud.provider_id) == f"llm:{cloud.provider_id}"
 
+    # Legacy `kind="ollama"` / `kind="lm_studio"` config entries remain 100% backward-compatible.
+    legacy_ollama = LlmProviderEntry(
+        provider_id="legacy-ollama",
+        display_name="Legacy Local",
+        kind="ollama",
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen2.5:14b",
+    )
+    legacy_lms = LlmProviderEntry(
+        provider_id="legacy-lms",
+        display_name="Legacy LMS",
+        kind="lm_studio",
+        base_url="http://127.0.0.1:1234/v1",
+    )
+    assert legacy_ollama.kind == "ollama"
+    assert legacy_lms.kind == "lm_studio"
+
     # Unique provider_id de-duplication
-    assert generate_unique_provider_id("ollama-local", {"ollama-local", "ollama-local-2"}) == "ollama-local-3"
+    assert generate_unique_provider_id("local-openai", {"local-openai", "local-openai-2"}) == "local-openai-3"
 
     # Base URL validation
     norm, err = validate_llm_base_url_input("https://api.example.test/v1/")
@@ -233,27 +246,33 @@ def test_settings_llm_presets_validation_and_config_roundtrip(tmp_path: Path) ->
     _, query_err = validate_llm_base_url_input("https://api.example.test/v1?x=1")
     assert query_err is not None and "查询参数" in query_err
 
-    # Config persistence round-trip via apply_settings_update
+    # Config persistence round-trip via apply_settings_update (including legacy kinds)
     paths = _make_paths(tmp_path)
     cfg_path = config_path_for(paths)
     mgr = ConfigManager(cfg_path)
     llm_cfg = LlmConfig(
-        default_translation_provider_id=ollama.provider_id,
+        default_translation_provider_id=local_svc.provider_id,
         translation_mode="polish_only",
         prompt_style="general",
         batch_size=15,
         context_window=4,
         enable_reflection=True,
-        providers=[ollama, cloud],
+        providers=[local_svc, cloud, legacy_ollama, legacy_lms],
     )
     saved = apply_settings_update(mgr, llm_config=llm_cfg)
-    assert saved.llm.default_translation_provider_id == ollama.provider_id
+    assert saved.llm.default_translation_provider_id == local_svc.provider_id
     assert saved.llm.translation_mode == "polish_only"
     assert saved.llm.prompt_style == "general"
     assert saved.llm.batch_size == 15
     assert saved.llm.context_window == 4
     assert saved.llm.enable_reflection is True
-    assert [p.provider_id for p in saved.llm.providers] == [ollama.provider_id, cloud.provider_id]
+    assert [p.provider_id for p in saved.llm.providers] == [
+        local_svc.provider_id,
+        cloud.provider_id,
+        legacy_ollama.provider_id,
+        legacy_lms.provider_id,
+    ]
+    assert [p.kind for p in saved.llm.providers] == ["openai_compat", "openai_compat", "ollama", "lm_studio"]
 
 
 def test_glossary_hub_controller_wires_bangumi_access_token_getter(tmp_path: Path) -> None:
@@ -361,19 +380,34 @@ def _gui_case_llm_settings_page_crud_vault_test_and_audit(tmp_path: Path) -> Non
     page = settings.llm_page
     assert page is not None
 
-    # 1. Add all 3 presets: OpenAI compat, Ollama, LM Studio
-    page.preset_buttons["openai-compat"].click()
-    page.preset_buttons["ollama-local"].click()
-    page.preset_buttons["lm-studio-local"].click()
+    # 1. Unified OpenAI-compatible UI: zero redundant `kind` dropdown & zero Ollama/LM Studio branding!
+    assert not hasattr(page, "kind_combo")
+    for btn in page.preset_buttons.values():
+        assert "ollama" not in btn.text().lower()
+        assert "lm studio" not in btn.text().lower()
+    assert "ollama" not in page._privacy_note_label.text().lower()
+    assert "lm studio" not in page._privacy_note_label.text().lower()
+
+    page.add_provider_button.click()
+    page.add_local_provider_button.click()
     qapp.processEvents()
 
     built_cfg, built_err = page.validate_and_build_config()
     assert built_err is None and built_cfg is not None
     providers = built_cfg.providers
-    assert len(providers) == 3
-    assert [p.kind for p in providers] == ["openai_compat", "ollama", "lm_studio"]
+    assert len(providers) == 2
+    assert [p.kind for p in providers] == ["openai_compat", "openai_compat"]
+    assert providers[0].base_url == "https://api.openai.com/v1"
     assert providers[1].base_url == "http://127.0.0.1:11434/v1"
-    assert providers[2].base_url == "http://127.0.0.1:1234/v1"
+
+    # Provider list derives `本机回环` badge and key hint strictly from URL!
+    cloud_item = page.provider_list.item(0)
+    local_item = page.provider_list.item(1)
+    assert cloud_item is not None and local_item is not None
+    assert "本机回环" not in cloud_item.text()
+    assert "未配置密钥" in cloud_item.text()
+    assert "本机回环" in local_item.text()
+    assert "免鉴权可留空" in local_item.text()
 
     # Select OpenAI compat provider (index 0) and verify password echo mode + blank on load
     page.provider_list.setCurrentRow(0)
@@ -382,6 +416,8 @@ def _gui_case_llm_settings_page_crud_vault_test_and_audit(tmp_path: Path) -> Non
     assert page.api_key_input.text() == ""
     assert page.bangumi_token_input.echoMode() == QLineEdit.EchoMode.Password
     assert page.bangumi_token_input.text() == ""
+    assert "ollama" not in page.api_key_input.placeholderText().lower()
+    assert "lm studio" not in page.api_key_input.placeholderText().lower()
 
     # 2. Test connection with UNSAVED draft API key -> passes api_key_override & populates model combo!
     draft_key = _synthetic_api_key("cloud")
@@ -451,7 +487,7 @@ def _gui_case_llm_settings_page_crud_vault_test_and_audit(tmp_path: Path) -> Non
     qapp.processEvents()
 
     loaded = load_config(cfg_path)
-    assert len(loaded.llm.providers) == 3
+    assert len(loaded.llm.providers) == 2
     assert loaded.llm.default_translation_provider_id == providers[0].provider_id
     assert loaded.llm.translation_mode == "polish_only"
     assert loaded.llm.prompt_style == "general"
@@ -462,19 +498,60 @@ def _gui_case_llm_settings_page_crud_vault_test_and_audit(tmp_path: Path) -> Non
     assert draft_key not in raw_toml
     assert bgm_token not in raw_toml
 
-    # 5. Clear secrets from vault + delete a provider
+    # 5. Clear secrets from vault + delete a provider + live URL loopback badge switch
     page.clear_api_key_button.click()
     page.clear_bangumi_token_button.click()
     qapp.processEvents()
     assert vault.get_secret(expected_secret_id) is None
     assert vault.get_secret(BANGUMI_TOKEN_SECRET_ID) is None
 
-    page.provider_list.setCurrentRow(2)  # LM Studio
+    # Switching base_url from external to loopback dynamically updates badge & key hint!
+    page.base_url_input.setText("http://127.0.0.1:1234/v1")
+    qapp.processEvents()
+    updated_item0 = page.provider_list.item(0)
+    assert updated_item0 is not None
+    assert "本机回环" in updated_item0.text()
+    assert "免鉴权可留空" in page.api_key_status_label.text()
+
+    page.provider_list.setCurrentRow(1)  # local-openai
     page.delete_provider_button.click()
     qapp.processEvents()
     after_del_cfg, after_del_err = page.validate_and_build_config()
     assert after_del_err is None and after_del_cfg is not None
-    assert len(after_del_cfg.providers) == 2
+    assert len(after_del_cfg.providers) == 1
+
+    # 5b. Backward compatibility: legacy `kind="ollama"` / `kind="lm_studio"` configs load & round-trip cleanly!
+    legacy_cfg = WieldConfig(
+        llm=LlmConfig(
+            providers=[
+                LlmProviderEntry(
+                    provider_id="legacy-local",
+                    display_name="本机推理服务",
+                    kind="ollama",
+                    base_url="http://127.0.0.1:11434/v1",
+                    model="qwen2.5:14b",
+                ),
+                LlmProviderEntry(
+                    provider_id="legacy-studio",
+                    display_name="本机推理服务 2",
+                    kind="lm_studio",
+                    base_url="http://127.0.0.1:1234/v1",
+                    model="",
+                ),
+            ]
+        )
+    )
+    page.load_from_config(legacy_cfg)
+    qapp.processEvents()
+    legacy_item0 = page.provider_list.item(0)
+    legacy_item1 = page.provider_list.item(1)
+    assert legacy_item0 is not None and legacy_item1 is not None
+    assert "本机回环" in legacy_item0.text()
+    assert "ollama" not in legacy_item0.text().lower()
+    assert "lm studio" not in legacy_item1.text().lower()
+    rt_cfg, rt_err = page.validate_and_build_config()
+    assert rt_err is None and rt_cfg is not None
+    assert [p.kind for p in rt_cfg.providers] == ["ollama", "lm_studio"]
 
     # 6. Accessibility & >=32x32 hit-target audit across LlmSettingsPage
     for btn in page.findChildren(QAbstractButton):
@@ -661,6 +738,7 @@ def _gui_case_subtitle_studio_bilingual_widgets_and_compact_layout(tmp_path: Pat
     sidebar.set_segments([seg_bilingual, seg_no_trans])
     sidebar.show()
     qapp.processEvents()
+    assert sidebar._tabs.tabText(1) == "跨视频搜索"
 
     mode_events: list[str] = []
     sidebar.display_mode_changed.connect(mode_events.append)
@@ -1562,11 +1640,11 @@ def _gui_case_review_regressions_vault_orphan_test_race_and_media_retry_scope(tm
         # After Save Settings, deleted provider's secret MUST be purged from vault.enc!
         assert vault.get_secret("llm:openai-compat") is None
 
-        # 3. P1 #2: Add Provider A (cloud) + Provider B (Ollama); switch during slow test on A -> zero cross-pollution!
-        page.preset_buttons["openai-compat"].click()
+        # 3. P1 #2: Add Provider A (cloud) + Provider B (local); switch during slow test on A -> zero pollution!
+        page.add_provider_button.click()
         page.base_url_input.setText("https://api.example.test/v1")
         page.model_combo.setEditText("cloud-initial")
-        page.preset_buttons["ollama-local"].click()
+        page.add_local_provider_button.click()
         page.model_combo.setEditText("qwen2.5:14b")
         qapp.processEvents()
 
@@ -1597,7 +1675,7 @@ def _gui_case_review_regressions_vault_orphan_test_race_and_media_retry_scope(tm
         assert page.model_combo.currentText() == "qwen2.5:14b"
         assert page.test_result_label.text() == ""
         draft_b = page._current_draft()
-        assert draft_b is not None and draft_b.provider_id == "ollama-local"
+        assert draft_b is not None and draft_b.provider_id == "local-openai"
         assert draft_b.model == "qwen2.5:14b"
     finally:
         gate_release.set()

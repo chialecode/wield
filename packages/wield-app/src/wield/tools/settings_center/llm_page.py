@@ -2,7 +2,7 @@
 
 Provides 100% pure `PySide6-Essentials` Qt Widgets (zero WebView, zero `#RRGGBB` hex literals,
 zero `ctypes`/`winreg`, zero cross-tool imports) for:
-- Cloud OpenAI-compatible & local loopback Ollama / LM Studio provider profile CRUD & presets
+- Unified OpenAI-compatible (cloud & local loopback) provider profile CRUD
 - Blank-on-load password API Key management persisted strictly in `SecretVault` (`vault.enc`)
 - Optional Bangumi Personal Access Token management under `BANGUMI_TOKEN_SECRET_ID`
 - Non-blocking L1 `POST /internal/llm/test` connection testing & model discovery
@@ -75,7 +75,6 @@ from wield.sdk.vault_types import (
 )
 from wield.tools.settings_center import (
     LLM_PROMPT_STYLE_OPTIONS,
-    LLM_PROVIDER_KIND_OPTIONS,
     LLM_PROVIDER_PRESETS,
     LLM_TRANSLATION_MODE_OPTIONS,
     LlmProviderPreset,
@@ -91,9 +90,9 @@ LlmTestHandler = Callable[[LlmTestRequest], LlmTestResponse]
 VaultResetConfirmer = Callable[[str, str], bool]
 
 _OFFLINE_LLM_BLOCKED_ZH = (
-    "纯离线隐私锁已开启，已阻断云端 LLM 连接测试（0 字节外发）；本机回环 Ollama / LM Studio 仍可离线使用。"
+    "纯离线隐私锁已开启，已 0 字节拦截外部地址连接测试；本机回环（127.0.0.1）服务仍可离线直连使用。"
 )
-_KEY_UNCONFIGURED_PLACEHOLDER_ZH = "本机 Ollama / LM Studio 可留空；云端服务请填写 API Key（仅加密写入 vault.enc）"
+_KEY_UNCONFIGURED_PLACEHOLDER_ZH = "本机无鉴权服务可留空；需要鉴权的服务请填写 API Key（仅加密写入 vault.enc）"
 _BANGUMI_UNCONFIGURED_PLACEHOLDER_ZH = "可选：输入 Bangumi Personal Access Token 以提升 API 配额（留空也可正常提取）"
 
 
@@ -154,12 +153,16 @@ def _format_vault_error_zh(exc: BaseException) -> str:
     return f"本地密钥库读取异常：{redact_secrets_in_text(str(exc))}"
 
 
-def _kind_display_badge(kind: LlmProviderKind) -> str:
-    if kind == "ollama":
-        return "Ollama"
-    if kind == "lm_studio":
-        return "LM Studio"
-    return "OpenAI 兼容"
+def _is_draft_loopback(base_url: str) -> bool:
+    """Return True iff `base_url` parses to a strict loopback host (derived purely from URL)."""
+    cleaned = base_url.strip()
+    if not cleaned:
+        return False
+    try:
+        host = urlsplit(cleaned).hostname or ""
+    except ValueError:
+        return False
+    return is_loopback_host(host)
 
 
 def _make_llm_btn(
@@ -487,16 +490,20 @@ class LlmSettingsPage(QWidget):
         return dict(self._preset_buttons)
 
     @property
+    def add_provider_button(self) -> QPushButton:
+        return self._preset_buttons["openai-compat"]
+
+    @property
+    def add_local_provider_button(self) -> QPushButton:
+        return self._preset_buttons["local-openai"]
+
+    @property
     def delete_provider_button(self) -> QPushButton:
         return self._delete_provider_btn
 
     @property
     def name_input(self) -> QLineEdit:
         return self._name_input
-
-    @property
-    def kind_combo(self) -> QComboBox:
-        return self._kind_combo
 
     @property
     def base_url_input(self) -> QLineEdit:
@@ -663,10 +670,10 @@ class LlmSettingsPage(QWidget):
         callout_layout.addWidget(callout_title)
 
         self._privacy_note_label = QLabel(
+            "统一支持标准 OpenAI 兼容接口（云端或本机 127.0.0.1 服务均可，本机无鉴权服务 API Key 留空即可）。"
             "所有 API Key 与访问令牌均经 AES-256-GCM 加密写入本通道 secrets/vault.enc"
-            "（32 字节主密钥由系统凭据库托管），"
-            "config.toml 绝不保存明文密钥。开启全局「纯离线隐私锁」时，云端 LLM 将被物理阻断（0 字节外发），"
-            "本机回环 Ollama / LM Studio（127.0.0.1）仍可离线使用。",
+            "（32 字节主密钥由系统凭据库托管），config.toml 绝不保存明文密钥；"
+            "开启「纯离线隐私锁」时自动 0 字节拦截外部地址，本机回环地址自动直连放行。",
             callout,
         )
         self._privacy_note_label.setObjectName("SettingsFieldHint")
@@ -674,14 +681,14 @@ class LlmSettingsPage(QWidget):
         callout_layout.addWidget(self._privacy_note_label)
         root.addWidget(callout)
 
-        # 3. Provider Profiles List + One-Click Presets
+        # 3. Provider Profiles List + Unified Add Actions
         prov_section = QVBoxLayout()
         prov_section.setContentsMargins(0, 0, 0, 0)
         prov_section.setSpacing(8)
         prov_section.addWidget(self._field_label("LLM 服务配置列表", self))
         prov_section.addWidget(
             self._field_hint(
-                "点击一键预设快速添加云端 OpenAI 兼容服务或本机 Ollama / LM Studio，随后在下方编辑并测试连接。",
+                "添加标准 OpenAI 兼容服务（支持云端或本机回环地址），随后在下方编辑接口地址并测试连接。",
                 self,
             )
         )
@@ -689,12 +696,18 @@ class LlmSettingsPage(QWidget):
         preset_row = QHBoxLayout()
         preset_row.setContentsMargins(0, 0, 0, 0)
         preset_row.setSpacing(8)
-        for preset in LLM_PROVIDER_PRESETS:
+        for idx, preset in enumerate(LLM_PROVIDER_PRESETS):
+            btn_style = "SettingsTonalBtn" if idx == 0 else "SettingsGhostBtn"
+            tooltip = (
+                "添加一个标准 OpenAI 兼容服务配置（支持云端或本机回环地址）"
+                if preset.requires_api_key
+                else "快速添加一个本机回环（127.0.0.1）OpenAI 兼容服务配置（无鉴权时 API Key 可留空）"
+            )
             btn = _make_llm_btn(
                 f"+ {preset.label}",
-                object_name="SettingsTonalBtn",
-                accessible_name=f"新增预设：{preset.label}",
-                tooltip=f"一键添加「{preset.label}」预设配置（默认地址：{preset.base_url}）",
+                object_name=btn_style,
+                accessible_name=preset.label,
+                tooltip=tooltip,
                 parent=self,
             )
             btn.clicked.connect(self._make_preset_handler(preset))
@@ -736,11 +749,7 @@ class LlmSettingsPage(QWidget):
         self._editor_heading.setObjectName("SettingsGroupHeading")
         ed_layout.addWidget(self._editor_heading)
 
-        # Row: Display Name + Kind + Enabled
-        row_name = QHBoxLayout()
-        row_name.setContentsMargins(0, 0, 0, 0)
-        row_name.setSpacing(8)
-
+        # Display Name
         name_col = QVBoxLayout()
         name_col.setContentsMargins(0, 0, 0, 0)
         name_col.setSpacing(4)
@@ -748,29 +757,12 @@ class LlmSettingsPage(QWidget):
         self._name_input = QLineEdit(self._editor_box)
         self._name_input.setObjectName("SettingsInput")
         self._name_input.setMinimumHeight(34)
-        self._name_input.setPlaceholderText("例如：本机 Ollama 或 OpenAI 兼容云端")
+        self._name_input.setPlaceholderText("例如：主力云端服务 或 本机推理服务")
         self._name_input.setAccessibleName("LLM 服务显示名称")
         self._name_input.setToolTip("在界面和默认翻译下拉框中展示的名称")
         self._name_input.textEdited.connect(self._on_editor_field_changed)
         name_col.addWidget(self._name_input)
-        row_name.addLayout(name_col, 2)
-
-        kind_col = QVBoxLayout()
-        kind_col.setContentsMargins(0, 0, 0, 0)
-        kind_col.setSpacing(4)
-        kind_col.addWidget(self._field_label("服务类型", self._editor_box))
-        self._kind_combo = _LlmComboBox(theme=self._theme, parent=self._editor_box)
-        self._kind_combo.setObjectName("SettingsCombo")
-        self._kind_combo.setMinimumSize(148, 34)
-        self._kind_combo.setAccessibleName("LLM 服务类型")
-        self._kind_combo.setToolTip("选择 OpenAI 兼容云端、本机 Ollama 或本机 LM Studio")
-        for kind_key, kind_label in LLM_PROVIDER_KIND_OPTIONS:
-            self._kind_combo.addItem(kind_label, kind_key)
-        self._kind_combo.currentIndexChanged.connect(self._on_editor_field_changed)
-        kind_col.addWidget(self._kind_combo)
-        row_name.addLayout(kind_col, 1)
-
-        ed_layout.addLayout(row_name)
+        ed_layout.addLayout(name_col)
 
         # Base URL with live validation
         url_col = QVBoxLayout()
@@ -780,10 +772,10 @@ class LlmSettingsPage(QWidget):
         self._base_url_input = QLineEdit(self._editor_box)
         self._base_url_input.setObjectName("SettingsInput")
         self._base_url_input.setMinimumHeight(34)
-        self._base_url_input.setPlaceholderText("https://api.openai.com/v1 或 http://127.0.0.1:11434/v1")
+        self._base_url_input.setPlaceholderText("例如 https://api.openai.com/v1 或本机 http://127.0.0.1:11434/v1")
         self._base_url_input.setAccessibleName("LLM API 根地址")
         self._base_url_input.setToolTip(
-            "OpenAI 兼容 API 根地址（仅支持 http:// 或 https://，禁止包含账号密码与查询参数）"
+            "标准 OpenAI 兼容 API 根地址（支持云端或本机 127.0.0.1，仅限 http:// 或 https://，禁止内嵌账号密码与查询参数）"
         )
         self._base_url_input.textChanged.connect(self._on_base_url_changed)
         url_col.addWidget(self._base_url_input)
@@ -812,7 +804,7 @@ class LlmSettingsPage(QWidget):
         self._model_combo.setToolTip("可直接输入模型 ID，或点击下方「测试连接并拉取模型」自动填充可用列表")
         model_edit = self._model_combo.lineEdit()
         if model_edit is not None:
-            model_edit.setPlaceholderText("例如：gpt-4o-mini、qwen2.5:14b")
+            model_edit.setPlaceholderText("例如：gpt-4o-mini、deepseek-chat、qwen2.5:14b")
             model_edit.setAccessibleName("LLM 模型名称输入")
         self._model_combo.currentTextChanged.connect(self._on_editor_field_changed)
         model_col.addWidget(self._model_combo)
@@ -1440,17 +1432,21 @@ class LlmSettingsPage(QWidget):
         return None
 
     def _format_provider_list_item(self, draft: _DraftProvider) -> str:
-        badge = _kind_display_badge(draft.kind)
         model_part = draft.model.strip() or "未指定模型"
         key_meta = self._secret_meta_by_id.get(draft.secret_id) if draft.secret_id else None
+        is_loopback = _is_draft_loopback(draft.base_url)
         if key_meta is not None and key_meta.configured:
-            key_part = f"密钥 {key_meta.masked_hint}"
-        elif draft.kind in {"ollama", "lm_studio"}:
-            key_part = "本机免密钥"
+            key_part = f"已配置密钥（{key_meta.masked_hint}）"
+        elif is_loopback:
+            key_part = "未配置密钥（免鉴权可留空）"
         else:
-            key_part = "未配密钥"
+            key_part = "未配置密钥"
         disabled_tag = " [已停用]" if not draft.enabled else ""
-        return f"{draft.display_name}{disabled_tag}  ·  {badge}  ·  {model_part}  ·  {key_part}"
+        parts = [f"{draft.display_name}{disabled_tag}"]
+        if is_loopback:
+            parts.append("本机回环")
+        parts.extend([model_part, key_part])
+        return "  ·  ".join(parts)
 
     def _rebuild_provider_list(self, *, select_id: str) -> None:
         self._provider_list.blockSignals(True)
@@ -1485,7 +1481,7 @@ class LlmSettingsPage(QWidget):
         self._default_provider_combo.clear()
         self._default_provider_combo.addItem("自动选择首个已启用服务", "")
         for draft in self._providers:
-            label = f"{draft.display_name}（{_kind_display_badge(draft.kind)}）"
+            label = f"{draft.display_name}（本机回环）" if _is_draft_loopback(draft.base_url) else draft.display_name
             self._default_provider_combo.addItem(label, draft.provider_id)
         idx = self._default_provider_combo.findData(selected_id)
         self._default_provider_combo.setCurrentIndex(idx if idx >= 0 else 0)
@@ -1506,7 +1502,6 @@ class LlmSettingsPage(QWidget):
         self._delete_provider_btn.setEnabled(has_sel)
         for widget in (
             self._name_input,
-            self._kind_combo,
             self._base_url_input,
             self._model_combo,
             self._timeout_spin,
@@ -1522,9 +1517,8 @@ class LlmSettingsPage(QWidget):
         self._syncing_form = True
         try:
             if draft is None:
-                self._editor_heading.setText("服务配置详情（请点击上方预设添加首个 LLM 服务）")
+                self._editor_heading.setText("服务配置详情（点击上方「+ 添加服务」新增配置）")
                 self._name_input.setText("")
-                self._kind_combo.setCurrentIndex(0)
                 self._base_url_input.setText("")
                 self._base_url_error_label.setVisible(False)
                 self._model_combo.clear()
@@ -1535,8 +1529,6 @@ class LlmSettingsPage(QWidget):
             else:
                 self._editor_heading.setText(f"服务配置详情 · {draft.provider_id}")
                 self._name_input.setText(draft.display_name)
-                k_idx = self._kind_combo.findData(draft.kind)
-                self._kind_combo.setCurrentIndex(k_idx if k_idx >= 0 else 0)
                 self._base_url_input.setText(draft.base_url)
                 self._validate_base_url_live()
                 self._model_combo.clear()
@@ -1577,19 +1569,13 @@ class LlmSettingsPage(QWidget):
         if draft is None:
             return
         draft.display_name = self._name_input.text().strip() or draft.display_name
-        raw_kind = str(self._kind_combo.currentData() or "openai_compat")
-        if raw_kind == "ollama":
-            draft.kind = "ollama"
-        elif raw_kind == "lm_studio":
-            draft.kind = "lm_studio"
-        else:
-            draft.kind = "openai_compat"
         draft.base_url = self._base_url_input.text().strip()
         draft.model = self._model_combo.currentText().strip()
         draft.timeout_sec = float(self._timeout_spin.value())
         draft.temperature = float(self._temperature_spin.value())
         draft.enabled = bool(self._enabled_check.isChecked())
 
+        self._refresh_api_key_ui()
         self._rebuild_provider_list_labels()
         cur_default = str(self._default_provider_combo.currentData() or "")
         self._rebuild_default_provider_combo(selected_id=cur_default)
@@ -1614,13 +1600,13 @@ class LlmSettingsPage(QWidget):
         if meta is not None and meta.configured:
             hint = meta.masked_hint or "••••"
             self._api_key_input.setPlaceholderText(f"已配置（{hint}），留空保持不变")
-            self._api_key_status_label.setText(f"已加密存储（{hint}）")
+            self._api_key_status_label.setText(f"已配置密钥（{hint}）")
             self._api_key_status_label.setProperty("configured", "true")
             self._clear_api_key_btn.setEnabled(True)
         else:
             self._api_key_input.setPlaceholderText(_KEY_UNCONFIGURED_PLACEHOLDER_ZH)
             self._api_key_status_label.setText(
-                "本机免密钥（可选填写）" if draft.kind in {"ollama", "lm_studio"} else "未配置密钥"
+                "未配置密钥（免鉴权可留空）" if _is_draft_loopback(draft.base_url) else "未配置密钥"
             )
             self._api_key_status_label.setProperty("configured", "false")
             self._clear_api_key_btn.setEnabled(False)

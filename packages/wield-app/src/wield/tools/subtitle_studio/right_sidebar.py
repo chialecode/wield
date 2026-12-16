@@ -1201,7 +1201,7 @@ class SubtitleRightSidebar(QWidget):
         self._transcribe_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._transcribe_btn.setProperty("transcribing", False)
         self._transcribe_btn.setAccessibleName("开始 AI 字幕识别")
-        self._transcribe_btn.setToolTip("调用本地 L1 网关离线流式识别当前录播字幕")
+        self._transcribe_btn.setToolTip("调用本地 L1 网关离线流式识别当前视频字幕")
         row_cta.addWidget(self._transcribe_btn, 1)
 
         self._missing_deps_btn = QPushButton("装组件", self._asr_card)
@@ -1333,7 +1333,7 @@ class SubtitleRightSidebar(QWidget):
         self._notice_llm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._notice_llm_btn.setMinimumSize(32, 26)
         self._notice_llm_btn.setAccessibleName("前往设置中心配置大模型服务")
-        self._notice_llm_btn.setToolTip("打开设置中心「大模型（LLM）服务」配置云端或本机 Ollama")
+        self._notice_llm_btn.setToolTip("打开设置中心「大模型（LLM）服务」配置 OpenAI 兼容服务")
         self._notice_llm_btn.setVisible(False)
         notice_layout.addWidget(self._notice_llm_btn, 0)
 
@@ -1377,7 +1377,7 @@ class SubtitleRightSidebar(QWidget):
         self._timeline_filter.setClearButtonEnabled(True)
         self._timeline_filter.setMinimumHeight(32)
         self._timeline_filter.setAccessibleName("筛选当前字幕")
-        self._timeline_filter.setToolTip("在当前录播已识别的原文、润色与译文字幕中即时筛选关键词")
+        self._timeline_filter.setToolTip("在当前视频已识别的原文、润色与译文字幕中即时筛选关键词")
         filter_row.addWidget(self._timeline_filter, 1)
 
         self._display_mode_combo = QComboBox(tab1)
@@ -1516,14 +1516,14 @@ class SubtitleRightSidebar(QWidget):
 
         self._cross_search_input = QLineEdit(tab2)
         self._cross_search_input.setObjectName("SubtitleSearchInput")
-        self._cross_search_input.setPlaceholderText("跨录播搜索原文/润色/译文关键词...")
+        self._cross_search_input.setPlaceholderText("跨视频搜索原文/润色/译文关键词...")
         self._cross_search_input.setClearButtonEnabled(True)
         self._cross_search_input.setMinimumHeight(32)
-        self._cross_search_input.setAccessibleName("跨录播字幕全文检索")
-        self._cross_search_input.setToolTip("在全部已转写录播的双语 FTS5 索引中搜索中/日/英关键词，点击命中直跳播放")
+        self._cross_search_input.setAccessibleName("跨视频字幕全文检索")
+        self._cross_search_input.setToolTip("在全部已转写视频的双语 FTS5 索引中搜索中/日/英关键词，点击命中直跳播放")
         t2_layout.addWidget(self._cross_search_input)
 
-        self._hit_count_label = QLabel("输入关键词检索全部已识别录播", tab2)
+        self._hit_count_label = QLabel("输入关键词检索全部已识别视频", tab2)
         self._hit_count_label.setObjectName("WieldMutedText")
         t2_layout.addWidget(self._hit_count_label)
 
@@ -1535,11 +1535,11 @@ class SubtitleRightSidebar(QWidget):
         self._search_view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self._search_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._search_view.setMouseTracking(True)
-        self._search_view.setAccessibleName("跨录播检索结果列表")
+        self._search_view.setAccessibleName("跨视频检索结果列表")
         t2_layout.addWidget(self._search_view, 1)
 
         self._tabs.addTab(tab1, "字幕时间轴")
-        self._tabs.addTab(tab2, "跨录播搜索")
+        self._tabs.addTab(tab2, "跨视频搜索")
         layout.addWidget(self._tabs, 1)
 
     def _wire_signals(self) -> None:
@@ -2227,7 +2227,7 @@ class SubtitleRightSidebar(QWidget):
         if state.queue_paused:
             self._pause_queue_btn.setText("继续")
             self._pause_queue_btn.setAccessibleName("继续字幕识别队列")
-            self._pause_queue_btn.setToolTip("解除队列暂停，按原顺序继续串行识别等待中的录播")
+            self._pause_queue_btn.setToolTip("解除队列暂停，按原顺序继续串行识别等待中的视频")
         else:
             self._pause_queue_btn.setText("暂停")
             self._pause_queue_btn.setAccessibleName("暂停字幕识别队列")
@@ -2423,11 +2423,11 @@ class SubtitleRightSidebar(QWidget):
     def set_search_results(self, query: str, hits: Sequence[SubtitleSearchHit]) -> None:
         self._search_model.set_hits(hits)
         if not query.strip():
-            self._hit_count_label.setText("输入关键词检索全部已识别录播")
+            self._hit_count_label.setText("输入关键词检索全部已识别视频")
         elif not hits:
             self._hit_count_label.setText(f"未找到包含「{query.strip()}」的字幕记录")
         else:
-            self._hit_count_label.setText(f"找到 {len(hits):,} 条跨录播命中（点击直跳播放）")
+            self._hit_count_label.setText(f"找到 {len(hits):,} 条跨视频命中（点击直跳播放）")
 
     def _on_search_hit_clicked(self, index: QModelIndex) -> None:
         if not index.isValid():

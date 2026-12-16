@@ -4078,7 +4078,7 @@ def test_module_delete_source_files_quiet_guard_confirm_reset_cache_reveal_and_t
         assert store.get_media_file(k1) is None
         assert not clip_1.exists()
         assert module.controller.current_media is None
-        assert module.main_widget.media_title_label.text() == "未选择录播"
+        assert module.main_widget.media_title_label.text() == "未选择视频"
         assert module.main_widget._snapshot.state == PlaybackState.IDLE
         assert module.main_widget._snapshot.position_ms == 0
         assert module.main_widget._snapshot.duration_ms == 0
