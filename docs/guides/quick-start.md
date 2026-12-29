@@ -50,15 +50,14 @@ uv run wield --background
 # 仅构建 dist/wield-dev 安装包（不自动安装）
 python -B scripts/package.py
 
-# 构建并自动静默升级/安装本地 wield-dev 渠道
-python -B scripts/package.py --install
-
-# 仅安装已构建好的 dist/wield-dev
-python -B scripts/package.py --install-only
+# 日常更新从干净的 local 检查已装提交和工作区数据库，再构建安装
+python scripts/local_install.py install
 
 # 在临时沙箱中运行 wield-dev-test 完整安装/卸载排练（不污染日常渠道）
 python -B scripts/package.py --rehearsal
 ```
+
+全新电脑确认没有旧安装和资料后，可从干净的 `local` 运行一次 `python -B scripts/package.py --install`。核对首次启动和工作区后运行 `python scripts/local_install.py init` 建立基线。
 
 如构建过程中 `wield-dev` 正在运行，安装脚本会通过命名管道发送 `--quit-for-update` 请求优雅退出（若当前有正在进行的 ASR 任务或下载，将返回退出码 `3` 并自动延后等待，避免误杀长任务）。
 

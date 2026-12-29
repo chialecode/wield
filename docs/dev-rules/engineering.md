@@ -85,9 +85,9 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
 
 ### 4.2 开发版自动安装协议（`scripts/package.py --install`）
 
-凡需用户审核或实机测试的 PR（尤其是 `risk:high` 或界面/行为/安装改动），先在干净 PR 分支执行 `python -B scripts/package.py --install` 并记录回执；合并进 `main` 后再同步执行一次（设 `WIELD_DEV_AUTO_INSTALL=0` 或 `CI=true` 时跳过）：
+本机桌面交付时，仓内入口从 `local` 调用 `python -B scripts/package.py --install`，核对已装提交、工作区数据库版本与安装回执。
 
-1. **只碰 `wield-dev`（`WIELD Dev`）且首次自动安装**：读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\app.desktop.wield-dev`；无卸载项即静默完成首次安装；支持干净 PR 分支与 `main`，绝不触碰 `wield`（`WIELD`）与测试身份。
+1. **只碰 `wield-dev`（`WIELD Dev`）且首次自动安装**：读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\app.desktop.wield-dev`；无卸载项即静默完成首次安装；支持干净的 `local`，绝不触碰 `wield`（`WIELD`）与测试身份。
 2. **窗口开着时推迟**：已安装的 `wield-dev` 存在可见顶层窗口（最小化也算，隐藏至托盘不算）时，每 2 秒轮询等待关窗或进托盘，最多等 10 分钟；超时则跳过（不算失败）并在回执记 `reason=window_open`。
 3. **优雅退出 + 静默安装 + 双核对 + 后台回托盘**：仅在托盘运行时经控制管道请求 `--quit-for-update`（最多 30 秒且等进程彻底退出，绝不强杀）→ `/S` 安装（10 分钟超时终止安装器）→ 核对卸载项 `DisplayVersion` 与可执行文件版本资源均等于新包 → 成功后**总是以 `--background` 静默拉起至托盘**（不弹主窗不抢焦点；处于 Agent 作业对象内时优先借桌面外壳 `explorer.exe` 启动或 `CREATE_BREAKAWAY_FROM_JOB` 防随沙箱结束）。
 4. **camelCase 回执**：写入 `artifacts/package/install-dev.json`，统一字段含 `identity`、`installed`、`skipped`、`reason`、`error`、`firstInstall`、`oldVersion`、`newVersion`、`installLocation`、`wasRunning`、`windowOpen`、`deferred`、`deferMs`、`quitMs`、`relaunched`、`background`、`inJob`、`branch`、`gitSha`、`dirty`、`elapsedMs`、`at`。
@@ -101,10 +101,10 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
 
 1. **Tier 1 本地快速门禁（`python -B scripts/check.py --quick`，`.githooks/pre-push` 自动触发，单轮预算 `<= 5–10` 分钟）**：
    - 并行执行 `scripts/check_docs.py`（必留本地以拦截本机参考索引与同级仓库名）、`git diff --check HEAD`、单进程 `unittest discover`（跳过与主门禁重复的活仓自检，单独执行测试文件时仍完整运行）、`scripts/deps.py --offline`、`ruff check`/`ruff format --check`、`pyright`（优先直调 `.venv` 内置 `node` 入口），以及合并单次 `pytest -m "not slow and not integration and not hardware" tests/unit tests/compliance`（含 `test_import_dag.py` 零 WebView 与三包 DAG 校验、`test_licenses.py` MIT 许可与包名黑名单校验）。
-2. **Tier 2 PR / Push CI 门禁（`python -B scripts/check.py --ci`，`.github/workflows/ci.yml`）**：
-   - 代码与依赖变更运行全部离线与合规门禁加 `pytest -m "not slow and not hardware"`（包含快速回环 `tests/integration`）；纯文档 PR 在作业内经 `git diff --name-only` 识别后走 `--ci --docs-only` 跳过 `uv sync` 与 Python 工具链，同时稳定产出 `repository-quality` 检查。
-3. **Tier 3 完整门禁与每周只读演练（`python -B scripts/check.py` / `.github/workflows/release.yml`）**：
-   - 本地发布前及高风险打包/更新/依赖改动跑 `python -B scripts/check.py`（全量 `pytest -m "not hardware"` + 并行 `scripts/deps.py --audit` + Windows 下 NSIS 3.13 打包与 `wield-dev-test` 升级演练）；每周一 `release.yml` 自动执行在线 CVE/依赖审计，且在 `main` 有新提交或手动 `workflow_dispatch` 时执行完整 Linux + Windows（`--ci --include-slow`）验证与构建演练。
+2. **Tier 2 手动 CI 门禁（`python -B scripts/check.py --ci`，`.github/workflows/ci.yml`）**：
+   - 代码与依赖变更运行全部离线与合规门禁加 `pytest -m "not slow and not hardware"`（包含快速回环 `tests/integration`）；纯文档改动在作业内经 `git diff --name-only` 识别后走 `--ci --docs-only` 跳过 `uv sync` 与 Python 工具链，同时稳定产出 `repository-quality` 检查。
+3. **Tier 3 完整门禁与手动只读演练（`python -B scripts/check.py` / `.github/workflows/release.yml`）**：
+   - 本地发布前及高风险打包/更新/依赖改动跑 `python -B scripts/check.py`（全量 `pytest -m "not hardware"` + 并行 `scripts/deps.py --audit` + Windows 下 NSIS 3.13 打包与 `wield-dev-test` 升级演练）；按需手动发起远端构建演练。
 4. **诚实状态记录**：结果严格区分 `passed`、`failed`、`blocked`、`not-run`；缺少平台工具或真机硬件时如实记 `not-run`，严禁靠删测、跳过或弱化断言凑绿。
 
 <a id="quiet-tests"></a>
@@ -120,19 +120,22 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
 <a id="git-ci-release"></a>
 ## 6. Git、远端保护、CI、只读发布演练与版本号
 
-- **本地 Git 配置与不可改写根提交**：
-  - 默认分支 `main`，远端 `本地工程记录`；
-  - 每个克隆必须设置 `core.autocrlf=false`、`pull.ff=only`、`fetch.prune=true`、`core.hooksPath=.githooks`；
-  - 初始根提交 **`初始化节点`**（0 字节 `README.md` + DCO 签名）**永久不可改写**；
-  - 严禁 `--all`、`--mirror` 或强推 `main`；请求频率见 [6.2](#github-requests)。
-- **远端 `main-protection` 规则集与配置镜像**：
-  - 远端激活无绕过豁免的 `main-protection` Ruleset（ID `28843023`）：禁止删分支与强推、强制线性历史、仅允许 Squash 合并（提交标题取 PR 标题、正文取 PR 正文、合并后自动删分支）、所有评审线程必须解决、唯一必需状态检查 **`repository-quality`**（GitHub Actions `integration_id: 15368`）；
-  - 远端开启 Issues（`collaborators_only`）与 Discussions、关闭 Wiki 与 Projects、PR 仅限协作者、网页提交强制 DCO；
-  - 远端策略镜像保存在 [`.github/repository-settings.json`](../../.github/repository-settings.json)、[`.github/rulesets/main.json`](../../.github/rulesets/main.json) 与 [`.github/actions-policy.json`](../../.github/actions-policy.json)，修改远端设置时须同步回读并更新镜像。
-- **CI（`ci.yml`）、只读每周构建演练（`release.yml`）与零第三方 Action 白名单**：
-  - [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)：唯一必需 job 名严格为 **`repository-quality`**，**绝不在 `on:` 设 `paths` 过滤**（确保纯文档 PR 也稳定产出检查）；运行于 `ubuntu-24.04`（超时 15 分钟），顶层 `permissions: { contents: read }`，`actions/checkout` 必设 `persist-credentials: false` 与 `fetch-depth: 0`；先执行 PR 提交 DCO `Signed-off-by:` 校验与单行调用 `python -B scripts/check.py --ci-scope` 范围识别（纯文档 PR 跳过 `uv` 缓存/同步并运行 `python -B scripts/check.py --ci --docs-only`，其余事件与含代码/合规/配置改动一律完整运行 `python -B scripts/check.py --ci`）。
-  - [`.github/workflows/release.yml`](../../.github/workflows/release.yml)（`Release Build Check`，[DEC-005](../decisions.md#dec-005)、[DEC-021](../decisions.md#dec-021)）：仅由每周一 `00:00 UTC` 定时与无参数 `workflow_dispatch` 触发，顶层 `permissions: {}`，全部作业仅持只读权限（`plan` 为 `contents: read` + `actions: read`，`check`/`build` 为 `contents: read`）且守卫 `github.ref == 'refs/heads/main'`；定时触发由 `plan` 对比 `main` `HEAD` 与最近一次成功运行的 `head_sha`（异常时 fail-open 为 `run_heavy=true`，手动 `workflow_dispatch` 恒为 `run_heavy=true`）：空闲周跳过重型 Windows `build`，仅在 Linux 运行文档校验与在线 `scripts/deps.py --audit`（新版本即时盘点/OSV/Action SHA，上传 7 天报告，断网退码 `2` 记告警不误炸、真实漏洞退码 `1` 硬拦截）；活跃周额外在 `windows-2025`（缓存 `.tools/uv-*` 与 `.uv-cache`）执行 `python -B scripts/check.py --ci --include-slow`（本机 NSIS 3.13 正式/开发通道打包与 `wield-dev-test` 演练已由 `scripts/package.py` 落地，后续将接入 CI `build` 作业替换占位包）并经 `actions/upload-artifact` 保留 7 天产物，**绝不自动打 Tag 或发布 GitHub Release**。
-  - **零第三方 GitHub Action**：远端开启 `allowed_actions=selected`、`sha_pinning_required=true`、`github_owned_allowed=false`、`verified_allowed=false`，仅放行 40 位完整提交 SHA 锁定的 4 个官方动作（`actions/checkout`、`actions/setup-python`、`actions/cache`、`actions/upload-artifact`），由 `scripts/test_workflows.py` 离线强制校验；外部 Fork PR 须维护者批准后方可执行工作流。
+本机主线为 `local`。从这里开始任务，按[开发流程](workflow.md#change-loop)整合和验证。`main` 与 `develop` 仅作为已有历史或显式同步目标。提交前按路径暂存，检查差异和 `git diff --cached --check`。本机用 `git commit -s`，作者、提交者、签署行统一使用项目身份。
+
+```sh
+git config --local user.name "WIELD"
+git config --local user.email "developer@wield.invalid"
+git config --local push.default nothing
+git config --local core.hooksPath .githooks
+```
+
+- 初始根提交 **`初始化节点`**（0 字节 `README.md` + DCO 签名）**永久不可改写**；
+- 严禁 `--all`、`--mirror` 或强推 `main`；请求频率见 [6.2](#github-requests)。
+本地记录任务和审查结果。远端仅按用户指定展示快照或发布，重新添加远端本身不授权同步。展示时明确核对目标、分支、提交范围及公开内容，逐次显式指定目标。私密资料留在仓外。历史规则集和仓库设置记录供迁移参考，恢复远端时先核对是否适用。禁止默认推送全部分支、镜像推送或改写共享历史。
+
+[CI](../../.github/workflows/ci.yml) 和 [Release Build Check](../../.github/workflows/release.yml) 只接受无参数 `workflow_dispatch`。日常验收以本地命令为准。远端构建演练保留 `main` 限制、只读权限、签名隔离与产物验证，正式发布需单独授权。[Dependabot](../../.github/dependabot.yml) 的版本更新 PR 上限为 0。安全审计仍按项目的本地命令执行。
+
+- **零第三方 GitHub Action**：远端开启 `allowed_actions=selected`、`sha_pinning_required=true`、`github_owned_allowed=false`、`verified_allowed=false`，仅放行 40 位完整提交 SHA 锁定的 4 个官方动作（`actions/checkout`、`actions/setup-python`、`actions/cache`、`actions/upload-artifact`），由 `scripts/test_workflows.py` 离线强制校验；外部 Fork PR 须维护者批准后方可执行工作流。
 
 <a id="outputs"></a>
 ### 6.1 版本号与生成物目录约定
@@ -143,11 +146,11 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
 <a id="github-requests"></a>
 ### 6.2 GitHub 请求频率
 
-`gh` 命令、GitHub API、网页操作，以及对 GitHub 远端的 `git fetch`、`pull`、`push`，都记在同一个 GitHub 账号上，所有仓库、所有 Agent 共用。为降低被 GitHub 限流、标记或暂停的风险，按下面执行：
+`gh` 命令、GitHub API、网页操作，以及对 GitHub 远端的 `git fetch`、`pull`、`push`，都记在所选账号上，所有仓库、所有 Agent 共用。为降低被 GitHub 限流、标记或暂停的风险，按下面执行：
 
 - **串行**：同一时间只发一个 GitHub 请求；不并行调用，不用 `&`、`xargs -P` 或并行工具调用批量发。
 - **写操作有间隔、有上限**：建、改、关 issue 或 PR，评论、打标签、合并、重跑 CI、发版都算写操作。相邻两次至少间隔 10 秒，一个任务累计不超过 20 次；一次要处理 10 个以上 issue 或 PR 的批量整理，先征得用户同意再分批做。不自动循环开关 PR、刷标签或发相同评论。
 - **不轮询**：不运行 `gh pr checks --watch`、`gh run watch` 等长挂命令，不写循环查询，不建定时查询 GitHub 的任务。查同一个 PR 的 CI 状态，相邻至少间隔 5 分钟，等待期间先做别的事；超过 1 小时仍没有结果，停止查询并告知用户。
 - **读请求合并、复用**：一次 `--json` 取齐所需字段；本地 Git 或已有输出里有的信息不再查远端；列表查询加 `--limit`，不用 `--paginate` 遍历全部 issue、PR 或 Actions 记录。
-- **Git 远端**：`git fetch`、`pull` 只在开工、合并前、合并后按需各做一次；本地验证完再一次性 push 有效进展，不循环 fetch 或 push，不为每个小改动单独 push。
+- **Git 远端** 只按用户明确指定的展示或发布任务执行，优先使用已有本地信息。
 - **出错即停**：遇到 403、429、`rate limit`、`secondary rate limit`、`abuse`，或账号被标记、暂停的提示，立即停止全部 GitHub 请求，不自动重试，不换账号或令牌绕过，把发生时间和错误信息报告给用户。

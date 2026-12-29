@@ -1,15 +1,6 @@
 name: CI
 
-# The only required check of the `main-protection` ruleset. Keep the job name
-# `repository-quality` in exact sync with .github/rulesets/main.json
-# (`required_status_checks`: context = "repository-quality", integration_id = 15368).
-# No path filters: documentation-only PRs must produce this check too.
 on:
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened]
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:

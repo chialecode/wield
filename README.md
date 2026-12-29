@@ -10,10 +10,10 @@
 配好 Bangumi 专有名词术语库，角色名、声优和爱称不再听错；模型按需下载，跑完一键清显存。<br>
 纯本地运行，打开隐私锁后零字节联网，退出不留任何后台残留。
 
-[![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE) [![CI](https://img.shields.io/github/actions/workflow/status/wield/ci.yml?label=CI&color=111111)](本地工程记录)<br>
+[![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE)<br>
 ![Windows](https://img.shields.io/badge/Windows-0078D4?logo=windows&logoColor=white)
 
-**[快速开始](#快速开始)** &nbsp;·&nbsp; **[使用指南](docs/guides/quick-start.md)** &nbsp;·&nbsp; **[配置与接口参考](docs/reference/config-toml.md)** &nbsp;·&nbsp; **[更新日志](CHANGELOG.md)** &nbsp;·&nbsp; **讨论区** &nbsp;·&nbsp; **简体中文** · [English](README.en.md)
+**[快速开始](#快速开始)** &nbsp;·&nbsp; **[使用指南](docs/guides/quick-start.md)** &nbsp;·&nbsp; **[配置与接口参考](docs/reference/config-toml.md)** &nbsp;·&nbsp; **[更新日志](CHANGELOG.md)** &nbsp;·&nbsp; **简体中文** · [English](README.en.md)
 
 <br>
 
@@ -41,7 +41,7 @@
 
 ## 快速开始
 
-**1 · 获取并启动。** 克隆仓库并从源码启动桌面工作台：
+**1 · 获取并启动。** 在本地仓库根目录启动桌面工作台：
 
 ```powershell
 python -B scripts/fetch_uv.py       # 本机未装 uv 时，自动获取校验版 uv
@@ -49,7 +49,7 @@ uv sync --locked                    # 同步锁定依赖
 uv run wield --gui                  # 启动原生桌面工作台
 ```
 
-<sub>需要 Windows 10/11 x64 与 Python `3.12`（`fetch_uv.py` 自动校验并获取锁定的 uv `0.13.7`）。源码运行默认将数据隔离在 `.local/wield-dev/`，不会触碰正式数据；在程序同级放置空文件 `.wield-portable` 可启用绿色便携模式。如需在本地构建并安装开发版安装包，运行 `python -B scripts/package.py --install`，卸载默认保留你的数据与模型目录。完整安装与首次配装流程见[快速上手指南](docs/guides/quick-start.md)。</sub>
+<sub>需要 Windows 10/11 x64 与 Python `3.12`（`fetch_uv.py` 自动校验并获取锁定的 uv `0.13.7`）。源码运行默认将数据隔离在 `.local/wield-dev/`，不会触碰正式数据；在程序同级放置空文件 `.wield-portable` 可启用绿色便携模式。更新已装开发版时运行 `python scripts/local_install.py install`，卸载默认保留你的数据与模型目录。完整安装与首次配装流程见[快速上手指南](docs/guides/quick-start.md)。</sub>
 
 **2 · 安装推荐套件。** 打开左侧「模型与组件」，按你的硬件选一套推荐方案（轻量 CPU 或高精度显卡），自动从官方源下载语音模型、`mpv` 播放器与 `ffmpeg`。
 
@@ -142,6 +142,6 @@ Wield 默认把你的录播索引、术语库、字幕记录与离线模型全�
 
 ## 社区与许可证
 
-有问题、建议或想一起讨论路线图，欢迎前往 **GitHub Discussions**；协作者提交前请先阅读 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+本地开发与审查流程见[贡献指南](CONTRIBUTING.md)。敏感问题请按[安全说明](SECURITY.md)私下报告。
 
 本项目自有源码与文档基于 **[MIT](LICENSE)** 许可证发布；第三方依赖许可与合规声明见 [`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt)。

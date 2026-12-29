@@ -1,8 +1,5 @@
 version: 2
-# Version updates have no release-age delay and check daily (the fastest
-# schedule interval Dependabot supports) so new upstream releases surface
-# immediately (docs/dev-rules/workflow.md#dependency-inventory). Security
-# updates remain immediate.
+# Version update PRs are disabled. Keep ecosystem settings for manual reactivation.
 updates:
   - package-ecosystem: github-actions
     directory: /
@@ -10,7 +7,7 @@ updates:
       interval: daily
       time: "02:00"
       timezone: Asia/Shanghai
-    open-pull-requests-limit: 1
+    open-pull-requests-limit: 0
     rebase-strategy: disabled
     groups:
       actions:
@@ -25,7 +22,7 @@ updates:
       interval: daily
       time: "02:00"
       timezone: Asia/Shanghai
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 0
     rebase-strategy: disabled
     groups:
       uv-compatible:

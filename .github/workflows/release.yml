@@ -1,18 +1,7 @@
-# Read-only weekly Release Build Check workflow for Wield.
-# - Triggers ONLY on Monday 00:00 UTC schedule and bare workflow_dispatch (no inputs).
-# - Runs ONLY from refs/heads/main with top-level `permissions: {}` and strictly read-only per-job permissions.
-# - Never creates Git tags or publishes GitHub Releases.
-# - Option A HEAD-changed gate on scheduled runs: compares main HEAD against the latest successful
-#   release.yml run on main (fail-open to run_heavy=true; workflow_dispatch always forces run_heavy=true).
-#   Idle weeks skip heavy Windows build/rehearsal and run fast Linux docs + online CVE/deps audit;
-#   active weeks run full Linux check + deps audit and full Windows validation (-m "not hardware") + bundle.
-
 name: Release Build Check
 
+# Manual verification on main. Signing, artifact retention and read-only permissions are enforced below.
 on:
-  schedule:
-    # Monday 00:00 UTC (08:00 CST)
-    - cron: "0 0 * * 1"
   workflow_dispatch:
 
 permissions: {}

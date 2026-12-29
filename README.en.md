@@ -10,10 +10,10 @@
 Pull character names, voice actors, and nicknames from Bangumi so proper nouns stay accurate; download models on demand and reclaim VRAM in one click.<br>
 Runs locally on your machine — flip on the privacy lock for zero outbound network bytes, with zero background leftovers on exit.
 
-[![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE) [![CI](https://img.shields.io/github/actions/workflow/status/wield/ci.yml?label=CI&color=111111)](本地工程记录)<br>
+[![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE)<br>
 ![Windows](https://img.shields.io/badge/Windows-0078D4?logo=windows&logoColor=white)
 
-**[Quick Start](#quick-start)** &nbsp;·&nbsp; **[Quick Start Guide (zh-CN)](docs/guides/quick-start.md)** &nbsp;·&nbsp; **[Config Reference (zh-CN)](docs/reference/config-toml.md)** &nbsp;·&nbsp; **[Changelog](CHANGELOG.md)** &nbsp;·&nbsp; **Discussions** &nbsp;·&nbsp; [简体中文](README.md) · **English**
+**[Quick Start](#quick-start)** &nbsp;·&nbsp; **[Quick Start Guide (zh-CN)](docs/guides/quick-start.md)** &nbsp;·&nbsp; **[Config Reference (zh-CN)](docs/reference/config-toml.md)** &nbsp;·&nbsp; **[Changelog](CHANGELOG.md)** &nbsp;·&nbsp; [简体中文](README.md) · **English**
 
 <br>
 
@@ -41,7 +41,7 @@ Available on Windows 10/11 x64 (NVIDIA GPU recommended; smooth CPU fallback supp
 
 ## Quick Start
 
-**1 · Fetch and launch.** Clone the repository and launch the desktop workbench from source:
+**1 · Fetch and launch.** From the repository root, launch the desktop workbench from source:
 
 ```powershell
 python -B scripts/fetch_uv.py       # fetch verified uv if not installed
@@ -49,7 +49,7 @@ uv sync --locked                    # sync locked dependencies
 uv run wield --gui                  # launch the native desktop workbench
 ```
 
-<sub>Requires Windows 10/11 x64 and Python `3.12` (`fetch_uv.py` verifies and fetches pinned uv `0.13.7`). Source runs isolate all data under `.local/wield-dev/` and never touch production data; drop an empty `.wield-portable` file beside the app for portable mode. To build and install a local dev installer, run `python -B scripts/package.py --install` — uninstalling preserves your data and model directories. See the [Quick Start Guide (zh-CN)](docs/guides/quick-start.md) for full setup instructions.</sub>
+<sub>Requires Windows 10/11 x64 and Python `3.12` (`fetch_uv.py` verifies and fetches pinned uv `0.13.7`). Source runs isolate all data under `.local/wield-dev/` and never touch production data; drop an empty `.wield-portable` file beside the app for portable mode. Run `python scripts/local_install.py install` to update an installed development build. Uninstalling preserves your data and model directories. See the [Quick Start Guide (zh-CN)](docs/guides/quick-start.md) for full setup instructions.</sub>
 
 **2 · Install a curated suite.** Open **Models & Components** on the left, pick a curated suite for your hardware (lightweight CPU or high-accuracy GPU), and download speech models, `mpv`, and `ffmpeg` directly from official sources.
 
@@ -142,6 +142,6 @@ Wield keeps your recording index, glossaries, transcripts, and offline models lo
 
 ## Community and License
 
-For questions, feedback, or roadmap ideas, head to **GitHub Discussions**; collaborators should review [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a PR.
+For local development and review, see [Contributing](CONTRIBUTING.md). Report sensitive issues privately as described in [Security](SECURITY.md).
 
 First-party source code and documentation are licensed under **[MIT](LICENSE)**; third-party notices and compliance attributions are listed in [`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt).
