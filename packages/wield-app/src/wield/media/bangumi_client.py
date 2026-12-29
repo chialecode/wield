@@ -4,7 +4,7 @@ Enforces Wield architectural invariants (`DEC-014`, `DEC-019`, `DEC-027`):
 - Defaults strictly to official `https://api.bgm.tv` (injectable `base_url` for loopback tests only).
 - Routes 100% of HTTP traffic through `OfflineGuardedTransport` + `[network]` proxy settings with
   `trust_env=False` and 0-byte hard blocking when `privacy_lock=True`.
-- Sends compliant `User-Agent: WIELD/wield (https://wield.invalid)`.
+- Sends compliant `User-Agent: WIELD/wield (https://api.github.com/repositories/1516792026)`.
 - Uses polite bounded concurrency (`max_workers <= 3`), cancellable execution, and graceful fallback
   when individual character/person detail endpoints return HTTP 404.
 """
@@ -36,7 +36,7 @@ from wield.sdk.glossary_types import (
 )
 
 OFFICIAL_BANGUMI_API_BASE = "https://api.bgm.tv"
-BANGUMI_USER_AGENT = "WIELD/wield (https://wield.invalid)"
+BANGUMI_USER_AGENT = "WIELD/wield (https://api.github.com/repositories/1516792026)"
 BANGUMI_WEB_HOSTS: frozenset[str] = frozenset(
     {
         "bgm.tv",

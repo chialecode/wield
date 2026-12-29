@@ -85,9 +85,9 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
 
 ### 4.2 开发版自动安装协议（`scripts/package.py --install`）
 
-本机桌面交付时，仓内入口从 `local` 调用 `python -B scripts/package.py --install`，核对已装提交、工作区数据库版本与安装回执。
+本机桌面交付时，仓内入口从 `main` 调用 `python -B scripts/package.py --install`，核对已装提交、工作区数据库版本与安装回执。
 
-1. **只碰 `wield-dev`（`WIELD Dev`）且首次自动安装**：读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\app.desktop.wield-dev`；无卸载项即静默完成首次安装；支持干净的 `local`，绝不触碰 `wield`（`WIELD`）与测试身份。
+1. **只碰 `wield-dev`（`WIELD Dev`）且首次自动安装**：读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\app.desktop.wield-dev`；无卸载项即静默完成首次安装；支持干净的 `main`，绝不触碰 `wield`（`WIELD`）与测试身份。
 2. **窗口开着时推迟**：已安装的 `wield-dev` 存在可见顶层窗口（最小化也算，隐藏至托盘不算）时，每 2 秒轮询等待关窗或进托盘，最多等 10 分钟；超时则跳过（不算失败）并在回执记 `reason=window_open`。
 3. **优雅退出 + 静默安装 + 双核对 + 后台回托盘**：仅在托盘运行时经控制管道请求 `--quit-for-update`（最多 30 秒且等进程彻底退出，绝不强杀）→ `/S` 安装（10 分钟超时终止安装器）→ 核对卸载项 `DisplayVersion` 与可执行文件版本资源均等于新包 → 成功后**总是以 `--background` 静默拉起至托盘**（不弹主窗不抢焦点；处于 Agent 作业对象内时优先借桌面外壳 `explorer.exe` 启动或 `CREATE_BREAKAWAY_FROM_JOB` 防随沙箱结束）。
 4. **camelCase 回执**：写入 `artifacts/package/install-dev.json`，统一字段含 `identity`、`installed`、`skipped`、`reason`、`error`、`firstInstall`、`oldVersion`、`newVersion`、`installLocation`、`wasRunning`、`windowOpen`、`deferred`、`deferMs`、`quitMs`、`relaunched`、`background`、`inJob`、`branch`、`gitSha`、`dirty`、`elapsedMs`、`at`。
@@ -120,7 +120,7 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
 <a id="git-ci-release"></a>
 ## 6. Git、远端保护、CI、只读发布演练与版本号
 
-本机主线为 `local`。从这里开始任务，按[开发流程](workflow.md#change-loop)整合和验证。`main` 与 `develop` 仅作为已有历史或显式同步目标。提交前按路径暂存，检查差异和 `git diff --cached --check`。本机用 `git commit -s`，作者、提交者、签署行统一使用项目身份。
+本机主线为 `main`。从这里开始任务，按[开发流程](workflow.md#change-loop)整合和验证。提交前按路径暂存，检查差异和 `git diff --cached --check`。本机用 `git commit -s`，作者、提交者、签署行统一使用项目身份。
 
 ```sh
 git config --local user.name "WIELD"
@@ -133,7 +133,7 @@ git config --local core.hooksPath .githooks
 - 严禁 `--all`、`--mirror` 或强推 `main`；请求频率见 [6.2](#github-requests)。
 本地记录任务和审查结果。远端仅按用户指定展示快照或发布，重新添加远端本身不授权同步。展示时明确核对目标、分支、提交范围及公开内容，逐次显式指定目标。私密资料留在仓外。历史规则集和仓库设置记录供迁移参考，恢复远端时先核对是否适用。禁止默认推送全部分支、镜像推送或改写共享历史。
 
-[CI](../../.github/workflows/ci.yml) 和 [Release Build Check](../../.github/workflows/release.yml) 只接受无参数 `workflow_dispatch`。日常验收以本地命令为准。远端构建演练保留 `main` 限制、只读权限、签名隔离与产物验证，正式发布需单独授权。[Dependabot](../../.github/dependabot.yml) 的版本更新 PR 上限为 0。安全审计仍按项目的本地命令执行。
+[CI](../../.github/workflows/ci.yml) 和 [Release Build Check](../../.github/workflows/release.yml) 只接受无参数 `workflow_dispatch`。日常验收以本地命令为准。远端构建演练保留 `main` 限制、只读权限、签名隔离与产物验证，正式发布需单独授权。[Dependabot](../../.github/dependabot.yml) 按月分组更新，普通更新 PR 每个生态上限为 1，安全更新独立开启。安全审计仍按项目的本地命令执行。
 
 - **零第三方 GitHub Action**：远端开启 `allowed_actions=selected`、`sha_pinning_required=true`、`github_owned_allowed=false`、`verified_allowed=false`，仅放行 40 位完整提交 SHA 锁定的 4 个官方动作（`actions/checkout`、`actions/setup-python`、`actions/cache`、`actions/upload-artifact`），由 `scripts/test_workflows.py` 离线强制校验；外部 Fork PR 须维护者批准后方可执行工作流。
 

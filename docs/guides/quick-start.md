@@ -57,7 +57,7 @@ python scripts/local_install.py install
 python -B scripts/package.py --rehearsal
 ```
 
-全新电脑确认没有旧安装和资料后，可从干净的 `local` 运行一次 `python -B scripts/package.py --install`。核对首次启动和工作区后运行 `python scripts/local_install.py init` 建立基线。
+全新电脑确认没有旧安装和资料后，可从干净的 `main` 运行一次 `python -B scripts/package.py --install`。核对首次启动和工作区后运行 `python scripts/local_install.py init` 建立基线。
 
 如构建过程中 `wield-dev` 正在运行，安装脚本会通过命名管道发送 `--quit-for-update` 请求优雅退出（若当前有正在进行的 ASR 任务或下载，将返回退出码 `3` 并自动延后等待，避免误杀长任务）。
 

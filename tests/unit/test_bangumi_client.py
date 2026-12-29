@@ -31,7 +31,7 @@ from wield.sdk.glossary_types import BangumiExtractOptions, GlossaryCategory
 def test_bangumi_client_imports_without_pyside6() -> None:
     assert "PySide6" not in sys.modules
     assert OFFICIAL_BANGUMI_API_BASE == "https://api.bgm.tv"
-    assert BANGUMI_USER_AGENT == "WIELD/wield (https://wield.invalid)"
+    assert BANGUMI_USER_AGENT == "WIELD/wield (https://api.github.com/repositories/1516792026)"
 
 
 @pytest.mark.parametrize(

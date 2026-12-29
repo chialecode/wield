@@ -9,7 +9,6 @@ from __future__ import annotations
 import fnmatch
 import json
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -244,13 +243,8 @@ class WorkflowAndPolicyContractTests(unittest.TestCase):
         self.assertEqual(self.ruleset["bypass_actors"], [])
         self.assertEqual(self.ruleset["conditions"]["ref_name"]["include"], ["refs/heads/main"])
 
-        status_rule = next(r for r in self.ruleset["rules"] if r["type"] == "required_status_checks")
-        required_checks = status_rule["parameters"]["required_status_checks"]
-        self.assertEqual(required_checks, [{"context": "repository-quality", "integration_id": 15368}])
-        pr_rule = next(r for r in self.ruleset["rules"] if r["type"] == "pull_request")
-        self.assertEqual(pr_rule["parameters"]["allowed_merge_methods"], ["squash"])
+        self.assertEqual(self.ruleset["rules"], [{"type": "deletion"}, {"type": "non_fast_forward"}])
 
-        # CI job matches ruleset required check context exactly
         self.assertIn("repository-quality", self.ci_jobs)
         fields, steps = self.ci_jobs["repository-quality"]
         self.assertEqual(fields.get("name"), "repository-quality")
@@ -417,6 +411,9 @@ class WorkflowAndPolicyContractTests(unittest.TestCase):
 
     def test_repository_settings_and_dependabot_mirrors(self) -> None:
         self.assertEqual(self.settings["default_branch"], "main")
+        self.assertFalse(self.settings["has_issues"])
+        self.assertFalse(self.settings["has_discussions"])
+        self.assertFalse(self.settings["allow_auto_merge"])
         self.assertTrue(self.settings["allow_squash_merge"])
         self.assertFalse(self.settings["allow_merge_commit"])
         self.assertFalse(self.settings["allow_rebase_merge"])
@@ -433,8 +430,9 @@ class WorkflowAndPolicyContractTests(unittest.TestCase):
         dep_non_comment = "\n".join(_strip_comment(line) for line in dep_text.splitlines())
         self.assertIn("package-ecosystem: github-actions", dep_non_comment)
         self.assertIn("package-ecosystem: uv", dep_non_comment)
-        self.assertEqual(dep_non_comment.count("interval: daily"), 2)
-        self.assertNotRegex(dep_non_comment, r"\binterval:\s*(?:weekly|monthly|quarterly|semiannually|yearly)\b")
+        self.assertEqual(dep_non_comment.count("interval: monthly"), 2)
+        self.assertEqual(dep_non_comment.count("open-pull-requests-limit: 1"), 2)
+        self.assertNotRegex(dep_non_comment, r"\binterval:\s*(?:daily|weekly|quarterly|semiannually|yearly)\b")
         self.assertNotRegex(dep_non_comment, r"(?m)^\s*day\s*:")
         self.assertNotRegex(dep_non_comment, r"\bcooldown\s*:")
         self.assertNotRegex(dep_non_comment, r"\bdefault-days\s*:")
