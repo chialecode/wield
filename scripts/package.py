@@ -371,15 +371,19 @@ def resolve_default_version(root: Path, channel: str, *, now: datetime | None = 
     """Resolve the default version string for `channel`."""
     if channel == "wield-test":
         return generate_test_version(now=now)
-    if (root / "VERSION").is_file():
-        return (root / "VERSION").read_text(encoding="utf-8").strip()
-    pyproject = root / "packages" / "wield-app" / "pyproject.toml"
-    if pyproject.is_file():
-        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-        raw = str(data.get("project", {}).get("version", "")).strip()
-        if raw and not raw.endswith(".dev0"):
-            return raw
-    return "0.1.1"
+    return (root / "VERSION").read_text(encoding="utf-8").strip()
+
+
+def check_release_version(root: Path, version: str) -> None:
+    """Keep the launcher, installed Python distributions and the release number in sync."""
+    if not re.fullmatch(r"0[.]1[.][1-9][0-9]*", version) or version != resolve_default_version(root, "wield"):
+        raise PackageError("Expected the 0.1.N release from VERSION")
+    workspace = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    for member in [".", *workspace["tool"]["uv"]["workspace"]["members"]]:
+        path = root / member / "pyproject.toml"
+        metadata = tomllib.loads(path.read_text(encoding="utf-8"))
+        if metadata["project"]["version"] != version:
+            raise PackageError(f"Update {path.relative_to(root)} to {version} and refresh uv.lock")
 
 
 def version_to_vi_quad(version: str) -> str:
@@ -2157,8 +2161,8 @@ def build_package(
         raise PackageError("Windows NSIS packaging is only supported on win32")
     spec = get_channel_spec(channel)
     effective_version = version if version is not None else resolve_default_version(root, channel)
-    if channel == "wield" and not re.fullmatch(r"0[.]1[.][1-9][0-9]*", effective_version):
-        raise PackageError("Expected a release version 0.1.N")
+    if channel == "wield":
+        check_release_version(root, effective_version)
     revision = collect_git_head_sha(root)
     vi_version = version_to_vi_quad(effective_version)
 

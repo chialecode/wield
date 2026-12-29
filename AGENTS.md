@@ -27,7 +27,7 @@
 - 先读[工作记录](docs/dev-rules/worklog.md)，用 `git status --short --branch` 核对现场。任务以当前对话和仓内待办为准。日常开发、检查和交接只用本地 Git。重新绑定远端后也只在用户明确指定展示或发布时访问，旧的自动推送、PR、Issue 和 Actions 流程已停用。
 - 以本仓库的 `main` 为本机集成分支。Windows 已装副本开工先用 `python scripts/local_install.py check --ref main` 比对已装提交，再从 `main` 继续或切短分支。多任务各用独立工作树。合入前对齐最新 `main`，保留已装提交的祖先关系。遇到分叉核对两边的功能和迁移。
 - 按改动范围在本地验证，日常入口 `python -B scripts/check.py --quick`。按 [REVIEW](REVIEW.md) 审查风险、失败与恢复路径。[高风险变更](docs/dev-rules/workflow.md#high-risk)合入前需独立审查与用户确认。提交使用 Conventional Commits 和 `git commit -s`。
-- 桌面变更通过对应门禁后，在干净的 `main` 运行 `python scripts/local_install.py install`，交付 WIELD 正式版（先递增根目录 `VERSION`）。分支预览使用隔离身份与独立资料根。迁移前核对版本和顺序，用旧样本验证升级、重复执行、中断和备份恢复。反馈时说明版本、启动及关键操作结果。
+- 桌面变更通过对应门禁后，在干净的 `main` 运行 `python scripts/local_install.py install`，交付 WIELD 正式版（按[版本规则](docs/dev-rules/engineering.md#packaging)同步 `VERSION`、工作区包和锁文件）。分支预览使用隔离身份与独立资料根。迁移前核对版本和顺序，用旧样本验证升级、重复执行、中断和备份恢复。反馈时说明版本、启动及关键操作结果。
 - [安装检查](scripts/local_install.py)仅用于 Windows 本机交付，依赖 Python 3.12 标准库与 Git。遇到重定向或便携模式，先核实实际资料目录。已装副本第一次接入用 `python scripts/local_install.py init` 核对来源。若升级成功但基线写入中断，核对实际程序与回执后在对应提交执行 `python scripts/local_install.py sync`。`check` 只读。状态和安装锁保存在本仓库的 Git 公共目录，供各工作树共用。
 
 ## 私有研究与恢复

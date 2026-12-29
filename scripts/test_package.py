@@ -90,6 +90,19 @@ class PackagingPureHelpersTests(unittest.TestCase):
         self.assertEqual(fname, "wield-test-0.1.0-test.202612061435-x64-setup.exe")
         self.assertNotEqual(fname.lower(), "setup.exe")
 
+    def test_release_version_covers_workspace_members(self) -> None:
+        package.check_release_version(REPO_ROOT, package.resolve_default_version(REPO_ROOT, "wield"))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "VERSION").write_text("0.1.2", encoding="utf-8")
+            (root / "pyproject.toml").write_text(
+                '[project]\nversion = "0.1.2"\n[tool.uv.workspace]\nmembers = ["app"]\n', encoding="utf-8"
+            )
+            (root / "app").mkdir()
+            (root / "app/pyproject.toml").write_text('[project]\nversion = "0.1.1"\n', encoding="utf-8")
+            with self.assertRaisesRegex(package.PackageError, "pyproject.toml"):
+                package.check_release_version(root, "0.1.2")
+
     def test_channel_specs_enforce_lowercase_isolation(self) -> None:
         prod = package.get_channel_spec("wield")
         with self.assertRaises(ValueError):

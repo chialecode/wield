@@ -84,7 +84,7 @@ Windows 日常只安装 WIELD 正式版。程序位于 `%LOCALAPPDATA%\Programs\
 
 ### 4.2 正式版自动安装协议
 
-在干净的 `main` 上递增根目录 `VERSION` 中的 `0.1.N` 版本号。先运行 `python scripts/local_install.py check`，通过本次变更的本地验证后运行 `python scripts/local_install.py install`。安装前核对提交继承、实际资料版本与构建来源。窗口占用或程序忙时等待保存退出，遇到跳过或失败保持上次成功基线。核对重新启动、已装程序版本与 `.local/reports/install.json` 后再更新基线。
+在 `main` 上递增根目录 `VERSION` 中的 `0.1.N` 版本号，同步根目录和三个工作区成员的 `pyproject.toml` 版本，运行 `uv lock` 后一并提交。先运行 `python scripts/local_install.py check`，通过本次变更的本地验证后运行 `python scripts/local_install.py install`。安装前核对提交继承、实际资料版本与构建来源。窗口占用或程序忙时等待保存退出，遇到跳过或失败保持上次成功基线。核对重新启动、已装程序版本与 `.local/reports/install.json` 后再更新基线。
 
 全新电脑首次安装前检查既有数据与安装目录。在本仓干净的 `main` 上运行 `python -B scripts/package.py --install`。核对安装结果，用 `python scripts/local_install.py init` 建立本机基线。
 

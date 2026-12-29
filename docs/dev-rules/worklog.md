@@ -46,7 +46,7 @@
 
 Windows 日常只安装 WIELD 正式版。程序位于 `%LOCALAPPDATA%\Programs\wield`，数据位于 `%LOCALAPPDATA%\wield`。卸载项标识为 `app.desktop.wield`。源码运行使用 `.local/sandbox/`，自动化演练使用临时资料和独立身份。
 
-在干净的 `main` 上递增根目录 `VERSION` 中的 `0.1.N` 版本号。先运行 `python scripts/local_install.py check`，通过本次变更的本地验证后运行 `python scripts/local_install.py install`。安装前核对提交继承、实际资料版本与构建来源。窗口占用或程序忙时等待保存退出，遇到跳过或失败保持上次成功基线。核对重新启动、已装程序版本与 `.local/reports/install.json` 后再更新基线。
+在 `main` 上递增根目录 `VERSION` 中的 `0.1.N` 版本号，同步根目录和三个工作区成员的 `pyproject.toml` 版本，运行 `uv lock` 后一并提交。先运行 `python scripts/local_install.py check`，通过本次变更的本地验证后运行 `python scripts/local_install.py install`。安装前核对提交继承、实际资料版本与构建来源。窗口占用或程序忙时等待保存退出，遇到跳过或失败保持上次成功基线。核对重新启动、已装程序版本与 `.local/reports/install.json` 后再更新基线。
 
 全新电脑首次安装前检查既有数据与安装目录。在本仓干净的 `main` 上运行 `python -B scripts/package.py --install`。核对安装结果，用 `python scripts/local_install.py init` 建立本机基线。
 
@@ -56,4 +56,4 @@ Windows 日常只安装 WIELD 正式版。程序位于 `%LOCALAPPDATA%\Programs\
 
 正式版安装后核对启动器版本、程序包元数据和数据目录。此前只验证启动器时漏掉了内部模块的预发行标记。打包仅接受正式版和隔离演练，源码默认使用沙箱。对照方案是只改显示名，容易保留另一个可安装的身份。下次升级复验导出目录、托盘和已有工作区。
 
-依赖机器人跳过仅由本工作区提供的三个包，本机用 `uv lock --check` 验证它们与第三方依赖一起解析。比停掉整个生态的检查更有针对性。下次例行检查确认机器人可以更新外部包，若仍无法解析，复核其工作区支持。
+依赖机器人跳过仅由本工作区提供的三个包，本机用 `uv lock --check` 验证它们与第三方依赖一起解析。比停掉整个生态的检查更有针对性。复查时外部依赖的分组更新已成功。下次新增工作区成员时同时检查过滤范围。
