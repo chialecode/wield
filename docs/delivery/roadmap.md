@@ -1,6 +1,6 @@
 # Wield 交付路线与验收正本
 
-本页是 Wield 阶段划分（`M1` → `MVP-1` → `MVP-2` → `V1` → `V2`）、MVP 范围边界、编码前量化探针（`POC-1`～`POC-5`）、黑盒验收场景（`AC-01`～`AC-08`）与上游平台风险台账（`OSS-001`～`OSS-006`）的唯一正本。产品需求详见[产品需求正本](../requirements.md#modules)，技术蓝图详见[系统架构](../design/architecture.md#baseline)，当前进行中的任务在 GitHub Issues。不得把本页的规划项当成已验收结论。
+本页是 Wield 阶段划分（`M1` → `MVP-1` → `MVP-2` → `V1` → `V2`）、MVP 范围边界、编码前量化探针（`POC-1`～`POC-5`）、黑盒验收场景（`AC-01`～`AC-08`）与上游平台风险台账（`OSS-001`～`OSS-006`）的唯一正本。产品需求详见[产品需求正本](../requirements.md#modules)，技术蓝图详见[系统架构](../design/architecture.md#baseline)，当前进行中的任务在本仓工作记录。不得把本页的规划项当成已验收结论。
 
 <a id="principles"></a>
 ## 1. 交付原则
