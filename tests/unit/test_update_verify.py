@@ -123,9 +123,9 @@ def test_update_manifest_verification_rejects_tamper_cross_channel_and_downgrade
     assert res.version == "0.1.2"
     assert res.channel == "wield"
 
-    # 1. Cross-channel installation rejected (wield manifest cannot install into wield-dev)
+    # 1. Cross-channel installation rejected (wield manifest cannot install into wield-sandbox)
     with pytest.raises(UpdateVerificationError, match="cross-channel"):
-        verify_update_manifest(restored, expected_channel="wield-dev", trusted_keys=trusted)
+        verify_update_manifest(restored, expected_channel="wield-sandbox", trusted_keys=trusted)
 
     # 2. Downgrade or replay rejected
     with pytest.raises(UpdateVerificationError, match="downgrade or replay"):

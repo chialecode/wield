@@ -202,7 +202,7 @@ def test_gateway_types_events_and_wield_tool_protocol() -> None:
     health = GatewayHealth(
         status="ok",
         version="0.1.0.dev0",
-        channel="wield-dev",
+        channel="wield-sandbox",
         privacy_lock=True,
         pid=4321,
         instance_id="abc123",
@@ -215,7 +215,7 @@ def test_gateway_types_events_and_wield_tool_protocol() -> None:
         pid=4321,
         create_time=12345.5,
         instance_id="abc123",
-        channel="wield-dev",
+        channel="wield-sandbox",
         launched_by="standalone",
     )
     assert discovery.base_url == "http://127.0.0.1:11480"
@@ -269,8 +269,8 @@ def test_gateway_types_events_and_wield_tool_protocol() -> None:
 
     tool = _DummyTool()
     assert isinstance(tool, WieldTool)
-    ctx = ToolContext(channel="wield-dev", gateway_base_url=discovery.base_url, privacy_lock=True)
-    assert tool.create_widget(ctx) == {"channel": "wield-dev"}
+    ctx = ToolContext(channel="wield-sandbox", gateway_base_url=discovery.base_url, privacy_lock=True)
+    assert tool.create_widget(ctx) == {"channel": "wield-sandbox"}
     assert tool.manifest.aumid() == "Wield.Tool.SnapPin"
 
 

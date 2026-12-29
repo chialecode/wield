@@ -6,7 +6,7 @@ Implements:
   and small-order torsion public-key rejection.
 - Domain-separated update attestation binding `channel`, `version`, `artifact_name`,
   `artifact_sha256`, `artifact_size`, `key_id`, and `published_at_utc`.
-- Strict cross-channel rejection (`wield` vs `wield-dev` vs `wield-dev-test`),
+- Strict cross-channel rejection (`wield` vs `wield-sandbox` vs `wield-test`),
   version downgrade rejection, and installer payload SHA-256 verification.
 - Compiled-in public key constants verified byte-for-byte against
   `packaging/release-keys/release-signing-key.json`.
@@ -190,7 +190,7 @@ RELEASE_KEY_SCHEMA = "wield.release-signing-key.v1"
 UPDATE_MANIFEST_SCHEMA = "wield.update.manifest.v1"
 UPDATE_ATTESTATION_DOMAIN = "wield.update.attestation.v1"
 DEFAULT_RELEASE_KEY_ID = "wield-release-2026-v1"
-VALID_UPDATE_CHANNELS: frozenset[str] = frozenset({"wield", "wield-dev", "wield-dev-test"})
+VALID_UPDATE_CHANNELS: frozenset[str] = frozenset({"wield", "wield-sandbox", "wield-test"})
 
 # Compiled-in Ed25519 public key bytes; byte-parity with
 # `packaging/release-keys/release-signing-key.json` is enforced mechanically by unit tests.

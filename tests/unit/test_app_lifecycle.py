@@ -16,24 +16,25 @@ from wield.entrypoint import main
 
 def test_channel_identifiers_pipe_and_mutex_isolation() -> None:
     assert lifecycle.channel_display_name("wield") == "WIELD"
-    assert lifecycle.channel_display_name("wield-dev") == "WIELD Dev"
-    assert lifecycle.channel_display_name("wield-dev-test") == "WIELD Dev Test"
+    assert lifecycle.channel_display_name("wield-sandbox") == "WIELD Sandbox"
+    assert lifecycle.channel_display_name("wield-test") == "WIELD Test"
 
     assert lifecycle.mutex_name_for_channel("wield") == "Local\\WieldSingleInstance-wield"
-    assert lifecycle.mutex_name_for_channel("wield-dev") == "Local\\WieldSingleInstance-wield-dev"
-    assert lifecycle.mutex_name_for_channel("wield-dev-test") == "Local\\WieldSingleInstance-wield-dev-test"
+    assert lifecycle.mutex_name_for_channel("wield-sandbox") == "Local\\WieldSingleInstance-wield-sandbox"
+    assert lifecycle.mutex_name_for_channel("wield-test") == "Local\\WieldSingleInstance-wield-test"
 
     pipe_prod = lifecycle.control_pipe_name("wield", username="Alice")
-    pipe_dev = lifecycle.control_pipe_name("wield-dev", username="Alice")
-    pipe_test = lifecycle.control_pipe_name("wield-dev-test", username="Alice")
-    pipe_bob = lifecycle.control_pipe_name("wield-dev", username="Bob")
+    pipe_dev = lifecycle.control_pipe_name("wield-sandbox", username="Alice")
+    pipe_test = lifecycle.control_pipe_name("wield-test", username="Alice")
+    pipe_bob = lifecycle.control_pipe_name("wield-sandbox", username="Bob")
 
     assert pipe_prod.startswith("wield-ctrl-") and len(pipe_prod) == len("wield-ctrl-") + 12
     assert len({pipe_prod, pipe_dev, pipe_test, pipe_bob}) == 4
     # Username normalization is case-insensitive
-    assert pipe_dev == lifecycle.control_pipe_name("wield-dev", username="alice")
+    assert pipe_dev == lifecycle.control_pipe_name("wield-sandbox", username="alice")
     assert (
-        lifecycle.control_pipe_full_path("wield-dev", username="alice", platform="win32") == f"\\\\.\\pipe\\{pipe_dev}"
+        lifecycle.control_pipe_full_path("wield-sandbox", username="alice", platform="win32")
+        == f"\\\\.\\pipe\\{pipe_dev}"
     )
 
 
@@ -58,7 +59,7 @@ def test_control_frame_codec_rejects_pickle_and_malformed_payloads() -> None:
 
 
 def test_runtime_window_and_instance_atomic_state_files(tmp_path: Path) -> None:
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path)})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path)})
     paths.ensure_dirs()
 
     win_path = lifecycle.write_runtime_window_state(
@@ -73,14 +74,14 @@ def test_runtime_window_and_instance_atomic_state_files(tmp_path: Path) -> None:
         pid=1234,
         launcher_pid=1200,
         version="0.1.0-dev.202612061200",
-        exec_path="wield-dev.exe",
+        exec_path="wield-sandbox.exe",
     )
 
     win_data = json.loads(win_path.read_text(encoding="utf-8"))
     assert win_data == {
         "pid": 1234,
         "launcherPid": 1200,
-        "channel": "wield-dev",
+        "channel": "wield-sandbox",
         "windowOpen": True,
         "updatedAt": "2026-12-06T12:00:00Z",
     }
@@ -88,9 +89,9 @@ def test_runtime_window_and_instance_atomic_state_files(tmp_path: Path) -> None:
     assert inst_data == {
         "pid": 1234,
         "launcherPid": 1200,
-        "channel": "wield-dev",
+        "channel": "wield-sandbox",
         "version": "0.1.0-dev.202612061200",
-        "execPath": "wield-dev.exe",
+        "execPath": "wield-sandbox.exe",
     }
 
     # Another PID must not delete our running-instance.json
@@ -108,7 +109,7 @@ def test_request_quit_for_update_exit_codes() -> None:
     # 1. No instance running (pipe unreachable, mutex absent) -> exit 0
     assert (
         lifecycle.request_quit_for_update(
-            "wield-dev",
+            "wield-sandbox",
             pipe_name="wield-test-none",
             mutex_exists_fn=lambda _m: False,
             send_fn=lambda _p, _reqs: None,
@@ -119,7 +120,7 @@ def test_request_quit_for_update_exit_codes() -> None:
     # 2. Mutex held but pipe unreachable -> exit 5
     assert (
         lifecycle.request_quit_for_update(
-            "wield-dev",
+            "wield-sandbox",
             pipe_name="wield-test-dead",
             mutex_exists_fn=lambda _m: True,
             send_fn=lambda _p, _reqs: None,
@@ -130,7 +131,7 @@ def test_request_quit_for_update_exit_codes() -> None:
     # 3. Primary reports busy -> exit 3
     assert (
         lifecycle.request_quit_for_update(
-            "wield-dev",
+            "wield-sandbox",
             pipe_name="wield-test-busy",
             mutex_exists_fn=lambda _m: True,
             send_fn=lambda _p, _reqs: [{"ok": False, "status": "busy", "reason": "encoding"}],
@@ -141,7 +142,7 @@ def test_request_quit_for_update_exit_codes() -> None:
     # 4. Primary acknowledges graceful quit -> exit 0
     assert (
         lifecycle.request_quit_for_update(
-            "wield-dev",
+            "wield-sandbox",
             pipe_name="wield-test-ok",
             mutex_exists_fn=lambda _m: True,
             send_fn=lambda _p, _reqs: [{"ok": True, "status": "quitting", "primary_pid": 555}],
@@ -165,7 +166,7 @@ def test_forward_activate_grants_foreground_right_before_activate() -> None:
         return True
 
     ok = lifecycle.forward_activate_to_primary(
-        "wield-dev",
+        "wield-sandbox",
         show_window=True,
         pipe_name="wield-test-act",
         allow_fg_fn=fake_allow_fg,
@@ -178,7 +179,7 @@ def test_forward_activate_grants_foreground_right_before_activate() -> None:
 def test_resolve_runtime_version_and_channel_icons(tmp_path: Path) -> None:
     launcher_dir = tmp_path / "inst"
     launcher_dir.mkdir()
-    launcher_exe = launcher_dir / "wield-dev.exe"
+    launcher_exe = launcher_dir / "wield-sandbox.exe"
     launcher_exe.write_bytes(b"")
     (launcher_dir / "VERSION.txt").write_text("0.1.0-dev.202612061230\n", encoding="utf-8", newline="\n")
 
@@ -186,7 +187,7 @@ def test_resolve_runtime_version_and_channel_icons(tmp_path: Path) -> None:
     assert lifecycle.resolve_runtime_version(launcher_exe=launcher_exe, env={"WIELD_APP_VERSION": "0.1.1"}) == "0.1.1"
 
     icon_prod = lifecycle.resolve_channel_icon_path("wield")
-    icon_dev = lifecycle.resolve_channel_icon_path("wield-dev")
+    icon_dev = lifecycle.resolve_channel_icon_path("wield-sandbox")
     assert icon_prod is not None and icon_prod.name == "icon.ico"
     assert icon_dev is not None and icon_dev.name == "icon-dev.ico"
 
@@ -205,12 +206,12 @@ def test_entrypoint_quit_for_update_and_quiet_gui_flags(
         "wield.entrypoint.request_quit_for_update",
         lambda ch: called.append(ch) or 0,
     )
-    assert main(["--channel", "wield-dev", "--gui", "--quit-for-update"]) == 0
-    assert called == ["wield-dev"]
+    assert main(["--channel", "wield-sandbox", "--gui", "--quit-for-update"]) == 0
+    assert called == ["wield-sandbox"]
 
     # --gui / --background in quiet test mode return 0 without creating real tray/mutex
-    assert main(["--channel", "wield-dev", "--gui"]) == 0
-    assert main(["--channel", "wield-dev", "--gui", "--background"]) == 0
+    assert main(["--channel", "wield-sandbox", "--gui"]) == 0
+    assert main(["--channel", "wield-sandbox", "--gui", "--background"]) == 0
 
 
 def _run_offscreen_qt_snippet(script: str, tmp_path: Path) -> Any:
@@ -252,7 +253,7 @@ busy_flag = [False]
 
 server = lifecycle.ControlPipeServer(
     {pipe_name!r},
-    channel="wield-dev-test",
+    channel="wield-test",
     version="0.1.0-dev.202612061230",
     callbacks=lifecycle.ControlServerCallbacks(
         on_activate=activated_calls.append,
@@ -280,7 +281,7 @@ try:
 
     hello = _roundtrip({{"type": "hello"}})
     assert hello["ok"] is True
-    assert hello["channel"] == "wield-dev-test"
+    assert hello["channel"] == "wield-test"
 
     act = _roundtrip({{"type": "activate", "show_window": True}})
     assert act["ok"] is True
@@ -317,12 +318,12 @@ from wield.core import lifecycle
 from wield.core.paths import resolve_paths
 
 app = QApplication([])
-paths = resolve_paths(channel="wield-dev-test", env={"WIELD_HOME": os.environ["WIELD_HOME"]})
+paths = resolve_paths(channel="wield-test", env={"WIELD_HOME": os.environ["WIELD_HOME"]})
 paths.ensure_dirs()
 
 window_states = []
 quit_requested = []
-icon = lifecycle._build_channel_qicon("wield-dev-test")
+icon = lifecycle._build_channel_qicon("wield-test")
 win = lifecycle.create_placeholder_window(
     paths=paths,
     version="0.1.0-dev.202612061230",
@@ -333,7 +334,7 @@ win = lifecycle.create_placeholder_window(
 try:
     win.show()
     QCoreApplication.processEvents()
-    assert win.windowTitle() == "WIELD Dev Test"
+    assert win.windowTitle() == "WIELD Test"
     assert window_states[-1] is True, window_states
     win.close()
     QCoreApplication.processEvents()
@@ -357,7 +358,7 @@ def test_format_and_report_startup_error_logs_traceback_and_respects_quiet_mode(
     from wield.core.db import SchemaMigrationError
     from wield.core.logging_setup import APP_LOG_FILENAME, close_app_logging, configure_app_logging
 
-    paths = resolve_paths(channel="wield-dev-test", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-test", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     configure_app_logging(paths.logs, force_in_quiet=True)
     try:
@@ -376,7 +377,7 @@ def test_format_and_report_startup_error_logs_traceback_and_respects_quiet_mode(
             paths=paths,
             show_dialog=lambda t, m: shown.append((t, m)),
         )
-        assert title == "WIELD Dev Test 启动失败"
+        assert title == "WIELD Test 启动失败"
         assert "工作区数据库版本高于当前程序支持的版本" in message
         assert "SchemaMigrationError" in message
         assert str(paths.logs / APP_LOG_FILENAME) in message
@@ -393,7 +394,7 @@ def test_format_and_report_startup_error_logs_traceback_and_respects_quiet_mode(
             RuntimeError("unexpected init failure"),
             paths=paths,
         )
-        assert generic_title == "WIELD Dev Test 启动失败"
+        assert generic_title == "WIELD Test 启动失败"
         assert "打开主工作台时发生异常" in generic_message
         assert "unexpected init failure" in generic_message
 
@@ -404,7 +405,7 @@ def test_format_and_report_startup_error_logs_traceback_and_respects_quiet_mode(
             RuntimeError("offscreen init failure"),
             paths=paths,
         )
-        assert offscreen_title == "WIELD Dev Test 启动失败"
+        assert offscreen_title == "WIELD Test 启动失败"
         assert "offscreen init failure" in offscreen_message
     finally:
         close_app_logging()

@@ -4,7 +4,7 @@ Security invariants:
 - Master key is 32 bytes generated with `os.urandom(32)`, stored via an injectable
   `MasterKeyProvider`:
   - `KeyringMasterKeyProvider` (OS Credential Manager via `keyring`, base64-encoded 44-char ASCII;
-    strictly forbidden when `WIELD_QUIET=1`, `QT_QPA_PLATFORM=offscreen`, or `channel=="wield-dev-test"`).
+    strictly forbidden when `WIELD_QUIET=1`, `QT_QPA_PLATFORM=offscreen`, or `channel=="wield-test"`).
   - `DpapiFileMasterKeyProvider` (Windows portable `.wield-portable` via `crypt32.CryptProtectData`
     with `CRYPTPROTECT_UI_FORBIDDEN=0x01` and channel/vault-bound entropy in `vault.dpapi.key`).
   - `LocalFileMasterKeyProvider` (`vault.local.key` with `0o600` POSIX permissions for headless
@@ -468,10 +468,8 @@ class KeyringMasterKeyProvider:
         return "keyring"
 
     def _resolve_backend(self, *, channel: str) -> Any:
-        if channel == "wield-dev-test":
-            raise VaultUnavailableError(
-                "OS keyring backend is strictly forbidden for rehearsal channel 'wield-dev-test'"
-            )
+        if channel == "wield-test":
+            raise VaultUnavailableError("OS keyring backend is strictly forbidden for rehearsal channel 'wield-test'")
         if not self._allow_in_quiet and _is_quiet_or_offscreen_env():
             raise VaultUnavailableError(
                 "OS keyring backend is strictly forbidden when WIELD_QUIET=1 or QT_QPA_PLATFORM=offscreen"
@@ -489,9 +487,9 @@ class KeyringMasterKeyProvider:
         return backend
 
     @staticmethod
-    def is_os_keyring_available(*, channel: str = "wield-dev") -> bool:
+    def is_os_keyring_available(*, channel: str = "wield-sandbox") -> bool:
         """Return True iff a live non-fail/non-null OS keyring is available and allowed."""
-        if channel == "wield-dev-test" or _is_quiet_or_offscreen_env():
+        if channel == "wield-test" or _is_quiet_or_offscreen_env():
             return False
         try:
             import keyring
@@ -834,7 +832,7 @@ class SecretVault:
 
 def select_default_key_provider(paths: WieldPaths) -> MasterKeyProvider:
     """Choose the policy-compliant `MasterKeyProvider` for `paths` (never touches OS keyring in quiet/test mode)."""
-    if paths.channel == "wield-dev-test" or _is_quiet_or_offscreen_env():
+    if paths.channel == "wield-test" or _is_quiet_or_offscreen_env():
         return LocalFileMasterKeyProvider(paths.secrets)
     if paths.mode == "portable":
         if sys.platform == "win32":

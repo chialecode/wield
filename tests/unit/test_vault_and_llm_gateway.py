@@ -106,8 +106,8 @@ def _synth_cred_url(scheme: str = "http", host: str = "example.invalid") -> str:
     return scheme + "://" + "alice" + ":" + "topsecret99" + f"@{host}/v1"
 
 
-def _make_paths(tmp_path: Path, *, channel: str = "wield-dev-test") -> Any:
-    assert channel in {"wield", "wield-dev", "wield-dev-test"}
+def _make_paths(tmp_path: Path, *, channel: str = "wield-test") -> Any:
+    assert channel in {"wield", "wield-sandbox", "wield-test"}
     paths = resolve_paths(
         channel=channel,  # type: ignore[arg-type]
         env={"WIELD_HOME": str(tmp_path / f"home_{channel}")},
@@ -165,13 +165,13 @@ def test_sdk_vault_helpers_masking_aad_and_redaction() -> None:
     assert GATEWAY_LLM_TEST_PATH == "/internal/llm/test"
     assert BANGUMI_TOKEN_SECRET_ID == "bangumi:access_token"
 
-    assert vault_keyring_service("wield-dev") == "app.desktop.wield-dev.vault"
+    assert vault_keyring_service("wield-sandbox") == "app.desktop.wield-sandbox.vault"
     assert vault_keyring_account("a" * 32) == f"master-key-v1:{'a' * 32}"
     with pytest.raises(ValueError):
         vault_keyring_service("WIELD_UPPER")
 
-    aad = build_vault_aad(1, "wield-dev", "b" * 32, "keyring")
-    assert aad == f"wield-vault|v1|wield-dev|{'b' * 32}|keyring|AES-256-GCM".encode()
+    aad = build_vault_aad(1, "wield-sandbox", "b" * 32, "keyring")
+    assert aad == f"wield-vault|v1|wield-sandbox|{'b' * 32}|keyring|AES-256-GCM".encode()
 
     assert mask_secret_hint("") == ""
     assert mask_secret_hint("short8") == "••••"
@@ -348,7 +348,7 @@ def test_sdk_media_types_polished_text_and_bilingual_search_hit_compat() -> None
 def test_secret_vault_crud_fresh_nonce_rotation_and_tamper_protection(tmp_path: Path) -> None:
     secrets_dir = tmp_path / "secrets"
     key_provider = InMemoryMasterKeyProvider()
-    vault = SecretVault(secrets_dir, channel="wield-dev", key_provider=key_provider)
+    vault = SecretVault(secrets_dir, channel="wield-sandbox", key_provider=key_provider)
 
     assert vault.exists() is False
     assert vault.get_secret("llm:openai") is None
@@ -370,7 +370,7 @@ def test_secret_vault_crud_fresh_nonce_rotation_and_tamper_protection(tmp_path: 
     env_1 = json.loads(raw_disk_1)
     assert env_1["format"] == "wield-vault"
     assert env_1["version"] == 1
-    assert env_1["channel"] == "wield-dev"
+    assert env_1["channel"] == "wield-sandbox"
     assert env_1["alg"] == "AES-256-GCM"
     nonce_1 = env_1["nonce_b64"]
     vault_id_1 = env_1["vault_id"]
@@ -387,8 +387,8 @@ def test_secret_vault_crud_fresh_nonce_rotation_and_tamper_protection(tmp_path: 
     # Crash-safe master key rotation allocates a new vault_id & removes old key while keeping entries.
     new_vault_id = vault.rotate_master_key()
     assert new_vault_id != vault_id_1
-    assert key_provider.get_key(channel="wield-dev", vault_id=vault_id_1) is None
-    assert key_provider.get_key(channel="wield-dev", vault_id=new_vault_id) is not None
+    assert key_provider.get_key(channel="wield-sandbox", vault_id=vault_id_1) is None
+    assert key_provider.get_key(channel="wield-sandbox", vault_id=new_vault_id) is not None
     assert vault.get_secret("llm:openai") == secret_a
     assert vault.get_secret("llm:deepseek") == secret_b
 
@@ -409,7 +409,7 @@ def test_secret_vault_crud_fresh_nonce_rotation_and_tamper_protection(tmp_path: 
     tampered_dir = tmp_path / "tampered_channel"
     tampered_dir.mkdir()
     (tampered_dir / VAULT_FILENAME).write_text(json.dumps(env_tampered), encoding="utf-8")
-    current_key = key_provider.get_key(channel="wield-dev", vault_id=new_vault_id)
+    current_key = key_provider.get_key(channel="wield-sandbox", vault_id=new_vault_id)
     assert current_key is not None
     key_provider.store_key(channel="wield", vault_id=new_vault_id, key=current_key)
     tampered_vault = SecretVault(tampered_dir, channel="wield", key_provider=key_provider)
@@ -420,13 +420,13 @@ def test_secret_vault_crud_fresh_nonce_rotation_and_tamper_protection(tmp_path: 
 def test_corrupt_or_missing_key_vault_never_silently_overwritten_and_explicit_reset(tmp_path: Path) -> None:
     secrets_dir = tmp_path / "secrets"
     key_provider = InMemoryMasterKeyProvider()
-    vault = SecretVault(secrets_dir, channel="wield-dev", key_provider=key_provider)
+    vault = SecretVault(secrets_dir, channel="wield-sandbox", key_provider=key_provider)
     vault.set_secret("llm:a", _synth_sk("orig"))
     original_bytes = vault.vault_path.read_bytes()
     vault_id = json.loads(original_bytes.decode("utf-8"))["vault_id"]
 
     # 1. Missing master key raises VaultKeyMissingError on both read AND write; file stays intact!
-    key_provider.delete_key(channel="wield-dev", vault_id=vault_id)
+    key_provider.delete_key(channel="wield-sandbox", vault_id=vault_id)
     with pytest.raises(VaultKeyMissingError):
         vault.get_secret("llm:a")
     with pytest.raises(VaultKeyMissingError):
@@ -464,39 +464,39 @@ def test_keyring_provider_quiet_guard_fail_rejection_and_stub_roundtrip(
     monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
     kr_live = KeyringMasterKeyProvider()
     with pytest.raises(VaultUnavailableError, match="WIELD_QUIET"):
-        kr_live.get_key(channel="wield-dev", vault_id="c" * 32)
+        kr_live.get_key(channel="wield-sandbox", vault_id="c" * 32)
 
     # 2. Hard-forbid when QT_QPA_PLATFORM=offscreen
     monkeypatch.delenv("WIELD_QUIET", raising=False)
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     with pytest.raises(VaultUnavailableError, match="offscreen"):
-        kr_live.get_key(channel="wield-dev", vault_id="c" * 32)
+        kr_live.get_key(channel="wield-sandbox", vault_id="c" * 32)
 
-    # 3. Hard-forbid for rehearsal channel wield-dev-test even with stub backend + allow_in_quiet=True
+    # 3. Hard-forbid for rehearsal channel wield-test even with stub backend + allow_in_quiet=True
     stub = _StubKeyringBackend()
     kr_stub = KeyringMasterKeyProvider(backend=stub, allow_in_quiet=True)
-    with pytest.raises(VaultUnavailableError, match="wield-dev-test"):
-        kr_stub.get_key(channel="wield-dev-test", vault_id="c" * 32)
+    with pytest.raises(VaultUnavailableError, match="wield-test"):
+        kr_stub.get_key(channel="wield-test", vault_id="c" * 32)
 
     # 4. Reject fail/null keyring backend
     kr_fail = KeyringMasterKeyProvider(backend=_FailKeyringStub(), allow_in_quiet=True)
     with pytest.raises(VaultUnavailableError, match="unavailable"):
-        kr_fail.get_key(channel="wield-dev", vault_id="c" * 32)
+        kr_fail.get_key(channel="wield-sandbox", vault_id="c" * 32)
 
     # 5. Full roundtrip with stub keyring backend verifies 44-char ASCII base64 & channel namespace.
-    vault = SecretVault(tmp_path / "kr_secrets", channel="wield-dev", key_provider=kr_stub)
+    vault = SecretVault(tmp_path / "kr_secrets", channel="wield-sandbox", key_provider=kr_stub)
     tok = _synth_sk("kr")
     vault.set_secret(BANGUMI_TOKEN_SECRET_ID, tok)
     assert vault.get_secret(BANGUMI_TOKEN_SECRET_ID) == tok
     assert len(stub.store) == 1
     (service, account), stored_b64 = next(iter(stub.store.items()))
-    assert service == "app.desktop.wield-dev.vault"
+    assert service == "app.desktop.wield-sandbox.vault"
     assert account.startswith("master-key-v1:")
     assert len(stored_b64) == 44 and stored_b64.isascii()
 
     # 6. Default provider selection in quiet/test mode never picks KeyringMasterKeyProvider.
     monkeypatch.setenv("WIELD_QUIET", "1")
-    paths = _make_paths(tmp_path, channel="wield-dev-test")
+    paths = _make_paths(tmp_path, channel="wield-test")
     assert isinstance(select_default_key_provider(paths), LocalFileMasterKeyProvider)
     default_vault = create_default_vault(paths)
     default_vault.set_secret("llm:default", tok)
@@ -507,10 +507,10 @@ def test_local_file_and_dpapi_providers_cross_process_reader_hot_reload(tmp_path
     secrets_dir = tmp_path / "local_secrets"
     l0_vault = SecretVault(
         secrets_dir,
-        channel="wield-dev-test",
+        channel="wield-test",
         key_provider=LocalFileMasterKeyProvider(secrets_dir),
     )
-    l1_reader = VaultSecretReader(secrets_dir, channel="wield-dev-test")
+    l1_reader = VaultSecretReader(secrets_dir, channel="wield-test")
 
     assert l1_reader.get_secret("llm:p1") is None
 
@@ -530,14 +530,14 @@ def test_local_file_and_dpapi_providers_cross_process_reader_hot_reload(tmp_path
     # DPAPI portable key provider: real Win32 DPAPI on Windows, VaultUnavailableError on non-Windows.
     dpapi_dir = tmp_path / "dpapi_secrets"
     dpapi_provider = DpapiFileMasterKeyProvider(dpapi_dir)
-    dpapi_vault = SecretVault(dpapi_dir, channel="wield-dev", key_provider=dpapi_provider)
+    dpapi_vault = SecretVault(dpapi_dir, channel="wield-sandbox", key_provider=dpapi_provider)
     if sys.platform == "win32":
         dpapi_tok = _synth_sk("dpapi")
         dpapi_vault.set_secret("llm:portable", dpapi_tok)
         assert dpapi_provider.key_path.is_file()
         assert dpapi_tok not in dpapi_provider.key_path.read_text(encoding="utf-8")
         assert dpapi_vault.get_secret("llm:portable") == dpapi_tok
-        l1_dpapi_reader = VaultSecretReader(dpapi_dir, channel="wield-dev")
+        l1_dpapi_reader = VaultSecretReader(dpapi_dir, channel="wield-sandbox")
         assert l1_dpapi_reader.get_secret("llm:portable") == dpapi_tok
     else:
         with pytest.raises(VaultUnavailableError):
@@ -636,7 +636,7 @@ def test_config_llm_section_roundtrip_validation_and_zero_eager_vault_import(tmp
 
 
 def test_gateway_boot_passes_secrets_dir_and_log_filters_redact_secrets(tmp_path: Path) -> None:
-    paths = _make_paths(tmp_path, channel="wield-dev-test")
+    paths = _make_paths(tmp_path, channel="wield-test")
     coordinator = GatewayCoordinator(paths, config_path=config_path_for(paths))
     argv, _env = coordinator.build_spawn_command()
     assert "--secrets-dir" in argv
@@ -731,10 +731,10 @@ def test_l1_privacy_lock_strict_lan_whitelist_and_host_spoofing() -> None:
 
 
 async def test_l1_llm_chat_test_privacy_lock_redirect_cap_and_redaction(tmp_path: Path) -> None:
-    paths = _make_paths(tmp_path, channel="wield-dev-test")
+    paths = _make_paths(tmp_path, channel="wield-test")
     vault = SecretVault(
         paths.secrets,
-        channel="wield-dev-test",
+        channel="wield-test",
         key_provider=LocalFileMasterKeyProvider(paths.secrets),
     )
     saved_secret = _synth_sk("saved")
@@ -833,7 +833,7 @@ async def test_l1_llm_chat_test_privacy_lock_redirect_cap_and_redaction(tmp_path
 
         with _run_stub_http_server(_LlmStubHandler) as (stub_url, _stub_port):
             cfg = GatewayConfig(
-                channel="wield-dev-test",
+                channel="wield-test",
                 privacy_lock=True,
                 data_dir=paths.root,
                 secrets_dir=paths.secrets,
@@ -1196,7 +1196,7 @@ def test_vault_concurrent_l0_writes_and_rotations_with_l1_reader_lock(
     secrets_dir = tmp_path / "concurrent_secrets"
     l0_vault = SecretVault(
         secrets_dir,
-        channel="wield-dev-test",
+        channel="wield-test",
         key_provider=LocalFileMasterKeyProvider(secrets_dir),
     )
     initial_val = _synth_sk("init")
@@ -1224,7 +1224,7 @@ def test_vault_concurrent_l0_writes_and_rotations_with_l1_reader_lock(
 
     def _reader(force_invalidate: bool) -> None:
         nonlocal read_count
-        reader = VaultSecretReader(secrets_dir, channel="wield-dev-test")
+        reader = VaultSecretReader(secrets_dir, channel="wield-test")
         try:
             while not stop_event.is_set():
                 if force_invalidate:
@@ -1249,7 +1249,7 @@ def test_vault_concurrent_l0_writes_and_rotations_with_l1_reader_lock(
 
     assert not errors, f"Concurrent L0/L1 vault access raised errors: {errors!r}"
     assert read_count > 0
-    final_reader = VaultSecretReader(secrets_dir, channel="wield-dev-test")
+    final_reader = VaultSecretReader(secrets_dir, channel="wield-test")
     assert final_reader.get_secret("llm:concurrent") == _synth_sk("w23")
 
     # Verify read-only filesystem lock failure (`EROFS`) falls back gracefully to unlocked read.

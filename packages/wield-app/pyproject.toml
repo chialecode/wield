@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "wield-app"
-version = "0.1.0.dev0"
+version = "0.1.2"
 description = "Wield L0/L2 native desktop application shell, paths, and unified CLI entrypoint"
 license = { text = "MIT" }
 requires-python = ">=3.12,<3.13"

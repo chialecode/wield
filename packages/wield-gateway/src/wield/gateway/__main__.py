@@ -160,11 +160,11 @@ def _detect_bundled_runtime_dirs() -> tuple[Path | None, Path | None]:
 def _validate_channel(raw: str) -> GatewayChannel:
     if raw == "wield":
         return "wield"
-    if raw == "wield-dev":
-        return "wield-dev"
-    if raw == "wield-dev-test":
-        return "wield-dev-test"
-    raise ValueError(f"Unsupported channel {raw!r}; expected wield, wield-dev, or wield-dev-test")
+    if raw == "wield-sandbox":
+        return "wield-sandbox"
+    if raw == "wield-test":
+        return "wield-test"
+    raise ValueError(f"Unsupported channel {raw!r}; expected wield, wield-sandbox, or wield-test")
 
 
 def _validate_launched_by(raw: str) -> LaunchOrigin:
@@ -230,7 +230,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="wield.gateway",
         description="Headless detached L1 local AI gateway daemon for Wield.",
     )
-    parser.add_argument("--channel", choices=("wield", "wield-dev", "wield-dev-test"), default="wield-dev")
+    parser.add_argument("--channel", choices=("wield", "wield-sandbox", "wield-test"), default="wield-sandbox")
     parser.add_argument("--host", default=DEFAULT_GATEWAY_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_GATEWAY_PORT)
     parser.add_argument("--run-dir", type=Path, default=None)

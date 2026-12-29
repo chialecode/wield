@@ -17,6 +17,11 @@ updates:
 
   - package-ecosystem: uv
     directory: /
+    # Local workspace members are built together. Only external packages come from a registry.
+    ignore:
+      - dependency-name: wield-sdk
+      - dependency-name: wield-gateway
+      - dependency-name: wield-app
     schedule:
       interval: monthly
       time: "02:00"

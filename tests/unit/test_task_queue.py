@@ -242,7 +242,7 @@ def test_task_queue_controller_snapshot_filter_reorder_remove_clear_retry() -> N
 
 
 def test_subtitle_controller_queue_management_and_active_job_guard(tmp_path: Path) -> None:
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     store = MediaStore(paths.workspace / "workspace.db")
     root = tmp_path / "recs"
@@ -472,7 +472,7 @@ def test_task_queue_controller_pause_resume_and_draining_snapshot() -> None:
 
 
 def test_subtitle_controller_pause_graceful_immediate_requeue_guards_and_resume(tmp_path: Path) -> None:
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     store = MediaStore(paths.workspace / "workspace.db")
     root = tmp_path / "batch"
@@ -736,7 +736,7 @@ def test_subtitle_controller_pause_empty_exit_paths_and_mid_submit_races(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Regression coverage for empty-queue pause auto-reset and mid-submit/queue-dispatch races."""
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     store = MediaStore(paths.workspace / "workspace.db")
     root = tmp_path / "races"
@@ -918,7 +918,7 @@ def test_subtitle_controller_pause_empty_exit_paths_and_mid_submit_races(
 
 
 def test_media_store_missing_source_cache_summary_clear_purge_and_compact(tmp_path: Path) -> None:
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     db_file = paths.workspace / "workspace.db"
     store = MediaStore(db_file)
@@ -1025,7 +1025,7 @@ def _gui_case_task_queue_overwrite_guard_cache_dialog_and_compact_sidebar(tmp_pa
     if app is None:
         app = QApplication(["wield-test-task-queue"])
 
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     db_path = paths.workspace / "workspace.db"
     store = MediaStore(db_path)
@@ -1329,7 +1329,7 @@ def _gui_case_task_queue_pause_resume_and_requeue(tmp_path: Path) -> None:
     if app is None:
         app = QApplication(["wield-test-task-queue-pause"])
 
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     root = tmp_path / "streams"
     root.mkdir()

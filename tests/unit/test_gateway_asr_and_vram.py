@@ -401,7 +401,7 @@ def test_atomic_gateway_discovery_write_and_remove(tmp_path: Path) -> None:
         host="127.0.0.1",
         port=11480,
         instance_id="inst-abc",
-        channel="wield-dev-test",
+        channel="wield-test",
         launched_by="standalone",
     )
     assert path.is_file()
@@ -780,7 +780,7 @@ def test_asr_worker_streaming_vad_pipeline_and_sensevoice_use_itn_signature(
 
 async def test_gateway_asr_sse_streaming_privacy_lock_and_vram_endpoints() -> None:
     runner = _DeterministicMandarinRunner(step_delay_sec=0.01)
-    cfg = GatewayConfig(channel="wield-dev-test", instance_id="asr-sse-test-1")
+    cfg = GatewayConfig(channel="wield-test", instance_id="asr-sse-test-1")
     app = create_gateway_app(cfg, asr_worker_runner=runner)
 
     async with httpx.AsyncClient(
@@ -977,7 +977,7 @@ async def test_subprocess_asr_worker_runner_real_ndjson_over_per_slot_job(tmp_pa
     fake_model_dir.mkdir()
 
     cfg = GatewayConfig(data_dir=tmp_path)
-    bus = GatewayEventBus(channel="wield-dev-test")
+    bus = GatewayEventBus(channel="wield-test")
     job_mgr = PerSlotJobManager()
     arb = VramArbitrator(job_backend=job_mgr, telemetry=HardwareTelemetryProvider(enable_native_probes=False))
     env_mgr = ComponentEnvManager(envs_dir=tmp_path / "envs")

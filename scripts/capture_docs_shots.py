@@ -498,7 +498,7 @@ def _build_synthetic_workspace(base_tmp: Path) -> tuple[Any, Path, str, str]:
 
     home_dir = base_tmp / "wield_home"
     paths = resolve_paths(
-        channel="wield-dev-test",
+        channel="wield-test",
         env={"WIELD_HOME": str(home_dir)},
         source_run=False,
     )

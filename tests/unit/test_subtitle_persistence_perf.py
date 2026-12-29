@@ -76,7 +76,7 @@ class _RecordingGatewayClient:
 
 
 def _make_paths(tmp_path: Path) -> WieldPaths:
-    paths = resolve_paths(channel="wield-dev-test", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-test", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     return paths
 
@@ -1045,7 +1045,7 @@ def _gui_case_ui_batching_guarded_repolish_and_single_sse(tmp_path: Path) -> Non
                 pid=os.getpid(),
                 create_time=1.0,
                 instance_id="mock-gw-instance",
-                channel="wield-dev-test",
+                channel="wield-test",
             )
 
         def shutdown_discovered(self, *, timeout_s: float = 3.0) -> bool:

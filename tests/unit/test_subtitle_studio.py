@@ -605,7 +605,7 @@ def test_reveal_path_in_file_manager_uses_safe_argv_without_shell(
 
 
 def test_controller_library_view_mode_persistence_and_validation(tmp_path: Path) -> None:
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     cfg_mgr = ConfigManager(paths.config / "config.toml")
     store = MediaStore(":memory:")
@@ -638,7 +638,7 @@ def test_controller_library_view_mode_persistence_and_validation(tmp_path: Path)
 def test_controller_delete_source_files_safe_lifecycle_unlock_asr_guard_and_errors(tmp_path: Path) -> None:
     from wield.core.glossary_store import GlossaryStore
 
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     db_path = paths.workspace / "workspace.db"
     store = MediaStore(db_path)
@@ -831,13 +831,13 @@ def test_http_asr_gateway_client_and_sse_parser_enforce_trust_env_false() -> Non
         "id: 1\n"
         "event: asr.segment.ready\n"
         'data: {"event_type":"asr.segment.ready","timestamp_utc":"2026-12-06T12:00:00Z","sequence":1,'
-        '"channel":"wield-dev","payload":{"timestamp_utc":"2026-12-06T12:00:00Z","job_id":"job-9",'
+        '"channel":"wield-sandbox","payload":{"timestamp_utc":"2026-12-06T12:00:00Z","job_id":"job-9",'
         '"segment":{"index":0,"start_ms":1000,"end_ms":3500,"text":"大家好，今天演示字幕工坊"},'
         '"progress_ratio":0.5,"processed_ms":3500,"total_ms":7000}}\n\n'
         "id: 2\n"
         "event: asr.job.completed\n"
         'data: {"event_type":"asr.job.completed","timestamp_utc":"2026-12-06T12:00:02Z","sequence":2,'
-        '"channel":"wield-dev","payload":{"timestamp_utc":"2026-12-06T12:00:02Z","job_id":"job-9",'
+        '"channel":"wield-sandbox","payload":{"timestamp_utc":"2026-12-06T12:00:02Z","job_id":"job-9",'
         '"media_key":"k1","segment_count":1,"duration_ms":7000}}\n\n'
     )
     parsed = list(parse_sse_lines(sse_payload.splitlines()))
@@ -884,7 +884,7 @@ def test_http_asr_gateway_client_and_sse_parser_enforce_trust_env_false() -> Non
 
 
 def test_controller_batch_asr_sse_streaming_fts5_jump_and_export(tmp_path: Path) -> None:
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     cfg_mgr = ConfigManager(paths.config / "config.toml")
     media_root = tmp_path / "recordings"
@@ -1076,7 +1076,7 @@ def test_controller_batch_asr_sse_streaming_fts5_jump_and_export(tmp_path: Path)
 
 
 def test_dependency_readiness_detects_installed_local_assets(tmp_path: Path) -> None:
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     (paths.bin / "mpv").mkdir(parents=True, exist_ok=True)
     (paths.bin / "mpv" / "mpv.exe").write_bytes(b"mpv")
@@ -1106,7 +1106,7 @@ def test_dependency_readiness_detects_installed_local_assets(tmp_path: Path) -> 
 
 
 def test_dependency_readiness_supports_all_9_asr_engines_and_custom_hf_models(tmp_path: Path) -> None:
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     (paths.bin / "mpv").mkdir(parents=True, exist_ok=True)
     (paths.bin / "mpv" / "mpv.exe").write_bytes(b"mpv")
@@ -2230,7 +2230,7 @@ def test_click_to_seek_streaming_sse_follow_play_sticky_scroll_and_fts5_jump(qap
     from wield.ui_kit.theme import WieldTheme
     from wield.workbench import MainDockWindow
 
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     store = MediaStore(paths.workspace / "workspace.db")
     media_root = tmp_path / "media"
@@ -2371,7 +2371,7 @@ def test_controls_accessibility_missing_mpv_routing_export_and_shortcut_isolatio
     from wield.ui_kit.theme import WieldTheme
     from wield.workbench import MainDockWindow
 
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     store = MediaStore(paths.workspace / "workspace.db")
     media_root = tmp_path / "clips"
@@ -2921,7 +2921,7 @@ def test_file_list_right_click_context_menu_selects_row_and_wires_actions(
     from wield.ui_kit.theme import WieldTheme
     from wield.workbench import MainDockWindow
 
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     store = MediaStore(paths.workspace / "workspace.db")
     media_root = tmp_path / "clips"
@@ -3034,7 +3034,7 @@ def test_long_subtitle_timeline_click_and_seek_zero_upward_jump(qapp, tmp_path: 
         def play(self) -> None:
             self.commands.append(("play",))
 
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     store = MediaStore(paths.workspace / "workspace.db")
     media_root = tmp_path / "long_recordings"
@@ -3372,7 +3372,7 @@ def test_post_seek_pin_survives_sync_optimistic_echo_and_early_mpv_frame_boundar
                 )
             )
 
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     store = MediaStore(paths.workspace / "workspace.db")
     media_root = tmp_path / "recs"
@@ -3496,7 +3496,7 @@ def test_immersive_bar_floating_width_shutdown_guard_and_cold_start_mpv_osd(qapp
             del argv
             return _StubProc()
 
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     store = MediaStore(paths.workspace / "workspace.db")
     media_root = tmp_path / "cold"
@@ -3634,7 +3634,7 @@ def test_frame_anchored_osd_dimensions_and_bilingual_rendering_in_mpv_and_qt(qap
             del argv
             return _StubProc()
 
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     store = MediaStore(paths.workspace / "workspace.db")
     media_root = tmp_path / "bilingual"
@@ -3919,7 +3919,7 @@ def test_module_delete_source_files_quiet_guard_confirm_reset_cache_reveal_and_t
     from wield.ui_kit.theme import WieldTheme
     from wield.workbench import MainDockWindow
 
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     cfg_mgr = ConfigManager(paths.config / "config.toml")
     db_path = paths.workspace / "workspace.db"

@@ -38,7 +38,7 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
 | `git diff --check HEAD` | 检查受跟踪文件的尾随空白、行尾符与冲突标记 | **已实现** |
 | `python -B scripts/check.py --quick [--changed]` | 日常快速门禁（预算 `<= 5–10` 分钟）：并行跑 `check_docs.py`、`git diff --check`、单进程 `unittest discover`（跳过重复活仓扫描）、`deps.py --offline`、`uv run --frozen --no-sync ruff check`/`format --check`、`pyright`（优先直调 `.venv` 内置 `node` 入口）、合并单次 `pytest -m "not slow and not integration and not hardware" tests/unit tests/compliance`（支持 `--changed` 按三包反向依赖裁剪单测） | **已实现** |
 | `python -B scripts/check.py --ci [--docs-only\|--include-slow]` / `--ci-scope` | CI 作业 `repository-quality`（`--ci-scope` 独立可单测范围分类器；`--ci` 跑 `-m "not slow and not hardware"`；纯文档 PR 走 `--ci --docs-only` 跳过 Python 工作区工具链）与每周 Windows 演练（`--ci --include-slow` 跑全量 `-m "not hardware"`）的确定性门禁入口 | **已实现** |
-| `python -B scripts/check.py` | 完整阶段门禁：在并行基础上执行全量 `pytest -m "not hardware"`、`scripts/deps.py --audit`（并行网络审计），以及（Windows）NSIS `3.13` 打包与 `wield-dev-test` 升级演练 | **已实现** |
+| `python -B scripts/check.py` | 完整阶段门禁：在并行基础上执行全量 `pytest -m "not hardware"`、`scripts/deps.py --audit`（并行网络审计），以及（Windows）NSIS `3.13` 打包与 `wield-test` 升级演练 | **已实现** |
 | `python -B scripts/deps.py [--audit]` | 核对锁定依赖可用新版本（默认零等待立即提示）、OSV 漏洞（例外表 [scripts/deps-exceptions.json](../../scripts/deps-exceptions.json)）与 `.github/workflows/*.yml` 40 位 Action SHA 白名单一致性（无 `uv.lock` 时跳过锁文件但仍严格校验 workflow SHA） | **已实现** |
 | `python -B scripts/fetch_nsis.py` | 从官方源按固定 SHA-256 下载并校验 NSIS `3.13` 便携包，安全解压至 `.tools/nsis-3.13/` | **已实现** |
 | `python -B scripts/fetch_uv.py [--github-path]` | 从官方 GitHub Releases 按固定 SHA-256 下载并校验锁定版本 `uv`（`0.13.7`），安全解压至 `.tools/uv-0.13.7-<platform>/` 并支持写入 `GITHUB_PATH`（零第三方 CI Action） | **已实现** |
@@ -55,12 +55,12 @@ Windows 日常只安装 WIELD 正式版。程序位于 `%LOCALAPPDATA%\Programs\
 | 运行形态 / 通道 | 安装目录（Windows） | 卸载注册表项（`HKCU`） | 数据、运行态与隔离边界 |
 | :--- | :--- | :--- | :--- |
 | **正式通道（`wield` / `WIELD`）** | `%LOCALAPPDATA%\Programs\wield` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\app.desktop.wield`（`DisplayName=WIELD`） | 全部应用数据统一收敛至 `%LOCALAPPDATA%\wield\{config,secrets,workspace,cache,bin,envs,run,logs}`（不拆分 `%APPDATA%`）；用户文档与默认导出落于 `<Documents>\wield\`（`exports/`，经 Win32 `SHGetKnownFolderPath(FOLDERID_Documents)` 解析）；模型默认 `<WIELD_MODELS_DIR>` 或 `%LOCALAPPDATA%\wield\models`（支持非系统盘与外部只读挂载） |
-| **源码运行（未安装）** | 不适用 | 不适用 | 默认隔离在 Git 忽略的 `<repoRoot>/.local/sandbox/`（含 `documents/exports/`，仓库外回退 `<systemTemp>/wield-source-dev/`）；禁止源码运行直接读写已安装的正式版 `wield` 应用数据、用户文档与凭据 |
+| **源码运行（未安装）** | 不适用 | 不适用 | 默认隔离在 Git 忽略的 `<repoRoot>/.local/sandbox/`（含 `documents/exports/`，仓库外回退 `<systemTemp>/wield-source-sandbox/`）；禁止源码运行直接读写已安装的正式版 `wield` 应用数据、用户文档与凭据 |
 | **绿色便携（`.wield-portable`）** | 任意解压目录 | 不写入注册表 | 全部应用数据与用户文档统一收敛至 `<root>\data\{config,secrets,workspace,models,cache,bin,envs,run,logs,documents}`（默认导出位于 `documents\exports`） |
-| **安装演练（`wield-dev-test` / `WIELD Dev Test`）** | 系统临时目录 | `HKCU\...\Uninstall\app.desktop.wield-dev-test`（`DisplayName=WIELD Dev Test`，演练完毕自动卸载清理） | 全部应用数据、用户文档（`<temp_dir>/wield-dev-test/documents`）与快捷方式隔离在临时目录，绝不触碰真实 `<Documents>`；演练前后须做真实 `wield`/`wield-dev` 注册表、应用数据与用户文档快照零变化比对 |
+| **安装演练（`wield-test` / `WIELD Test`）** | 系统临时目录 | `HKCU\...\Uninstall\app.desktop.wield-test`（`DisplayName=WIELD Test`，演练完毕自动卸载清理） | 全部应用数据、用户文档（`<temp_dir>/wield-test/documents`）与快捷方式隔离在临时目录，绝不触碰真实 `<Documents>`；演练前后须做正式版注册表、应用数据、用户文档与源码沙箱快照零变化比对 |
 
 - 目录解析优先级严格遵循：**`WIELD_HOME` 环境变量（含 `<WIELD_HOME>/documents`） > 同级 `.wield-portable` 标记 > 源码运行沙盒（`.local/sandbox/`） > 通道对应标准系统目录**（标准系统模式支持 `WIELD_DOCUMENTS_DIR` 隔离测试覆写 `<Documents>` 根）。
-- **通道隔离硬守卫**：`wield-dev`、`wield-dev-test` 与源码运行模式经 `assert_channel_path_isolated` 校验（解析软链、`..` 与大小写变体），严禁指向正式通道 `%LOCALAPPDATA%\wield` 或 `<Documents>\wield` 及其任意子目录。
+- **通道隔离硬守卫**：`wield-sandbox`、`wield-test` 与源码运行模式经 `assert_channel_path_isolated` 校验（解析软链、`..` 与大小写变体），严禁指向正式通道 `%LOCALAPPDATA%\wield` 或 `<Documents>\wield` 及其任意子目录。
 - 所有非 SQLite 配置与运行发现文件（`config.toml`、`run/gateway.json`、`models_manifest.json`）强制使用**同目录临时文件 → `flush` → `os.replace`**原子写入，杜绝半截损坏文件。
 
 <a id="packaging"></a>
@@ -100,7 +100,7 @@ Windows 日常只安装 WIELD 正式版。程序位于 `%LOCALAPPDATA%\Programs\
 2. **Tier 2 手动 CI 门禁（`python -B scripts/check.py --ci`，`.github/workflows/ci.yml`）**：
    - 代码与依赖变更运行全部离线与合规门禁加 `pytest -m "not slow and not hardware"`（包含快速回环 `tests/integration`）；纯文档改动在作业内经 `git diff --name-only` 识别后走 `--ci --docs-only` 跳过 `uv sync` 与 Python 工具链，同时稳定产出 `repository-quality` 检查。
 3. **Tier 3 完整门禁与手动只读演练（`python -B scripts/check.py` / `.github/workflows/release.yml`）**：
-   - 本地发布前及高风险打包/更新/依赖改动跑 `python -B scripts/check.py`（全量 `pytest -m "not hardware"` + 并行 `scripts/deps.py --audit` + Windows 下 NSIS 3.13 打包与 `wield-dev-test` 升级演练）；按需手动发起远端构建演练。
+   - 本地发布前及高风险打包/更新/依赖改动跑 `python -B scripts/check.py`（全量 `pytest -m "not hardware"` + 并行 `scripts/deps.py --audit` + Windows 下 NSIS 3.13 打包与 `wield-test` 升级演练）；按需手动发起远端构建演练。
 4. **诚实状态记录**：结果严格区分 `passed`、`failed`、`blocked`、`not-run`；缺少平台工具或真机硬件时如实记 `not-run`，严禁靠删测、跳过或弱化断言凑绿。
 
 <a id="quiet-tests"></a>
@@ -111,7 +111,7 @@ Windows 日常只安装 WIELD 正式版。程序位于 `%LOCALAPPDATA%\Programs\
 - **无头零弹窗、零抢焦点**：Qt 测试固定设置 **`WIELD_QUIET=1`** 与 **`QT_QPA_PLATFORM=offscreen`**；桌面冒烟不显示前台置顶窗、不调用激活聚焦 API、不弹系统通知或文件对话框。
 - **仅本机随机回环端口 + 禁走系统代理**：L1 网关、模拟上游 LLM、模拟 SSE/MCP 端点测试一律绑定 **`127.0.0.1:0`** 随机空闲端口，且全部测试客户端硬设 **`trust_env=False`**（屏蔽本机 `HTTP_PROXY`/`ALL_PROXY`），阻断一切公网外发与系统防火墙弹窗。
 - **子进程静默与 UTF-8 编码**：Windows 下所有测试与脚本拉起的子进程必须带 **`CREATE_NO_WINDOW`**（无黑框闪现）且显式指定 `encoding="utf-8", errors="replace"`；写文本文件一律 `newline="\n"` 或 `write_bytes` 保持 LF。
-- **零全局系统状态与显存污染**：自动化测试**严禁注册系统全局热键**、**严禁写入或破坏系统剪贴板**、**严禁创建真实 CUDA Context 占用用户前台独显显存**（硬件探针与显存仲裁单测使用注入桩，真机 CUDA/NVENC 验证作为显式独立探针执行）；全部目录、SQLite 库与密钥桩重定向至临时目录，绝不触碰真实 `wield` 或 `wield-dev` 数据。
+- **零全局系统状态与显存污染**：自动化测试**严禁注册系统全局热键**、**严禁写入或破坏系统剪贴板**、**严禁创建真实 CUDA Context 占用用户前台独显显存**（硬件探针与显存仲裁单测使用注入桩，真机 CUDA/NVENC 验证作为显式独立探针执行）；全部目录、SQLite 库与密钥桩重定向至临时目录，绝不触碰正式版数据。
 
 <a id="git-ci-release"></a>
 ## 6. Git、远端保护、CI、只读发布演练与版本号

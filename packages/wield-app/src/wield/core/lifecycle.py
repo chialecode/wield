@@ -1,7 +1,7 @@
 """Native Qt Widgets tray, single-instance mutex, control pipe IPC, and runtime state lifecycle.
 
 Provides the minimal L0 desktop shell lifecycle required for installed `wield`,
-`wield-dev`, and `wield-dev-test` channels:
+`wield-sandbox`, and `wield-test` channels:
 - Single-instance Windows named mutex (`Local\\WieldSingleInstance-<channel>`)
 - User-scoped UTF-8 NDJSON control pipe (`QLocalServer` + `UserAccessOption`,
   `\\\\.\\pipe\\wield-ctrl-<sha256(user:channel)[:12]>`, strictly zero `pickle`)
@@ -46,14 +46,14 @@ _SYNCHRONIZE = 0x00100000
 
 CHANNEL_DISPLAY_NAMES: Mapping[Channel, str] = {
     "wield": "WIELD",
-    "wield-dev": "WIELD Dev",
-    "wield-dev-test": "WIELD Dev Test",
+    "wield-sandbox": "WIELD Sandbox",
+    "wield-test": "WIELD Test",
 }
 
 CHANNEL_AUMIDS: Mapping[Channel, str] = {
     "wield": "app.desktop.wield",
-    "wield-dev": "app.desktop.wield-dev",
-    "wield-dev-test": "app.desktop.wield-dev-test",
+    "wield-sandbox": "app.desktop.wield-sandbox",
+    "wield-test": "app.desktop.wield-test",
 }
 
 

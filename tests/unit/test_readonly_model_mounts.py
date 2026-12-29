@@ -52,7 +52,7 @@ def _sha256_file(path: Path) -> str:
 
 def _make_paths(tmp_path: Path) -> WieldPaths:
     env = {"WIELD_HOME": str(tmp_path / "wield_home")}
-    paths = resolve_paths(channel="wield-dev-test", env=env, source_run=False)
+    paths = resolve_paths(channel="wield-test", env=env, source_run=False)
     paths.ensure_dirs()
     return paths
 
@@ -276,7 +276,7 @@ def test_readonly_mount_hard_safety_fence_and_index_only_removal_preserves_all_f
         relative_target="models/llm/ro-target",
     )
     ro_paths = resolve_paths(
-        channel="wield-dev-test",
+        channel="wield-test",
         env={"WIELD_HOME": str(tmp_path / "ro_home"), "WIELD_MODELS_DIR": str(user_dir)},
         source_run=False,
     )

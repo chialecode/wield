@@ -66,7 +66,7 @@ from wield.sdk.model_types import (
 
 
 def _make_paths(tmp_path: Path) -> WieldPaths:
-    paths = resolve_paths(channel="wield-dev-test", env={"WIELD_HOME": str(tmp_path / "home")}, source_run=False)
+    paths = resolve_paths(channel="wield-test", env={"WIELD_HOME": str(tmp_path / "home")}, source_run=False)
     paths.ensure_dirs()
     return paths
 

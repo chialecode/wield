@@ -52,7 +52,7 @@ _SKIP_NO_EGL_EXIT_CODE = 77
 
 def _make_paths(tmp_path: Path) -> WieldPaths:
     paths = resolve_paths(
-        channel="wield-dev-test",
+        channel="wield-test",
         env={"WIELD_HOME": str(tmp_path / "wield_home")},
         source_run=False,
     )

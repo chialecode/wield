@@ -14,7 +14,7 @@ def test_gateway_config_defaults_enforce_loopback_and_no_proxy_env() -> None:
     cfg = GatewayConfig()
     assert cfg.host == DEFAULT_GATEWAY_HOST == "127.0.0.1"
     assert cfg.port == DEFAULT_GATEWAY_PORT == 11480
-    assert cfg.channel == "wield-dev"
+    assert cfg.channel == "wield-sandbox"
     assert cfg.privacy_lock is False
     assert cfg.trust_env is False
     assert cfg.version == GATEWAY_VERSION
@@ -34,13 +34,13 @@ async def test_gateway_healthz_offline_default_and_custom_config() -> None:
     body = resp.json()
     assert body["status"] == "ok"
     assert body["version"] == GATEWAY_VERSION
-    assert body["channel"] == "wield-dev"
+    assert body["channel"] == "wield-sandbox"
     assert body["privacy_lock"] is False
     assert body["pid"] == os.getpid()
     assert isinstance(body["instance_id"], str) and body["instance_id"]
 
     custom_cfg = GatewayConfig(
-        channel="wield-dev-test",
+        channel="wield-test",
         privacy_lock=True,
         instance_id="test-instance-42",
     )
@@ -56,7 +56,7 @@ async def test_gateway_healthz_offline_default_and_custom_config() -> None:
     assert resp2.json() == {
         "status": "ok",
         "version": GATEWAY_VERSION,
-        "channel": "wield-dev-test",
+        "channel": "wield-test",
         "privacy_lock": True,
         "pid": os.getpid(),
         "instance_id": "test-instance-42",

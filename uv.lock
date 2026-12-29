@@ -700,7 +700,7 @@ wheels = [
 
 [[package]]
 name = "wield-app"
-version = "0.1.0.dev0"
+version = "0.1.2"
 source = { editable = "packages/wield-app" }
 dependencies = [
     { name = "comtypes", marker = "sys_platform == 'win32'" },
@@ -747,7 +747,7 @@ requires-dist = [
 
 [[package]]
 name = "wield-gateway"
-version = "0.1.0.dev0"
+version = "0.1.2"
 source = { editable = "packages/wield-gateway" }
 dependencies = [
     { name = "cryptography" },
@@ -784,12 +784,12 @@ requires-dist = [
 
 [[package]]
 name = "wield-sdk"
-version = "0.1.0.dev0"
+version = "0.1.2"
 source = { editable = "packages/wield-sdk" }
 
 [[package]]
 name = "wield-workspace"
-version = "0.1.0.dev0"
+version = "0.1.2"
 source = { virtual = "." }
 
 [package.dev-dependencies]

@@ -407,7 +407,10 @@ def find_reference_index_file(
     # Linked worktrees share the same research catalog and source snapshots.
     common = subprocess.run(
         ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        capture_output=True, text=True, encoding="utf-8", check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
     )
     if common.returncode == 0:
         local_index = probe_dir(Path(common.stdout.strip()) / "local" / "research")

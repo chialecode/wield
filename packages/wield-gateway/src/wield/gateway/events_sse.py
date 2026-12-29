@@ -102,7 +102,7 @@ DEFAULT_EVENT_BUS_MAX_QUEUE_SIZE = 4096
 class GatewayEventBus:
     """Thread-safe in-memory pub/sub bus with bounded `Last-Event-ID` replay for SSE clients."""
 
-    def __init__(self, *, channel: str = "wield-dev", max_history: int = DEFAULT_EVENT_BUS_MAX_HISTORY) -> None:
+    def __init__(self, *, channel: str = "wield-sandbox", max_history: int = DEFAULT_EVENT_BUS_MAX_HISTORY) -> None:
         self._channel = channel
         self._lock = threading.RLock()
         self._sequence = 0

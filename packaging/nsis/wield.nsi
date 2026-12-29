@@ -2,8 +2,8 @@
 ; Enforces all WIELD packaging contracts (docs/dev-rules/engineering.md section 4.1, DEC-024):
 ; - Pinned NSIS v3.13 (`makensis -WX`, zero warnings)
 ; - RequestExecutionLevel user (per-user, no UAC), SetCompressor /SOLID lzma
-; - Strict lowercase channels: wield / wield-dev / wield-dev-test
-; - ALL-CAPS display names: WIELD / WIELD Dev / WIELD Dev Test
+; - Strict lowercase channels: wield / wield-test
+; - ALL-CAPS display names: WIELD / WIELD Test
 ; - CLI flags: /S, /D=<dir> (unquoted last arg), /RELAUNCH, /NODESKTOP, /UPDATE
 ; - Foreign Uninstall.exe rejection -> exit code 7
 ; - Running instance graceful quit via `--quit-for-update` + 30s mutex & exe write-unlock wait
@@ -22,7 +22,7 @@ Unicode true
 !endif
 
 !ifndef WIELD_CHANNEL
-  !error "WIELD_CHANNEL must be defined (wield | wield-dev | wield-dev-test)"
+  !error "WIELD_CHANNEL must be defined (wield | wield-test)"
 !endif
 !ifndef WIELD_DISPLAY_NAME
   !error "WIELD_DISPLAY_NAME must be defined"
@@ -600,7 +600,7 @@ write_ok:
     ${EndIf}
   ${EndIf}
 
-  ; 8. Channel-isolated URI protocol registration (NEVER touches real wield:// on wield-dev-test or release wield)
+  ; 8. Channel-isolated URI protocol registration (the rehearsal has no protocol handler)
   !if "${WIELD_REGISTER_PROTOCOL}" == "1"
     WriteRegStr HKCU "Software\Classes\${WIELD_CHANNEL}" "" "URL:${WIELD_DISPLAY_NAME} Protocol"
     WriteRegStr HKCU "Software\Classes\${WIELD_CHANNEL}" "URL Protocol" ""

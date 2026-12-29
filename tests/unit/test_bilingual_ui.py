@@ -60,7 +60,7 @@ def _synthetic_bangumi_token() -> str:
 
 def _make_paths(tmp_path: Path) -> WieldPaths:
     env: dict[str, str] = {"WIELD_HOME": str(tmp_path / "wield_home")}
-    paths = resolve_paths(channel="wield-dev-test", env=env, source_run=False)
+    paths = resolve_paths(channel="wield-test", env=env, source_run=False)
     paths.ensure_dirs()
     return paths
 

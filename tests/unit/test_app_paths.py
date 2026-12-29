@@ -29,7 +29,7 @@ def test_wield_home_overrides_portable_source_and_system(tmp_path: Path) -> None
     custom_home = tmp_path / "custom-home"
     custom_models = tmp_path / "external-models"
     paths = resolve_paths(
-        channel="wield-dev",
+        channel="wield-sandbox",
         env={"WIELD_HOME": str(custom_home), "WIELD_MODELS_DIR": str(custom_models)},
         app_root=app_root,
         repo_root=tmp_path / "repo",
@@ -64,7 +64,7 @@ def test_portable_marker_takes_precedence_over_source_run(tmp_path: Path) -> Non
     (app_root / PORTABLE_MARKER).write_text("", encoding="utf-8", newline="\n")
 
     paths = resolve_paths(
-        channel="wield-dev",
+        channel="wield-sandbox",
         env={},
         app_root=app_root,
         repo_root=tmp_path / "repo",
@@ -88,7 +88,7 @@ def test_source_run_uses_repo_local_sandbox_or_temp_fallback(tmp_path: Path) -> 
     fake_docs.mkdir()
 
     in_repo = resolve_paths(
-        channel="wield-dev",
+        channel="wield-sandbox",
         env={"WIELD_DOCUMENTS_DIR": str(fake_docs)},
         repo_root=fake_repo,
         source_run=True,
@@ -102,27 +102,27 @@ def test_source_run_uses_repo_local_sandbox_or_temp_fallback(tmp_path: Path) -> 
     assert in_repo.exports == in_repo.documents / "exports"
 
     outside_repo = resolve_paths(
-        channel="wield-dev",
+        channel="wield-sandbox",
         env={"WIELD_DOCUMENTS_DIR": str(fake_docs)},
         repo_root=None,
         source_run=True,
         temp_dir=fake_temp,
     )
     assert outside_repo.mode == "source_dev"
-    assert outside_repo.root == fake_temp.resolve() / "wield-source-dev"
-    assert outside_repo.documents == fake_temp.resolve() / "wield-source-dev" / "documents"
+    assert outside_repo.root == fake_temp.resolve() / "wield-source-sandbox"
+    assert outside_repo.documents == fake_temp.resolve() / "wield-source-sandbox" / "documents"
     assert outside_repo.exports == outside_repo.documents / "exports"
 
     rehearsal_src = resolve_paths(
-        channel="wield-dev-test",
+        channel="wield-test",
         env={"WIELD_DOCUMENTS_DIR": str(fake_docs)},
         repo_root=fake_repo,
         source_run=True,
         temp_dir=fake_temp,
     )
     assert rehearsal_src.mode == "source_dev"
-    assert rehearsal_src.root == fake_temp.resolve() / "wield-dev-test"
-    assert rehearsal_src.documents == fake_temp.resolve() / "wield-dev-test" / "documents"
+    assert rehearsal_src.root == fake_temp.resolve() / "wield-test"
+    assert rehearsal_src.documents == fake_temp.resolve() / "wield-test" / "documents"
     assert rehearsal_src.exports == rehearsal_src.documents / "exports"
 
     # Source-run mode (both explicit and auto-detected inside a source checkout)
@@ -152,14 +152,14 @@ def test_lowercase_three_channel_physical_isolation_and_unified_local_appdata(tm
 
     doc_env = {"WIELD_DOCUMENTS_DIR": str(fake_docs)}
     prod = resolve_paths(channel="wield", env=doc_env, source_run=False, temp_dir=fake_temp)
-    dev = resolve_paths(channel="wield-dev", env=doc_env, source_run=False, temp_dir=fake_temp)
+    dev = resolve_paths(channel="wield-sandbox", env=doc_env, source_run=False, temp_dir=fake_temp)
     dev_custom_models = resolve_paths(
-        channel="wield-dev",
+        channel="wield-sandbox",
         env={**doc_env, "WIELD_MODELS_DIR": str(custom_models)},
         source_run=False,
         temp_dir=fake_temp,
     )
-    rehearsal = resolve_paths(channel="wield-dev-test", env=doc_env, source_run=False, temp_dir=fake_temp)
+    rehearsal = resolve_paths(channel="wield-test", env=doc_env, source_run=False, temp_dir=fake_temp)
 
     assert prod.mode == "system"
     assert dev.mode == "system"
@@ -167,7 +167,7 @@ def test_lowercase_three_channel_physical_isolation_and_unified_local_appdata(tm
 
     # Unified local app-data layout: ALL nine app-data dirs share the exact same lowercase root
     # (zero split between %APPDATA% Roaming and %LOCALAPPDATA% Local).
-    for item, expected_leaf in ((prod, "wield"), (dev, "wield-dev")):
+    for item, expected_leaf in ((prod, "wield"), (dev, "wield-sandbox")):
         assert item.root.name == expected_leaf
         for subdir in (
             item.config,
@@ -187,7 +187,7 @@ def test_lowercase_three_channel_physical_isolation_and_unified_local_appdata(tm
         if local_appdata:
             expected_local_root = Path(local_appdata).resolve()
             assert prod.root == expected_local_root / "wield"
-            assert dev.root == expected_local_root / "wield-dev"
+            assert dev.root == expected_local_root / "wield-sandbox"
 
     # Models override applies cleanly without splitting the unified app-data root.
     assert dev_custom_models.root == dev.root
@@ -196,11 +196,11 @@ def test_lowercase_three_channel_physical_isolation_and_unified_local_appdata(tm
     # User Documents & exports strictly lowercase per channel; rehearsal stays inside temp_dir.
     assert prod.documents == fake_docs.resolve() / "wield"
     assert prod.exports == fake_docs.resolve() / "wield" / "exports"
-    assert dev.documents == fake_docs.resolve() / "wield-dev"
-    assert dev.exports == fake_docs.resolve() / "wield-dev" / "exports"
-    assert rehearsal.root == fake_temp.resolve() / "wield-dev-test"
-    assert rehearsal.documents == fake_temp.resolve() / "wield-dev-test" / "documents"
-    assert rehearsal.exports == fake_temp.resolve() / "wield-dev-test" / "documents" / "exports"
+    assert dev.documents == fake_docs.resolve() / "wield-sandbox"
+    assert dev.exports == fake_docs.resolve() / "wield-sandbox" / "exports"
+    assert rehearsal.root == fake_temp.resolve() / "wield-test"
+    assert rehearsal.documents == fake_temp.resolve() / "wield-test" / "documents"
+    assert rehearsal.exports == fake_temp.resolve() / "wield-test" / "documents" / "exports"
 
     # All three channels occupy distinct lowercase directories.
     assert len({prod.root, dev.root, rehearsal.root}) == 3
@@ -244,12 +244,12 @@ def test_channel_isolation_guard_blocks_production_ancestors_and_case_variants(t
         prod_local / "config",
         fake_local / "WIELD",
         fake_local / "Wield" / "workspace",
-        fake_local / "wield-dev" / ".." / "wield" / "logs",
+        fake_local / "wield-sandbox" / ".." / "wield" / "logs",
         prod_docs,
         prod_docs / "exports",
         fake_docs / "WIELD" / "exports",
     )
-    for ch in ("wield-dev", "wield-dev-test"):
+    for ch in ("wield-sandbox", "wield-test"):
         for target in blocked_targets:
             with pytest.raises(ValueError, match="production channel 'wield'"):
                 assert_channel_path_isolated(target, channel=ch, protected_roots=protected)
@@ -263,9 +263,9 @@ def test_channel_isolation_guard_blocks_production_ancestors_and_case_variants(t
         prod_local.resolve()
     )
 
-    # Sibling lowercase channels (prefix-similar 'wield-dev' / 'wield-dev-test') MUST NOT false-positive.
-    for safe_target in (fake_local / "wield-dev", fake_docs / "wield-dev", fake_local / "wield-dev-test"):
-        assert assert_channel_path_isolated(safe_target, channel="wield-dev", protected_roots=protected) == (
+    # Sibling lowercase channels (prefix-similar 'wield-sandbox' / 'wield-test') MUST NOT false-positive.
+    for safe_target in (fake_local / "wield-sandbox", fake_docs / "wield-sandbox", fake_local / "wield-test"):
+        assert assert_channel_path_isolated(safe_target, channel="wield-sandbox", protected_roots=protected) == (
             safe_target.resolve()
         )
 
@@ -273,17 +273,17 @@ def test_channel_isolation_guard_blocks_production_ancestors_and_case_variants(t
     live_prod_roots = production_protected_roots(env={"WIELD_DOCUMENTS_DIR": str(fake_docs)})
     live_prod_local = live_prod_roots[0]
     with pytest.raises(ValueError, match="production channel 'wield'"):
-        resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(live_prod_local)})
+        resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(live_prod_local)})
     with pytest.raises(ValueError, match="production channel 'wield'"):
-        resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(live_prod_local.parent / "WIELD" / "sub")})
+        resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(live_prod_local.parent / "WIELD" / "sub")})
     with pytest.raises(ValueError, match="production channel 'wield'"):
         resolve_paths(
-            channel="wield-dev",
+            channel="wield-sandbox",
             env={"WIELD_HOME": str(fake_docs / "WIELD"), "WIELD_DOCUMENTS_DIR": str(fake_docs)},
         )
     with pytest.raises(ValueError, match="production channel 'wield'"):
         resolve_paths(
-            channel="wield-dev-test",
+            channel="wield-test",
             env={"WIELD_MODELS_DIR": str(live_prod_local / "models")},
             source_run=False,
             temp_dir=tmp_path / "temp",

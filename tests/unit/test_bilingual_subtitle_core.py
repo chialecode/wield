@@ -1066,7 +1066,7 @@ def test_translator_cancel_resume_failed_batch_retry_partial_and_privacy_lock(tm
 
 
 def test_controller_bilingual_orchestration_edit_revert_export_and_delete_guard(tmp_path: Path) -> None:
-    paths = resolve_paths(channel="wield-dev-test", env={"WIELD_HOME": str(tmp_path / "wield-home")})
+    paths = resolve_paths(channel="wield-test", env={"WIELD_HOME": str(tmp_path / "wield-home")})
     cfg_mgr = ConfigManager(paths.config / "config.toml")
     provider = _make_demo_provider()
     cfg = WieldConfig(
@@ -1233,7 +1233,7 @@ def test_controller_bilingual_orchestration_edit_revert_export_and_delete_guard(
 def test_controller_close_aborts_owned_client_and_scopes_failed_retries_per_media(tmp_path: Path) -> None:
     import time
 
-    paths = resolve_paths(channel="wield-dev-test", env={"WIELD_HOME": str(tmp_path / "wield-home")})
+    paths = resolve_paths(channel="wield-test", env={"WIELD_HOME": str(tmp_path / "wield-home")})
     cfg_mgr = ConfigManager(paths.config / "config.toml")
     provider = _make_demo_provider()
     cfg_mgr.save(

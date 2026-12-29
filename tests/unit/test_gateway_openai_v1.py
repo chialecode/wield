@@ -72,7 +72,7 @@ def _synth_upstream_key(tag: str = "up") -> str:
 
 def _make_paths(tmp_path: Path) -> Any:
     paths = resolve_paths(
-        channel="wield-dev-test",
+        channel="wield-test",
         env={"WIELD_HOME": str(tmp_path / "wield_home")},
         source_run=False,
     )
@@ -223,7 +223,7 @@ async def test_l1_internal_stream_models_embeddings_reasoning_redirects_and_limi
     paths = _make_paths(tmp_path)
     vault = SecretVault(
         paths.secrets,
-        channel="wield-dev-test",
+        channel="wield-test",
         key_provider=LocalFileMasterKeyProvider(paths.secrets),
     )
     upstream_secret = _synth_upstream_key("internal")
@@ -407,7 +407,7 @@ async def test_l1_internal_stream_models_embeddings_reasoning_redirects_and_limi
 
         with _run_stub_http_server(_UpstreamStub) as (stub_url, _sport):
             cfg = GatewayConfig(
-                channel="wield-dev-test",
+                channel="wield-test",
                 privacy_lock=True,
                 data_dir=paths.root,
                 secrets_dir=paths.secrets,
@@ -597,7 +597,7 @@ async def test_v1_openai_compat_auth_models_chat_stream_embeddings_and_privacy_l
     cfg_path = paths.config / "config.toml"
     vault = SecretVault(
         paths.secrets,
-        channel="wield-dev-test",
+        channel="wield-test",
         key_provider=LocalFileMasterKeyProvider(paths.secrets),
     )
 
@@ -722,10 +722,10 @@ async def test_v1_openai_compat_auth_models_chat_stream_embeddings_and_privacy_l
         )
         save_config(cfg, cfg_path)
 
-        spy_vault = _SpyVaultReader(paths.secrets, channel="wield-dev-test")
+        spy_vault = _SpyVaultReader(paths.secrets, channel="wield-test")
         app = create_gateway_app(
             GatewayConfig(
-                channel="wield-dev-test",
+                channel="wield-test",
                 privacy_lock=False,
                 data_dir=paths.root,
                 secrets_dir=paths.secrets,

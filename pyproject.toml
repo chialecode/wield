@@ -1,6 +1,6 @@
 [project]
 name = "wield-workspace"
-version = "0.1.0.dev0"
+version = "0.1.2"
 description = "Wield Integrated Extensible Local Dock — Python 3.12 uv three-package workspace"
 readme = "README.md"
 license = { text = "MIT" }

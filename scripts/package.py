@@ -4,10 +4,10 @@ Zero third-party dependencies (Python 3.12 standard library only). Reuses
 `scripts/fetch_nsis.py` and `scripts/fetch_uv.py`.
 
 Usage:
-    python -B scripts/package.py [--channel wield|wield-dev-test] [--version <ver>]
+    python -B scripts/package.py [--channel wield|wield-test] [--version <ver>]
     python -B scripts/package.py --install          # build WIELD & auto-install locally
     python -B scripts/package.py --install-only     # auto-install already-built dist/wield
-    python -B scripts/package.py --rehearsal        # isolated wield-dev-test AC-07 rehearsal
+    python -B scripts/package.py --rehearsal        # isolated wield-test AC-07 rehearsal
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 import ctypes
 from ctypes import wintypes
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import os
@@ -60,7 +60,7 @@ DEFAULT_INSTALLER_TIMEOUT_SECONDS = 600.0  # 10 minutes
 _SUBPROCESS_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 ERROR_ACCESS_DENIED = 5
 _VERSION_CORE_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$")
-_DEV_STAMP_RE = re.compile(r"^dev\.(\d{12})(?:\..+)?$")
+_TEST_STAMP_RE = re.compile(r"^(?:test|dev)\.(\d{12})(?:\..+)?$")
 
 DYNAMIC_MSVC_CRT_PREFIXES: tuple[str, ...] = (
     "vcruntime",
@@ -112,6 +112,7 @@ SOURCE_FINGERPRINT_ROOTS: tuple[str, ...] = (
     "packages",
     "packaging",
     "scripts/package.py",
+    "VERSION",
     "pyproject.toml",
     "uv.lock",
 )
@@ -235,25 +236,14 @@ CHANNEL_SPECS: Mapping[str, ChannelSpec] = {
         register_protocol=True,
         desktop_on_update=False,
     ),
-    "wield-dev": ChannelSpec(
-        channel="wield-dev",
-        display_name="WIELD Dev",
-        uninstall_id="app.desktop.wield-dev",
-        uninstall_reg_key=r"Software\Microsoft\Windows\CurrentVersion\Uninstall\app.desktop.wield-dev",
-        exe_name="wield-dev.exe",
+    "wield-test": ChannelSpec(
+        channel="wield-test",
+        display_name="WIELD Test",
+        uninstall_id="app.desktop.wield-test",
+        uninstall_reg_key=r"Software\Microsoft\Windows\CurrentVersion\Uninstall\app.desktop.wield-test",
+        exe_name="wield-test.exe",
         icon_stem="icon-dev",
-        mutex_name=r"Local\WieldSingleInstance-wield-dev",
-        register_protocol=True,
-        desktop_on_update=True,
-    ),
-    "wield-dev-test": ChannelSpec(
-        channel="wield-dev-test",
-        display_name="WIELD Dev Test",
-        uninstall_id="app.desktop.wield-dev-test",
-        uninstall_reg_key=r"Software\Microsoft\Windows\CurrentVersion\Uninstall\app.desktop.wield-dev-test",
-        exe_name="wield-dev-test.exe",
-        icon_stem="icon-dev",
-        mutex_name=r"Local\WieldSingleInstance-wield-dev-test",
+        mutex_name=r"Local\WieldSingleInstance-wield-test",
         register_protocol=False,
         desktop_on_update=False,
     ),
@@ -371,16 +361,16 @@ def utc_now_iso(now: datetime | None = None) -> str:
     return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def generate_dev_version(now: datetime | None = None) -> str:
-    """Generate the standard Wield dev channel version `0.1.0-dev.<UTCYYYYMMDDHHMM>`."""
+def generate_test_version(now: datetime | None = None) -> str:
+    """Generate an isolated installer rehearsal version `0.1.0-test.<UTCYYYYMMDDHHMM>`."""
     dt = now if now is not None else datetime.now(UTC)
-    return f"0.1.0-dev.{dt.astimezone(UTC).strftime('%Y%m%d%H%M')}"
+    return f"0.1.0-test.{dt.astimezone(UTC).strftime('%Y%m%d%H%M')}"
 
 
 def resolve_default_version(root: Path, channel: str, *, now: datetime | None = None) -> str:
     """Resolve the default version string for `channel`."""
-    if channel in {"wield-dev", "wield-dev-test"}:
-        return generate_dev_version(now=now)
+    if channel == "wield-test":
+        return generate_test_version(now=now)
     if (root / "VERSION").is_file():
         return (root / "VERSION").read_text(encoding="utf-8").strip()
     pyproject = root / "packages" / "wield-app" / "pyproject.toml"
@@ -396,13 +386,13 @@ def version_to_vi_quad(version: str) -> str:
     """Convert a Wield version string to a Win32 four-part uint16 `A.B.C.D` quad."""
     match = _VERSION_CORE_RE.match(version.strip())
     if not match:
-        raise ValueError(f"Invalid version string {version!r}; expected semantic version like 0.1.0-dev.YYYYMMDDHHMM")
+        raise ValueError(f"Invalid version string {version!r}; expected semantic version like 0.1.0-test.YYYYMMDDHHMM")
     major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
     suffix = match.group(4) or ""
     build = 0
-    dev_match = _DEV_STAMP_RE.match(suffix)
-    if dev_match:
-        stamp = dev_match.group(1)
+    test_match = _TEST_STAMP_RE.match(suffix)
+    if test_match:
+        stamp = test_match.group(1)
         month = int(stamp[4:6])
         day = int(stamp[6:8])
         hour = int(stamp[8:10])
@@ -1686,7 +1676,7 @@ def launch_detached_background(
 
 
 # ---------------------------------------------------------------------------
-# Channel state snapshots (release & dev zero-impact guards)
+# Channel state snapshots (release and rehearsal zero-impact guards)
 # ---------------------------------------------------------------------------
 
 
@@ -2169,8 +2159,6 @@ def build_package(
     effective_version = version if version is not None else resolve_default_version(root, channel)
     if channel == "wield" and not re.fullmatch(r"0[.]1[.][1-9][0-9]*", effective_version):
         raise PackageError("Expected a release version 0.1.N")
-    if channel == "wield-dev":
-        raise PackageError("Use the WIELD release or an isolated rehearsal")
     revision = collect_git_head_sha(root)
     vi_version = version_to_vi_quad(effective_version)
 
@@ -2319,7 +2307,7 @@ def _default_install_ops() -> InstallOps:
 
     return InstallOps(
         read_uninstall=read_hkcu_uninstall_entry,
-        snapshot_test=lambda: snapshot_channel_state("wield-dev-test"),
+        snapshot_test=lambda: snapshot_channel_state("wield-test"),
         is_running=_is_running,
         is_window_open=detect_channel_window_open,
         request_quit=_request_quit,
@@ -2586,18 +2574,18 @@ def _wait_until(predicate: Callable[[], bool], *, timeout_sec: float, poll_sec: 
 
 
 def run_rehearsal(*, root: Path) -> dict[str, Any]:
-    """Run full isolated `wield-dev-test` install/tray/upgrade/exit-7/uninstall rehearsal (AC-07)."""
+    """Run full isolated `wield-test` install/tray/upgrade/exit-7/uninstall rehearsal (AC-07)."""
     if sys.platform != "win32":
         raise PackageError("--rehearsal is Windows-only")
 
-    spec = get_channel_spec("wield-dev-test")
+    spec = get_channel_spec("wield-test")
     makensis = locate_makensis(root)
     uv_exe = locate_uv(root)
     standalone_py = locate_standalone_python_312(root, uv_exe)
 
-    # Snapshot real `wield` and `wield-dev` before touching anything
+    # Snapshot real `wield` and the source sandbox before touching anything
     real_wield_before = snapshot_channel_state("wield")
-    real_dev_before = snapshot_channel_state("wield-dev")
+    sandbox_before = _dir_top_meta(root / ".local" / "sandbox")
 
     appdata = Path(os.environ["APPDATA"])
     userprofile = Path(os.environ["USERPROFILE"])
@@ -2613,12 +2601,8 @@ def run_rehearsal(*, root: Path) -> dict[str, Any]:
             _run_quiet(f'"{stale_uninst}" /S _?={stale_dir}', timeout=60.0)
 
     now = datetime.now(UTC)
-    v1 = f"0.1.0-dev.{now.strftime('%Y%m%d%H%M')}"
-    # Guarantee v2 differs strictly from v1
-    next_min = (now.minute + 1) % 60
-    v2 = f"0.1.0-dev.{now.strftime('%Y%m%d%H')}{next_min:02d}"
-    if v2 == v1:
-        v2 = f"0.1.0-dev.{now.strftime('%Y%m%d')}2359"
+    v1 = generate_test_version(now=now)
+    v2 = generate_test_version(now=now + timedelta(minutes=1))
 
     _branch, _short_sha, rehearsal_dirty = collect_git_metadata(root)
     summary: dict[str, Any] = {
@@ -2637,7 +2621,7 @@ def run_rehearsal(*, root: Path) -> dict[str, Any]:
         staging_dir = tmp_root / "staging"
         staging_dir.mkdir(parents=True, exist_ok=True)
         # Include space in install dir path to verify unquoted `/D=<dir>` handling!
-        install_dir = tmp_root / "install target" / "wield-dev-test"
+        install_dir = tmp_root / "install target" / "wield-test"
         user_home = tmp_root / "user-home"
         models_dir = tmp_root / "models"
         foreign_dir = tmp_root / "foreign-target"
@@ -2742,11 +2726,11 @@ def run_rehearsal(*, root: Path) -> dict[str, Any]:
             path_probe = (
                 "import os; from pathlib import Path; "
                 "from wield.core.paths import resolve_paths; "
-                "dev = resolve_paths(channel='wield-dev', "
+                "dev = resolve_paths(channel='wield-sandbox', "
                 "env={'WIELD_DOCUMENTS_DIR': os.environ['WIELD_DOCUMENTS_DIR']}, source_run=False); "
-                "assert dev.root.name == 'wield-dev'; "
+                "assert dev.root.name == 'wield-sandbox'; "
                 "assert dev.config.parent == dev.root == dev.secrets.parent == dev.workspace.parent == dev.run.parent; "
-                "assert dev.documents == (Path(os.environ['WIELD_DOCUMENTS_DIR']).resolve() / 'wield-dev'); "
+                "assert dev.documents == (Path(os.environ['WIELD_DOCUMENTS_DIR']).resolve() / 'wield-sandbox'); "
                 "assert dev.exports == (dev.documents / 'exports')"
             )
             probe_env = _clean_user_app_env({"WIELD_DOCUMENTS_DIR": str(isolated_docs)})
@@ -2763,7 +2747,7 @@ def run_rehearsal(*, root: Path) -> dict[str, Any]:
             summary["checks"]["first_install_v1"] = "passed"
             summary["checks"]["installed_unified_paths_probe"] = "passed"
 
-            # Step 2: Launch installed wield-dev-test.exe --background in tray (isolated WIELD_HOME & WIELD_MODELS_DIR)
+            # Step 2: Launch installed wield-test.exe --background in tray (isolated WIELD_HOME & WIELD_MODELS_DIR)
             run_env = _clean_user_app_env(
                 {
                     "WIELD_HOME": str(user_home),
@@ -2789,7 +2773,7 @@ def run_rehearsal(*, root: Path) -> dict[str, Any]:
             )
             if not ready:
                 raise PackageError(
-                    f"wield-dev-test --background did not initialize tray/mutex within 25s (poll={tray_proc.poll()})"
+                    f"wield-test --background did not initialize tray/mutex within 25s (poll={tray_proc.poll()})"
                 )
             win_state = json.loads(win_state_file.read_text(encoding="utf-8"))
             inst_state = json.loads(inst_state_file.read_text(encoding="utf-8"))
@@ -2884,13 +2868,13 @@ def run_rehearsal(*, root: Path) -> dict[str, Any]:
                 raise PackageError("Models directory sentinel was damaged or removed during uninstall!")
             summary["checks"]["full_uninstall_preserves_data_docs_and_models"] = "passed"
 
-            # Step 6: Verify ZERO changes to real `wield` and `wield-dev` snapshots
+            # Step 6: Verify ZERO changes to real `wield` and the source sandbox snapshots
             real_wield_after = snapshot_channel_state("wield")
-            real_dev_after = snapshot_channel_state("wield-dev")
+            sandbox_after = _dir_top_meta(root / ".local" / "sandbox")
             if real_wield_after != real_wield_before:
                 raise PackageError("Rehearsal modified real 'wield' release channel state!")
-            if real_dev_after != real_dev_before:
-                raise PackageError("Rehearsal modified real 'wield-dev' channel state!")
+            if sandbox_after != sandbox_before:
+                raise PackageError("Rehearsal modified the source sandbox!")
             summary["checks"]["real_channels_zero_impact"] = "passed"
             summary["status"] = "passed"
             summary["at"] = utc_now_iso()
@@ -2927,7 +2911,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--channel",
-        choices=("wield", "wield-dev-test"),
+        choices=("wield", "wield-test"),
         default="wield",
         help="Target lowercase channel identity (default: wield).",
     )
@@ -2951,7 +2935,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode_group.add_argument(
         "--rehearsal",
         action="store_true",
-        help="Run isolated `wield-dev-test` install/tray/upgrade/exit-7/uninstall rehearsal (AC-07).",
+        help="Run isolated `wield-test` install/tray/upgrade/exit-7/uninstall rehearsal (AC-07).",
     )
     parser.add_argument(
         "--root",

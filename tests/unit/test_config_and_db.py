@@ -100,7 +100,7 @@ def test_storage_modules_import_without_pyside6() -> None:
 
 
 def test_config_defaults_and_channel_paths(tmp_path: Path) -> None:
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     cfg_path = config_path_for(paths)
     db_path = workspace_db_path_for(paths)
     assert cfg_path == paths.config / "config.toml"

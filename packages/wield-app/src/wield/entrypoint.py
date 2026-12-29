@@ -5,7 +5,7 @@ only the eight statically registered standalone tool IDs are accepted by `--tool
 all `dock_only` management modules and unknown IDs are rejected with a non-zero exit code.
 
 Supports `--gui`, `--background`, `--quit-for-update`, and `--cli` modes so
-installed channel launchers (`wield.exe` / `wield-dev.exe` / `wield-dev-test.exe`)
+the Windows installer and isolated rehearsal launcher
 share a single deterministic entrypoint without breaking CLI-only invocations.
 """
 
@@ -55,9 +55,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--channel",
-        choices=("wield", "wield-dev", "wield-dev-test"),
-        default="wield-dev",
-        help="Lowercase runtime channel identity (default: wield-dev).",
+        choices=("wield", "wield-sandbox", "wield-test"),
+        default="wield-sandbox",
+        help="Lowercase runtime channel identity (default: wield-sandbox).",
     )
     parser.add_argument(
         "--list-tools",

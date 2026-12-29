@@ -68,7 +68,7 @@ _SKIP_NO_EGL_EXIT_CODE = 77
 
 def _make_paths(tmp_path: Path) -> WieldPaths:
     paths = resolve_paths(
-        channel="wield-dev-test",
+        channel="wield-test",
         env={"WIELD_HOME": str(tmp_path / "wield_home")},
         source_run=False,
     )
@@ -123,7 +123,7 @@ def test_gateway_dynamic_asr_asset_resolution_without_restart(tmp_path: Path) ->
     cfg_file = config_path_for(paths)
 
     gw_cfg = GatewayConfig(
-        channel="wield-dev-test",
+        channel="wield-test",
         data_dir=paths.root,
         models_dir=paths.models,
         bin_dir=paths.bin,
@@ -279,7 +279,7 @@ def test_detached_loopback_gateway_bootstrap_sse_and_zero_orphan_shutdown(tmp_pa
         assert disc.pid > 0
         assert disc.create_time > 0.0
         assert disc.instance_id != ""
-        assert disc.channel == "wield-dev-test"
+        assert disc.channel == "wield-test"
 
         # Atomic discovery file on disk matches returned DTO and carries all expected fields.
         raw_disk = json.loads((paths.run / "gateway.json").read_text(encoding="utf-8"))
@@ -287,7 +287,7 @@ def test_detached_loopback_gateway_bootstrap_sse_and_zero_orphan_shutdown(tmp_pa
         assert raw_disk["port"] == disc.port
         assert raw_disk["pid"] == disc.pid
         assert raw_disk["instance_id"] == disc.instance_id
-        assert raw_disk["channel"] == "wield-dev-test"
+        assert raw_disk["channel"] == "wield-test"
         on_disk = read_gateway_discovery(paths.run)
         assert on_disk == disc
 
@@ -310,7 +310,7 @@ def test_detached_loopback_gateway_bootstrap_sse_and_zero_orphan_shutdown(tmp_pa
         assert reused.instance_id == disc.instance_id
 
         # Loopback /healthz, /internal/privacy-lock, /internal/events SSE, and /internal/vram/panic-free.
-        health = probe_gateway_health(disc, expected_channel="wield-dev-test", timeout_s=1.0)
+        health = probe_gateway_health(disc, expected_channel="wield-test", timeout_s=1.0)
         assert health is not None
         assert health.status == "ok"
         assert health.privacy_lock is False
@@ -379,7 +379,7 @@ def test_request_quit_for_update_stops_lingering_gateway_when_l0_absent(tmp_path
         assert psutil.pid_exists(disc.pid)
 
         rc = request_quit_for_update(
-            "wield-dev-test",
+            "wield-test",
             paths=paths,
             pipe_name="wield-unit-absent-pipe",
             mutex_exists_fn=lambda _m: False,
@@ -458,7 +458,7 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
     # 1. Full desktop shell with real detached L1 Gateway (`127.0.0.1:0`) & installed `$INSTDIR` legal docs.
     fake_instdir = tmp_path / "fake_instdir"
     fake_instdir.mkdir(parents=True)
-    fake_launcher = fake_instdir / "wield-dev-test.exe"
+    fake_launcher = fake_instdir / "wield-test.exe"
     fake_launcher.write_bytes(b"")
     (fake_instdir / "LICENSE").write_text("MIT License\nCopyright (c) 2026 WIELD\n", encoding="utf-8")
     (fake_instdir / "THIRD-PARTY-NOTICES.txt").write_text(
@@ -491,7 +491,7 @@ def _gui_case_full_desktop_shell_e2e(tmp_path: Path) -> None:
             "settings_center",
         )
         assert dock.active_module_id == "subtitle_studio"
-        assert dock.windowTitle().startswith("WIELD Dev Test")
+        assert dock.windowTitle().startswith("WIELD Test")
         from wield.core.llm_client import HttpLlmStreamingClient
 
         assert isinstance(shell.llm_streaming_client, HttpLlmStreamingClient)

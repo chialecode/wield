@@ -510,7 +510,7 @@ def test_sse_events_and_gateway_event_envelope_roundtrip() -> None:
             event_type=evt.event_type,
             timestamp_utc=evt.timestamp_utc,
             sequence=seq,
-            channel="wield-dev",
+            channel="wield-sandbox",
             payload=evt,
         )
         restored = GatewayEvent.from_dict(_json_roundtrip(envelope.to_dict()))

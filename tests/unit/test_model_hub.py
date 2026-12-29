@@ -223,7 +223,7 @@ def _make_paths(tmp_path: Path, *, models_dir: Path | None = None) -> WieldPaths
     env: dict[str, str] = {"WIELD_HOME": str(tmp_path / "wield_home")}
     if models_dir is not None:
         env["WIELD_MODELS_DIR"] = str(models_dir)
-    paths = resolve_paths(channel="wield-dev-test", env=env, source_run=False)
+    paths = resolve_paths(channel="wield-test", env=env, source_run=False)
     paths.ensure_dirs()
     return paths
 

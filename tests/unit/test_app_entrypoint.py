@@ -35,11 +35,11 @@ def test_tool_flag_accepts_every_fixed_standalone_tool(
     tool_id: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    code = main(["--channel", "wield-dev", "--tool", tool_id])
+    code = main(["--channel", "wield-sandbox", "--tool", tool_id])
     captured = capsys.readouterr()
     assert code == 0
     assert f"tool={tool_id}" in captured.out
-    assert "channel=wield-dev" in captured.out
+    assert "channel=wield-sandbox" in captured.out
     assert captured.err == ""
 
 
@@ -48,7 +48,7 @@ def test_tool_flag_rejects_dock_only_modules(
     tool_id: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    code = main(["--channel", "wield-dev", "--tool", tool_id])
+    code = main(["--channel", "wield-sandbox", "--tool", tool_id])
     captured = capsys.readouterr()
     assert code == 2
     assert captured.out == ""
@@ -158,8 +158,8 @@ def test_cli_text_and_json_outputs_escape_malicious_control_sequences(
     assert tools_obj["ok"] is True
     assert len(tools_obj["tools"]) >= len(STANDALONE_TOOL_IDS)
 
-    assert main(["--channel", "wield-dev", "--json"]) == 0
+    assert main(["--channel", "wield-sandbox", "--json"]) == 0
     ready_obj = json.loads(capsys.readouterr().out)
     assert ready_obj["ok"] is True
     assert ready_obj["status"] == "dock_ready"
-    assert ready_obj["channel"] == "wield-dev"
+    assert ready_obj["channel"] == "wield-sandbox"

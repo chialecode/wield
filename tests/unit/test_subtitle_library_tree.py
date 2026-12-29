@@ -94,7 +94,7 @@ def qapp():
 
 
 def _make_controller(tmp_path: Path, *, store: MediaStore) -> SubtitleStudioController:
-    paths = resolve_paths(channel="wield-dev", env={"WIELD_HOME": str(tmp_path / "home")})
+    paths = resolve_paths(channel="wield-sandbox", env={"WIELD_HOME": str(tmp_path / "home")})
     paths.ensure_dirs()
     cfg_mgr = ConfigManager(paths.config / "config.toml")
     return SubtitleStudioController(

@@ -191,9 +191,9 @@ def test_main_dock_geometry_regions_and_registration_contract(qapp) -> None:
     dev_win = MainDockWindow(
         theme=theme,
         chrome_backend=NullWindowChromeBackend(),
-        window_title_prefix="WIELD Dev",
+        window_title_prefix="WIELD Sandbox",
     )
-    assert dev_win.windowTitle() == "WIELD Dev"
+    assert dev_win.windowTitle() == "WIELD Sandbox"
     assert dev_win._brand_title_label.text() == "WIELD"
     dev_win.close()
     dev_win.deleteLater()
@@ -749,7 +749,7 @@ from wield.workbench.app_shell import WieldDesktopShell
 configure_qt_application_attributes()
 assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings) is True
 app = QApplication([])
-paths = resolve_paths(channel="wield-dev-test", env={{"WIELD_HOME": str(Path({str(tmp_path)!r}) / "home")}})
+paths = resolve_paths(channel="wield-test", env={{"WIELD_HOME": str(Path({str(tmp_path)!r}) / "home")}})
 paths.ensure_dirs()
 (paths.bin / "mpv").mkdir(parents=True, exist_ok=True)
 (paths.bin / "mpv" / "mpv.exe").write_bytes(b"mpv")

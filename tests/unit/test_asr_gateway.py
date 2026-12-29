@@ -1606,7 +1606,7 @@ def test_gateway_http_endpoint_normalizes_bounds_and_forwards_prompt() -> None:
             return AsrWorkerRunResult(segment_count=0, duration_ms=0)
 
     async def _exercise() -> None:
-        app = create_gateway_app(GatewayConfig(channel="wield-dev-test"), asr_worker_runner=_CapturingRunner())
+        app = create_gateway_app(GatewayConfig(channel="wield-test"), asr_worker_runner=_CapturingRunner())
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://127.0.0.1",
@@ -1967,7 +1967,7 @@ def test_vram_settle_retry_prevents_cascade_oom_after_previous_cuda_worker_relea
             return {}
 
     cfg = GatewayConfig(
-        channel="wield-dev-test",
+        channel="wield-test",
         data_dir=tmp_path,
         models_dir=models_dir,
         envs_dir=envs_dir,
@@ -2180,7 +2180,7 @@ def test_vram_settle_aligner_recovery_and_cancel_during_retry(tmp_path: Path) ->
             return {}
 
     cfg = GatewayConfig(
-        channel="wield-dev-test",
+        channel="wield-test",
         data_dir=tmp_path,
         models_dir=models_dir,
         envs_dir=envs_dir,

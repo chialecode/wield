@@ -232,7 +232,7 @@ def _setup_fixtures(tmp_path: Path) -> tuple[GatewayConfig, ComponentEnvManager,
     config_file.write_text("[asr]\nuse_forced_aligner = true\n", encoding="utf-8", newline="\n")
 
     cfg = GatewayConfig(
-        channel="wield-dev-test",
+        channel="wield-test",
         data_dir=tmp_path,
         models_dir=models_dir,
         envs_dir=envs_dir,
@@ -358,7 +358,7 @@ async def test_real_asr_worker_daemon_reuse_recoverable_and_fatal_with_subproces
     """Verify real `asr_worker.py --daemon` <-> `SubprocessAsrWorkerRunner` & `AsrService` end-to-end."""
     cfg, env_mgr, harness_script, spawn_log, _ffmpeg = _setup_fixtures(tmp_path)
     arb = VramArbitrator(job_backend=PerSlotJobManager(), telemetry=_FakeTelemetry())
-    bus = GatewayEventBus(channel="wield-dev-test")
+    bus = GatewayEventBus(channel="wield-test")
     runner = SubprocessAsrWorkerRunner(
         config=cfg,
         vram_arbitrator=arb,
@@ -542,7 +542,7 @@ async def test_cross_worker_real_daemon_sse_to_subtitle_controller_and_media_sto
         job_backend=PerSlotJobManager(),
         telemetry=HardwareTelemetryProvider(enable_native_probes=False),
     )
-    bus = GatewayEventBus(channel="wield-dev-test")
+    bus = GatewayEventBus(channel="wield-test")
     runner = SubprocessAsrWorkerRunner(
         config=cfg,
         vram_arbitrator=arb,
@@ -558,7 +558,7 @@ async def test_cross_worker_real_daemon_sse_to_subtitle_controller_and_media_sto
     media_file = media_dir / "cross_worker_demo.mp4"
     media_file.write_bytes(b"synthetic-mp4")
 
-    paths = resolve_paths(channel="wield-dev-test", env={"WIELD_HOME": str(tmp_path / "app_home")})
+    paths = resolve_paths(channel="wield-test", env={"WIELD_HOME": str(tmp_path / "app_home")})
     paths.ensure_dirs()
     app_cfg = WieldConfig()
     store = MediaStore(paths.workspace / "workspace.db")

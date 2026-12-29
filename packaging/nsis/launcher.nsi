@@ -1,6 +1,6 @@
 ; WIELD Thin GUI Launcher (NSIS 3.13)
-; Compiles channel launcher: wield.exe / wield-dev.exe / wield-dev-test.exe
-; Display names (passed via -DWIELD_DISPLAY_NAME): WIELD / WIELD Dev / WIELD Dev Test
+; Compiles channel launcher: wield.exe / wield-test.exe
+; Display names (passed via -DWIELD_DISPLAY_NAME): WIELD / WIELD Test
 ;
 ; Responsibilities:
 ; 1. Zero console window flash (GUI subsystem launcher -> pythonw.exe -I -X utf8)
@@ -17,7 +17,7 @@ Unicode true
 !endif
 
 !ifndef WIELD_CHANNEL
-  !error "WIELD_CHANNEL must be defined (wield | wield-dev | wield-dev-test)"
+  !error "WIELD_CHANNEL must be defined (wield | wield-test)"
 !endif
 !ifndef WIELD_DISPLAY_NAME
   !error "WIELD_DISPLAY_NAME must be defined"

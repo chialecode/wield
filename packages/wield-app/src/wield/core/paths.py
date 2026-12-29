@@ -3,7 +3,7 @@
 Resolution precedence (strict):
 1. `WIELD_HOME` environment variable (`<WIELD_HOME>/{config,...,documents/exports}`)
 2. `.wield-portable` marker next to the application root (`<app_root>/data/...`)
-3. Source-run sandbox (`<repo_root>/.local/sandbox/`, or `<temp_dir>/wield-source-dev/`
+3. Source-run sandbox (`<repo_root>/.local/sandbox/`, or `<temp_dir>/wield-source-sandbox/`
    when outside a repository checkout); source-run mode never reads or writes installed
    production `wield` app-data or user-documents directories
 4. Standard OS directories:
@@ -11,7 +11,7 @@ Resolution precedence (strict):
      `platformdirs.user_data_path(..., roaming=False)` — no Roaming `%APPDATA%` split)
    - User documents & exports (`<Documents>\\<channel>\\` via Win32
      `SHGetKnownFolderPath(FOLDERID_Documents)` with `WIELD_DOCUMENTS_DIR` override)
-   - Isolated rehearsal channel `wield-dev-test` under `<temp_dir>/wield-dev-test/`
+   - Isolated rehearsal channel `wield-test` under `<temp_dir>/wield-test/`
      (never touches real `%LOCALAPPDATA%` or `<Documents>`)
 """
 
@@ -29,10 +29,10 @@ import uuid
 
 from platformdirs import user_data_path
 
-Channel = Literal["wield", "wield-dev", "wield-dev-test"]
+Channel = Literal["wield", "wield-sandbox", "wield-test"]
 PathMode = Literal["env_home", "portable", "source_dev", "system"]
 
-VALID_CHANNELS: frozenset[str] = frozenset({"wield", "wield-dev", "wield-dev-test"})
+VALID_CHANNELS: frozenset[str] = frozenset({"wield", "wield-sandbox", "wield-test"})
 PORTABLE_MARKER = ".wield-portable"
 
 
@@ -98,10 +98,10 @@ class WieldPaths:
 def _validate_channel(channel: str) -> Channel:
     if channel == "wield":
         return "wield"
-    if channel == "wield-dev":
-        return "wield-dev"
-    if channel == "wield-dev-test":
-        return "wield-dev-test"
+    if channel == "wield-sandbox":
+        return "wield-sandbox"
+    if channel == "wield-test":
+        return "wield-test"
     raise ValueError(f"Invalid WIELD channel {channel!r}; expected one of {sorted(VALID_CHANNELS)} (strict lowercase).")
 
 
@@ -280,7 +280,7 @@ def _enforce_paths_isolation(paths: WieldPaths, *, env: Mapping[str, str]) -> Wi
 
 def resolve_paths(
     *,
-    channel: Channel = "wield-dev",
+    channel: Channel = "wield-sandbox",
     env: Mapping[str, str] | None = None,
     app_root: Path | None = None,
     repo_root: Path | None = None,
@@ -338,14 +338,14 @@ def resolve_paths(
         if validated_channel == "wield":
             raise ValueError(
                 "Source-run mode cannot target production channel 'wield'; "
-                "use channel='wield-dev' or set WIELD_HOME explicitly."
+                "use channel='wield-sandbox' or set WIELD_HOME explicitly."
             )
-        if validated_channel == "wield-dev-test":
+        if validated_channel == "wield-test":
             return _enforce_paths_isolation(
                 _build_unified_paths(
                     channel=validated_channel,
                     mode="source_dev",
-                    base=resolved_temp / "wield-dev-test",
+                    base=resolved_temp / "wield-test",
                     models_override=models_override,
                 ),
                 env=effective_env,
@@ -353,7 +353,7 @@ def resolve_paths(
         source_base = (
             (effective_repo / ".local" / "sandbox")
             if effective_repo is not None
-            else (resolved_temp / "wield-source-dev")
+            else (resolved_temp / "wield-source-sandbox")
         )
         return _enforce_paths_isolation(
             _build_unified_paths(
@@ -366,12 +366,12 @@ def resolve_paths(
         )
 
     # 4. Standard OS directories (with rehearsal channel strictly isolated in temp_dir)
-    if validated_channel == "wield-dev-test":
+    if validated_channel == "wield-test":
         return _enforce_paths_isolation(
             _build_unified_paths(
                 channel=validated_channel,
                 mode="system",
-                base=resolved_temp / "wield-dev-test",
+                base=resolved_temp / "wield-test",
                 models_override=models_override,
             ),
             env=effective_env,

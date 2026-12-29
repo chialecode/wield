@@ -119,7 +119,7 @@ class GatewayDiscovery:
     pid: int = 0
     create_time: float = 0.0
     instance_id: str = ""
-    channel: str = "wield-dev"
+    channel: str = "wield-sandbox"
     launched_by: LaunchOrigin = "core"
 
     @property
@@ -160,7 +160,7 @@ class GatewayDiscovery:
             if isinstance(raw_ctime, int | float | str) and not isinstance(raw_ctime, bool)
             else 0.0,
             instance_id=str(payload.get("instance_id", "")),
-            channel=str(payload.get("channel", "wield-dev")),
+            channel=str(payload.get("channel", "wield-sandbox")),
             launched_by=launched_by,
         )
 

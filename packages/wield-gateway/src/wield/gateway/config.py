@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
+from importlib.metadata import version as distribution_version
 import ipaddress
 import json
 import math
@@ -37,8 +38,8 @@ from wield.sdk.llm_types import (
     validate_llm_base_url,
 )
 
-GATEWAY_VERSION = "0.1.0.dev0"
-GatewayChannel = Literal["wield", "wield-dev", "wield-dev-test"]
+GATEWAY_VERSION = distribution_version("wield-gateway")
+GatewayChannel = Literal["wield", "wield-sandbox", "wield-test"]
 GatewayProxyMode = Literal["system", "direct", "custom"]
 OFFLINE_PRIVACY_ERROR_CODE = "offline_privacy_lock_active"
 ALLOWED_GATEWAY_PROXY_SCHEMES: frozenset[str] = frozenset({"http", "https", "socks5", "socks5h"})
@@ -86,7 +87,7 @@ class GatewayConfig(BaseModel):
 
     host: str = DEFAULT_GATEWAY_HOST
     port: int = Field(default=DEFAULT_GATEWAY_PORT, ge=0, le=65535)
-    channel: GatewayChannel = "wield-dev"
+    channel: GatewayChannel = "wield-sandbox"
     privacy_lock: bool = False
     trust_env: bool = False
     version: str = GATEWAY_VERSION
@@ -690,7 +691,7 @@ def write_gateway_discovery(
     host: str,
     port: int,
     instance_id: str,
-    channel: GatewayChannel = "wield-dev",
+    channel: GatewayChannel = "wield-sandbox",
     launched_by: LaunchOrigin = "core",
     pid: int | None = None,
     create_time: float | None = None,

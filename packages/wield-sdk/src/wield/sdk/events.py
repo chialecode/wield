@@ -571,7 +571,7 @@ class GatewayEvent:
     event_type: str
     timestamp_utc: str
     sequence: int
-    channel: str = "wield-dev"
+    channel: str = "wield-sandbox"
     payload: GatewayEventPayload = MappingProxyType({})
 
     def to_dict(self) -> dict[str, object]:
@@ -595,6 +595,6 @@ class GatewayEvent:
             event_type=event_type,
             timestamp_utc=str(payload.get("timestamp_utc", "")),
             sequence=_coerce_int(payload.get("sequence"), 0),
-            channel=str(payload.get("channel", "wield-dev")),
+            channel=str(payload.get("channel", "wield-sandbox")),
             payload=_decode_event_payload(event_type, payload.get("payload")),
         )

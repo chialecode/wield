@@ -73,11 +73,11 @@ class FakeClock:
 class PackagingPureHelpersTests(unittest.TestCase):
     def test_version_generation_quad_and_safe_filename(self) -> None:
         dt = datetime(2026, 12, 6, 14, 35, tzinfo=UTC)
-        dev_ver = package.generate_dev_version(now=dt)
-        self.assertEqual(dev_ver, "0.1.0-dev.202612061435")
+        test_ver = package.generate_test_version(now=dt)
+        self.assertEqual(test_ver, "0.1.0-test.202612061435")
 
-        quad_dev = package.version_to_vi_quad(dev_ver)
-        parts = [int(p) for p in quad_dev.split(".")]
+        quad_test = package.version_to_vi_quad(test_ver)
+        parts = [int(p) for p in quad_test.split(".")]
         self.assertEqual(len(parts), 4)
         self.assertEqual(parts[:3], [0, 1, 0])
         self.assertTrue(1 <= parts[3] <= 65535)
@@ -86,47 +86,43 @@ class PackagingPureHelpersTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             package.version_to_vi_quad("not-a-version")
 
-        fname = package.installer_filename("wield-dev", dev_ver)
-        self.assertEqual(fname, "wield-dev-0.1.0-dev.202612061435-x64-setup.exe")
+        fname = package.installer_filename("wield-test", test_ver)
+        self.assertEqual(fname, "wield-test-0.1.0-test.202612061435-x64-setup.exe")
         self.assertNotEqual(fname.lower(), "setup.exe")
 
     def test_channel_specs_enforce_lowercase_isolation(self) -> None:
         prod = package.get_channel_spec("wield")
-        dev = package.get_channel_spec("wield-dev")
-        rehearsal = package.get_channel_spec("wield-dev-test")
-
+        with self.assertRaises(ValueError):
+            package.get_channel_spec("wield-sandbox")
+        rehearsal = package.get_channel_spec("wield-test")
         self.assertEqual(prod.display_name, "WIELD")
-        self.assertEqual(dev.display_name, "WIELD Dev")
-        self.assertEqual(rehearsal.display_name, "WIELD Dev Test")
+        self.assertEqual(rehearsal.display_name, "WIELD Test")
         self.assertEqual(prod.shortcut_name, "WIELD.lnk")
-        self.assertEqual(dev.shortcut_name, "WIELD Dev.lnk")
-        self.assertEqual(rehearsal.shortcut_name, "WIELD Dev Test.lnk")
-        self.assertEqual(len({prod.uninstall_id, dev.uninstall_id, rehearsal.uninstall_id}), 3)
-        self.assertEqual(len({prod.mutex_name, dev.mutex_name, rehearsal.mutex_name}), 3)
+        self.assertEqual(rehearsal.shortcut_name, "WIELD Test.lnk")
+        self.assertNotEqual(prod.uninstall_id, rehearsal.uninstall_id)
+        self.assertNotEqual(prod.mutex_name, rehearsal.mutex_name)
         self.assertEqual(prod.icon_stem, "icon")
-        self.assertEqual(dev.icon_stem, "icon-dev")
         self.assertEqual(rehearsal.icon_stem, "icon-dev")
         self.assertTrue(prod.register_protocol)
-        self.assertTrue(dev.register_protocol)
         self.assertFalse(rehearsal.register_protocol)
-        self.assertTrue(dev.desktop_on_update)
+        self.assertFalse(prod.desktop_on_update)
         self.assertFalse(rehearsal.desktop_on_update)
 
         with self.assertRaises(ValueError):
-            package.get_channel_spec("Wield-Dev")
+            package.get_channel_spec("wield-dev")
 
     def test_build_nsis_silent_command_keeps_d_last_and_unquoted(self) -> None:
         cmd = package.build_nsis_silent_command(
-            "wield-dev-test-setup.exe",
-            install_dir="path with spaces\\wield-dev-test\\",
+            "wield-test-setup.exe",
+            install_dir="path with spaces\\wield-test\\",
             no_desktop=True,
             relaunch=True,
         )
         self.assertEqual(
             cmd,
-            '"wield-dev-test-setup.exe" /S /NODESKTOP /RELAUNCH /D=path with spaces\\wield-dev-test',
+            '"wield-test-setup.exe" /S /NODESKTOP /RELAUNCH /D=path with spaces\\wield-test',
         )
-        self.assertTrue(cmd.endswith("/D=path with spaces\\wield-dev-test"))
+        self.assertTrue(cmd.endswith("/D=path with spaces\\wield-test"))
         self.assertNotIn('/D="', cmd)
 
     def test_sanitize_receipt_path_and_error_scrub_machine_paths(self) -> None:
@@ -135,22 +131,20 @@ class PackagingPureHelpersTests(unittest.TestCase):
         fake_profile = f"{drive}\\Users\\alice"
         fake_env = {"LOCALAPPDATA": fake_local, "USERPROFILE": fake_profile}
 
-        sanitized = package.sanitize_receipt_path(f"{fake_local}\\Programs\\wield-dev", env=fake_env)
-        self.assertEqual(sanitized, "%LOCALAPPDATA%\\Programs\\wield-dev")
+        sanitized = package.sanitize_receipt_path(f"{fake_local}\\Programs\\wield", env=fake_env)
+        self.assertEqual(sanitized, "%LOCALAPPDATA%\\Programs\\wield")
         self.assertNotIn("alice", sanitized)
 
-        other_drive = f"{chr(68)}:\\Custom\\wield-dev"
+        other_drive = f"{chr(68)}:\\Custom\\wield"
         redacted = package.sanitize_receipt_path(other_drive, env=fake_env)
-        self.assertEqual(redacted, "<local-dir>\\wield-dev")
+        self.assertEqual(redacted, "<local-dir>\\wield")
         self.assertFalse(re.search(r"[A-Za-z]:\\", redacted))
 
         unix_path = "/" + "Users" + "/alice/wield"
         self.assertEqual(package.sanitize_receipt_path(unix_path, env={}), "<user-dir>/wield")
 
-        err = package.sanitize_error_text(
-            f"failed at {fake_local}\\Programs\\wield-dev and {other_drive}", env=fake_env
-        )
-        self.assertIn("%LOCALAPPDATA%\\Programs\\wield-dev", err)
+        err = package.sanitize_error_text(f"failed at {fake_local}\\Programs\\wield and {other_drive}", env=fake_env)
+        self.assertIn("%LOCALAPPDATA%\\Programs\\wield", err)
         self.assertIn("<local-path>", err)
         self.assertNotIn("alice", err)
 
@@ -340,7 +334,7 @@ class InstallStateMachineTests(unittest.TestCase):
         ops, counters = self._make_ops(
             clock=clock,
             reg_states=[
-                {"DisplayVersion": "0.1.0-dev.202612061200", "InstallLocation": str(install_dir)},
+                {"DisplayVersion": "0.1.0-test.202612061200", "InstallLocation": str(install_dir)},
                 {"DisplayVersion": "0.1.2", "InstallLocation": str(install_dir)},
             ],
             # Running initially, still running after window hides to tray, then exits after quit poll
@@ -363,7 +357,7 @@ class InstallStateMachineTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(receipt.installed)
         self.assertFalse(receipt.firstInstall)
-        self.assertEqual(receipt.oldVersion, "0.1.0-dev.202612061200")
+        self.assertEqual(receipt.oldVersion, "0.1.0-test.202612061200")
         self.assertTrue(receipt.deferred)
         self.assertEqual(receipt.deferMs, 4000)
         self.assertFalse(receipt.windowOpen)
@@ -376,7 +370,7 @@ class InstallStateMachineTests(unittest.TestCase):
         install_dir = Path(self.fake_local) / "Programs" / "wield"
         ops, counters = self._make_ops(
             clock=clock,
-            reg_states=[{"DisplayVersion": "0.1.0-dev.202612061200", "InstallLocation": str(install_dir)}],
+            reg_states=[{"DisplayVersion": "0.1.0-test.202612061200", "InstallLocation": str(install_dir)}],
             running_states=[True],
             window_states=[True],
         )
@@ -405,7 +399,7 @@ class InstallStateMachineTests(unittest.TestCase):
         install_dir = Path(self.fake_local) / "Programs" / "wield"
         ops, counters = self._make_ops(
             clock=clock,
-            reg_states=[{"DisplayVersion": "0.1.0-dev.202612061200", "InstallLocation": str(install_dir)}],
+            reg_states=[{"DisplayVersion": "0.1.0-test.202612061200", "InstallLocation": str(install_dir)}],
             running_states=[True],
             window_states=[False],
             quit_rc=0,
@@ -543,9 +537,9 @@ class NsisStaticContractTests(unittest.TestCase):
 class JobObjectBreakawayFallbackTests(unittest.TestCase):
     def test_restricted_job_object_error_access_denied_5_falls_back_cleanly(self) -> None:
         with tempfile.TemporaryDirectory(prefix="wield-breakaway-") as tmp_str:
-            exe_path = Path(tmp_str) / "wield-dev.exe"
+            exe_path = Path(tmp_str) / "wield.exe"
             exe_path.write_bytes(b"MZ-stub")
-            spec = package.get_channel_spec("wield-dev")
+            spec = package.get_channel_spec("wield")
             seen_flags: list[int] = []
 
             class _FakeProc:
@@ -578,9 +572,9 @@ class JobObjectBreakawayFallbackTests(unittest.TestCase):
 
     def test_breakaway_succeeds_on_first_attempt_when_permitted(self) -> None:
         with tempfile.TemporaryDirectory(prefix="wield-breakaway-ok-") as tmp_str:
-            exe_path = Path(tmp_str) / "wield-dev.exe"
+            exe_path = Path(tmp_str) / "wield.exe"
             exe_path.write_bytes(b"MZ-stub")
-            spec = package.get_channel_spec("wield-dev")
+            spec = package.get_channel_spec("wield")
             seen_flags: list[int] = []
 
             class _FakeProc:
@@ -798,7 +792,7 @@ class PreUpdateBackupAndReceiptBindingTests(unittest.TestCase):
     def test_pre_update_backup_copies_config_and_sqlite_while_excluding_secrets(self) -> None:
         with tempfile.TemporaryDirectory(prefix="wield-backup-") as tmp_str:
             root = Path(tmp_str)
-            data_dir = root / "wield-dev"
+            data_dir = root / "wield"
             backup_root = root / "backups"
             (data_dir / "config").mkdir(parents=True)
             (data_dir / "workspace").mkdir(parents=True)
@@ -826,9 +820,9 @@ class PreUpdateBackupAndReceiptBindingTests(unittest.TestCase):
             res = package.create_pre_update_backup(
                 data_dir=data_dir,
                 backup_root=backup_root,
-                channel="wield-dev",
-                old_version="0.1.0-dev.202612120100",
-                new_version="0.1.0-dev.202612130200",
+                channel="wield",
+                old_version="0.1.0-test.202612120100",
+                new_version="0.1.0-test.202612130200",
                 now=datetime(2026, 12, 13, 2, 0, tzinfo=UTC),
             )
             self.assertEqual(res.file_count, 2)
@@ -862,7 +856,7 @@ class PreUpdateBackupAndReceiptBindingTests(unittest.TestCase):
     def test_pre_update_backup_rejects_symlink_and_junction_escapes_atomically(self) -> None:
         with tempfile.TemporaryDirectory(prefix="wield-link-escape-") as tmp_str:
             root = Path(tmp_str)
-            data_dir = root / "wield-dev"
+            data_dir = root / "wield"
             backup_root = root / "backups"
             outside_file = root / "outside.txt"
             outside_file.write_text("outside\n", encoding="utf-8", newline="\n")
@@ -882,7 +876,7 @@ class PreUpdateBackupAndReceiptBindingTests(unittest.TestCase):
                     package.create_pre_update_backup(
                         data_dir=data_dir,
                         backup_root=backup_root,
-                        channel="wield-dev",
+                        channel="wield",
                         old_version="0.1.0",
                         new_version="0.1.1",
                     )
@@ -906,7 +900,7 @@ class PreUpdateBackupAndReceiptBindingTests(unittest.TestCase):
                     package.create_pre_update_backup(
                         data_dir=data_dir,
                         backup_root=backup_root,
-                        channel="wield-dev",
+                        channel="wield",
                         old_version="0.1.0",
                         new_version="0.1.1",
                     )
@@ -930,7 +924,7 @@ class PreUpdateBackupAndReceiptBindingTests(unittest.TestCase):
                     package.create_pre_update_backup(
                         data_dir=data_dir,
                         backup_root=nested_backup_root,
-                        channel="wield-dev",
+                        channel="wield",
                         old_version="0.1.0",
                         new_version="0.1.1",
                     )
@@ -953,7 +947,7 @@ class PreUpdateBackupAndReceiptBindingTests(unittest.TestCase):
                     package.create_pre_update_backup(
                         data_dir=data_dir,
                         backup_root=dangling_backup_root,
-                        channel="wield-dev",
+                        channel="wield",
                         old_version="0.1.0",
                         new_version="0.1.1",
                     )
@@ -971,7 +965,7 @@ class PreUpdateBackupAndReceiptBindingTests(unittest.TestCase):
                         package.create_pre_update_backup(
                             data_dir=data_dir,
                             backup_root=dangling_backup_root,
-                            channel="wield-dev",
+                            channel="wield",
                             old_version="0.1.0",
                             new_version="0.1.1",
                         )
@@ -985,7 +979,7 @@ class PreUpdateBackupAndReceiptBindingTests(unittest.TestCase):
                     package.create_pre_update_backup(
                         data_dir=data_dir,
                         backup_root=backup_root,
-                        channel="wield-dev",
+                        channel="wield",
                         old_version="0.1.0",
                         new_version="0.1.1",
                     )

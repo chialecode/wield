@@ -183,7 +183,7 @@ class VaultSecretReader:
 
         provider = envelope.key_provider
         if provider == "keyring":
-            if self._channel == "wield-dev-test" or _is_quiet_or_offscreen_env():
+            if self._channel == "wield-test" or _is_quiet_or_offscreen_env():
                 raise VaultUnavailableError(
                     "OS keyring backend is forbidden in quiet/offscreen/rehearsal-test environment"
                 )

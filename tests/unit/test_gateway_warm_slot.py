@@ -204,7 +204,7 @@ def _setup_asr_env_fixtures(tmp_path: Path) -> tuple[GatewayConfig, ComponentEnv
     config_file.write_text("[asr]\nuse_forced_aligner = true\n", encoding="utf-8", newline="\n")
 
     cfg = GatewayConfig(
-        channel="wield-dev-test",
+        channel="wield-test",
         data_dir=tmp_path,
         models_dir=models_dir,
         envs_dir=envs_dir,
@@ -1151,7 +1151,7 @@ async def test_warm_slot_recoverable_vs_fatal_cancel_mismatch_eof_and_broken_pip
 
 async def test_asr_service_reuses_warm_slot_and_shutdown_evicts_cleanly(tmp_path: Path) -> None:
     cfg, env_mgr, worker_script, spawn_log = _setup_asr_env_fixtures(tmp_path)
-    bus = GatewayEventBus(channel="wield-dev-test")
+    bus = GatewayEventBus(channel="wield-test")
     arb = VramArbitrator(
         job_backend=PerSlotJobManager(),
         telemetry=HardwareTelemetryProvider(enable_native_probes=False),
@@ -1217,7 +1217,7 @@ async def test_gateway_event_bus_burst_defaults_handle_over_256_events_without_d
     assert DEFAULT_EVENT_BUS_MAX_QUEUE_SIZE == 4096
     assert DEFAULT_EVENT_BUS_MAX_HISTORY == 1024
 
-    bus = GatewayEventBus(channel="wield-dev-test")
+    bus = GatewayEventBus(channel="wield-test")
     sub = bus.open_subscription()
     burst_count = 1200  # >4x old 256 limit, also tests 1024 history retention!
 
