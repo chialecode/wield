@@ -1,12 +1,12 @@
-"""Thin-core Windows NSIS 3.13 packager, auto-dev-installer, and isolated rehearsal runner.
+"""Thin-core Windows NSIS 3.13 packager, local release installer, and isolated rehearsal runner.
 
 Zero third-party dependencies (Python 3.12 standard library only). Reuses
 `scripts/fetch_nsis.py` and `scripts/fetch_uv.py`.
 
 Usage:
-    python -B scripts/package.py [--channel wield-dev|wield|wield-dev-test] [--version <ver>]
-    python -B scripts/package.py --install          # build wield-dev & auto-install locally
-    python -B scripts/package.py --install-only     # auto-install already-built dist/wield-dev
+    python -B scripts/package.py [--channel wield|wield-dev-test] [--version <ver>]
+    python -B scripts/package.py --install          # build WIELD & auto-install locally
+    python -B scripts/package.py --install-only     # auto-install already-built dist/wield
     python -B scripts/package.py --rehearsal        # isolated wield-dev-test AC-07 rehearsal
 """
 
@@ -320,10 +320,10 @@ class PreUpdateBackupResult:
 
 
 @dataclass(slots=True)
-class InstallDevReceipt:
-    """Sanitized camelCase receipt written to `artifacts/package/install-dev.json`."""
+class InstallReceipt:
+    """Sanitized camelCase receipt written to `.local/reports/install.json`."""
 
-    identity: str = "wield-dev"
+    identity: str = "wield"
     installed: bool = False
     skipped: bool = False
     reason: str = ""
@@ -332,7 +332,7 @@ class InstallDevReceipt:
     firstInstall: bool = False
     oldVersion: str | None = None
     newVersion: str = ""
-    installLocation: str = "%LOCALAPPDATA%\\Programs\\wield-dev"
+    installLocation: str = "%LOCALAPPDATA%\\Programs\\wield"
     wasRunning: bool = False
     windowOpen: bool = False
     deferred: bool = False
@@ -349,7 +349,7 @@ class InstallDevReceipt:
     dirty: bool = False
     elapsedMs: int = 0
     at: str = ""
-    releaseUntouched: bool = True
+    testUntouched: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -381,6 +381,8 @@ def resolve_default_version(root: Path, channel: str, *, now: datetime | None = 
     """Resolve the default version string for `channel`."""
     if channel in {"wield-dev", "wield-dev-test"}:
         return generate_dev_version(now=now)
+    if (root / "VERSION").is_file():
+        return (root / "VERSION").read_text(encoding="utf-8").strip()
     pyproject = root / "packages" / "wield-app" / "pyproject.toml"
     if pyproject.is_file():
         data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
@@ -2165,6 +2167,11 @@ def build_package(
         raise PackageError("Windows NSIS packaging is only supported on win32")
     spec = get_channel_spec(channel)
     effective_version = version if version is not None else resolve_default_version(root, channel)
+    if channel == "wield" and not re.fullmatch(r"0[.]1[.][1-9][0-9]*", effective_version):
+        raise PackageError("Expected a release version 0.1.N")
+    if channel == "wield-dev":
+        raise PackageError("Use the WIELD release or an isolated rehearsal")
+    revision = collect_git_head_sha(root)
     vi_version = version_to_vi_quad(effective_version)
 
     makensis = locate_makensis(root)
@@ -2189,6 +2196,8 @@ def build_package(
             vi_version=vi_version,
             staging_dir=staging_dir,
         )
+        if channel == "wield":
+            atomic_write_json(staging_dir / "build.json", {"commit": revision, "version": effective_version})
         setup_tmp = tmp_dir / installer_filename(spec.channel, effective_version)
         compile_installer(
             root=root,
@@ -2205,6 +2214,8 @@ def build_package(
             raise PackageError(
                 f"Thin-core installer {setup_tmp.name} is {size_mb:.2f} MB, exceeding {THIN_CORE_MAX_MB:.0f} MB budget"
             )
+        if collect_git_head_sha(root) != revision:
+            raise PackageError("HEAD changed while packaging")
         dist_dir, final_setup = _publish_dist_atomically(
             root=root,
             channel=spec.channel,
@@ -2212,6 +2223,15 @@ def build_package(
             setup_exe_tmp=setup_tmp,
         )
 
+    if channel == "wield":
+        atomic_write_json(
+            dist_dir / "build.json",
+            {
+                "commit": revision,
+                "version": effective_version,
+                "sha256": sha256_file(final_setup),
+            },
+        )
     return BuildArtifact(
         channel=spec.channel,
         version=effective_version,
@@ -2225,16 +2245,16 @@ def build_package(
 
 
 # ---------------------------------------------------------------------------
-# Automatic Dev Install State Machine (`--install` / `--install-only`)
+# Local release installation (`--install` / `--install-only`)
 # ---------------------------------------------------------------------------
 
 
 @dataclass(slots=True)
-class DevInstallOps:
-    """Injectable OS/process operations for deterministic offline testing of `run_dev_install`."""
+class InstallOps:
+    """Injectable OS/process operations for deterministic offline testing of `run_local_install`."""
 
     read_uninstall: Callable[[ChannelSpec], dict[str, Any] | None]
-    snapshot_release: Callable[[], dict[str, Any]]
+    snapshot_test: Callable[[], dict[str, Any]]
     is_running: Callable[[ChannelSpec, Path], bool]
     is_window_open: Callable[[ChannelSpec, Path], bool]
     request_quit: Callable[[Path], int]
@@ -2250,7 +2270,7 @@ class DevInstallOps:
     create_backup: Callable[[ChannelSpec, str | None, str], PreUpdateBackupResult | None] | None = None
 
 
-def _default_dev_install_ops() -> DevInstallOps:
+def _default_install_ops() -> InstallOps:
     def _is_running(spec: ChannelSpec, install_dir: Path) -> bool:
         return win32_mutex_exists(spec.mutex_name) or bool(list_pids_under_install_dir(install_dir))
 
@@ -2297,9 +2317,9 @@ def _default_dev_install_ops() -> DevInstallOps:
             new_version=new_ver,
         )
 
-    return DevInstallOps(
+    return InstallOps(
         read_uninstall=read_hkcu_uninstall_entry,
-        snapshot_release=lambda: snapshot_channel_state("wield"),
+        snapshot_test=lambda: snapshot_channel_state("wield-dev-test"),
         is_running=_is_running,
         is_window_open=detect_channel_window_open,
         request_quit=_request_quit,
@@ -2329,24 +2349,24 @@ def find_built_dist_installer(root: Path, channel: str) -> tuple[Path, str] | No
     return exes[-1], version
 
 
-def run_dev_install(
+def run_local_install(
     *,
     root: Path,
     setup_exe: Path | None,
     new_version: str,
     env: Mapping[str, str] | None = None,
-    ops: DevInstallOps | None = None,
+    ops: InstallOps | None = None,
     defer_poll_seconds: float = DEFAULT_DEFER_POLL_SECONDS,
     defer_timeout_seconds: float = DEFAULT_DEFER_TIMEOUT_SECONDS,
     quit_poll_seconds: float = DEFAULT_QUIT_POLL_SECONDS,
     quit_timeout_seconds: float = DEFAULT_QUIT_TIMEOUT_SECONDS,
     installer_timeout_seconds: float = DEFAULT_INSTALLER_TIMEOUT_SECONDS,
     receipt_path: Path | None = None,
-) -> tuple[int, InstallDevReceipt]:
-    """Execute the `wield-dev` automatic installation protocol and write `install-dev.json`."""
+) -> tuple[int, InstallReceipt]:
+    """Execute the `wield` automatic installation protocol and write `install.json`."""
     effective_env = env if env is not None else os.environ
-    io_ops = ops if ops is not None else _default_dev_install_ops()
-    spec = get_channel_spec("wield-dev")
+    io_ops = ops if ops is not None else _default_install_ops()
+    spec = get_channel_spec("wield")
     t_start = io_ops.monotonic()
     branch, git_sha, dirty = io_ops.git_meta(root)
     git_head_sha = io_ops.git_head_sha(root) if io_ops.git_head_sha is not None else git_sha
@@ -2355,9 +2375,9 @@ def run_dev_install(
         if io_ops.source_fingerprint is not None
         else str(compute_source_fingerprint(root)["digest"])
     )
-    target_receipt = receipt_path if receipt_path is not None else (root / "artifacts" / "package" / "install-dev.json")
+    target_receipt = receipt_path if receipt_path is not None else (root / ".local" / "reports" / "install.json")
 
-    receipt = InstallDevReceipt(
+    receipt = InstallReceipt(
         identity=spec.channel,
         newVersion=new_version,
         branch=branch,
@@ -2368,7 +2388,7 @@ def run_dev_install(
         installLocation=spec.default_install_rel,
     )
 
-    def _finish(exit_code: int) -> tuple[int, InstallDevReceipt]:
+    def _finish(exit_code: int) -> tuple[int, InstallReceipt]:
         receipt.elapsedMs = max(0, int(round((io_ops.monotonic() - t_start) * 1000.0)))
         receipt.at = io_ops.now_iso()
         receipt.error = sanitize_error_text(receipt.error, env=effective_env, repo_root=root)
@@ -2376,10 +2396,10 @@ def run_dev_install(
         return exit_code, receipt
 
     # 1. Skip when explicitly disabled or running inside CI
-    if effective_env.get("WIELD_DEV_AUTO_INSTALL", "").strip() == "0":
+    if effective_env.get("WIELD_AUTO_INSTALL", "").strip() == "0":
         receipt.skipped = True
         receipt.reason = "env_disabled"
-        receipt.guidance = "Unset WIELD_DEV_AUTO_INSTALL=0 to enable automatic local wield-dev installation."
+        receipt.guidance = "Unset WIELD_AUTO_INSTALL=0 to enable automatic local wield installation."
         return _finish(0)
     if (
         effective_env.get("CI", "").strip().lower() == "true"
@@ -2387,30 +2407,30 @@ def run_dev_install(
     ):
         receipt.skipped = True
         receipt.reason = "ci"
-        receipt.guidance = "Automatic local wield-dev install is disabled in CI environments."
+        receipt.guidance = "Automatic local wield install is disabled in CI environments."
         return _finish(0)
 
     if setup_exe is None or not setup_exe.is_file():
         receipt.reason = "missing_installer"
-        receipt.error = "No built wield-dev installer found in dist/wield-dev/"
-        receipt.guidance = "Run `python -B scripts/package.py --install` to build and install wield-dev."
+        receipt.error = "No built wield installer found in dist/wield/"
+        receipt.guidance = "Run `python -B scripts/package.py --install` to build and install wield."
         return _finish(1)
 
-    # 2. Snapshot real `wield` release channel before touching anything
-    release_before = io_ops.snapshot_release()
+    # 2. The isolated rehearsal must stay separate from the installed application.
+    test_before = io_ops.snapshot_test()
 
-    def _verify_release_untouched() -> bool:
-        release_after = io_ops.snapshot_release()
-        untouched = release_after == release_before
-        receipt.releaseUntouched = untouched
+    def _verify_test_untouched() -> bool:
+        test_after = io_ops.snapshot_test()
+        untouched = test_after == test_before
+        receipt.testUntouched = untouched
         if not untouched:
             receipt.installed = False
-            receipt.reason = "release_changed"
-            receipt.error = "Detected unexpected modification to production 'wield' release channel during dev install."
-            receipt.guidance = "Inspect production 'wield' installation and verify wield-dev channel isolation."
+            receipt.reason = "test_changed"
+            receipt.error = "The isolated test installation changed during the update."
+            receipt.guidance = "Check the isolated test installation."
         return untouched
 
-    # 3. Inspect existing HKCU uninstall entry for `wield-dev`
+    # 3. Inspect existing HKCU uninstall entry for `wield`
     existing = io_ops.read_uninstall(spec)
     local_appdata = effective_env.get("LOCALAPPDATA", "").strip()
     default_dir = Path(local_appdata) / "Programs" / spec.channel if local_appdata else Path("Programs") / spec.channel
@@ -2450,8 +2470,8 @@ def run_dev_install(
                     f"Close the {spec.display_name} window or hide it to the tray, then re-run "
                     "`python -B scripts/package.py --install-only`."
                 )
-                _verify_release_untouched()
-                return _finish(0 if receipt.releaseUntouched else 1)
+                _verify_test_untouched()
+                return _finish(0 if receipt.testUntouched else 1)
 
         # 5. Graceful quit when running in tray (poll up to 30s; NEVER force-kill!)
         if io_ops.is_running(spec, install_dir):
@@ -2464,14 +2484,14 @@ def run_dev_install(
                 receipt.reason = "quit_busy"
                 receipt.error = f"{spec.display_name} reported busy during --quit-for-update (exit 3)."
                 receipt.guidance = f"Wait for active tasks in {spec.display_name} to finish and retry installation."
-                _verify_release_untouched()
+                _verify_test_untouched()
                 return _finish(1)
             if quit_rc not in (0,):
                 receipt.quitMs = max(0, int(round((io_ops.monotonic() - quit_start) * 1000.0)))
                 receipt.reason = "quit_unreachable"
                 receipt.error = f"Unable to signal {spec.display_name} control pipe for graceful quit (exit {quit_rc})."
                 receipt.guidance = f"Quit {spec.display_name} manually from the system tray and retry."
-                _verify_release_untouched()
+                _verify_test_untouched()
                 return _finish(1)
 
             quit_deadline = quit_start + quit_timeout_seconds
@@ -2484,7 +2504,7 @@ def run_dev_install(
                 receipt.guidance = (
                     f"Close {spec.display_name} manually and re-run `python -B scripts/package.py --install-only`."
                 )
-                _verify_release_untouched()
+                _verify_test_untouched()
                 return _finish(1)
 
         # 5.5. Pre-update atomic snapshot backup (blocks upgrade if symlink escape or I/O error occurs)
@@ -2497,7 +2517,7 @@ def run_dev_install(
                 receipt.guidance = (
                     "Inspect the channel data directory for symlinks/junctions or permissions errors and retry."
                 )
-                _verify_release_untouched()
+                _verify_test_untouched()
                 return _finish(1)
             if backup_res is not None:
                 receipt.backupManifest = sanitize_receipt_path(
@@ -2518,7 +2538,7 @@ def run_dev_install(
         receipt.reason = reason_map.get(inst_rc, f"installer_exit_{inst_rc}")
         receipt.error = f"NSIS silent installer exited with code {inst_rc}."
         receipt.guidance = "Resolve the locking process or directory conflict and re-run installation."
-        _verify_release_untouched()
+        _verify_test_untouched()
         return _finish(1)
 
     # 7. Double-check BOTH HKCU DisplayVersion AND installed executable PE VERSIONINFO
@@ -2536,10 +2556,10 @@ def run_dev_install(
             f"HKCU DisplayVersion={reg_ver!r}, EXE VERSIONINFO={exe_ver!r}."
         )
         receipt.guidance = "Re-run `python -B scripts/package.py --install` and verify no antivirus lock interfered."
-        _verify_release_untouched()
+        _verify_test_untouched()
         return _finish(1)
 
-    if not _verify_release_untouched():
+    if not _verify_test_untouched():
         return _finish(1)
 
     # 8. Always relaunch quietly into tray (`--background`) outside Job Object when possible
@@ -2907,26 +2927,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--channel",
-        choices=sorted(CHANNEL_SPECS),
-        default="wield-dev",
-        help="Target lowercase channel identity (default: wield-dev).",
+        choices=("wield", "wield-dev-test"),
+        default="wield",
+        help="Target lowercase channel identity (default: wield).",
     )
     parser.add_argument(
         "--version",
         type=str,
         default=None,
-        help="Override package version string (default: 0.1.0-dev.<UTCYYYYMMDDHHMM> for dev channels).",
+        help="Override package version string (default: VERSION for local releases).",
     )
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument(
         "--install",
         action="store_true",
-        help="Build `wield-dev` installer and run automatic local dev installation.",
+        help="Build `wield` installer and run automatic local installation.",
     )
     mode_group.add_argument(
         "--install-only",
         action="store_true",
-        help="Install already-built `dist/wield-dev/` without rebuilding.",
+        help="Install already-built `dist/wield/` without rebuilding.",
     )
     mode_group.add_argument(
         "--rehearsal",
@@ -2954,36 +2974,49 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.install or args.install_only:
-            if args.channel != "wield-dev":
-                print("package: --install / --install-only only supports channel 'wield-dev'", file=sys.stderr)
+            if args.channel != "wield":
+                print("package: --install / --install-only only supports channel 'wield'", file=sys.stderr)
                 return 2
             # Respect env/CI skip BEFORE spending time building
             if (
-                os.environ.get("WIELD_DEV_AUTO_INSTALL", "").strip() == "0"
+                os.environ.get("WIELD_AUTO_INSTALL", "").strip() == "0"
                 or os.environ.get("CI", "").strip().lower() == "true"
                 or os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true"
             ):
-                rc, receipt = run_dev_install(
+                rc, receipt = run_local_install(
                     root=root,
                     setup_exe=None,
-                    new_version=args.version or resolve_default_version(root, "wield-dev"),
+                    new_version=args.version or resolve_default_version(root, "wield"),
                 )
-                print(f"package: wield-dev auto-install skipped ({receipt.reason})")
+                print(f"package: wield auto-install skipped ({receipt.reason})")
                 return rc
 
             if args.install_only:
-                found = find_built_dist_installer(root, "wield-dev")
+                found = find_built_dist_installer(root, "wield")
                 setup_exe = found[0] if found else None
                 ver = found[1] if found else (args.version or "")
             else:
-                built = build_package(root=root, channel="wield-dev", version=args.version)
+                built = build_package(root=root, channel="wield", version=args.version)
                 setup_exe = built.setup_exe
                 ver = built.version
 
-            rc, receipt = run_dev_install(root=root, setup_exe=setup_exe, new_version=ver)
+            if setup_exe is not None:
+                metadata = json.loads((setup_exe.parent / "build.json").read_text(encoding="utf-8"))
+                branch, _, dirty = collect_git_metadata(root)
+                if (
+                    branch != "main"
+                    or dirty
+                    or not metadata.get("commit")
+                    or metadata["commit"] != collect_git_head_sha(root)
+                    or metadata.get("version") != ver
+                    or ver != resolve_default_version(root, "wield")
+                    or metadata.get("sha256") != sha256_file(setup_exe)
+                ):
+                    raise PackageError("Rebuild WIELD from this clean main commit and VERSION")
+            rc, receipt = run_local_install(root=root, setup_exe=setup_exe, new_version=ver)
             status = "installed" if receipt.installed else ("skipped" if receipt.skipped else "failed")
             print(
-                f"package: wield-dev {status} (version={receipt.newVersion}, "
+                f"package: wield {status} (version={receipt.newVersion}, "
                 f"firstInstall={receipt.firstInstall}, relaunched={receipt.relaunched}, "
                 f"inJob={receipt.inJob}, reason={receipt.reason or 'none'})"
             )

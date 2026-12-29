@@ -16,7 +16,7 @@
 
 ### 本机交付 · Agent 判断，待下一次桌面更新复查
 
-本机已用到工作区数据库 v4，旧基线只支持 v2。交付检查提交继承和库版本，预览使用隔离身份。备选是只递增开发版时间戳或依赖启动报错，两者都会让旧程序覆盖现用版本。
+本机已用到工作区数据库 v4，旧基线只支持 v2。交付检查提交继承和库版本，预览使用隔离身份。备选是只递增构建时间戳或依赖启动报错，两者都会让旧程序覆盖现用版本。
 
 复查时从最近一次安装继续，验证原有功能和本次变更，核对成功回执。若出现误拦截，修正版本来源或迁移检查，并增加对应的隔离样例。
 
@@ -41,3 +41,13 @@
 日常查询使用 `python scripts/research.py find 关键词`，换机时先从 `repository.bundle` 克隆 `main`，再运行 `python scripts/backup.py restore 备份目录` 和 `python scripts/research.py check`。备选是把参考资料写进公开仓，代价是形成公开关联并扩大每次克隆的体积。资料变更后用 `python scripts/backup.py create 新目录` 生成独立加密副本，用 `verify` 核对完整性。程序数据、本机密钥与安装回执按原渠道单独保管。
 
 本机源码沙箱和已安装通道分别保留。首次长音轨识别时复核延迟、字幕持久化和双语结果，写入失败必须可见。
+
+### 正式版交付 · 用户决定
+
+Windows 日常只安装 WIELD 正式版。程序位于 `%LOCALAPPDATA%\Programs\wield`，数据位于 `%LOCALAPPDATA%\wield`。卸载项标识为 `app.desktop.wield`。源码运行使用 `.local/sandbox/`，自动化演练使用临时资料和独立身份。
+
+在干净的 `main` 上递增根目录 `VERSION` 中的 `0.1.N` 版本号。先运行 `python scripts/local_install.py check`，通过本次变更的本地验证后运行 `python scripts/local_install.py install`。安装前核对提交继承、实际资料版本与构建来源。窗口占用或程序忙时等待保存退出，遇到跳过或失败保持上次成功基线。核对重新启动、已装程序版本与 `.local/reports/install.json` 后再更新基线。
+
+全新电脑首次安装前检查既有数据与安装目录。在本仓干净的 `main` 上运行 `python -B scripts/package.py --install`。核对安装结果，用 `python scripts/local_install.py init` 建立本机基线。
+
+备选方案是两套常驻安装，更新容易落到不同的数据库和快捷方式。采用单一正式版，保留独立的源码和测试沙箱，避免试验写入日常资料。下次更新检查旧库能否打开、旧记录是否齐全，以及新版本启动后的安装回执。

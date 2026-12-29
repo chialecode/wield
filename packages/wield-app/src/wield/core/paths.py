@@ -3,7 +3,7 @@
 Resolution precedence (strict):
 1. `WIELD_HOME` environment variable (`<WIELD_HOME>/{config,...,documents/exports}`)
 2. `.wield-portable` marker next to the application root (`<app_root>/data/...`)
-3. Source-run sandbox (`<repo_root>/.local/wield-dev/`, or `<temp_dir>/wield-source-dev/`
+3. Source-run sandbox (`<repo_root>/.local/sandbox/`, or `<temp_dir>/wield-source-dev/`
    when outside a repository checkout); source-run mode never reads or writes installed
    production `wield` app-data or user-documents directories
 4. Standard OS directories:
@@ -323,7 +323,7 @@ def resolve_paths(
                 env=effective_env,
             )
 
-    # 3. Source-run sandbox (.local/wield-dev/ or temp fallback)
+    # 3. Source-run sandbox (.local/sandbox/ or temp fallback)
     if source_run is True:
         in_source_run = True
         effective_repo = repo_root.expanduser().resolve() if repo_root is not None else None
@@ -351,7 +351,7 @@ def resolve_paths(
                 env=effective_env,
             )
         source_base = (
-            (effective_repo / ".local" / "wield-dev")
+            (effective_repo / ".local" / "sandbox")
             if effective_repo is not None
             else (resolved_temp / "wield-source-dev")
         )

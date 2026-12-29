@@ -95,10 +95,10 @@ def test_source_run_uses_repo_local_sandbox_or_temp_fallback(tmp_path: Path) -> 
         temp_dir=fake_temp,
     )
     assert in_repo.mode == "source_dev"
-    assert in_repo.root == fake_repo.resolve() / ".local" / "wield-dev"
-    assert in_repo.config == fake_repo.resolve() / ".local" / "wield-dev" / "config"
-    # Source-run mode must isolate documents inside .local/wield-dev and NEVER touch OS Documents.
-    assert in_repo.documents == fake_repo.resolve() / ".local" / "wield-dev" / "documents"
+    assert in_repo.root == fake_repo.resolve() / ".local" / "sandbox"
+    assert in_repo.config == fake_repo.resolve() / ".local" / "sandbox" / "config"
+    # Source-run mode must isolate documents inside .local/sandbox and NEVER touch OS Documents.
+    assert in_repo.documents == fake_repo.resolve() / ".local" / "sandbox" / "documents"
     assert in_repo.exports == in_repo.documents / "exports"
 
     outside_repo = resolve_paths(

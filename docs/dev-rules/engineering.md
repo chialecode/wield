@@ -1,6 +1,6 @@
-# 工程规则：工具链、双通道隔离、NSIS 打包、门禁与发布
+# 工程规则：工具链、正式版与沙箱隔离、NSIS 打包、门禁与发布
 
-本页定义 Wield 纯 Python 3.12 + `uv` 三包 Monorepo + NSIS `3.13` 的工具链锁定、零 WebView 与单向 DAG 守卫、全小写双通道数据隔离、Windows 安装与开发版自动安装契约、两级质量门禁、安静回环测试铁律，以及 Git / CI / 只读发布演练规范。系统架构详见[系统架构](../design/architecture.md#packaging)，开发流程详见[开发流程](workflow.md#change-loop)。
+本页定义 Wield 纯 Python 3.12 + `uv` 三包 Monorepo + NSIS `3.13` 的工具链锁定、零 WebView 与单向 DAG 守卫、全小写正式版与测试数据隔离、Windows 安装与正式版自动安装契约、两级质量门禁、安静回环测试铁律，以及 Git / CI / 只读发布演练规范。系统架构详见[系统架构](../design/architecture.md#packaging)，开发流程详见[开发流程](workflow.md#change-loop)。
 
 <a id="toolchain"></a>
 ## 1. 工具链锁定、零 WebView 与三包单向 DAG
@@ -43,30 +43,29 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
 | `python -B scripts/fetch_nsis.py` | 从官方源按固定 SHA-256 下载并校验 NSIS `3.13` 便携包，安全解压至 `.tools/nsis-3.13/` | **已实现** |
 | `python -B scripts/fetch_uv.py [--github-path]` | 从官方 GitHub Releases 按固定 SHA-256 下载并校验锁定版本 `uv`（`0.13.7`），安全解压至 `.tools/uv-0.13.7-<platform>/` 并支持写入 `GITHUB_PATH`（零第三方 CI Action） | **已实现** |
 | `uv sync --locked` | 按仓库锁定 `uv.lock` 同步三包 Monorepo（`wield-sdk` / `wield-gateway` / `wield-app`）及开发工具链至 `.venv/` | **已实现** |
-| `uv run wield --gui` | 以源码开发模式启动 5 区零 WebView 原生桌面坞站（默认数据隔离于 `.local/wield-dev/`，不触碰正式通道） | **已实现** |
-| `python -B scripts/generate_icons.py [--check]` | 零第三方依赖生成并校验 `packaging/assets/` 双通道矢量/多分辨率 `.svg`/`.png`/`.ico` 图标资产 | **已实现** |
-| `python -B scripts/package.py [--channel wield-dev\|wield\|wield-dev-test] [--version <ver>] [--install\|--install-only\|--rehearsal]` | Windows 瘦核心组装与 NSIS `3.13` 打包、`wield-dev` 自动安装与 `wield-dev-test` 隔离安装/升级/卸载演练（`AC-07`） | **已实现** |
+| `uv run wield --gui` | 以源码开发模式启动 5 区零 WebView 原生桌面坞站（默认数据隔离于 `.local/sandbox/`，不触碰正式通道） | **已实现** |
+| `python -B scripts/generate_icons.py [--check]` | 零第三方依赖生成并校验 `packaging/assets/` 正式版与测试矢量/多分辨率 `.svg`/`.png`/`.ico` 图标资产 | **已实现** |
+| `python scripts/local_install.py install` | 安装并核验本机正式版 | **已实现** |
 
 <a id="channels"></a>
-## 3. 全小写双通道隔离与 Local-First 数据根目录
+## 3. 正式版与源码沙箱
 
-所有机器侧标识——安装目录、应用数据目录、用户文档目录、卸载注册表键、可执行名、命名管道前缀、单实例互斥量、OS 密钥库命名空间、CLI/配置通道标识——统一使用严格全小写 **`wield`**（正式通道）、**`wield-dev`**（开发通道）与 **`wield-dev-test`**（安装演练测试身份）；安装后与界面显示名称统一采用全大写品牌名 **`WIELD`** / **`WIELD Dev`** / **`WIELD Dev Test`**（[DEC-024](../decisions.md#dec-024)）。双通道与测试身份物理隔离，**绝不共享配置、数据库、凭据、运行态发现文件、用户文档或单实例锁**。
+Windows 日常只安装 WIELD 正式版。程序位于 `%LOCALAPPDATA%\Programs\wield`，数据位于 `%LOCALAPPDATA%\wield`。卸载项标识为 `app.desktop.wield`。源码运行使用 `.local/sandbox/`，自动化演练使用临时资料和独立身份。
 
 | 运行形态 / 通道 | 安装目录（Windows） | 卸载注册表项（`HKCU`） | 数据、运行态与隔离边界 |
 | :--- | :--- | :--- | :--- |
 | **正式通道（`wield` / `WIELD`）** | `%LOCALAPPDATA%\Programs\wield` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\app.desktop.wield`（`DisplayName=WIELD`） | 全部应用数据统一收敛至 `%LOCALAPPDATA%\wield\{config,secrets,workspace,cache,bin,envs,run,logs}`（不拆分 `%APPDATA%`）；用户文档与默认导出落于 `<Documents>\wield\`（`exports/`，经 Win32 `SHGetKnownFolderPath(FOLDERID_Documents)` 解析）；模型默认 `<WIELD_MODELS_DIR>` 或 `%LOCALAPPDATA%\wield\models`（支持非系统盘与外部只读挂载） |
-| **开发通道（`wield-dev` / `WIELD Dev`）** | `%LOCALAPPDATA%\Programs\wield-dev` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\app.desktop.wield-dev`（`DisplayName=WIELD Dev`） | 全部应用数据统一收敛至 `%LOCALAPPDATA%\wield-dev\{config,secrets,workspace,cache,bin,envs,run,logs}`；用户文档与默认导出落于 `<Documents>\wield-dev\`（`exports/`）；模型默认 `<WIELD_MODELS_DIR>` 或 `%LOCALAPPDATA%\wield-dev\models`；受通道隔离硬守卫约束，绝不触碰正式通道 `wield` |
-| **源码运行（未安装）** | 不适用 | 不适用 | 默认隔离在 Git 忽略的 `<repoRoot>/.local/wield-dev/`（含 `documents/exports/`，仓库外回退 `<systemTemp>/wield-source-dev/`）；禁止源码运行直接读写已安装的正式版 `wield` 应用数据、用户文档与凭据 |
+| **源码运行（未安装）** | 不适用 | 不适用 | 默认隔离在 Git 忽略的 `<repoRoot>/.local/sandbox/`（含 `documents/exports/`，仓库外回退 `<systemTemp>/wield-source-dev/`）；禁止源码运行直接读写已安装的正式版 `wield` 应用数据、用户文档与凭据 |
 | **绿色便携（`.wield-portable`）** | 任意解压目录 | 不写入注册表 | 全部应用数据与用户文档统一收敛至 `<root>\data\{config,secrets,workspace,models,cache,bin,envs,run,logs,documents}`（默认导出位于 `documents\exports`） |
 | **安装演练（`wield-dev-test` / `WIELD Dev Test`）** | 系统临时目录 | `HKCU\...\Uninstall\app.desktop.wield-dev-test`（`DisplayName=WIELD Dev Test`，演练完毕自动卸载清理） | 全部应用数据、用户文档（`<temp_dir>/wield-dev-test/documents`）与快捷方式隔离在临时目录，绝不触碰真实 `<Documents>`；演练前后须做真实 `wield`/`wield-dev` 注册表、应用数据与用户文档快照零变化比对 |
 
-- 目录解析优先级严格遵循：**`WIELD_HOME` 环境变量（含 `<WIELD_HOME>/documents`） > 同级 `.wield-portable` 标记 > 源码运行沙盒（`.local/wield-dev/`） > 通道对应标准系统目录**（标准系统模式支持 `WIELD_DOCUMENTS_DIR` 隔离测试覆写 `<Documents>` 根）。
+- 目录解析优先级严格遵循：**`WIELD_HOME` 环境变量（含 `<WIELD_HOME>/documents`） > 同级 `.wield-portable` 标记 > 源码运行沙盒（`.local/sandbox/`） > 通道对应标准系统目录**（标准系统模式支持 `WIELD_DOCUMENTS_DIR` 隔离测试覆写 `<Documents>` 根）。
 - **通道隔离硬守卫**：`wield-dev`、`wield-dev-test` 与源码运行模式经 `assert_channel_path_isolated` 校验（解析软链、`..` 与大小写变体），严禁指向正式通道 `%LOCALAPPDATA%\wield` 或 `<Documents>\wield` 及其任意子目录。
 - 所有非 SQLite 配置与运行发现文件（`config.toml`、`run/gateway.json`、`models_manifest.json`）强制使用**同目录临时文件 → `flush` → `os.replace`**原子写入，杜绝半截损坏文件。
 
 <a id="packaging"></a>
 <a id="dev-install"></a>
-## 4. NSIS `3.13` 打包铁律与开发版自动安装
+## 4. NSIS 安装与交付
 
 ### 4.1 NSIS `3.13` 固定校验和与安装器硬契约（[DEC-004](../decisions.md#dec-004)、[DEC-020](../decisions.md#dec-020)）
 
@@ -81,16 +80,13 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
 5. **安全覆写、退出码 `8` 与快捷方式纪律**：
    - 覆盖升级先以 `/S /UPDATE` 调用旧卸载器清除旧清单文件再写入新文件，避免废文件残留；完整卸载清理程序文件、快捷方式、卸载项与 `Uninstall.exe`，**默认同时保留应用数据目录（`%LOCALAPPDATA%\<channel>`）、用户文档目录（`<Documents>\<channel>`）与 `<WIELD_MODELS_DIR>` 模型目录**。
    - 静默写入如遇任一文件写失败（被占用或无权限），安装器必须在写后检测并以退出码 **`8`** 中止，不写新卸载器与新卸载项，保持旧卸载项完好以便解除占用后重试。
-   - **开始菜单快捷方式铁律**：仅在首次安装、`/D=` 换目录重装或交互式安装时创建（使用全大写显示名 `WIELD.lnk` / `WIELD Dev.lnk` / `WIELD Dev Test.lnk`）；**静默覆盖重装绝不创建、覆写或触碰开始菜单快捷方式**（尊重用户删除或既有快捷方式，`DisplayName` 注册表项与开发通道桌面快捷方式则同步使用 `WIELD Dev`）。
+   - 开始菜单与桌面快捷方式使用 `WIELD.lnk`，已删除的快捷方式在静默升级时遵循安装器策略。
 
-### 4.2 开发版自动安装协议（`scripts/package.py --install`）
+### 4.2 正式版自动安装协议
 
-本机桌面交付时，仓内入口从 `main` 调用 `python -B scripts/package.py --install`，核对已装提交、工作区数据库版本与安装回执。
+在干净的 `main` 上递增根目录 `VERSION` 中的 `0.1.N` 版本号。先运行 `python scripts/local_install.py check`，通过本次变更的本地验证后运行 `python scripts/local_install.py install`。安装前核对提交继承、实际资料版本与构建来源。窗口占用或程序忙时等待保存退出，遇到跳过或失败保持上次成功基线。核对重新启动、已装程序版本与 `.local/reports/install.json` 后再更新基线。
 
-1. **只碰 `wield-dev`（`WIELD Dev`）且首次自动安装**：读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\app.desktop.wield-dev`；无卸载项即静默完成首次安装；支持干净的 `main`，绝不触碰 `wield`（`WIELD`）与测试身份。
-2. **窗口开着时推迟**：已安装的 `wield-dev` 存在可见顶层窗口（最小化也算，隐藏至托盘不算）时，每 2 秒轮询等待关窗或进托盘，最多等 10 分钟；超时则跳过（不算失败）并在回执记 `reason=window_open`。
-3. **优雅退出 + 静默安装 + 双核对 + 后台回托盘**：仅在托盘运行时经控制管道请求 `--quit-for-update`（最多 30 秒且等进程彻底退出，绝不强杀）→ `/S` 安装（10 分钟超时终止安装器）→ 核对卸载项 `DisplayVersion` 与可执行文件版本资源均等于新包 → 成功后**总是以 `--background` 静默拉起至托盘**（不弹主窗不抢焦点；处于 Agent 作业对象内时优先借桌面外壳 `explorer.exe` 启动或 `CREATE_BREAKAWAY_FROM_JOB` 防随沙箱结束）。
-4. **camelCase 回执**：写入 `artifacts/package/install-dev.json`，统一字段含 `identity`、`installed`、`skipped`、`reason`、`error`、`firstInstall`、`oldVersion`、`newVersion`、`installLocation`、`wasRunning`、`windowOpen`、`deferred`、`deferMs`、`quitMs`、`relaunched`、`background`、`inJob`、`branch`、`gitSha`、`dirty`、`elapsedMs`、`at`。
+全新电脑首次安装前检查既有数据与安装目录。在本仓干净的 `main` 上运行 `python -B scripts/package.py --install`。核对安装结果，用 `python scripts/local_install.py init` 建立本机基线。
 
 <a id="gates"></a>
 ## 5. 两级质量门禁与安静回环测试铁律
@@ -140,7 +136,7 @@ git config --local core.hooksPath .githooks
 <a id="outputs"></a>
 ### 6.1 版本号与生成物目录约定
 
-- **版本号规则**：严禁创建 `M1`、`MVP-1` 等阶段 Git Tag；首个正式发行版从 **`v0.1.1`** 起递增，正式版发布说明唯一对应 [CHANGELOG](../../CHANGELOG.md) 同名二级标题小节；开发包统一使用 `0.1.0-dev.<UTC年月日时分>`，正式通道与开发通道互不跨通道检查更新。
+- 正式版版本号从 `0.1.1` 开始，按根目录 `VERSION` 递增。公开发布说明按版本号写入 `CHANGELOG.md`。
 - **生成物目录与单份留新**：构建缓存与运行输出仅写入 `.gitignore` 忽略目录（`.venv/`、`.tools/`、`build/`、`tmp/`、`__pycache__/`）；`dist/<通道>/` 与 `artifacts/<类别>/`（`package`、`audit`、`smoke`、`review`）每次写入临时目录校验后原子替换，每类只保留最新一份；`.local/` 专供本机开发沙盒，不清理、不入库。
 
 <a id="github-requests"></a>

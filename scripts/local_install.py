@@ -1,4 +1,4 @@
-"""wield-dev 的 Windows 本机交付入口。默认只检查。依赖 Python 3.12 和 Git。"""
+"""wield 的 Windows 本机交付入口。默认只检查。依赖 Python 3.12 和 Git。"""
 
 import argparse
 from contextlib import closing
@@ -15,9 +15,9 @@ import winreg
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path(os.environ["LOCALAPPDATA"])
-CHANNEL = "wield-dev"
+CHANNEL = "wield"
 PROGRAM = DATA / "Programs" / CHANNEL
-RECEIPT = ROOT / "artifacts/package/install-dev.json"
+RECEIPT = ROOT / ".local/reports/install.json"
 USER_VERSION = "PRAGMA user_version"
 # Database, source of the supported version, declaration, read-only query.
 SCHEMAS = [
@@ -68,7 +68,7 @@ def installed_files():
         not os.environ.get("WIELD_HOME") and not (PROGRAM / ".wield-portable").exists(),
         "检测到数据重定向或便携模式，请核对实际使用的资料库",
     )
-    exe = PROGRAM / "wield-dev.exe"
+    exe = PROGRAM / "wield.exe"
     require(exe.is_file(), "已安装的程序文件缺失")
     return {"channel": CHANNEL, "version": installed_version(), "sha256": digest(exe)}
 
@@ -76,6 +76,7 @@ def installed_files():
 def verified_install(head, *, initial=False):
     state = installed_files()
     version = state["version"]
+    require(re.fullmatch(r"0[.]1[.][1-9][0-9]*", version), "仅接收本产品正式版")
     receipt = read_json(RECEIPT)
     require(receipt.get("installed") is True and receipt.get("skipped") is False, "本次安装失败或已跳过")
     require(
@@ -90,7 +91,10 @@ def verified_install(head, *, initial=False):
     require(re.fullmatch(r"[a-f0-9]{7,40}", commit or ""), "安装回执缺少提交")
     sha = revision(commit)
     require((PROGRAM / "VERSION.txt").read_text().strip() == version, "安装目录版本与回执不一致")
+    build = read_json(PROGRAM / "build.json")
+    require(build["version"] == version and build["commit"] == sha, "已装程序与构建回执不一致")
     if not initial:
+        require(version == (ROOT / "VERSION").read_text(encoding="utf-8").strip(), "回执版本与 VERSION 不符")
         require(sha == head, "安装回执不是本次提交")
     return dict(state, commit=sha)
 
@@ -139,8 +143,18 @@ def clean_local(head):
 
 def install(old, head):
     require(old["commit"] != head, "此提交已安装")
+    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    require(re.fullmatch(r"0[.]1[.][1-9][0-9]*", version), "VERSION 应为 0.1.N 的正式版号")
+    require(
+        tuple(map(int, version.split("."))) > tuple(map(int, old["version"].split("."))), "本机交付请先递增 VERSION"
+    )
     flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
-    command = [sys.executable, "-B", "scripts/package.py", "--install"]
+    builder = [sys.executable, "-B", "scripts/package.py", "--version", version]
+    subprocess.run(builder, cwd=ROOT, check=True, creationflags=flags)
+    command = [*builder, "--install-only"]
+    clean_local(head)
+    require(all(old.get(key) == value for key, value in installed_files().items()), "构建期间已装副本发生变化")
+    check(old, head)
     previous_receipt = digest(RECEIPT) if RECEIPT.is_file() else None
     subprocess.run(command, cwd=ROOT, check=True, creationflags=flags)
     clean_local(head)

@@ -23,7 +23,7 @@ python -B scripts/fetch_uv.py
 # 2. 按 uv.lock 同步核心工作区依赖（仅 PySide6 + FastAPI 等瘦核心，不含 Torch/CUDA）
 uv sync --locked
 
-# 3. 启动本地开发渠道桌面端（自动隔离在仓库内 .local/wield-dev/）
+# 3. 从源码启动，自动隔离数据
 uv run wield --gui
 ```
 
@@ -40,26 +40,17 @@ uv run wield --tool subtitle_studio
 uv run wield --background
 ```
 
-> **安全边界**：源码运行默认使用 `wield-dev` 渠道，数据写入仓库内 `.local/wield-dev/`（不会污染系统安装的正式版数据）。源码模式下禁止直接指定 `--channel wield`，除非显式设置了 `WIELD_HOME`。
+源码运行使用 `.local/sandbox/`。禁止在源码模式下使用日常安装的正式版资料。
 
-## 方式二：构建本地 NSIS 瘦核心安装包
+## 方式二：本地正式版安装
 
-`scripts/package.py` 会基于当前源码打包瘦核心安装程序（<= 115 MB），并自动拉取锁定版本的 NSIS 3.13（`scripts/fetch_nsis.py`）：
+Windows 日常只安装 WIELD 正式版。程序位于 `%LOCALAPPDATA%\Programs\wield`，数据位于 `%LOCALAPPDATA%\wield`。卸载项标识为 `app.desktop.wield`。源码运行使用 `.local/sandbox/`，自动化演练使用临时资料和独立身份。
 
-```powershell
-# 仅构建 dist/wield-dev 安装包（不自动安装）
-python -B scripts/package.py
+全新电脑首次安装前检查既有数据与安装目录。在本仓干净的 `main` 上运行 `python -B scripts/package.py --install`。核对安装结果，用 `python scripts/local_install.py init` 建立本机基线。
 
-# 日常更新从干净的 local 检查已装提交和工作区数据库，再构建安装
-python scripts/local_install.py install
+在干净的 `main` 上递增根目录 `VERSION` 中的 `0.1.N` 版本号。先运行 `python scripts/local_install.py check`，通过本次变更的本地验证后运行 `python scripts/local_install.py install`。安装前核对提交继承、实际资料版本与构建来源。窗口占用或程序忙时等待保存退出，遇到跳过或失败保持上次成功基线。核对重新启动、已装程序版本与 `.local/reports/install.json` 后再更新基线。
 
-# 在临时沙箱中运行 wield-dev-test 完整安装/卸载排练（不污染日常渠道）
-python -B scripts/package.py --rehearsal
-```
-
-全新电脑确认没有旧安装和资料后，可从干净的 `main` 运行一次 `python -B scripts/package.py --install`。核对首次启动和工作区后运行 `python scripts/local_install.py init` 建立基线。
-
-如构建过程中 `wield-dev` 正在运行，安装脚本会通过命名管道发送 `--quit-for-update` 请求优雅退出（若当前有正在进行的 ASR 任务或下载，将返回退出码 `3` 并自动延后等待，避免误杀长任务）。
+`python -B scripts/package.py --rehearsal` 使用隔离环境演练安装与卸载。
 
 ## 首次启动：通过模型与组件中心准备离线套件
 
@@ -101,12 +92,12 @@ Wield 遵循严格的 4 层目录解析优先级（详见 [CLI 与渠道隔离�
 
 1. **环境变量 `WIELD_HOME`**（最高优先级）：所有配置、数据库、模型、缓存与导出均落在 `<WIELD_HOME>/` 下。
 2. **便携标记 `.wield-portable`**：在程序根目录创建空的 `.wield-portable` 文件，自动切换便携模式，数据落在 `<app_root>/data/`。
-3. **源码开发沙箱**：源码直接运行时落在 `<repo_root>/.local/wield-dev/`（或回退到系统临时目录 `wield-source-dev/`）。
+3. **源码开发沙箱**：源码直接运行时落在 `<repo_root>/.local/sandbox/`（或回退到系统临时目录 `wield-source-dev/`）。
 4. **标准安装目录**：程序与内部状态位于 `%LOCALAPPDATA%\<channel>\`，用户导出文件位于 `<Documents>\<channel>\exports\`（可通过 `WIELD_DOCUMENTS_DIR` 覆盖）。
 
 ## 常见问题排查
 
 - **启动后提示模型或播放器未就绪**：前往 **模型与组件中心** 检查 `ffmpeg-essentials`、`mpv-win64`、`silero-vad-v5` 与对应 ASR 隔离环境是否均显示「已就绪」。
-- **单实例拉起无响应**：每个渠道通过独立互斥锁（`Local\WieldSingleInstance-<channel>`）保护，重复启动会自动通过本地命名管道激活已有窗口。若需同时运行正式版与开发版，请使用不同渠道（`wield` 与 `wield-dev`）。
+- **单实例拉起无响应**。先检查托盘，重复启动会激活已有窗口。正在识别、下载或导出时，等待任务结束后再更新。
 - **下载缓慢或需要走代理**：在 **设置 -> 网络与代理** 切换系统代理或手动代理，或在 **设置 -> 下载源与工具** 配置 `custom_hf_endpoint`；详见 [纯离线隐私锁与代理配置](offline-and-proxy.md)。
 - **需要查看详细配置或接口**：参阅 [config.toml 配置参考](../reference/config-toml.md) 与 [L1 本地网关 API 与 SSE 事件参考](../reference/gateway-api.md)。

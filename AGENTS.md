@@ -27,7 +27,7 @@
 - 先读[工作记录](docs/dev-rules/worklog.md)，用 `git status --short --branch` 核对现场。任务以当前对话和仓内待办为准。日常开发、检查和交接只用本地 Git。重新绑定远端后也只在用户明确指定展示或发布时访问，旧的自动推送、PR、Issue 和 Actions 流程已停用。
 - 以本仓库的 `main` 为本机集成分支。Windows 已装副本开工先用 `python scripts/local_install.py check --ref main` 比对已装提交，再从 `main` 继续或切短分支。多任务各用独立工作树。合入前对齐最新 `main`，保留已装提交的祖先关系。遇到分叉核对两边的功能和迁移。
 - 按改动范围在本地验证，日常入口 `python -B scripts/check.py --quick`。按 [REVIEW](REVIEW.md) 审查风险、失败与恢复路径。[高风险变更](docs/dev-rules/workflow.md#high-risk)合入前需独立审查与用户确认。提交使用 Conventional Commits 和 `git commit -s`。
-- 桌面变更通过对应门禁后，在干净的 `main` 运行 `python scripts/local_install.py install`，交付 `wield-dev`。分支预览使用隔离身份与独立资料根。迁移前核对版本和顺序，用旧样本验证升级、重复执行、中断和备份恢复。反馈时说明版本、启动及关键操作结果。
+- 桌面变更通过对应门禁后，在干净的 `main` 运行 `python scripts/local_install.py install`，交付 WIELD 正式版（先递增根目录 `VERSION`）。分支预览使用隔离身份与独立资料根。迁移前核对版本和顺序，用旧样本验证升级、重复执行、中断和备份恢复。反馈时说明版本、启动及关键操作结果。
 - [安装检查](scripts/local_install.py)仅用于 Windows 本机交付，依赖 Python 3.12 标准库与 Git。遇到重定向或便携模式，先核实实际资料目录。已装副本第一次接入用 `python scripts/local_install.py init` 核对来源。若升级成功但基线写入中断，核对实际程序与回执后在对应提交执行 `python scripts/local_install.py sync`。`check` 只读。状态和安装锁保存在本仓库的 Git 公共目录，供各工作树共用。
 
 ## 私有研究与恢复
@@ -49,7 +49,7 @@
 | 本次工作 | 必读 |
 | --- | --- |
 | 流程、本地待办、并行、审查、合入与依赖维护 | [开发流程](docs/dev-rules/workflow.md#change-loop)、[高风险清单](docs/dev-rules/workflow.md#high-risk)、[多 Agent 并行](docs/dev-rules/workflow.md#swarm)、[审查口径](REVIEW.md) |
-| Python 3.12 / `uv` 工具链、双通道小写隔离、NSIS 3.13、两级门禁、安静回环测试、Git/CI 与发布 | [工程规则](docs/dev-rules/engineering.md#toolchain)、[双通道隔离](docs/dev-rules/engineering.md#channels)、[门禁与安静测试](docs/dev-rules/engineering.md#gates)、[Git、CI 与发布](docs/dev-rules/engineering.md#git-ci-release) |
+| Python 3.12 / `uv` 工具链、安装与源码隔离、NSIS 3.13、两级门禁、安静回环测试、Git/CI 与发布 | [工程规则](docs/dev-rules/engineering.md#toolchain)、[正式版与沙箱隔离](docs/dev-rules/engineering.md#channels)、[门禁与安静测试](docs/dev-rules/engineering.md#gates)、[Git、CI 与发布](docs/dev-rules/engineering.md#git-ci-release) |
 | 开源六维选型、MIT 许可红黄绿防线、纯离线隐私锁、信封密钥与公开卫生 | [来源与安全](docs/dev-rules/sources-and-safety.md#oss-policy)、[许可红线](docs/dev-rules/sources-and-safety.md#license-boundary)、[隐私与公开卫生](docs/dev-rules/sources-and-safety.md#privacy-hygiene)、[安全策略](SECURITY.md) |
 | 产品定位、固定独立清单、五大模块需求、跨工具协同与体验红线 | [需求定位](docs/requirements.md#product)、[固定独立运行](docs/requirements.md#architecture-model)、[功能模块](docs/requirements.md#modules)、[产品红线](docs/requirements.md#redlines) |
 | 阶段路线（`M1`/`MVP-1`/`MVP-2`/`V1`/`V2`）、POC 探针、验收场景与上游风险 | [路线与验收](docs/delivery/roadmap.md#stages)、[POC 探针](docs/delivery/roadmap.md#poc)、[验收场景](docs/delivery/roadmap.md#acceptance)、[上游风险](docs/delivery/roadmap.md#oss-risks) |
@@ -60,6 +60,6 @@
 ## 约束
 
 - 不覆盖、不回退他人改动，不顺带扩大任务范围；多 Agent 并行时严守文件所有权边界。
-- **全小写双通道隔离**（[通道规则](docs/dev-rules/engineering.md#channels)）：正式版统一用 `wield`、开发版与源码运行统一用 `wield-dev`、安装演练用 `wield-dev-test`；安装目录 `%LOCALAPPDATA%\Programs\wield[-dev]`，通过通道识别既有卸载项；源码运行默认数据落盘于 Git 忽略的 `.local/wield-dev/`，永不触碰正式版数据与凭据。
+- Windows 日常只安装 WIELD 正式版。程序位于 `%LOCALAPPDATA%\Programs\wield`，数据位于 `%LOCALAPPDATA%\wield`。卸载项标识为 `app.desktop.wield`。源码运行使用 `.local/sandbox/`，自动化演练使用临时资料和独立身份。
 - **公开内容卫生**（[公开卫生](docs/dev-rules/sources-and-safety.md#public-scrubbing)）：严禁提交 API Key、虚拟 Key、签名私钥、`vault.enc`、`.env`、`.sqlite`/`.db`、真实私人样本、本机绝对路径（Windows 盘符路径与 Unix 主目录路径）、本机用户名、参考项目名或同级仓库名；测试只用合成样本。
 - **安静有界回环测试**（[安静测试](docs/dev-rules/engineering.md#quiet-tests)）：测试强制设置 `WIELD_QUIET=1`、`QT_QPA_PLATFORM=offscreen`，网关仅绑定 `127.0.0.1:0` 且 `trust_env=False`，子进程启用 `CREATE_NO_WINDOW` 与 `encoding="utf-8", errors="replace"`，严禁注册全局热键、污染系统剪贴板或占用用户前台 GPU 显存；缺运行环境如实记 `not-run`，绝不靠删减或弱化测试制造通过。

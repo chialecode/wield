@@ -50,18 +50,18 @@
 | `--version` | 字符串 | 内置版本号 | 上报在 `/healthz` 中的版本字符串 |
 | `--privacy-lock` | 标志 | 否 | 启动时立即激活 0 字节外发纯离线隐私锁 |
 
-## 三套渠道隔离矩阵
+## 本机正式版与隔离测试
 
-所有渠道标识均为严格全小写，三套渠道在安装目录、数据目录、AppUserModelID、单实例互斥锁与本地控制管道上完全物理隔离，可同时并行运行互不干扰。
+Windows 日常只安装 WIELD 正式版。程序位于 `%LOCALAPPDATA%\Programs\wield`，数据位于 `%LOCALAPPDATA%\wield`。卸载项标识为 `app.desktop.wield`。源码运行使用 `.local/sandbox/`，自动化演练使用临时资料和独立身份。
 
-| 维度 | `wield`（正式版） | `wield-dev`（开发版） | `wield-dev-test`（自动化测试） |
+| 维度 | `wield`（正式版） | 源码沙箱 | 隔离测试 |
 | :--- | :--- | :--- | :--- |
 | 展示名称 | `WIELD` | `WIELD Dev` | `WIELD Dev Test` |
 | Windows AUMID | `app.desktop.wield` | `app.desktop.wield-dev` | `app.desktop.wield-dev-test` |
 | 单实例互斥锁 | `Local\WieldSingleInstance-wield` | `Local\WieldSingleInstance-wield-dev` | `Local\WieldSingleInstance-wield-dev-test` |
 | 本地控制管道 | `\\.\pipe\wield-ctrl-<sha256(user:wield)[:12]>` | `\\.\pipe\wield-ctrl-<sha256(user:wield-dev)[:12]>` | `\\.\pipe\wield-ctrl-<sha256(user:wield-dev-test)[:12]>` |
-| 默认数据目录（已安装） | `%LOCALAPPDATA%\wield\` | `%LOCALAPPDATA%\wield-dev\` | `<TEMP>\wield-dev-test\` |
-| 默认导出目录（已安装） | `<Documents>\wield\exports\` | `<Documents>\wield-dev\exports\` | `<TEMP>\wield-dev-test\documents\exports\` |
+| 默认数据目录 | `%LOCALAPPDATA%\wield` | `.local/sandbox/` | 临时目录 |
+| 默认导出目录 | `<Documents>\wield\exports` | `.local/sandbox/documents/exports` | 临时目录 |
 | 源码运行默认行为 | 禁止（除非显式设置 `WIELD_HOME`） | 自动隔离于 `<repo>\.local\wield-dev\` | 始终位于 `<TEMP>\wield-dev-test\` |
 
 > 本地控制管道基于 `QLocalServer` + `UserAccessOption`（仅限当前用户访问），使用 UTF-8 NDJSON 协议（单帧上限 64 KB，命令为 `hello`、`activate`、`quit_for_update`，严禁使用 `pickle`）。

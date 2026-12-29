@@ -49,7 +49,7 @@ uv sync --locked                    # sync locked dependencies
 uv run wield --gui                  # launch the native desktop workbench
 ```
 
-<sub>Requires Windows 10/11 x64 and Python `3.12` (`fetch_uv.py` verifies and fetches pinned uv `0.13.7`). Source runs isolate all data under `.local/wield-dev/` and never touch production data; drop an empty `.wield-portable` file beside the app for portable mode. Run `python scripts/local_install.py install` to update an installed development build. Uninstalling preserves your data and model directories. See the [Quick Start Guide (zh-CN)](docs/guides/quick-start.md) for full setup instructions.</sub>
+<sub>Requires Windows 10/11 x64 and Python `3.12` (`fetch_uv.py` verifies and fetches pinned uv `0.13.7`). Source runs isolate all data under `.local/sandbox/` and never touch production data; drop an empty `.wield-portable` file beside the app for portable mode. Run `python scripts/local_install.py install` to update an installed development build. Uninstalling preserves your data and model directories. See the [Quick Start Guide (zh-CN)](docs/guides/quick-start.md) for full setup instructions.</sub>
 
 **2 · Install a curated suite.** Open **Models & Components** on the left, pick a curated suite for your hardware (lightweight CPU or high-accuracy GPU), and download speech models, `mpv`, and `ffmpeg` directly from official sources.
 
@@ -120,7 +120,7 @@ Batch transcription and model downloads run through one unified queue where you 
 ### Also
 
 - **Native light and dark themes**: Flicker-free light, dark, and follow-system themes with cleanly organized settings pages and crisp typography.
-- **Portable mode and channel isolation**: Drop `.wield-portable` beside the app to keep data and config self-contained; dev and release channels stay strictly separate.
+- **Portable mode** keeps data and configuration together when you place `.wield-portable` beside the app.
 - **Permissive core and isolated tools**: First-party code and core dependencies stick to permissive open-source licenses, while external playback and media tools run as isolated subprocesses on demand.
 - **Non-system-drive model storage**: Point large offline model weights to any secondary drive and configure custom official-compatible download endpoints.
 
@@ -138,7 +138,7 @@ In progress: two-stage Japanese subtitle polishing and bilingual translation usi
 
 ## Privacy and Data
 
-Wield keeps your recording index, glossaries, transcripts, and offline models locally on your own disk by default (with optional `.wield-portable` mode and strict separation between dev and release channels) and embeds zero telemetry. Turning on the Pure-Offline Privacy Lock blocks every non-loopback outbound request at the transport layer with 0 bytes sent, overriding any configured proxy; proxy credentials and addresses are redacted in UI and logs. To report a security issue privately, see [`SECURITY.md`](SECURITY.md).
+Wield keeps your recording index, glossaries, transcripts, and offline models locally on your own disk by default (with optional `.wield-portable` mode and strict separation between source and release data) and embeds zero telemetry. Turning on the Pure-Offline Privacy Lock blocks every non-loopback outbound request at the transport layer with 0 bytes sent, overriding any configured proxy; proxy credentials and addresses are redacted in UI and logs. To report a security issue privately, see [`SECURITY.md`](SECURITY.md).
 
 ## Community and License
 

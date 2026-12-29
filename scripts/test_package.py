@@ -55,7 +55,7 @@ REQUIRED_RECEIPT_KEYS = {
     "dirty",
     "elapsedMs",
     "at",
-    "releaseUntouched",
+    "testUntouched",
 }
 
 
@@ -201,14 +201,14 @@ class PackagingPureHelpersTests(unittest.TestCase):
             self.assertEqual(retained_zh.read_bytes(), b"ZH-CN")
 
 
-class DevInstallStateMachineTests(unittest.TestCase):
+class InstallStateMachineTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="wield-devinst-")
+        self._tmp = tempfile.TemporaryDirectory(prefix="wieldinst-")
         self.root = Path(self._tmp.name) / "repo"
         self.root.mkdir()
-        self.setup_exe = self.root / "wield-dev-0.1.0-dev.202612061230-x64-setup.exe"
+        self.setup_exe = self.root / "wield-0.1.2-x64-setup.exe"
         self.setup_exe.write_bytes(b"fake-installer")
-        self.receipt_path = self.root / "artifacts" / "package" / "install-dev.json"
+        self.receipt_path = self.root / ".local" / "reports" / "install.json"
         self.fake_local = str(Path(self._tmp.name) / "LocalAppData")
         self.base_env = {"LOCALAPPDATA": self.fake_local}
 
@@ -225,9 +225,9 @@ class DevInstallStateMachineTests(unittest.TestCase):
         window_states: list[bool] | None = None,
         quit_rc: int = 0,
         installer_rc: int = 0,
-        exe_version: str | None = "0.1.0-dev.202612061230",
+        exe_version: str | None = "0.1.2",
         launch_result: tuple[bool, bool] = (True, False),
-    ) -> tuple[package.DevInstallOps, dict[str, int]]:
+    ) -> tuple[package.InstallOps, dict[str, int]]:
         counters = {"quit": 0, "install": 0, "launch": 0}
         reg_iter = list(reg_states)
         rel_iter = list(release_states or [{"channel": "wield", "uninstall_reg": None}])
@@ -261,9 +261,9 @@ class DevInstallStateMachineTests(unittest.TestCase):
             counters["launch"] += 1
             return launch_result
 
-        ops = package.DevInstallOps(
+        ops = package.InstallOps(
             read_uninstall=_read_uninstall,
-            snapshot_release=_snap_release,
+            snapshot_test=_snap_release,
             is_running=_is_running,
             is_window_open=_is_window_open,
             request_quit=_req_quit,
@@ -279,17 +279,17 @@ class DevInstallStateMachineTests(unittest.TestCase):
 
     def test_skips_cleanly_on_env_disabled_or_ci(self) -> None:
         for env_override, expected_reason in (
-            ({"WIELD_DEV_AUTO_INSTALL": "0"}, "env_disabled"),
+            ({"WIELD_AUTO_INSTALL": "0"}, "env_disabled"),
             ({"CI": "true"}, "ci"),
             ({"GITHUB_ACTIONS": "true"}, "ci"),
         ):
             with self.subTest(expected_reason=expected_reason):
                 clock = FakeClock()
                 ops, counters = self._make_ops(clock=clock, reg_states=[None])
-                rc, receipt = package.run_dev_install(
+                rc, receipt = package.run_local_install(
                     root=self.root,
                     setup_exe=self.setup_exe,
-                    new_version="0.1.0-dev.202612061230",
+                    new_version="0.1.2",
                     env={**self.base_env, **env_override},
                     ops=ops,
                     receipt_path=self.receipt_path,
@@ -304,18 +304,18 @@ class DevInstallStateMachineTests(unittest.TestCase):
 
     def test_first_install_succeeds_and_writes_sanitized_camel_case_receipt(self) -> None:
         clock = FakeClock()
-        install_dir = Path(self.fake_local) / "Programs" / "wield-dev"
+        install_dir = Path(self.fake_local) / "Programs" / "wield"
         ops, counters = self._make_ops(
             clock=clock,
             reg_states=[
                 None,
-                {"DisplayVersion": "0.1.0-dev.202612061230", "InstallLocation": str(install_dir)},
+                {"DisplayVersion": "0.1.2", "InstallLocation": str(install_dir)},
             ],
         )
-        rc, receipt = package.run_dev_install(
+        rc, receipt = package.run_local_install(
             root=self.root,
             setup_exe=self.setup_exe,
-            new_version="0.1.0-dev.202612061230",
+            new_version="0.1.2",
             env=self.base_env,
             ops=ops,
             receipt_path=self.receipt_path,
@@ -324,11 +324,11 @@ class DevInstallStateMachineTests(unittest.TestCase):
         self.assertTrue(receipt.installed)
         self.assertTrue(receipt.firstInstall)
         self.assertIsNone(receipt.oldVersion)
-        self.assertEqual(receipt.installLocation, "%LOCALAPPDATA%\\Programs\\wield-dev")
+        self.assertEqual(receipt.installLocation, "%LOCALAPPDATA%\\Programs\\wield")
         self.assertTrue(receipt.relaunched)
         self.assertTrue(receipt.background)
         self.assertFalse(receipt.inJob)
-        self.assertTrue(receipt.releaseUntouched)
+        self.assertTrue(receipt.testUntouched)
         self.assertEqual(counters, {"quit": 0, "install": 1, "launch": 1})
 
         loaded = json.loads(self.receipt_path.read_text(encoding="utf-8"))
@@ -336,22 +336,22 @@ class DevInstallStateMachineTests(unittest.TestCase):
 
     def test_window_open_defers_then_installs_after_window_closes(self) -> None:
         clock = FakeClock()
-        install_dir = Path(self.fake_local) / "Programs" / "wield-dev"
+        install_dir = Path(self.fake_local) / "Programs" / "wield"
         ops, counters = self._make_ops(
             clock=clock,
             reg_states=[
                 {"DisplayVersion": "0.1.0-dev.202612061200", "InstallLocation": str(install_dir)},
-                {"DisplayVersion": "0.1.0-dev.202612061230", "InstallLocation": str(install_dir)},
+                {"DisplayVersion": "0.1.2", "InstallLocation": str(install_dir)},
             ],
             # Running initially, still running after window hides to tray, then exits after quit poll
             running_states=[True, True, True, False],
             # Window open for 2 polls, then hidden to tray
             window_states=[True, True, False],
         )
-        rc, receipt = package.run_dev_install(
+        rc, receipt = package.run_local_install(
             root=self.root,
             setup_exe=self.setup_exe,
-            new_version="0.1.0-dev.202612061230",
+            new_version="0.1.2",
             env=self.base_env,
             ops=ops,
             defer_poll_seconds=2.0,
@@ -373,17 +373,17 @@ class DevInstallStateMachineTests(unittest.TestCase):
 
     def test_window_open_timeout_skips_with_exit_zero(self) -> None:
         clock = FakeClock()
-        install_dir = Path(self.fake_local) / "Programs" / "wield-dev"
+        install_dir = Path(self.fake_local) / "Programs" / "wield"
         ops, counters = self._make_ops(
             clock=clock,
             reg_states=[{"DisplayVersion": "0.1.0-dev.202612061200", "InstallLocation": str(install_dir)}],
             running_states=[True],
             window_states=[True],
         )
-        rc, receipt = package.run_dev_install(
+        rc, receipt = package.run_local_install(
             root=self.root,
             setup_exe=self.setup_exe,
-            new_version="0.1.0-dev.202612061230",
+            new_version="0.1.2",
             env=self.base_env,
             ops=ops,
             defer_poll_seconds=2.0,
@@ -394,7 +394,7 @@ class DevInstallStateMachineTests(unittest.TestCase):
         self.assertFalse(receipt.installed)
         self.assertTrue(receipt.skipped)
         self.assertEqual(receipt.reason, "window_open")
-        self.assertIn("WIELD Dev", receipt.guidance)
+        self.assertIn("WIELD", receipt.guidance)
         self.assertNotIn("Wield Dev", receipt.guidance)
         self.assertTrue(receipt.deferred)
         self.assertTrue(receipt.windowOpen)
@@ -402,7 +402,7 @@ class DevInstallStateMachineTests(unittest.TestCase):
 
     def test_graceful_quit_timeout_fails_without_force_kill_or_install(self) -> None:
         clock = FakeClock()
-        install_dir = Path(self.fake_local) / "Programs" / "wield-dev"
+        install_dir = Path(self.fake_local) / "Programs" / "wield"
         ops, counters = self._make_ops(
             clock=clock,
             reg_states=[{"DisplayVersion": "0.1.0-dev.202612061200", "InstallLocation": str(install_dir)}],
@@ -410,10 +410,10 @@ class DevInstallStateMachineTests(unittest.TestCase):
             window_states=[False],
             quit_rc=0,
         )
-        rc, receipt = package.run_dev_install(
+        rc, receipt = package.run_local_install(
             root=self.root,
             setup_exe=self.setup_exe,
-            new_version="0.1.0-dev.202612061230",
+            new_version="0.1.2",
             env=self.base_env,
             ops=ops,
             quit_poll_seconds=1.0,
@@ -423,26 +423,26 @@ class DevInstallStateMachineTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertFalse(receipt.installed)
         self.assertEqual(receipt.reason, "quit_timeout")
-        self.assertIn("WIELD Dev", receipt.error)
-        self.assertIn("WIELD Dev", receipt.guidance)
+        self.assertIn("WIELD", receipt.error)
+        self.assertIn("WIELD", receipt.guidance)
         self.assertNotIn("Wield Dev", receipt.error)
         self.assertEqual(counters, {"quit": 1, "install": 0, "launch": 0})
 
-    def test_version_mismatch_and_release_changed_fail_cleanly(self) -> None:
+    def test_version_mismatch_and_test_changed_fail_cleanly(self) -> None:
         clock = FakeClock()
-        install_dir = Path(self.fake_local) / "Programs" / "wield-dev"
+        install_dir = Path(self.fake_local) / "Programs" / "wield"
         ops_mm, counters_mm = self._make_ops(
             clock=clock,
             reg_states=[
                 None,
-                {"DisplayVersion": "0.1.0-dev.202612061230", "InstallLocation": str(install_dir)},
+                {"DisplayVersion": "0.1.2", "InstallLocation": str(install_dir)},
             ],
-            exe_version="0.1.0-dev.202612061111",
+            exe_version="0.1.1",
         )
-        rc_mm, receipt_mm = package.run_dev_install(
+        rc_mm, receipt_mm = package.run_local_install(
             root=self.root,
             setup_exe=self.setup_exe,
-            new_version="0.1.0-dev.202612061230",
+            new_version="0.1.2",
             env=self.base_env,
             ops=ops_mm,
             receipt_path=self.receipt_path,
@@ -456,26 +456,26 @@ class DevInstallStateMachineTests(unittest.TestCase):
             clock=clock,
             reg_states=[
                 None,
-                {"DisplayVersion": "0.1.0-dev.202612061230", "InstallLocation": str(install_dir)},
+                {"DisplayVersion": "0.1.2", "InstallLocation": str(install_dir)},
             ],
             release_states=[
                 {"channel": "wield", "uninstall_reg": {"DisplayVersion": "0.1.1"}},
                 {"channel": "wield", "uninstall_reg": {"DisplayVersion": "TAMPERED"}},
             ],
-            exe_version="0.1.0-dev.202612061230",
+            exe_version="0.1.2",
         )
-        rc_rel, receipt_rel = package.run_dev_install(
+        rc_rel, receipt_rel = package.run_local_install(
             root=self.root,
             setup_exe=self.setup_exe,
-            new_version="0.1.0-dev.202612061230",
+            new_version="0.1.2",
             env=self.base_env,
             ops=ops_rel,
             receipt_path=self.receipt_path,
         )
         self.assertEqual(rc_rel, 1)
         self.assertFalse(receipt_rel.installed)
-        self.assertFalse(receipt_rel.releaseUntouched)
-        self.assertEqual(receipt_rel.reason, "release_changed")
+        self.assertFalse(receipt_rel.testUntouched)
+        self.assertEqual(receipt_rel.reason, "test_changed")
         self.assertEqual(counters_rel["launch"], 0)
 
 
@@ -993,18 +993,18 @@ class PreUpdateBackupAndReceiptBindingTests(unittest.TestCase):
             self.assertIn("db locked", str(ctx5.exception))
             self.assertEqual(list(backup_root.iterdir()), [])
 
-    def test_dev_install_blocks_upgrade_on_backup_error_and_binds_source_fingerprint(self) -> None:
+    def test_local_install_blocks_upgrade_on_backup_error_and_binds_source_fingerprint(self) -> None:
         with tempfile.TemporaryDirectory(prefix="wield-fp-") as tmp_str:
             repo = Path(tmp_str) / "repo"
             src_file = repo / "packages" / "wield-app" / "src" / "wield" / "version.py"
             src_file.parent.mkdir(parents=True)
             src_file.write_text('__version__ = "0.1.0"\n', encoding="utf-8", newline="\n")
             (repo / "pyproject.toml").write_text('[project]\nname = "wield"\n', encoding="utf-8", newline="\n")
-            setup_exe = repo / "wield-dev-0.1.0-dev.202612130200-x64-setup.exe"
+            setup_exe = repo / "wield-0.1.2-x64-setup.exe"
             setup_exe.write_bytes(b"fake-setup")
-            receipt_path = repo / "artifacts" / "package" / "install-dev.json"
+            receipt_path = repo / ".local" / "reports" / "install.json"
             fake_local = str(Path(tmp_str) / "LocalAppData")
-            install_dir = Path(fake_local) / "Programs" / "wield-dev"
+            install_dir = Path(fake_local) / "Programs" / "wield"
             head_sha = "a" * 40
 
             # 1. Backup failure hard-blocks installer execution
@@ -1019,17 +1019,17 @@ class PreUpdateBackupAndReceiptBindingTests(unittest.TestCase):
                 raise package.PreUpdateBackupError("UPDATE_BACKUP_FAILED: symlink escape detected")
 
             clock = FakeClock()
-            ops_fail = package.DevInstallOps(
+            ops_fail = package.InstallOps(
                 read_uninstall=lambda _s: {
-                    "DisplayVersion": "0.1.0-dev.202612120100",
+                    "DisplayVersion": "0.1.1",
                     "InstallLocation": str(install_dir),
                 },
-                snapshot_release=lambda: {"channel": "wield"},
+                snapshot_test=lambda: {"channel": "wield"},
                 is_running=lambda _s, _d: False,
                 is_window_open=lambda _s, _d: False,
                 request_quit=lambda _p: 0,
                 run_installer=_run_inst,
-                read_exe_version=lambda _p: "0.1.0-dev.202612130200",
+                read_exe_version=lambda _p: "0.1.2",
                 launch_background=lambda _p, _s: (True, False),
                 git_meta=lambda _r: ("feat/test", head_sha[:12], False),
                 sleep=clock.sleep,
@@ -1038,10 +1038,10 @@ class PreUpdateBackupAndReceiptBindingTests(unittest.TestCase):
                 git_head_sha=lambda _r: head_sha,
                 create_backup=_failing_backup,
             )
-            rc_fail, rec_fail = package.run_dev_install(
+            rc_fail, rec_fail = package.run_local_install(
                 root=repo,
                 setup_exe=setup_exe,
-                new_version="0.1.0-dev.202612130200",
+                new_version="0.1.2",
                 env={"LOCALAPPDATA": fake_local},
                 ops=ops_fail,
                 receipt_path=receipt_path,
@@ -1051,17 +1051,17 @@ class PreUpdateBackupAndReceiptBindingTests(unittest.TestCase):
             self.assertEqual(install_calls, 0)
 
             # 2. Successful install binds gitHeadSha + sourceFingerprint; editing source invalidates receipt
-            ops_ok = package.DevInstallOps(
+            ops_ok = package.InstallOps(
                 read_uninstall=lambda _s: {
-                    "DisplayVersion": "0.1.0-dev.202612130200",
+                    "DisplayVersion": "0.1.2",
                     "InstallLocation": str(install_dir),
                 },
-                snapshot_release=lambda: {"channel": "wield"},
+                snapshot_test=lambda: {"channel": "wield"},
                 is_running=lambda _s, _d: False,
                 is_window_open=lambda _s, _d: False,
                 request_quit=lambda _p: 0,
                 run_installer=_run_inst,
-                read_exe_version=lambda _p: "0.1.0-dev.202612130200",
+                read_exe_version=lambda _p: "0.1.2",
                 launch_background=lambda _p, _s: (True, False),
                 git_meta=lambda _r: ("feat/test", head_sha[:12], False),
                 sleep=clock.sleep,
@@ -1070,10 +1070,10 @@ class PreUpdateBackupAndReceiptBindingTests(unittest.TestCase):
                 git_head_sha=lambda _r: head_sha,
                 create_backup=lambda _s, _o, _n: None,
             )
-            rc_ok, rec_ok = package.run_dev_install(
+            rc_ok, rec_ok = package.run_local_install(
                 root=repo,
                 setup_exe=setup_exe,
-                new_version="0.1.0-dev.202612130200",
+                new_version="0.1.2",
                 env={"LOCALAPPDATA": fake_local},
                 ops=ops_ok,
                 receipt_path=receipt_path,

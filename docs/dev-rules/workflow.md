@@ -1,6 +1,6 @@
 # 开发流程与文档治理规则
 
-适用于 Wield 的需求管理、编码、验证、独立审查、合并、多 Agent 并行协作与每周维护，程序员与任何 AI Agent 同样适用。工具链、双通道隔离、打包、两级门禁与远端规则见[工程规则](engineering.md#toolchain)，开源六维查证、许可证与隐私红线见[来源与安全](sources-and-safety.md#oss-policy)。
+适用于 Wield 的需求管理、编码、验证、独立审查、合并、多 Agent 并行协作与每周维护，程序员与任何 AI Agent 同样适用。工具链、正式版与沙箱隔离、打包、两级门禁与远端规则见[工程规则](engineering.md#toolchain)，开源六维查证、许可证与隐私红线见[来源与安全](sources-and-safety.md#oss-policy)。
 
 <a id="issues"></a>
 ## 1. 本地待办与决定
@@ -29,7 +29,7 @@
 
 下列任一项按高风险处理，进行独立审查并由用户确认后合入本机交付线。
 
-1. **打包、安装、卸载与开发版自动安装**：`packaging/`、`scripts/package.py`、`scripts/fetch_nsis.py`、NSIS 脚本（`wield.nsi`）与卸载注册表项；
+1. **打包、安装、卸载与正式版自动安装**：`packaging/`、`scripts/package.py`、`scripts/fetch_nsis.py`、NSIS 脚本（`wield.nsi`）与卸载注册表项；
 2. **更新、签名、发布流程与密钥**：`uv` 增量热更新逻辑、签名校验、`.github/workflows/release.yml` 与发布密钥管理；
 3. **纯离线隐私锁、密钥库与网关安全暴露边界**：`OfflineGuardedTransport`、内部 `trust_env=False` 边界、信封加密（`vault.enc` / `keyring` OS 密钥库）、虚拟 Key 签发与预算熔断、LAN (`0.0.0.0`) / CORS 暴露开关；
 4. **数据持久化与外部目录安全**：SQLite 分库（`gateway.db` / `workspace.db` / `rag/*.db`）Schema 迁移、Unified Model Registry 与外部模型目录只读挂载安全围栏；
@@ -54,7 +54,7 @@
 <a id="mvp-loop"></a>
 ## 4. MVP 优先与务实反馈循环
 
-先贯通 `MVP-1`（5 区原生工作台壳 + L1 网关 + `model_hub` + 字幕工坊普通话离线 ASR 与时间戳跳转浏览器）与 `MVP-2`（视觉 AI 闭环 + 现代小丸媒体工坊 + 剪贴板历史底座 + NSIS 安装版）端到端闭环（边界见[路线与验收](../delivery/roadmap.md#mvp-scope)），尽早投入真实自用并根据高频反馈迭代深化。不等边缘打磨清零才推进主干，也不得把缺失主链路包装成“后续优化”。零 WebView、MIT 许可、纯离线锁、显存单核仲裁与双通道隔离在 MVP 阶段同样严格生效。
+先贯通 `MVP-1`（5 区原生工作台壳 + L1 网关 + `model_hub` + 字幕工坊普通话离线 ASR 与时间戳跳转浏览器）与 `MVP-2`（视觉 AI 闭环 + 现代小丸媒体工坊 + 剪贴板历史底座 + NSIS 安装版）端到端闭环（边界见[路线与验收](../delivery/roadmap.md#mvp-scope)），尽早投入真实自用并根据高频反馈迭代深化。不等边缘打磨清零才推进主干，也不得把缺失主链路包装成“后续优化”。零 WebView、MIT 许可、纯离线锁、显存单核仲裁与正式版与沙箱隔离在 MVP 阶段同样严格生效。
 
 <a id="local-reference"></a>
 ## 5. 本机参考索引
