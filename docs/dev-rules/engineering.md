@@ -124,7 +124,7 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
   - 默认分支 `main`，远端 `本地工程记录`；
   - 每个克隆必须设置 `core.autocrlf=false`、`pull.ff=only`、`fetch.prune=true`、`core.hooksPath=.githooks`；
   - 初始根提交 **`初始化节点`**（0 字节 `README.md` + DCO 签名）**永久不可改写**；
-  - 严禁 `--all`、`--mirror`、强推 `main` 或长挂轮询命令（如 `gh pr checks --watch`）。
+  - 严禁 `--all`、`--mirror` 或强推 `main`；请求频率见 [6.2](#github-requests)。
 - **远端 `main-protection` 规则集与配置镜像**：
   - 远端激活无绕过豁免的 `main-protection` Ruleset（ID `28843023`）：禁止删分支与强推、强制线性历史、仅允许 Squash 合并（提交标题取 PR 标题、正文取 PR 正文、合并后自动删分支）、所有评审线程必须解决、唯一必需状态检查 **`repository-quality`**（GitHub Actions `integration_id: 15368`）；
   - 远端开启 Issues（`collaborators_only`）与 Discussions、关闭 Wiki 与 Projects、PR 仅限协作者、网页提交强制 DCO；
@@ -139,3 +139,15 @@ wield-sdk        (纯契约 / ToolManifest / 事件 DTO —— 零 Qt、零 Fast
 
 - **版本号规则**：严禁创建 `M1`、`MVP-1` 等阶段 Git Tag；首个正式发行版从 **`v0.1.1`** 起递增，正式版发布说明唯一对应 [CHANGELOG](../../CHANGELOG.md) 同名二级标题小节；开发包统一使用 `0.1.0-dev.<UTC年月日时分>`，正式通道与开发通道互不跨通道检查更新。
 - **生成物目录与单份留新**：构建缓存与运行输出仅写入 `.gitignore` 忽略目录（`.venv/`、`.tools/`、`build/`、`tmp/`、`__pycache__/`）；`dist/<通道>/` 与 `artifacts/<类别>/`（`package`、`audit`、`smoke`、`review`）每次写入临时目录校验后原子替换，每类只保留最新一份；`.local/` 专供本机开发沙盒，不清理、不入库。
+
+<a id="github-requests"></a>
+### 6.2 GitHub 请求频率
+
+`gh` 命令、GitHub API、网页操作，以及对 GitHub 远端的 `git fetch`、`pull`、`push`，都记在同一个 GitHub 账号上，所有仓库、所有 Agent 共用。为降低被 GitHub 限流、标记或暂停的风险，按下面执行：
+
+- **串行**：同一时间只发一个 GitHub 请求；不并行调用，不用 `&`、`xargs -P` 或并行工具调用批量发。
+- **写操作有间隔、有上限**：建、改、关 issue 或 PR，评论、打标签、合并、重跑 CI、发版都算写操作。相邻两次至少间隔 10 秒，一个任务累计不超过 20 次；一次要处理 10 个以上 issue 或 PR 的批量整理，先征得用户同意再分批做。不自动循环开关 PR、刷标签或发相同评论。
+- **不轮询**：不运行 `gh pr checks --watch`、`gh run watch` 等长挂命令，不写循环查询，不建定时查询 GitHub 的任务。查同一个 PR 的 CI 状态，相邻至少间隔 5 分钟，等待期间先做别的事；超过 1 小时仍没有结果，停止查询并告知用户。
+- **读请求合并、复用**：一次 `--json` 取齐所需字段；本地 Git 或已有输出里有的信息不再查远端；列表查询加 `--limit`，不用 `--paginate` 遍历全部 issue、PR 或 Actions 记录。
+- **Git 远端**：`git fetch`、`pull` 只在开工、合并前、合并后按需各做一次；本地验证完再一次性 push 有效进展，不循环 fetch 或 push，不为每个小改动单独 push。
+- **出错即停**：遇到 403、429、`rate limit`、`secondary rate limit`、`abuse`，或账号被标记、暂停的提示，立即停止全部 GitHub 请求，不自动重试，不换账号或令牌绕过，把发生时间和错误信息报告给用户。
