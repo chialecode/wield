@@ -18,6 +18,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import queue
 import shutil
 import sys
 import threading
@@ -118,6 +119,19 @@ DEFAULT_STEP_MS = 5_000
 SEEK_GUARD_WINDOW_SEC = 0.65
 SEEK_GUARD_TOLERANCE_MS = 1_500
 MAX_ASR_PROMPT_CHARS = 4096
+SEGMENT_BATCH_MAX_SIZE = 16
+SEGMENT_BATCH_FLUSH_INTERVAL_SEC = 0.15
+
+
+@dataclass(slots=True)
+class _EventFlushBarrier:
+    """Synchronization barrier enqueued onto `_event_queue` to drain buffered segments."""
+
+    done: threading.Event
+
+
+_EVENT_FLUSH_MARKER = object()
+_EVENT_STOP_SENTINEL = object()
 
 QUICK_ASR_LANGUAGE_OPTIONS: tuple[tuple[str, str], ...] = (
     ("auto", "自动"),
@@ -1050,6 +1064,7 @@ class SubtitleStudioController:
         self._current_media: MediaFileEntry | None = None
         self._current_media_path: Path | None = None
         self._current_segments: list[TranscriptSegment] = []
+        self._current_segment_pos_by_index: dict[int, int] = {}
         self._active_segment_index: int = -1
         self._playback_snapshot: PlaybackSnapshot = self._player.snapshot
         self._pending_seek_target_ms: int | None = None
@@ -1072,10 +1087,20 @@ class SubtitleStudioController:
         self._job_history_seq: int = 0
         self._job_media_keys: dict[str, str] = {}
         self._job_total_ms: dict[str, int] = {}
+        self._job_total_ms_probed: set[str] = set()
         self._asr_state = AsrStateSnapshot()
         self._last_event_sequence: int = 0
         self._last_error: str = ""
         self._last_sse_error: str = ""
+
+        self._external_sse_managed: bool = False
+        self._thread_local = threading.local()
+        self._event_queue: queue.Queue[GatewayEvent | _EventFlushBarrier | object] = queue.Queue()
+        self._consumer_stop = threading.Event()
+        self._event_consumer_thread: threading.Thread | None = None
+        self._consumer_inline_flush: Callable[[], None] | None = None
+        self._segment_batch_max_size: int = SEGMENT_BATCH_MAX_SIZE
+        self._segment_batch_flush_interval_sec: float = SEGMENT_BATCH_FLUSH_INTERVAL_SEC
 
         self._sse_stop = threading.Event()
         self._sse_thread: threading.Thread | None = None
@@ -1095,6 +1120,7 @@ class SubtitleStudioController:
         self._playback_listeners: list[Callable[[PlaybackSnapshot, int, TranscriptSegment | None], None]] = []
         self._segment_appended_listeners: list[Callable[[str, TranscriptSegment, float, int, int], None]] = []
         self._segments_updated_listeners: list[Callable[[str, list[TranscriptSegment]], None]] = []
+        self._segments_appended_listeners: list[Callable[[str, list[TranscriptSegment], float, int, int], None]] = []
         self._asr_state_listeners: list[Callable[[AsrStateSnapshot], None]] = []
         self._translation_state_listeners: list[Callable[[TranslationStateSnapshot], None]] = []
         self._display_mode_listeners: list[Callable[[SubtitleDisplayMode], None]] = []
@@ -1324,6 +1350,26 @@ class SubtitleStudioController:
         return self._injected_gateway
 
     @property
+    def is_external_sse_managed(self) -> bool:
+        with self._lock:
+            return self._external_sse_managed
+
+    def set_external_sse_managed(self, managed: bool) -> None:
+        """Configure whether an external host (e.g. `WieldDesktopShell`) owns `/internal/events` SSE."""
+        with self._lock:
+            self._external_sse_managed = bool(managed)
+
+    @property
+    def is_event_consumer_active(self) -> bool:
+        """Return True while either the background event consumer or standalone SSE thread is alive."""
+        with self._lock:
+            consumer = self._event_consumer_thread
+            sse_thread = self._sse_thread
+        return bool(
+            (consumer is not None and consumer.is_alive()) or (sse_thread is not None and sse_thread.is_alive())
+        )
+
+    @property
     def current_media_key(self) -> str | None:
         with self._lock:
             return self._current_media_key
@@ -1415,10 +1461,10 @@ class SubtitleStudioController:
     def _borrow_media_store(self) -> Iterator[MediaStore]:
         """Yield a thread-safe `MediaStore` handle for the current thread.
 
-        Reuses `self._media_store` on its creator thread (and for `:memory:` stores).
-        On background worker threads backed by an on-disk SQLite WAL database, opens
-        a short-lived `MediaStore(db_path)` closed with `checkpoint=False` so default
-        `check_same_thread=True` never raises `sqlite3.ProgrammingError`.
+        Reuses `self._media_store` on its creator thread (and for `:memory:` stores),
+        reuses the persistent consumer-thread `MediaStore` while running on
+        `_event_consumer_thread`, and opens a short-lived `MediaStore(db_path)` closed
+        with `checkpoint=False` on occasional ad-hoc worker threads.
         """
         if self._store_db_path is None:
             with self._memory_store_lock:
@@ -1426,6 +1472,10 @@ class SubtitleStudioController:
             return
         if threading.get_ident() == self._store_owner_thread_id:
             yield self._media_store
+            return
+        persistent = getattr(self._thread_local, "media_store", None)
+        if isinstance(persistent, MediaStore):
+            yield persistent
             return
         worker_store = MediaStore(self._store_db_path)
         try:
@@ -1471,6 +1521,13 @@ class SubtitleStudioController:
         cb: Callable[[str, TranscriptSegment, float, int, int], None],
     ) -> None:
         self._segment_appended_listeners.append(cb)
+
+    def add_segments_appended_listener(
+        self,
+        cb: Callable[[str, list[TranscriptSegment], float, int, int], None],
+    ) -> None:
+        """Subscribe to flushed batches of streaming segments `(media_key, segments, ratio, processed_ms, total_ms)`."""
+        self._segments_appended_listeners.append(cb)
 
     def add_asr_state_listener(self, cb: Callable[[AsrStateSnapshot], None]) -> Callable[[], None]:
         self._asr_state_listeners.append(cb)
@@ -1944,7 +2001,16 @@ class SubtitleStudioController:
             self._post_seek_pin_idx = -1
             self._post_seek_pin_deadline = 0.0
 
+    def _set_current_segments_locked(self, segments: Sequence[TranscriptSegment]) -> None:
+        self._current_segments = list(segments)
+        self._current_segment_pos_by_index = {seg.index: pos for pos, seg in enumerate(self._current_segments)}
+
     def _find_segment_index_for_segment_locked(self, segment: TranscriptSegment, target_ms: int) -> int:
+        mapped_pos = self._current_segment_pos_by_index.get(segment.index)
+        if mapped_pos is not None and 0 <= mapped_pos < len(self._current_segments):
+            cand = self._current_segments[mapped_pos]
+            if cand.index == segment.index and cand.start_ms == segment.start_ms:
+                return mapped_pos
         if 0 <= segment.index < len(self._current_segments):
             cand = self._current_segments[segment.index]
             if cand.index == segment.index and cand.start_ms == segment.start_ms:
@@ -1963,6 +2029,7 @@ class SubtitleStudioController:
         wid: int | None = None,
     ) -> MediaFileEntry | None:
         """Load `media_key` metadata + persisted subtitles and request playback backend load."""
+        self.flush_pending_events()
         entry = self._media_store.get_media_file(media_key)
         if entry is None:
             return None
@@ -1976,7 +2043,7 @@ class SubtitleStudioController:
             self._current_media_key = media_key
             self._current_media = entry
             self._current_media_path = media_path
-            self._current_segments = list(segments)
+            self._set_current_segments_locked(segments)
             self._active_segment_index = initial_active_idx
             if seek_ms is not None:
                 self._arm_seek_guard_locked(target_pos)
@@ -2225,6 +2292,11 @@ class SubtitleStudioController:
         return True
 
     def _find_segment_index_for_hit(self, hit: SubtitleSearchHit) -> int:
+        mapped_pos = self._current_segment_pos_by_index.get(hit.segment_index)
+        if mapped_pos is not None and 0 <= mapped_pos < len(self._current_segments):
+            cand = self._current_segments[mapped_pos]
+            if cand.index == hit.segment_index and cand.start_ms == hit.start_ms:
+                return mapped_pos
         for i, seg in enumerate(self._current_segments):
             if seg.index == hit.segment_index and seg.start_ms == hit.start_ms:
                 return i
@@ -2351,6 +2423,7 @@ class SubtitleStudioController:
         cleaned = query.strip()
         if not cleaned:
             return []
+        self.flush_pending_events()
         return self._media_store.search_subtitles(cleaned, root_id=root_id, limit=limit)
 
     def export_current_subtitles(
@@ -2361,6 +2434,7 @@ class SubtitleStudioController:
         include_timestamps: bool = False,
     ) -> Path:
         """Export the active recording's subtitles atomically to `.srt`, `.txt`, or bilingual `.srt`/`.ass`."""
+        self.flush_pending_events()
         with self._lock:
             segments = list(self._current_segments)
             current = self._current_media
@@ -2391,6 +2465,7 @@ class SubtitleStudioController:
         include_timestamps: bool = False,
     ) -> Path:
         """Export any indexed recording's cached subtitles (works even if its source video was deleted)."""
+        self.flush_pending_events()
         with self._borrow_media_store() as store:
             entry = store.get_media_file(media_key)
             segments = store.get_segments(media_key)
@@ -2587,7 +2662,7 @@ class SubtitleStudioController:
                 is_current = False
                 with self._lock:
                     if updated_key == self._current_media_key:
-                        self._current_segments = list(updated_segs)
+                        self._set_current_segments_locked(updated_segs)
                         is_current = True
                 self._emit_segments_updated(updated_key, updated_segs)
                 if is_current:
@@ -2815,7 +2890,7 @@ class SubtitleStudioController:
 
         with self._lock:
             if target_key == self._current_media_key:
-                self._current_segments = list(all_segments)
+                self._set_current_segments_locked(all_segments)
         self._emit_segments_updated(target_key, all_segments)
         self._notify_active_playback_caption_if_current(target_key)
         return updated
@@ -2839,7 +2914,7 @@ class SubtitleStudioController:
                 break
         with self._lock:
             if target_key == self._current_media_key:
-                self._current_segments = list(all_segments)
+                self._set_current_segments_locked(all_segments)
         self._emit_segments_updated(target_key, all_segments)
         self._notify_active_playback_caption_if_current(target_key)
         return reverted_seg
@@ -2885,13 +2960,14 @@ class SubtitleStudioController:
         if self.is_media_actively_transcribing(media_key):
             return 0
         self._cancel_translation_if_targeted((media_key,))
+        self.flush_pending_events()
         with self._borrow_media_store() as store:
             deleted = store.clear_transcript(media_key)
             refreshed = store.get_media_file(media_key)
         reloaded: tuple[MediaFileEntry, Path | None] | None = None
         with self._lock:
             if media_key == self._current_media_key:
-                self._current_segments = []
+                self._set_current_segments_locked(())
                 self._active_segment_index = -1
                 if refreshed is not None:
                     self._current_media = refreshed
@@ -2910,6 +2986,7 @@ class SubtitleStudioController:
         if not target_set:
             return 0
         self._cancel_translation_if_targeted(target_set)
+        self.flush_pending_events()
         queue_changed = False
         with self._lock:
             before_q = len(self._asr_queue)
@@ -2932,7 +3009,7 @@ class SubtitleStudioController:
                 self._current_media_key = None
                 self._current_media = None
                 self._current_media_path = None
-                self._current_segments = []
+                self._set_current_segments_locked(())
                 self._active_segment_index = -1
         self._emit_library_changed()
         if queue_changed:
@@ -3176,7 +3253,7 @@ class SubtitleStudioController:
                     self._current_media_key = None
                     self._current_media = None
                     self._current_media_path = None
-                    self._current_segments = []
+                    self._set_current_segments_locked(())
                     self._active_segment_index = -1
                     self._clear_seek_guard_locked()
                     cleared_active = True
@@ -3478,6 +3555,9 @@ class SubtitleStudioController:
             client = self._ensure_gateway_client()
             with contextlib.suppress(Exception):
                 client.cancel_asr_job(stopped_job_id)
+            # Drain any in-flight consumer batch after marking `stopped_job_id` finalized so
+            # stale partial segments can never write back after `clear_transcript()`.
+            self.flush_pending_events()
             refreshed_entry: MediaFileEntry | None = None
             with contextlib.suppress(KeyError), self._borrow_media_store() as store:
                 store.clear_transcript(stopped_media_key)
@@ -3485,7 +3565,7 @@ class SubtitleStudioController:
             reloaded_current: tuple[MediaFileEntry, Path | None] | None = None
             with self._lock:
                 if stopped_media_key == self._current_media_key:
-                    self._current_segments = []
+                    self._set_current_segments_locked(())
                     self._active_segment_index = -1
                     if refreshed_entry is not None:
                         self._current_media = refreshed_entry
@@ -3569,6 +3649,8 @@ class SubtitleStudioController:
         job_id = f"asr-{uuid.uuid4().hex[:12]}"
         should_enqueue_instead = False
         with self._lock:
+            if self._closed:
+                return None
             if from_queue:
                 if self._asr_queue_paused or self._active_asr_job_id is not None or not self._asr_queue:
                     return None
@@ -3689,7 +3771,7 @@ class SubtitleStudioController:
                 requeued_while_paused = self._asr_queue_paused and target_key in self._asr_queue
             else:
                 if target_key == self._current_media_key:
-                    self._current_segments = []
+                    self._set_current_segments_locked(())
                     self._active_segment_index = -1
                     if self._current_media is not None:
                         self._current_media = refreshed_entry or self._current_media
@@ -3864,6 +3946,7 @@ class SubtitleStudioController:
         automatically advances to the next queued item so single-task cancellation never
         strands the queue. When paused, strictly halts without auto-advancing.
         """
+        self.flush_pending_events()
         cleared_while_idle = False
         first_finalization = False
         has_next = False
@@ -3913,6 +3996,8 @@ class SubtitleStudioController:
         with contextlib.suppress(Exception):
             client.cancel_asr_job(job_to_cancel)
 
+        self.flush_pending_events()
+
         refreshed_cancelled: MediaFileEntry | None = None
         if media_key is not None:
             with contextlib.suppress(KeyError), self._borrow_media_store() as store:
@@ -3936,10 +4021,62 @@ class SubtitleStudioController:
             self._advance_asr_queue(start_sse=True)
         return True
 
-    def start_sse_listener(self) -> None:
-        """Start the background L1 SSE event consumer thread if not already running."""
+    def _ensure_event_consumer_started_locked(self) -> None:
+        if self._closed:
+            return
+        if self._event_consumer_thread is not None and self._event_consumer_thread.is_alive():
+            return
+        self._consumer_stop.clear()
+        thread = threading.Thread(
+            target=self._event_consumer_loop,
+            name="wield-subtitle-studio-event-consumer",
+            daemon=True,
+        )
+        self._event_consumer_thread = thread
+        thread.start()
+
+    def enqueue_gateway_event(self, event: GatewayEvent) -> None:
+        """Enqueue a `GatewayEvent` for batched background consumption (O(1) non-blocking)."""
         with self._lock:
             if self._closed:
+                return
+            self._event_queue.put_nowait(event)
+            self._ensure_event_consumer_started_locked()
+
+    def flush_pending_events(self, *, timeout_sec: float = 2.0) -> bool:
+        """Wait until all currently queued ASR events and buffered segment batches are persisted."""
+        with self._lock:
+            consumer = self._event_consumer_thread
+            if consumer is None or not consumer.is_alive():
+                return True
+            if threading.current_thread() is consumer:
+                flush_fn = self._consumer_inline_flush
+                barrier: _EventFlushBarrier | None = None
+            else:
+                flush_fn = None
+                barrier = _EventFlushBarrier(done=threading.Event())
+                self._event_queue.put_nowait(barrier)
+        if flush_fn is not None:
+            flush_fn()
+            return True
+        assert barrier is not None
+        deadline = time.monotonic() + max(0.05, float(timeout_sec))
+        while not barrier.done.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            if not consumer.is_alive():
+                return True
+            barrier.done.wait(timeout=min(0.05, remaining))
+        return True
+
+    def start_sse_listener(self) -> None:
+        """Start background ASR event consumer (and standalone SSE stream if not host-managed)."""
+        with self._lock:
+            if self._closed:
+                return
+            self._ensure_event_consumer_started_locked()
+            if self._external_sse_managed:
                 return
             if self._sse_thread is not None and self._sse_thread.is_alive():
                 return
@@ -3955,10 +4092,19 @@ class SubtitleStudioController:
     def stop_sse_listener(self, *, timeout_sec: float = 1.5) -> None:
         self._sse_stop.set()
         with self._lock:
-            thread = self._sse_thread
+            sse_thread = self._sse_thread
             self._sse_thread = None
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=timeout_sec)
+        if sse_thread is not None and sse_thread.is_alive() and sse_thread is not threading.current_thread():
+            sse_thread.join(timeout=timeout_sec)
+
+        with self._lock:
+            consumer = self._event_consumer_thread
+            self._event_consumer_thread = None
+        if consumer is not None and consumer.is_alive():
+            self._consumer_stop.set()
+            self._event_queue.put_nowait(_EVENT_STOP_SENTINEL)
+            if consumer is not threading.current_thread():
+                consumer.join(timeout=timeout_sec)
 
     def _sse_worker_loop(self) -> None:
         client = self._ensure_gateway_client()
@@ -3968,7 +4114,12 @@ class SubtitleStudioController:
                 for event in client.iter_events(last_event_id=last_id, stop_event=self._sse_stop):
                     if self._sse_stop.is_set() or self._closed:
                         break
-                    self.handle_gateway_event(event)
+                    with self._lock:
+                        if event.sequence > self._last_event_sequence:
+                            self._last_event_sequence = event.sequence
+                    self._event_queue.put_nowait(event)
+                # Flush any buffered segments promptly when the SSE iterator ends or reconnects.
+                self._event_queue.put_nowait(_EVENT_FLUSH_MARKER)
                 # Injected finite event iterators finish cleanly once exhausted.
                 if self._injected_gateway:
                     break
@@ -3979,18 +4130,179 @@ class SubtitleStudioController:
                     break
                 time.sleep(0.5)
 
-    def _resolve_job_total_ms(self, job_id: str, media_key: str, reported_total_ms: int) -> int:
+    def _event_consumer_loop(self) -> None:
+        owned_store: MediaStore | None = None
+        on_owner_thread = threading.get_ident() == self._store_owner_thread_id
+        if self._store_db_path is not None and not on_owner_thread:
+            try:
+                owned_store = MediaStore(self._store_db_path)
+            except Exception as exc:
+                with self._lock:
+                    self._last_sse_error = f"{type(exc).__name__}: {exc}"
+                logger.exception("Failed to open persistent consumer MediaStore")
+            else:
+                self._thread_local.media_store = owned_store
+        active_store: MediaStore | None = (
+            self._media_store if on_owner_thread and self._store_db_path is not None else owned_store
+        )
+
+        pending_job_id = ""
+        pending_media_key = ""
+        pending_events: list[AsrSegmentReadyEvent] = []
+        batch_started_at = 0.0
+
+        def _flush_pending() -> None:
+            nonlocal pending_job_id, pending_media_key, pending_events, batch_started_at
+            if not pending_events:
+                return
+            job_id = pending_job_id
+            media_key = pending_media_key
+            batch = pending_events
+            pending_job_id = ""
+            pending_media_key = ""
+            pending_events = []
+            batch_started_at = 0.0
+            try:
+                self._flush_segment_batch(job_id, media_key, batch, store=active_store)
+            except Exception as exc:
+                with self._lock:
+                    self._last_sse_error = f"{type(exc).__name__}: {exc}"
+                logger.exception("Error flushing buffered ASR segment batch for job %s", job_id)
+                # Finalize before a queued completion event can report a partially saved transcript.
+                timestamp = batch[-1].timestamp_utc
+                failure = AsrJobFailedEvent(timestamp, job_id, "字幕批量保存失败，请检查存储空间后重试")
+                self._handle_gateway_event_impl(
+                    GatewayEvent(GatewayEventKind.ASR_JOB_FAILED, timestamp, 0, payload=failure), store=active_store
+                )
+
+        with self._lock:
+            self._consumer_inline_flush = _flush_pending
+
+        try:
+            while True:
+                if pending_events:
+                    elapsed = time.monotonic() - batch_started_at
+                    remaining = self._segment_batch_flush_interval_sec - elapsed
+                    if remaining <= 0.0:
+                        _flush_pending()
+                        continue
+                    timeout = remaining
+                else:
+                    if self._consumer_stop.is_set() and self._event_queue.empty():
+                        break
+                    timeout = 0.2
+
+                try:
+                    item = self._event_queue.get(timeout=timeout)
+                except queue.Empty:
+                    if pending_events:
+                        _flush_pending()
+                    elif self._consumer_stop.is_set():
+                        break
+                    continue
+
+                if item is _EVENT_STOP_SENTINEL:
+                    if self._consumer_stop.is_set():
+                        _flush_pending()
+                        break
+                    continue
+
+                if item is _EVENT_FLUSH_MARKER:
+                    _flush_pending()
+                    continue
+
+                if isinstance(item, _EventFlushBarrier):
+                    try:
+                        _flush_pending()
+                    finally:
+                        item.done.set()
+                    continue
+
+                if not isinstance(item, GatewayEvent):
+                    continue
+
+                try:
+                    with self._lock:
+                        if item.sequence > self._last_event_sequence:
+                            self._last_event_sequence = item.sequence
+
+                    payload = item.payload
+                    if item.event_type == GatewayEventKind.ASR_SEGMENT_READY and isinstance(
+                        payload, AsrSegmentReadyEvent
+                    ):
+                        with self._lock:
+                            if payload.job_id in self._finalized_job_ids:
+                                continue
+                            media_key = self._job_media_keys.get(payload.job_id, self._active_asr_media_key or "")
+                        if not media_key:
+                            continue
+                        if pending_events and (pending_job_id != payload.job_id or pending_media_key != media_key):
+                            _flush_pending()
+                        if not pending_events:
+                            pending_job_id = payload.job_id
+                            pending_media_key = media_key
+                            batch_started_at = time.monotonic()
+                        pending_events.append(payload)
+                        if (
+                            len(pending_events) >= self._segment_batch_max_size
+                            or (time.monotonic() - batch_started_at) >= self._segment_batch_flush_interval_sec
+                        ):
+                            _flush_pending()
+                        continue
+
+                    _flush_pending()
+                    self._handle_gateway_event_impl(item, store=active_store)
+                except Exception as exc:
+                    with self._lock:
+                        self._last_sse_error = f"{type(exc).__name__}: {exc}"
+                    logger.exception("Error consuming gateway event %s", getattr(item, "event_type", item))
+        finally:
+            _flush_pending()
+            while True:
+                try:
+                    leftover = self._event_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if isinstance(leftover, _EventFlushBarrier):
+                    leftover.done.set()
+            with self._lock:
+                if self._consumer_inline_flush is _flush_pending:
+                    self._consumer_inline_flush = None
+            if owned_store is not None:
+                self._thread_local.media_store = None
+                with contextlib.suppress(Exception):
+                    owned_store.close(checkpoint=False)
+
+    def _resolve_job_total_ms(
+        self,
+        job_id: str,
+        media_key: str,
+        reported_total_ms: int,
+        *,
+        store: MediaStore | None = None,
+    ) -> int:
         with self._lock:
             cached = self._job_total_ms.get(job_id, 0)
+            already_probed = bool(job_id and job_id in self._job_total_ms_probed)
         eff = max(int(reported_total_ms or 0), cached)
-        if eff <= 0 and media_key:
-            with contextlib.suppress(Exception), self._borrow_media_store() as store:
-                entry = store.get_media_file(media_key)
+        if eff <= 0 and media_key and not already_probed:
+            with contextlib.suppress(Exception):
+                if store is not None:
+                    entry = store.get_media_file(media_key)
+                else:
+                    with self._borrow_media_store() as borrowed:
+                        entry = borrowed.get_media_file(media_key)
                 if entry is not None and entry.duration_ms and entry.duration_ms > 0:
                     eff = int(entry.duration_ms)
+            if job_id:
+                with self._lock:
+                    if len(self._job_total_ms_probed) >= 512:
+                        self._job_total_ms_probed.clear()
+                    self._job_total_ms_probed.add(job_id)
         if eff > cached and job_id:
             with self._lock:
                 self._job_total_ms[job_id] = eff
+                self._job_total_ms_probed.add(job_id)
         return eff
 
     def _compute_asr_progress_snapshot(
@@ -4001,8 +4313,9 @@ class SubtitleStudioController:
         processed_ms: int,
         total_ms: int,
         reported_ratio: float,
+        store: MediaStore | None = None,
     ) -> AsrStateSnapshot | None:
-        eff_total = self._resolve_job_total_ms(job_id, media_key, total_ms)
+        eff_total = self._resolve_job_total_ms(job_id, media_key, total_ms, store=store)
         with self._lock:
             if job_id in self._finalized_job_ids:
                 return None
@@ -4039,8 +4352,83 @@ class SubtitleStudioController:
             self._asr_state = snap
         return snap
 
+    def _flush_segment_batch(
+        self,
+        job_id: str,
+        media_key: str,
+        events: Sequence[AsrSegmentReadyEvent],
+        *,
+        store: MediaStore | None = None,
+    ) -> None:
+        if not events or not media_key:
+            return
+        with self._lock:
+            if job_id in self._finalized_job_ids:
+                return
+
+        segments = [ev.segment for ev in events]
+        with contextlib.suppress(KeyError):
+            if store is not None:
+                store.append_segments(media_key, segments)
+            else:
+                with self._borrow_media_store() as borrowed:
+                    borrowed.append_segments(media_key, segments)
+
+        is_current = False
+        with self._lock:
+            if media_key == self._current_media_key:
+                is_current = True
+                for seg in segments:
+                    self._upsert_current_segment_locked(seg)
+
+        max_processed_ms = max(max(ev.processed_ms, ev.segment.end_ms) for ev in events)
+        max_total_ms = max(ev.total_ms for ev in events)
+        max_ratio = max(ev.progress_ratio for ev in events)
+        snap = self._compute_asr_progress_snapshot(
+            job_id=job_id,
+            media_key=media_key,
+            processed_ms=max_processed_ms,
+            total_ms=max_total_ms,
+            reported_ratio=max_ratio,
+            store=store,
+        )
+
+        if is_current:
+            ratio_out = snap.progress_ratio if snap is not None else max_ratio
+            proc_out = snap.processed_ms if snap is not None else max_processed_ms
+            total_out = snap.total_ms if snap is not None else max_total_ms
+            batch_listeners = list(self._segments_appended_listeners)
+            if batch_listeners:
+                seg_batch = list(segments)
+                for batch_cb in batch_listeners:
+                    batch_cb(media_key, seg_batch, ratio_out, proc_out, total_out)
+            single_listeners = list(self._segment_appended_listeners)
+            if single_listeners:
+                single_item = len(events) == 1
+                for ev in events:
+                    ev_proc = max(ev.processed_ms, ev.segment.end_ms)
+                    for cb in single_listeners:
+                        cb(
+                            media_key,
+                            ev.segment,
+                            ratio_out if single_item else ev.progress_ratio,
+                            proc_out if single_item else ev_proc,
+                            total_out if single_item else ev.total_ms,
+                        )
+        if snap is not None:
+            self._emit_asr_state()
+
     def handle_gateway_event(self, event: GatewayEvent) -> None:
-        """Process one typed L1 SSE `GatewayEvent` (`asr.job.progress`, `asr.segment.ready`, `completed`, `failed`)."""
+        """Process one typed L1 SSE `GatewayEvent` synchronously with zero delay."""
+        self._handle_gateway_event_impl(event, store=None)
+
+    def _handle_gateway_event_impl(
+        self,
+        event: GatewayEvent,
+        *,
+        store: MediaStore | None = None,
+    ) -> None:
+        """Internal handler for one typed L1 SSE `GatewayEvent`, reusing `store` when provided."""
         with self._lock:
             if event.sequence > self._last_event_sequence:
                 self._last_event_sequence = event.sequence
@@ -4051,7 +4439,7 @@ class SubtitleStudioController:
                 if payload.job_id in self._finalized_job_ids or self._active_asr_job_id not in (None, payload.job_id):
                     return
                 media_key = self._job_media_keys.get(payload.job_id, self._active_asr_media_key or "")
-            eff_total = self._resolve_job_total_ms(payload.job_id, media_key, payload.total_ms)
+            eff_total = self._resolve_job_total_ms(payload.job_id, media_key, payload.total_ms, store=store)
             with self._lock:
                 if payload.job_id in self._finalized_job_ids or self._active_asr_job_id not in (None, payload.job_id):
                     return
@@ -4080,6 +4468,7 @@ class SubtitleStudioController:
                 processed_ms=payload.processed_ms,
                 total_ms=payload.total_ms,
                 reported_ratio=payload.progress_ratio,
+                store=store,
             )
             if snap is not None:
                 self._emit_asr_state()
@@ -4092,38 +4481,7 @@ class SubtitleStudioController:
                 media_key = self._job_media_keys.get(payload.job_id, self._active_asr_media_key or "")
             if not media_key:
                 return
-
-            # Persist segment immediately into SQLite WAL + FTS5 (thread-safe per-thread store).
-            with contextlib.suppress(KeyError), self._borrow_media_store() as store:
-                store.append_segments(media_key, [payload.segment])
-
-            is_current = False
-            with self._lock:
-                if media_key == self._current_media_key:
-                    is_current = True
-                    self._upsert_current_segment_locked(payload.segment)
-            snap = self._compute_asr_progress_snapshot(
-                job_id=payload.job_id,
-                media_key=media_key,
-                processed_ms=max(payload.processed_ms, payload.segment.end_ms),
-                total_ms=payload.total_ms,
-                reported_ratio=payload.progress_ratio,
-            )
-
-            if is_current:
-                ratio_out = snap.progress_ratio if snap is not None else payload.progress_ratio
-                proc_out = snap.processed_ms if snap is not None else max(payload.processed_ms, payload.segment.end_ms)
-                total_out = snap.total_ms if snap is not None else payload.total_ms
-                for cb in list(self._segment_appended_listeners):
-                    cb(
-                        media_key,
-                        payload.segment,
-                        ratio_out,
-                        proc_out,
-                        total_out,
-                    )
-            if snap is not None:
-                self._emit_asr_state()
+            self._flush_segment_batch(payload.job_id, media_key, (payload,), store=store)
             return
 
         if event.event_type == GatewayEventKind.ASR_JOB_COMPLETED and isinstance(payload, AsrJobCompletedEvent):
@@ -4135,13 +4493,22 @@ class SubtitleStudioController:
                 )
             refreshed_completed: MediaFileEntry | None = None
             if media_key:
-                with contextlib.suppress(KeyError), self._borrow_media_store() as store:
-                    store.finish_transcription(
-                        media_key,
-                        TranscriptStatus.COMPLETED,
-                        duration_ms=payload.duration_ms if payload.duration_ms > 0 else None,
-                    )
-                    refreshed_completed = store.get_media_file(media_key)
+                with contextlib.suppress(KeyError):
+                    if store is not None:
+                        store.finish_transcription(
+                            media_key,
+                            TranscriptStatus.COMPLETED,
+                            duration_ms=payload.duration_ms if payload.duration_ms > 0 else None,
+                        )
+                        refreshed_completed = store.get_media_file(media_key)
+                    else:
+                        with self._borrow_media_store() as borrowed:
+                            borrowed.finish_transcription(
+                                media_key,
+                                TranscriptStatus.COMPLETED,
+                                duration_ms=payload.duration_ms if payload.duration_ms > 0 else None,
+                            )
+                            refreshed_completed = borrowed.get_media_file(media_key)
             should_advance = False
             with self._lock:
                 is_current_active = self._active_asr_job_id == payload.job_id or self._active_asr_job_id is None
@@ -4186,9 +4553,14 @@ class SubtitleStudioController:
             final_status = TranscriptStatus.CANCELLED if payload.cancelled else TranscriptStatus.FAILED
             refreshed_failed: MediaFileEntry | None = None
             if media_key:
-                with contextlib.suppress(KeyError), self._borrow_media_store() as store:
-                    store.finish_transcription(media_key, final_status)
-                    refreshed_failed = store.get_media_file(media_key)
+                with contextlib.suppress(KeyError):
+                    if store is not None:
+                        store.finish_transcription(media_key, final_status)
+                        refreshed_failed = store.get_media_file(media_key)
+                    else:
+                        with self._borrow_media_store() as borrowed:
+                            borrowed.finish_transcription(media_key, final_status)
+                            refreshed_failed = borrowed.get_media_file(media_key)
             should_advance = False
             with self._lock:
                 is_current_active = self._active_asr_job_id == payload.job_id or self._active_asr_job_id is None
@@ -4226,15 +4598,28 @@ class SubtitleStudioController:
                     self._advance_asr_queue(start_sse=False)
 
     def _upsert_current_segment_locked(self, segment: TranscriptSegment) -> None:
-        for idx, existing in enumerate(self._current_segments):
-            if existing.index == segment.index:
-                self._current_segments[idx] = segment
+        existing_pos = self._current_segment_pos_by_index.get(segment.index)
+        if existing_pos is not None:
+            if (
+                0 <= existing_pos < len(self._current_segments)
+                and self._current_segments[existing_pos].index == segment.index
+            ):
+                self._current_segments[existing_pos] = segment
+                return
+            self._current_segment_pos_by_index = {seg.index: pos for pos, seg in enumerate(self._current_segments)}
+            existing_pos = self._current_segment_pos_by_index.get(segment.index)
+            if existing_pos is not None:
+                self._current_segments[existing_pos] = segment
                 return
         if not self._current_segments or segment.start_ms >= self._current_segments[-1].start_ms:
+            pos = len(self._current_segments)
             self._current_segments.append(segment)
+            self._current_segment_pos_by_index[segment.index] = pos
             return
         pos = bisect_right(self._current_segments, segment.start_ms, key=lambda item: item.start_ms)
         self._current_segments.insert(pos, segment)
+        for idx in range(pos, len(self._current_segments)):
+            self._current_segment_pos_by_index[self._current_segments[idx].index] = idx
 
     def set_video_subtitle_overlay(self, ass_data: str, *, res_x: int = 1920, res_y: int = 1080) -> None:
         """Forward live GY/T ASS subtitle overlay directly to the underlying player when supported."""
@@ -4253,9 +4638,9 @@ class SubtitleStudioController:
         return lambda: None
 
     def close(self) -> None:
-        if self._closed:
-            return
         with self._lock:
+            if self._closed:
+                return
             self._closed = True
             self._clear_seek_guard_locked()
             trans_cancel = self._translation_cancel
@@ -4312,6 +4697,8 @@ __all__ = [
     "QUICK_ASR_LANGUAGE_OPTIONS",
     "SEEK_GUARD_TOLERANCE_MS",
     "SEEK_GUARD_WINDOW_SEC",
+    "SEGMENT_BATCH_FLUSH_INTERVAL_SEC",
+    "SEGMENT_BATCH_MAX_SIZE",
     "SPEED_PRESETS",
     "SourceFileDeleteItemResult",
     "SourceFileDeleteSummary",

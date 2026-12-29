@@ -569,6 +569,7 @@ class _ControllerSignalBridge(QObject):
     media_loaded = Signal(object, object, object)  # (MediaFileEntry, Path | None, list[TranscriptSegment])
     playback_updated = Signal(object, int, object)  # (PlaybackSnapshot, active_idx, TranscriptSegment | None)
     segment_appended = Signal(str, object, float, int, int)
+    segments_appended = Signal(str, object, float, int, int)
     asr_state_changed = Signal(object)  # AsrStateSnapshot
     asr_options_changed = Signal(str, str)  # (effective_language, prompt)
     translation_state_changed = Signal(object)  # TranslationStateSnapshot
@@ -718,7 +719,7 @@ class SubtitleStudioModule(QObject):
         self._controller.add_library_listener(self._bridge.library_changed.emit)
         self._controller.add_media_loaded_listener(self._bridge.media_loaded.emit)
         self._controller.add_playback_listener(self._bridge.playback_updated.emit)
-        self._controller.add_segment_appended_listener(self._bridge.segment_appended.emit)
+        self._controller.add_segments_appended_listener(self._bridge.segments_appended.emit)
         self._controller.add_asr_state_listener(self._bridge.asr_state_changed.emit)
         self._controller.add_asr_options_listener(self._bridge.asr_options_changed.emit)
         self._controller.add_glossary_bindings_listener(self._bridge.glossary_bindings_changed.emit)
@@ -739,6 +740,7 @@ class SubtitleStudioModule(QObject):
         self._bridge.media_loaded.connect(self._on_media_loaded)
         self._bridge.playback_updated.connect(self._on_playback_updated)
         self._bridge.segment_appended.connect(self._on_segment_appended)
+        self._bridge.segments_appended.connect(self._on_segments_appended)
         self._bridge.asr_state_changed.connect(self._on_asr_state_changed)
         self._bridge.asr_options_changed.connect(self._on_asr_options_changed)
         self._bridge.translation_state_changed.connect(self._on_translation_state_changed)
@@ -1222,6 +1224,21 @@ class SubtitleStudioModule(QObject):
             return
         if isinstance(seg_obj, TranscriptSegment):
             self._right_sidebar.append_streaming_segment(seg_obj)
+
+    def _on_segments_appended(
+        self,
+        media_key: str,
+        segments_obj: object,
+        _ratio: float,
+        _processed_ms: int,
+        _total_ms: int,
+    ) -> None:
+        if media_key != self._controller.current_media_key:
+            return
+        if isinstance(segments_obj, Sequence):
+            typed = [seg for seg in segments_obj if isinstance(seg, TranscriptSegment)]
+            if typed:
+                self._right_sidebar.append_streaming_segments(typed)
 
     def _on_asr_state_changed(self, state_obj: object) -> None:
         if isinstance(state_obj, AsrStateSnapshot):

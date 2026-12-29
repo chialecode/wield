@@ -1229,6 +1229,7 @@ class MediaStore:
         has_v3 = self._has_v3_schema()
         with write_transaction(self._conn) as cur:
             self._require_media_exists(cur, media_key)
+            inserted_count = 0
             for seg in segments:
                 tokens_json = _serialize_tokens(seg.tokens)
                 seg_idx = int(seg.index)
@@ -1341,17 +1342,17 @@ class MediaStore:
                         polished_text=seg_polished if has_v3 else "",
                         translated_text=seg_translated if has_v3 else "",
                     )
+                    inserted_count += 1
 
+            cur.execute(
+                "UPDATE media_files SET segment_count = segment_count + ?, updated_at = ? WHERE media_key = ?",
+                (inserted_count, now_utc, media_key),
+            )
             count_row = cur.execute(
-                "SELECT COUNT(*) FROM transcript_segments WHERE media_key = ?",
+                "SELECT segment_count FROM media_files WHERE media_key = ?",
                 (media_key,),
             ).fetchone()
-            total_segments = int(count_row[0]) if count_row is not None else 0
-            cur.execute(
-                "UPDATE media_files SET segment_count = ?, updated_at = ? WHERE media_key = ?",
-                (total_segments, now_utc, media_key),
-            )
-            return total_segments
+            return int(count_row[0]) if count_row is not None else 0
 
     def finish_transcription(
         self,

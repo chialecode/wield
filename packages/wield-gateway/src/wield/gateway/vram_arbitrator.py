@@ -126,6 +126,10 @@ class ManagedSlotProcess(Protocol):
 
     def read_stdout_line(self, timeout_sec: float = 15.0) -> str | None: ...
 
+    def write_stdin_line(self, line: str) -> None: ...
+
+    def close_stdin(self) -> None: ...
+
     def drain_stderr(self) -> str: ...
 
     def terminate_job(self, exit_code: int = 1) -> None: ...
@@ -305,6 +309,15 @@ if sys.platform == "win32":
         ]
         k32.ReadFile.restype = wintypes.BOOL
 
+        k32.WriteFile.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.c_void_p,
+        ]
+        k32.WriteFile.restype = wintypes.BOOL
+
         return k32
 
     def _build_unicode_env_block(env: Mapping[str, str]) -> ctypes.Array[ctypes.c_wchar]:
@@ -321,11 +334,14 @@ if sys.platform == "win32":
             *,
             env: Mapping[str, str] | None = None,
             cwd: Path | str | None = None,
+            enable_stdin: bool = False,
         ) -> None:
             self._k32 = _load_kernel32()
             self._lock = threading.RLock()
+            self._stdin_lock = threading.Lock()
             self.h_job: int | None = None
             self.h_process: int | None = None
+            self.h_stdin_write: int | None = None
             self.h_stdout_read: int | None = None
             self.h_stderr_read: int | None = None
             self._pid: int = 0
@@ -333,7 +349,7 @@ if sys.platform == "win32":
             self._stderr_buf = bytearray()
             self._eof = False
             self._terminated = False
-            self._spawn(list(argv), env=env, cwd=cwd)
+            self._spawn(list(argv), env=env, cwd=cwd, enable_stdin=enable_stdin)
 
         @property
         def pid(self) -> int:
@@ -345,6 +361,7 @@ if sys.platform == "win32":
             *,
             env: Mapping[str, str] | None,
             cwd: Path | str | None,
+            enable_stdin: bool = False,
         ) -> None:
             k32 = self._k32
 
@@ -410,10 +427,37 @@ if sys.platform == "win32":
             self.h_stdout_read = int(out_r.value)
             self.h_stderr_read = int(err_r.value)
 
+            in_r: wintypes.HANDLE | None = None
+            if enable_stdin:
+                in_r_tmp, in_w_tmp = wintypes.HANDLE(), wintypes.HANDLE()
+                if not k32.CreatePipe(ctypes.byref(in_r_tmp), ctypes.byref(in_w_tmp), ctypes.byref(pipe_sa), 0):
+                    err = ctypes.get_last_error()
+                    k32.CloseHandle(out_w)
+                    k32.CloseHandle(err_w)
+                    self.close()
+                    raise OSError(f"CreatePipe(stdin) failed: WinError {err}")
+                if not k32.SetHandleInformation(in_w_tmp, _HANDLE_FLAG_INHERIT, 0):
+                    err = ctypes.get_last_error()
+                    k32.CloseHandle(in_r_tmp)
+                    k32.CloseHandle(in_w_tmp)
+                    k32.CloseHandle(out_w)
+                    k32.CloseHandle(err_w)
+                    self.close()
+                    raise OSError(f"SetHandleInformation(stdin) failed: WinError {err}")
+                if in_r_tmp.value is None or in_w_tmp.value is None:
+                    k32.CloseHandle(in_r_tmp)
+                    k32.CloseHandle(in_w_tmp)
+                    k32.CloseHandle(out_w)
+                    k32.CloseHandle(err_w)
+                    self.close()
+                    raise OSError("CreatePipe(stdin) returned null handle")
+                in_r = in_r_tmp
+                self.h_stdin_write = int(in_w_tmp.value)
+
             si = _STARTUPINFOW()
             si.cb = ctypes.sizeof(_STARTUPINFOW)
             si.dwFlags = _STARTF_USESTDHANDLES
-            si.hStdInput = None
+            si.hStdInput = in_r if in_r is not None else None
             si.hStdOutput = out_w
             si.hStdError = err_w
             pi = _PROCESS_INFORMATION()
@@ -437,9 +481,11 @@ if sys.platform == "win32":
                 ctypes.byref(si),
                 ctypes.byref(pi),
             )
-            # Parent closes write ends immediately so EOF detection works cleanly.
+            # Parent closes child-side pipe ends immediately so EOF detection works cleanly.
             k32.CloseHandle(out_w)
             k32.CloseHandle(err_w)
+            if in_r is not None:
+                k32.CloseHandle(in_r)
 
             if not created:
                 err = ctypes.get_last_error()
@@ -544,6 +590,39 @@ if sys.platform == "win32":
                     raise TimeoutError(f"Timed out waiting for stdout line from slot PID {self._pid}")
                 time.sleep(0.005)
 
+        def write_stdin_line(self, line: str) -> None:
+            """Write a single UTF-8 newline-terminated line to the child's stdin pipe."""
+            data = (line if line.endswith("\n") else f"{line}\n").encode("utf-8")
+            written = wintypes.DWORD(0)
+            offset = 0
+            total = len(data)
+            with self._stdin_lock:
+                while offset < total:
+                    h_in = self.h_stdin_write
+                    if h_in is None:
+                        raise BrokenPipeError(f"stdin pipe is not open for slot PID {self._pid}")
+                    chunk = data[offset:]
+                    buf = ctypes.create_string_buffer(chunk, len(chunk))
+                    ok = self._k32.WriteFile(h_in, buf, len(chunk), ctypes.byref(written), None)
+                    if not ok:
+                        err = ctypes.get_last_error()
+                        if err in (109, 232):  # ERROR_BROKEN_PIPE / ERROR_NO_DATA
+                            raise BrokenPipeError(
+                                f"WriteFile(stdin) broken pipe for slot PID {self._pid}: WinError {err}"
+                            )
+                        raise OSError(err, f"WriteFile(stdin) failed for slot PID {self._pid}: WinError {err}")
+                    if written.value == 0:
+                        raise BrokenPipeError(f"WriteFile(stdin) wrote 0 bytes for slot PID {self._pid}")
+                    offset += int(written.value)
+
+        def close_stdin(self) -> None:
+            """Idempotently close the parent write end of the child's stdin pipe (signals EOF)."""
+            with self._stdin_lock:
+                h_in = self.h_stdin_write
+                if h_in is not None:
+                    self.h_stdin_write = None
+                    self._k32.CloseHandle(h_in)
+
         def drain_stderr(self) -> str:
             with self._lock:
                 self._drain_stderr_locked()
@@ -584,6 +663,7 @@ if sys.platform == "win32":
                     if handle is not None:
                         self._k32.CloseHandle(handle)
                         setattr(self, attr, None)
+            self.close_stdin()
 
 
 class PosixSlotProcess:
@@ -595,13 +675,15 @@ class PosixSlotProcess:
         *,
         env: Mapping[str, str] | None = None,
         cwd: Path | str | None = None,
+        enable_stdin: bool = False,
     ) -> None:
         self._lock = threading.RLock()
+        self._stdin_lock = threading.Lock()
         self._proc = subprocess.Popen(
             list(argv),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if enable_stdin else subprocess.DEVNULL,
             env=dict(env) if env is not None else None,
             cwd=str(cwd) if cwd is not None else None,
             start_new_session=True,
@@ -741,6 +823,29 @@ class PosixSlotProcess:
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Timed out waiting for stdout line from slot PID {self.pid}")
 
+    def write_stdin_line(self, line: str) -> None:
+        """Write a single UTF-8 newline-terminated line to the child's stdin pipe."""
+        data = (line if line.endswith("\n") else f"{line}\n").encode("utf-8")
+        with self._stdin_lock:
+            stdin = self._proc.stdin
+            if stdin is None or stdin.closed:
+                raise BrokenPipeError(f"stdin pipe is not open for slot PID {self.pid}")
+            try:
+                stdin.write(data)
+                stdin.flush()
+            except ValueError as exc:
+                raise BrokenPipeError(f"stdin pipe closed for slot PID {self.pid}") from exc
+
+    def close_stdin(self) -> None:
+        """Idempotently close the child's stdin pipe (signals EOF)."""
+        with self._stdin_lock:
+            stdin = self._proc.stdin
+            if stdin is not None and not stdin.closed:
+                try:
+                    stdin.close()
+                except OSError:
+                    pass
+
     def drain_stderr(self) -> str:
         with self._lock:
             self._drain_stderr_nonblocking_locked()
@@ -767,7 +872,10 @@ class PosixSlotProcess:
                     self._proc.wait(timeout=1.0)
 
     def wait(self, timeout_sec: float | None = None) -> int:
-        return int(self._proc.wait(timeout=timeout_sec))
+        try:
+            return int(self._proc.wait(timeout=timeout_sec))
+        except subprocess.TimeoutExpired:
+            raise TimeoutError(f"Timed out waiting for slot PID {self.pid} to exit") from None
 
     def is_exited(self) -> bool:
         return self._proc.poll() is not None
@@ -778,6 +886,7 @@ class PosixSlotProcess:
                 self._proc.stdout.close()
             if self._proc.stderr is not None:
                 self._proc.stderr.close()
+        self.close_stdin()
 
 
 def spawn_slot_process(
@@ -785,11 +894,12 @@ def spawn_slot_process(
     *,
     env: Mapping[str, str] | None = None,
     cwd: Path | str | None = None,
+    enable_stdin: bool = False,
 ) -> ManagedSlotProcess:
     """Spawn a child process inside a Per-Slot Windows Job Object (or POSIX process group)."""
     if sys.platform == "win32":
-        return PerSlotJobProcess(argv, env=env, cwd=cwd)
-    return PosixSlotProcess(argv, env=env, cwd=cwd)
+        return PerSlotJobProcess(argv, env=env, cwd=cwd, enable_stdin=enable_stdin)
+    return PosixSlotProcess(argv, env=env, cwd=cwd, enable_stdin=enable_stdin)
 
 
 # =============================================================================
@@ -811,7 +921,7 @@ class PerSlotJobManager:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._processes: dict[str, ManagedSlotProcess] = {}
-        self._pending_commands: dict[str, tuple[list[str], Mapping[str, str] | None, Path | str | None]] = {}
+        self._pending_commands: dict[str, tuple[list[str], Mapping[str, str] | None, Path | str | None, bool]] = {}
 
     def register_command(
         self,
@@ -820,9 +930,10 @@ class PerSlotJobManager:
         *,
         env: Mapping[str, str] | None = None,
         cwd: Path | str | None = None,
+        enable_stdin: bool = False,
     ) -> None:
         with self._lock:
-            self._pending_commands[slot_id] = (list(argv), env, cwd)
+            self._pending_commands[slot_id] = (list(argv), env, cwd, enable_stdin)
 
     def spawn_process_in_slot(
         self,
@@ -831,8 +942,9 @@ class PerSlotJobManager:
         *,
         env: Mapping[str, str] | None = None,
         cwd: Path | str | None = None,
+        enable_stdin: bool = False,
     ) -> ManagedSlotProcess:
-        proc = spawn_slot_process(argv, env=env, cwd=cwd)
+        proc = spawn_slot_process(argv, env=env, cwd=cwd, enable_stdin=enable_stdin)
         with self._lock:
             self._processes[slot_id] = proc
         return proc
@@ -851,8 +963,8 @@ class PerSlotJobManager:
             spec = self._pending_commands.pop(slot_id, None)
         if spec is None:
             return 0
-        argv, env, cwd = spec
-        proc = self.spawn_process_in_slot(slot_id, argv, env=env, cwd=cwd)
+        argv, env, cwd, enable_stdin = spec
+        proc = self.spawn_process_in_slot(slot_id, argv, env=env, cwd=cwd, enable_stdin=enable_stdin)
         return proc.pid
 
     def terminate_slot(self, slot_id: str) -> None:

@@ -374,7 +374,9 @@ class SubtitleListModel(QAbstractListModel):
     def __init__(self, *, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._segments: list[TranscriptSegment] = []
+        self._raw_index_by_segment_index: dict[int, int] = {}
         self._visible_indices: list[int] | None = None  # None when unfiltered (direct O(1) mapping)
+        self._visible_row_by_raw_index: dict[int, int] | None = None
         self._filter_query: str = ""
         self._active_raw_index: int = -1
         self._display_mode: SubtitleDisplayMode = "bilingual_tgt_top"
@@ -406,6 +408,7 @@ class SubtitleListModel(QAbstractListModel):
     def set_segments(self, segments: Sequence[TranscriptSegment]) -> None:
         self.beginResetModel()
         self._segments = list(segments)
+        self._raw_index_by_segment_index = {seg.index: pos for pos, seg in enumerate(self._segments)}
         self._active_raw_index = -1
         self._rebuild_filter_indices_locked()
         self.endResetModel()
@@ -427,6 +430,7 @@ class SubtitleListModel(QAbstractListModel):
         prev_active = self._active_raw_index
         self.beginResetModel()
         self._segments = incoming
+        self._raw_index_by_segment_index = {seg.index: pos for pos, seg in enumerate(incoming)}
         self._active_raw_index = prev_active if 0 <= prev_active < len(incoming) else -1
         self._rebuild_filter_indices_locked()
         self.endResetModel()
@@ -434,33 +438,96 @@ class SubtitleListModel(QAbstractListModel):
     def clear(self) -> None:
         self.set_segments(())
 
-    def append_segment(self, segment: TranscriptSegment) -> int:
-        """Append or update a streaming segment live with zero full-list flicker."""
-        for raw_idx, existing in enumerate(self._segments):
-            if existing.index == segment.index:
-                self._segments[raw_idx] = segment
-                vis_row = self.visible_row_for_raw_index(raw_idx)
-                if vis_row >= 0:
-                    idx = self.index(vis_row, 0)
+    def append_segments(self, segments: Sequence[TranscriptSegment]) -> int:
+        """Batch append/update streaming segments using O(1) lookup and one contiguous row insert.
+
+        Returns the number of newly appended tail segments.
+        """
+        if not segments:
+            return 0
+
+        updated_raw_indices: list[int] = []
+        updated_seen: set[int] = set()
+        new_tail: list[TranscriptSegment] = []
+        new_tail_pos_by_index: dict[int, int] = {}
+
+        for seg in segments:
+            existing_raw = self._raw_index_by_segment_index.get(seg.index)
+            if existing_raw is not None:
+                self._segments[existing_raw] = seg
+                if existing_raw not in updated_seen:
+                    updated_seen.add(existing_raw)
+                    updated_raw_indices.append(existing_raw)
+                continue
+            tail_pos = new_tail_pos_by_index.get(seg.index)
+            if tail_pos is not None:
+                new_tail[tail_pos] = seg
+            else:
+                new_tail_pos_by_index[seg.index] = len(new_tail)
+                new_tail.append(seg)
+
+        needs_filter_reset = False
+        if updated_raw_indices:
+            if self._visible_indices is None:
+                for raw_idx in updated_raw_indices:
+                    idx = self.index(raw_idx, 0)
                     self.dataChanged.emit(idx, idx)
-                elif self._matches_filter(segment):
-                    self._rebuild_with_reset()
-                return raw_idx
+            else:
+                for raw_idx in updated_raw_indices:
+                    vis_row = self.visible_row_for_raw_index(raw_idx)
+                    matches = self._matches_filter(self._segments[raw_idx])
+                    if vis_row >= 0 and matches:
+                        idx = self.index(vis_row, 0)
+                        self.dataChanged.emit(idx, idx)
+                    elif (vis_row >= 0 and not matches) or (vis_row < 0 and matches):
+                        needs_filter_reset = True
 
-        raw_idx = len(self._segments)
+        if needs_filter_reset:
+            self.beginResetModel()
+            if new_tail:
+                base_raw = len(self._segments)
+                self._segments.extend(new_tail)
+                for offset, seg in enumerate(new_tail):
+                    self._raw_index_by_segment_index[seg.index] = base_raw + offset
+            self._rebuild_filter_indices_locked()
+            self.endResetModel()
+            return len(new_tail)
+
+        if not new_tail:
+            return 0
+
+        base_raw = len(self._segments)
         if self._visible_indices is None:
-            self.beginInsertRows(QModelIndex(), raw_idx, raw_idx)
-            self._segments.append(segment)
+            last_row = base_raw + len(new_tail) - 1
+            self.beginInsertRows(QModelIndex(), base_raw, last_row)
+            self._segments.extend(new_tail)
+            for offset, seg in enumerate(new_tail):
+                self._raw_index_by_segment_index[seg.index] = base_raw + offset
             self.endInsertRows()
-            return raw_idx
+            return len(new_tail)
 
-        self._segments.append(segment)
-        if self._matches_filter(segment):
-            vis_row = len(self._visible_indices)
-            self.beginInsertRows(QModelIndex(), vis_row, vis_row)
-            self._visible_indices.append(raw_idx)
+        self._segments.extend(new_tail)
+        matched_raw_indices: list[int] = []
+        for offset, seg in enumerate(new_tail):
+            raw_idx = base_raw + offset
+            self._raw_index_by_segment_index[seg.index] = raw_idx
+            if self._matches_filter(seg):
+                matched_raw_indices.append(raw_idx)
+        if matched_raw_indices:
+            first_vis = len(self._visible_indices)
+            last_vis = first_vis + len(matched_raw_indices) - 1
+            self.beginInsertRows(QModelIndex(), first_vis, last_vis)
+            for offset, raw_idx in enumerate(matched_raw_indices):
+                self._visible_indices.append(raw_idx)
+                if self._visible_row_by_raw_index is not None:
+                    self._visible_row_by_raw_index[raw_idx] = first_vis + offset
             self.endInsertRows()
-        return raw_idx
+        return len(new_tail)
+
+    def append_segment(self, segment: TranscriptSegment) -> int:
+        """Append or update a streaming segment live with O(1) lookup and zero full-list flicker."""
+        self.append_segments((segment,))
+        return self._raw_index_by_segment_index[segment.index]
 
     def set_filter_query(self, query: str) -> int:
         cleaned = query.strip().lower()
@@ -484,8 +551,10 @@ class SubtitleListModel(QAbstractListModel):
     def _rebuild_filter_indices_locked(self) -> None:
         if not self._filter_query:
             self._visible_indices = None
+            self._visible_row_by_raw_index = None
             return
         self._visible_indices = [idx for idx, seg in enumerate(self._segments) if self._matches_filter(seg)]
+        self._visible_row_by_raw_index = {raw_idx: vis_row for vis_row, raw_idx in enumerate(self._visible_indices)}
 
     def _rebuild_with_reset(self) -> None:
         self.beginResetModel()
@@ -504,6 +573,8 @@ class SubtitleListModel(QAbstractListModel):
             return -1
         if self._visible_indices is None:
             return raw_index
+        if self._visible_row_by_raw_index is not None:
+            return self._visible_row_by_raw_index.get(raw_index, -1)
         try:
             return self._visible_indices.index(raw_index)
         except ValueError:
@@ -1776,6 +1847,13 @@ class SubtitleRightSidebar(QWidget):
         self._subtitle_model.append_segment(segment)
         self._update_segment_count_label()
 
+    def append_streaming_segments(self, segments: Sequence[TranscriptSegment]) -> None:
+        """Batch-append live SSE subtitle segments to the timeline with one model insertion."""
+        if not segments:
+            return
+        self._subtitle_model.append_segments(segments)
+        self._update_segment_count_label()
+
     def set_active_segment_index(self, raw_index: int, *, force_scroll: bool = False) -> None:
         """Highlight the active segment and glide smoothly only when leaving the viewport comfort zone."""
         prev_active = self._subtitle_model.active_raw_index
@@ -2423,12 +2501,19 @@ class SubtitleRightSidebar(QWidget):
         self._notice_logs_btn.setVisible(False)
 
     def update_asr_state(self, state: AsrStateSnapshot) -> None:
-        self._is_transcribing = bool(state.active)
-        self._transcribe_btn.setText("取消识别" if self._is_transcribing else "开始 AI 识别")
-        self._transcribe_btn.setAccessibleName("取消当前 AI 字幕识别" if self._is_transcribing else "开始 AI 字幕识别")
-        self._transcribe_btn.setProperty("transcribing", self._is_transcribing)
-        repolish_widget(self._transcribe_btn)
-        self._transcribe_btn.updateGeometry()
+        next_transcribing = bool(state.active)
+        prev_prop = bool(self._transcribe_btn.property("transcribing"))
+        self._is_transcribing = next_transcribing
+        next_text = "取消识别" if next_transcribing else "开始 AI 识别"
+        if self._transcribe_btn.text() != next_text:
+            self._transcribe_btn.setText(next_text)
+        next_accessible = "取消当前 AI 字幕识别" if next_transcribing else "开始 AI 字幕识别"
+        if self._transcribe_btn.accessibleName() != next_accessible:
+            self._transcribe_btn.setAccessibleName(next_accessible)
+        if prev_prop != next_transcribing:
+            self._transcribe_btn.setProperty("transcribing", next_transcribing)
+            repolish_widget(self._transcribe_btn)
+            self._transcribe_btn.updateGeometry()
 
         show_box = bool(state.active or state.queue_length > 0 or state.queue_paused)
         self._progress_box.setVisible(show_box)

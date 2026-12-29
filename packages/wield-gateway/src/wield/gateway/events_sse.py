@@ -95,10 +95,14 @@ class EventSubscription:
         self._bus._unsubscribe(self._subscriber)
 
 
+DEFAULT_EVENT_BUS_MAX_HISTORY = 1024
+DEFAULT_EVENT_BUS_MAX_QUEUE_SIZE = 4096
+
+
 class GatewayEventBus:
     """Thread-safe in-memory pub/sub bus with bounded `Last-Event-ID` replay for SSE clients."""
 
-    def __init__(self, *, channel: str = "wield-dev", max_history: int = 256) -> None:
+    def __init__(self, *, channel: str = "wield-dev", max_history: int = DEFAULT_EVENT_BUS_MAX_HISTORY) -> None:
         self._channel = channel
         self._lock = threading.RLock()
         self._sequence = 0
@@ -161,7 +165,7 @@ class GatewayEventBus:
         self,
         *,
         last_event_id: int | None = None,
-        max_queue_size: int = 256,
+        max_queue_size: int = DEFAULT_EVENT_BUS_MAX_QUEUE_SIZE,
     ) -> EventSubscription:
         """Synchronously register an SSE subscriber before yielding so zero live events are missed."""
         loop = asyncio.get_running_loop()
@@ -186,7 +190,7 @@ class GatewayEventBus:
         self,
         *,
         last_event_id: int | None = None,
-        max_queue_size: int = 256,
+        max_queue_size: int = DEFAULT_EVENT_BUS_MAX_QUEUE_SIZE,
     ) -> AsyncIterator[GatewayEvent]:
         """Yield buffered replay events (when `last_event_id` is given) followed by live events."""
         sub = self.open_subscription(last_event_id=last_event_id, max_queue_size=max_queue_size)

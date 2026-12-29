@@ -103,6 +103,12 @@ _ASR_EVENT_KINDS: frozenset[GatewayEventKind] = frozenset(
         GatewayEventKind.ASR_JOB_FAILED,
     }
 )
+_ASR_HIGH_FREQ_EVENT_KINDS: frozenset[GatewayEventKind] = frozenset(
+    {
+        GatewayEventKind.ASR_JOB_PROGRESS,
+        GatewayEventKind.ASR_SEGMENT_READY,
+    }
+)
 
 logger = logging.getLogger("wield.workbench.app_shell")
 
@@ -1096,6 +1102,9 @@ class WieldDesktopShell(QObject):
             if self._gateway_thread is not None and self._gateway_thread.is_alive():
                 return
             self._stop_event.clear()
+            ctrl = self._subtitle_studio.controller
+            if not ctrl.uses_injected_gateway:
+                ctrl.set_external_sse_managed(True)
             self._main_dock.status_bar.set_gateway_status(
                 False,
                 port=self._gateway_coordinator.preferred_port,
@@ -1214,6 +1223,15 @@ class WieldDesktopShell(QObject):
                             break
                         if event.sequence > self._last_sse_sequence:
                             self._last_sse_sequence = event.sequence
+                        if event.event_type in _ASR_EVENT_KINDS:
+                            ctrl = self._subtitle_studio.controller
+                            if not ctrl.uses_injected_gateway:
+                                with self._state_lock:
+                                    if event.sequence > self._last_forwarded_asr_seq:
+                                        self._last_forwarded_asr_seq = event.sequence
+                                ctrl.enqueue_gateway_event(event)
+                            if event.event_type in _ASR_HIGH_FREQ_EVENT_KINDS:
+                                continue
                         self._emit_if_alive(self.gateway_event_received, event)
             except Exception:
                 if self._stop_event.is_set() or self._closed:
@@ -1254,6 +1272,7 @@ class WieldDesktopShell(QObject):
         """Bind `SubtitleStudioController`'s HTTP ASR & LLM clients to the live gateway URL."""
         ctrl = self._subtitle_studio.controller
         if not ctrl.uses_injected_gateway:
+            ctrl.set_external_sse_managed(True)
             existing = ctrl._gateway_client
             if not (isinstance(existing, HttpAsrGatewayClient) and existing.base_url == base_url.rstrip("/")):
                 if existing is not None:
@@ -1338,15 +1357,17 @@ class WieldDesktopShell(QObject):
                 self._persist_privacy_lock(event_obj.payload.enabled)
 
         if event_obj.event_type in _ASR_EVENT_KINDS:
-            # Forward ASR events to SubtitleStudio when its dedicated SSE thread is not active,
-            # deduplicating by sequence so streaming segments are never appended twice.
+            # Fallback for direct unit-test injection when SubtitleStudio's background event
+            # consumer is not active, deduplicating by sequence so events are never double-handled.
             ctrl = self._subtitle_studio.controller
-            studio_sse = ctrl._sse_thread
-            studio_sse_active = studio_sse is not None and studio_sse.is_alive()
-            if not studio_sse_active:
-                if event_obj.sequence == 0 or event_obj.sequence > self._last_forwarded_asr_seq:
-                    if event_obj.sequence > 0:
-                        self._last_forwarded_asr_seq = event_obj.sequence
+            if not ctrl.is_event_consumer_active:
+                should_forward = False
+                with self._state_lock:
+                    if event_obj.sequence == 0 or event_obj.sequence > self._last_forwarded_asr_seq:
+                        if event_obj.sequence > 0:
+                            self._last_forwarded_asr_seq = event_obj.sequence
+                        should_forward = True
+                if should_forward:
                     ctrl.handle_gateway_event(event_obj)
             self._sync_status_bar_jobs_badge()
 
